@@ -1,0 +1,27 @@
+[package]
+name = "cli"
+description = "Command-line front end for WoWGuideMaker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wgm"
+path = "src/main.rs"
+
+[dependencies]
+ciborium.workspace = true
+clap.workspace = true
+export.workspace = true
+importer.workspace = true
+model.workspace = true
+planner.workspace = true
+serde.workspace = true
+sim.workspace = true
+ron.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

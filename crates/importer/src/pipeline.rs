@@ -1,0 +1,162 @@
+//! The whole import: source texts in, dataset and reports out.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use model::Dataset;
+use model::Issue;
+
+use crate::convert;
+use crate::convert::ImportReport;
+use crate::dump;
+use crate::dump::DumpError;
+use crate::lua_literal::LuaError;
+use crate::openmap;
+use crate::questie::QuestieDb;
+use crate::questie::QuestieError;
+use crate::questie::RawQuestieDb;
+use crate::questie::support;
+
+/// Paths of the QuestieDB files the import reads, relative to the QuestieDB addon folder.
+pub mod files {
+    pub const TOC: &str = "QuestieDB_Forever.toc";
+    pub const XP_CLASSIC: &str = "support/Forever/QuestXP/xpDB-classic.lua";
+    pub const XP_TRACES: &str = "support/Forever/QuestXP/xpDB-traces.lua";
+    pub const ITEM_DROPS: &str = "support/Forever/DropTables/classicItemDrops.lua";
+    pub const DROP_CORRECTIONS: &str = "support/Forever/DropTables/itemDropCorrections.lua";
+    pub const AREA_TO_UI_MAP: &str = "support/Forever/Zones/areaIdToUiMapId.lua";
+    pub const DUNGEONS: &str = "support/Forever/Zones/dungeons.lua";
+
+    /// Relative to the OpenMap addon folder.
+    pub const OPENMAP_FLIGHTS: &str = "Data/Forever/FlightData.lua";
+    pub const OPENMAP_PLACES: &str = "Data/Forever/Places.lua";
+}
+
+/// OpenMap's files. See [`files`] for the paths.
+pub struct OpenMapSources {
+    pub flights: String,
+    pub places: String,
+    /// `WTF/Account/<account>/SavedVariables/OpenMap.lua`, for measured flight times.
+    pub saved_variables: Option<String>,
+}
+
+/// The text of every input file. See [`files`] for the QuestieDB paths.
+pub struct Sources {
+    /// Optional: the full flight network, transports and measured flight times. Without it,
+    /// flights come from the dump's recorded hops only.
+    pub openmap: Option<OpenMapSources>,
+    pub toc: String,
+    pub xp_classic: String,
+    pub xp_traces: String,
+    pub item_drops: String,
+    pub drop_corrections: String,
+    pub area_to_ui_map: String,
+    pub dungeons: String,
+    /// `WTF/Account/<account>/SavedVariables/WoWGuideMakerDump.lua`.
+    pub dump: String,
+    /// Hand-made enclosures (mesas and similar), from `data/forever/enclosures.ron`.
+    pub enclosures: Vec<model::Enclosure>,
+    /// Hand-made quest data QuestieDB lacks, from `data/forever/quest_corrections.ron`.
+    pub corrections: Vec<model::QuestCorrection>,
+    /// Objective counts the game reported, from `data/forever/objective_counts.ron`.
+    pub counts: Vec<model::ObservedCount>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    #[error("QuestieDB: {0}")]
+    Questie(#[from] QuestieError),
+    #[error("QuestieDB support file {file}: {source}")]
+    Support {
+        file: &'static str,
+        source: LuaError,
+    },
+    #[error("in-game dump: {0}")]
+    Dump(#[from] DumpError),
+    #[error("OpenMap: {0}")]
+    OpenMap(LuaError),
+}
+
+pub struct Imported {
+    pub dataset: Dataset,
+    pub report: ImportReport,
+    pub issues: Vec<Issue>,
+}
+
+pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
+    let support_error = |file| move |source| ImportError::Support { file, source };
+    let raw = RawQuestieDb::from_toc(&sources.toc)?;
+    let questie = QuestieDb::from_raw(&raw);
+    let quest_xp = support::quest_xp(&sources.xp_classic, &sources.xp_traces)
+        .map_err(support_error(files::XP_TRACES))?;
+    let drops = support::drop_rates(&sources.item_drops, &sources.drop_corrections)
+        .map_err(support_error(files::ITEM_DROPS))?;
+    let area_to_ui_map = support::area_to_ui_map(&sources.area_to_ui_map)
+        .map_err(support_error(files::AREA_TO_UI_MAP))?;
+    let dungeons = support::dungeons(&sources.dungeons).map_err(support_error(files::DUNGEONS))?;
+    let dump = dump::parse(&sources.dump)?;
+    let openmap = sources
+        .openmap
+        .as_ref()
+        .map(|openmap| {
+            openmap::read(
+                &openmap.flights,
+                &openmap.places,
+                openmap.saved_variables.as_deref(),
+            )
+        })
+        .transpose()
+        .map_err(ImportError::OpenMap)?;
+
+    let (dataset, report) = convert::convert(&convert::Inputs {
+        openmap: openmap.as_ref(),
+        questie: &questie,
+        questie_version: raw.version.as_deref(),
+        quest_xp: &quest_xp,
+        drops: &drops,
+        area_to_ui_map: &area_to_ui_map,
+        dungeons: &dungeons,
+        dump: &dump,
+        corrections: &sources.corrections,
+    });
+    let mut dataset = dataset;
+    dataset.enclosures.clone_from(&sources.enclosures);
+    for observed in &sources.counts {
+        if let Some(objective) = dataset
+            .quests
+            .get_mut(&observed.quest)
+            .and_then(|quest| quest.objectives.get_mut(observed.objective))
+        {
+            objective.set_count(model::Sourced::new(observed.count, model::Source::Log));
+        }
+    }
+    let issues = dataset.validate();
+    Ok(Imported {
+        dataset,
+        report,
+        issues,
+    })
+}
+
+/// Validation issues grouped by kind, with a few examples each.
+pub struct IssueSummary<'a>(pub &'a [Issue]);
+
+impl fmt::Display for IssueSummary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            return writeln!(f, "validation: no issues");
+        }
+        let mut groups: BTreeMap<&str, Vec<&Issue>> = BTreeMap::new();
+        for issue in self.0 {
+            groups.entry(issue.kind()).or_default().push(issue);
+        }
+        writeln!(f, "validation: {} issues", self.0.len())?;
+        for (kind, issues) in groups {
+            writeln!(f, "  {kind}: {}", issues.len())?;
+            for issue in issues.iter().take(5) {
+                writeln!(f, "    {issue}")?;
+            }
+        }
+        Ok(())
+    }
+}

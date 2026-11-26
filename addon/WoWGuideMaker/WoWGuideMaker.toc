@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: WoWGuideMaker
+## Notes: Copy your character to the WoWGuideMaker web app and import guides from it into RestedXP. Type /wgm.
+## Author: WoWGuideMaker
+## Version: 1
+## SavedVariables: WoWGuideMakerDB
+## OptionalDeps: RXPGuides
+
+WoWGuideMaker.lua

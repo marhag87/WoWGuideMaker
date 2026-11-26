@@ -1,0 +1,15 @@
+// Plan request: a solo Human Warrior from Northshire to level 10.
+(
+    name: "Human Warrior 1-10",
+    settings: (
+        race: Human,
+        class: Warrior,
+        group_size: 1,
+        flights: All,
+        start: (map: 0, x: -8949.95, y: -132.49),
+        start_level: 1,
+    ),
+    options: (
+        target_level: 10,
+    ),
+)

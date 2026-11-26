@@ -1,0 +1,17 @@
+[package]
+name = "e2e"
+description = "End-to-end tests of the web app in a real browser (Chrome, driven over the DevTools protocol)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ciborium.workspace = true
+export.workspace = true
+headless_chrome.workspace = true
+importer.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

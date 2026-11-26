@@ -1,0 +1,41 @@
+// Areas that can only be entered or left through their exits: mesas, walled camps, cities on
+// cliffs. Coordinates are zone map percentages, as shown in game (x, y).
+//
+// Straight-line travel estimates are badly wrong for these: running from Camp Narache to
+// Bloodhoof means going west to the ramp first. `wgm import` reads this file into the dataset;
+// `crates/travel` routes runs into and out of an area through its best exit.
+[
+    (
+        name: "Red Cloud Mesa (Camp Narache)",
+        zone: 1412, // Mulgore
+        // (verify) Rough outline of the starting plateau, from known quest spots: Camp Narache,
+        // the well, the cougars, Brambleblade Ravine, Chief Sharptusk.
+        outline: [
+            (40.0, 75.0),
+            (47.0, 73.5),
+            (56.0, 74.0),
+            (64.0, 74.5),
+            (67.0, 80.0),
+            (66.0, 96.0),
+            (40.0, 96.0),
+            (39.5, 85.0),
+        ],
+        // The bottom of the ramp, where Antur Fallow stands.
+        exits: [(39.2, 81.2)],
+        source: Manual,
+        note: "Measured: Camp Narache to Kaga Wildhoof (Bloodhoof, 46.2, 67.3) took 2:40 on foot with Plainsrunning, through this exit.",
+    ),
+    (
+        name: "Thunder Bluff",
+        zone: 1456, // Thunder Bluff
+        // No outline: the whole city, which sits on its mesas. Where the zone lookup says
+        // Thunder Bluff (QuestieDB's zone of each spawn), you are on top.
+        // The bottoms of the two elevators, pinned in game: the west one (Thunder Bluff 29.9,
+        // 64.7) and the north one (Mulgore 41.1, 31.2, which is Thunder Bluff 54.3, 23.5).
+        exits: [(29.9, 64.7), (54.3, 23.5)],
+        // (verify) Waiting for and riding the elevator.
+        exit_seconds: 20.0,
+        source: Manual,
+        note: "Elevator bottoms pinned in game.",
+    ),
+]

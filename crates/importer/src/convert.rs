@@ -1,0 +1,1725 @@
+//! QuestieDB records + support data + the in-game dump → `model::Dataset`.
+//!
+//! Everything the converter has to guess is counted in the `ImportReport`, and guessed values
+//! carry `Source::Heuristic`.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fmt;
+
+use model::Class;
+use model::Dataset;
+use model::DatasetMeta;
+use model::DropChance;
+use model::Endpoint;
+use model::Faction;
+use model::GameObject;
+use model::Item;
+use model::ItemId;
+use model::ItemSource;
+use model::LevelRange;
+use model::MapId;
+use model::Npc;
+use model::NpcId;
+use model::ObjectId;
+use model::Objective;
+use model::Position;
+use model::Prerequisites;
+use model::Profession;
+use model::Quest;
+use model::QuestId;
+use model::QuestTag;
+use model::Race;
+use model::Rank;
+use model::Requirements;
+use model::Rewards;
+use model::Service;
+use model::SkillId;
+use model::SkillRequirement;
+use model::Source;
+use model::Sourced;
+use model::TaxiNode;
+use model::TaxiNodeId;
+use model::TaxiPath;
+use model::Transport;
+use model::TransportKind;
+use model::UiMapId;
+use model::Zone;
+use model::ZoneHints;
+
+use crate::dump::ClientDump;
+use crate::dump::DumpTaxiNode;
+use crate::openmap::OpenMapData;
+use crate::questie::QuestieDb;
+use crate::questie::counts;
+use crate::questie::records::ICON_INTERACT;
+use crate::questie::records::QuestieNpc;
+use crate::questie::records::QuestieQuest;
+use crate::questie::records::ZoneSpawns;
+use crate::questie::support::DropOrigin;
+use crate::questie::support::DropRates;
+use crate::questie::support::Dungeon;
+use crate::questie::support::QuestXp;
+
+/// Radius for exploration objectives; Questie only has the point.
+const EXPLORE_RADIUS: f32 = 20.0;
+/// Drop chance assumed when Questie lists a drop without a rate.
+const GUESSED_DROP_CHANCE: f32 = 0.25;
+/// Quests added by Forever use ids from here up (Classic ids stay below).
+const FOREVER_QUEST_IDS: u32 = 90_000;
+/// How close (yards) a flight master must stand to a flight node to be matched to it.
+const FLIGHT_MASTER_RANGE: f32 = 60.0;
+/// Cell size for zone hints, in yards.
+const ZONE_HINT_CELL: f32 = 50.0;
+
+pub struct Inputs<'a> {
+    pub questie: &'a QuestieDb,
+    pub questie_version: Option<&'a str>,
+    pub quest_xp: &'a BTreeMap<u32, QuestXp>,
+    pub drops: &'a DropRates,
+    pub area_to_ui_map: &'a BTreeMap<u16, u32>,
+    pub dungeons: &'a BTreeMap<u16, Dungeon>,
+    pub dump: &'a ClientDump,
+    /// Flight network, transports and measured flight times; optional.
+    pub openmap: Option<&'a OpenMapData>,
+    /// Hand-made quest data QuestieDB lacks (`data/forever/quest_corrections.ron`).
+    pub corrections: &'a [model::QuestCorrection],
+}
+
+/// What the converter skipped or guessed.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ImportReport {
+    pub quests_imported: usize,
+    pub skipped_repeatable: usize,
+    pub skipped_unplayable: usize,
+    /// Ids of imported quests with no XP data.
+    pub quests_without_xp: Vec<u32>,
+    pub levels_raised_to_min: usize,
+    pub objectives_skipped: usize,
+    /// Creature objectives whose target is friendly: speak with, not kill.
+    pub talk_objectives: usize,
+    /// Creature objectives marked as interactions: use an item on it (tame it), not kill.
+    pub use_on_objectives: usize,
+    /// Quests not marked elite that need elite kills (every target, or every dropper of a
+    /// needed item, is elite): marked elite, for groups of 2.
+    pub elite_by_targets: usize,
+    pub counts_from_name: usize,
+    pub counts_from_single_number: usize,
+    pub counts_defaulted: usize,
+    pub dangling_references_removed: usize,
+    pub spawns_placed: usize,
+    pub spawns_at_dungeon_entrance: usize,
+    pub spawns_unplaced: usize,
+    /// Questie zones whose spawns couldn't be placed, with spawn counts.
+    pub unplaced_zones: BTreeMap<u16, usize>,
+    /// Droppers without a rate, given the item's lowest known rate.
+    pub guessed_drop_rates_from_other_npcs: usize,
+    /// Droppers without a rate for items with no known rates at all.
+    pub guessed_drop_rates_default: usize,
+    /// Drop sources naming NPCs or objects QuestieDB doesn't have.
+    pub unknown_drop_sources_skipped: usize,
+    pub vendor_sources: usize,
+    pub flight_masters_matched: usize,
+    pub flight_masters_unmatched: usize,
+    /// Reverse direction of a recorded hop, added because routes run both ways.
+    pub reverse_flight_hops_added: usize,
+    /// Recorded hops naming a node the dump has no position for.
+    pub flight_hops_unknown_node: usize,
+    /// Whether flights came from OpenMap (else from the dump's recorded hops).
+    pub flights_from_openmap: bool,
+    /// Nodes the dump has but OpenMap doesn't.
+    pub flight_nodes_only_in_dump: usize,
+    /// OpenMap flight times matched to a path, and ones that matched none.
+    pub measured_flight_times: usize,
+    pub unmatched_flight_times: usize,
+    /// Median of length / time over paths with a measured time, in yards per second.
+    pub measured_flight_speed: Option<f32>,
+    /// Hops our dump recorded that OpenMap's network lacks. Non-zero means OpenMap is stale.
+    pub dump_hops_missing_from_openmap: usize,
+    pub transports: usize,
+    /// NPCs that teach a profession.
+    pub profession_trainers: usize,
+    /// Placed spawns whose QuestieDB zone has a zone map, and how many of them
+    /// `Dataset::zone_at` puts back in that zone.
+    pub zone_lookup_checked: usize,
+    pub zone_lookup_agreed: usize,
+    pub zone_hint_cells: usize,
+    /// Quests whose text gives a time limit: id, name, seconds.
+    pub timed_quests: Vec<(u32, String, f32)>,
+}
+
+impl fmt::Display for ImportReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "quests: {} imported, {} repeatable skipped, {} unplayable skipped, {} levels raised \
+             to their min level",
+            self.quests_imported,
+            self.skipped_repeatable,
+            self.skipped_unplayable,
+            self.levels_raised_to_min
+        )?;
+        let forever_new = self
+            .quests_without_xp
+            .iter()
+            .filter(|&&id| id >= FOREVER_QUEST_IDS)
+            .count();
+        let examples: Vec<String> = self
+            .quests_without_xp
+            .iter()
+            .take(10)
+            .map(ToString::to_string)
+            .collect();
+        writeln!(
+            f,
+            "quests without XP: {} ({forever_new} with Forever ids >= {FOREVER_QUEST_IDS}), e.g. {}",
+            self.quests_without_xp.len(),
+            examples.join(", ")
+        )?;
+        writeln!(
+            f,
+            "objectives: {} talk to a friendly NPC, {} use an item on a creature; counts (all heuristic): {} from name, {} from \
+             the only number, {} defaulted to 1; {} reputation/spell objectives skipped",
+            self.talk_objectives,
+            self.use_on_objectives,
+            self.counts_from_name,
+            self.counts_from_single_number,
+            self.counts_defaulted,
+            self.objectives_skipped
+        )?;
+        writeln!(
+            f,
+            "quests marked elite because they need elite kills: {}",
+            self.elite_by_targets
+        )?;
+        writeln!(
+            f,
+            "references to skipped quests removed: {}",
+            self.dangling_references_removed
+        )?;
+        writeln!(
+            f,
+            "spawns: {} placed, {} placed at dungeon entrances, {} unplaced",
+            self.spawns_placed, self.spawns_at_dungeon_entrance, self.spawns_unplaced
+        )?;
+        if !self.timed_quests.is_empty() {
+            let names: Vec<String> = self
+                .timed_quests
+                .iter()
+                .map(|(id, name, seconds)| format!("{name} ({id}, {:.0} min)", seconds / 60.0))
+                .collect();
+            writeln!(
+                f,
+                "timed quests (limit read from the text): {}: {}",
+                names.len(),
+                names.join(", ")
+            )?;
+        }
+        if self.zone_lookup_checked > 0 {
+            writeln!(
+                f,
+                "  zone hints: {} cells; held-out check: {} of {} spawns ({:.1}%) get \
+                 QuestieDB's zone back",
+                self.zone_hint_cells,
+                self.zone_lookup_agreed,
+                self.zone_lookup_checked,
+                100.0 * self.zone_lookup_agreed as f64 / self.zone_lookup_checked as f64
+            )?;
+        }
+        if !self.unplaced_zones.is_empty() {
+            let mut zones: Vec<(&u16, &usize)> = self.unplaced_zones.iter().collect();
+            zones.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            let top: Vec<String> = zones
+                .iter()
+                .take(15)
+                .map(|(zone, count)| format!("{zone} ({count})"))
+                .collect();
+            writeln!(f, "  unplaced zones, most spawns first: {}", top.join(", "))?;
+        }
+        writeln!(
+            f,
+            "item sources: {} vendors; guessed drop rates: {} from the item's other droppers, {} \
+             defaulted to {GUESSED_DROP_CHANCE}; {} drops from unknown NPCs or objects skipped",
+            self.vendor_sources,
+            self.guessed_drop_rates_from_other_npcs,
+            self.guessed_drop_rates_default,
+            self.unknown_drop_sources_skipped
+        )?;
+        writeln!(
+            f,
+            "flight masters: {} matched to nodes, {} unmatched; {} profession trainers",
+            self.flight_masters_matched, self.flight_masters_unmatched, self.profession_trainers
+        )?;
+        if self.flights_from_openmap {
+            let speed = self
+                .measured_flight_speed
+                .map_or("unknown".to_owned(), |speed| format!("{speed:.1} yd/s"));
+            writeln!(
+                f,
+                "flights from OpenMap: {} measured times attached ({} unmatched), median speed \
+                 {speed}; {} nodes only in the dump; {} dump hops missing from OpenMap; {} \
+                 transports",
+                self.measured_flight_times,
+                self.unmatched_flight_times,
+                self.flight_nodes_only_in_dump,
+                self.dump_hops_missing_from_openmap,
+                self.transports
+            )
+        } else {
+            writeln!(
+                f,
+                "flights from the dump: {} reverse hops added, {} with unknown nodes skipped; \
+                 no transports (needs OpenMap)",
+                self.reverse_flight_hops_added, self.flight_hops_unknown_node
+            )
+        }
+    }
+}
+
+pub fn convert(inputs: &Inputs<'_>) -> (Dataset, ImportReport) {
+    let mut converter = Converter::new(inputs);
+    let dataset = converter.run();
+    (dataset, converter.report)
+}
+
+struct Converter<'a> {
+    inputs: &'a Inputs<'a>,
+    /// Dungeon by any of its area ids.
+    dungeon_areas: BTreeMap<u16, &'a Dungeon>,
+    /// Each placed spawn with the zone map QuestieDB says it is in, to check `zone_at`.
+    zone_samples: Vec<(UiMapId, Position)>,
+    report: ImportReport,
+}
+
+impl<'a> Converter<'a> {
+    fn new(inputs: &'a Inputs<'a>) -> Self {
+        let mut dungeon_areas = BTreeMap::new();
+        for dungeon in inputs.dungeons.values() {
+            dungeon_areas.insert(dungeon.area, dungeon);
+            for &area in &dungeon.alt_areas {
+                dungeon_areas.insert(area, dungeon);
+            }
+        }
+        Self {
+            inputs,
+            dungeon_areas,
+            zone_samples: Vec::new(),
+            report: ImportReport::default(),
+        }
+    }
+
+    fn run(&mut self) -> Dataset {
+        let questie = self.inputs.questie;
+        let mut dataset = Dataset {
+            meta: DatasetMeta {
+                name: "WoW Forever".to_owned(),
+                version: format!(
+                    "QuestieDB {}, client {}",
+                    self.inputs.questie_version.unwrap_or("unknown"),
+                    self.inputs.dump.build.as_deref().unwrap_or("unknown")
+                ),
+                description: "Imported from QuestieDB and an in-game WoWGuideMakerDump.".to_owned(),
+            },
+            ..Dataset::default()
+        };
+
+        for quest in questie.quests.values() {
+            if let Some(converted) = self.quest(quest) {
+                dataset.quests.insert(converted.id, converted);
+            }
+        }
+        self.report.quests_imported = dataset.quests.len();
+        self.remove_dangling_references(&mut dataset);
+
+        self.apply_corrections(&mut dataset);
+        let (npc_ids, object_ids, item_ids) = referenced(&dataset);
+        let mut npc_ids = npc_ids;
+        let mut object_ids = object_ids;
+
+        for &item in &item_ids {
+            if let Some(converted) = self.item(item, &mut npc_ids, &mut object_ids) {
+                dataset.items.insert(converted.id, converted);
+            }
+        }
+        for npc in questie.npcs.values() {
+            if npc_ids.contains(&npc.id) || is_service_npc(npc) {
+                let converted = self.npc(npc);
+                dataset.npcs.insert(converted.id, converted);
+            }
+        }
+        for &id in &object_ids {
+            if let Some(object) = questie.objects.get(&id) {
+                let spawns = self.place(&object.spawns);
+                dataset.objects.insert(
+                    ObjectId(id),
+                    GameObject {
+                        id: ObjectId(id),
+                        name: object.name.clone(),
+                        spawns,
+                        respawn: None,
+                    },
+                );
+            }
+        }
+        self.mark_elite_targets(&mut dataset);
+        self.flight_network(&mut dataset);
+        // Zone maps (UIMapType 3: zones and cities), for showing positions in zone percentages.
+        for (&id, map) in &self.inputs.dump.maps {
+            if let (3, Some(placement)) = (map.map_type, map.placement) {
+                let point = |p: [f64; 2]| [p[0] as f32, p[1] as f32];
+                dataset.zones.insert(
+                    UiMapId(id),
+                    Zone {
+                        id: UiMapId(id),
+                        name: map.name.clone(),
+                        map: MapId(placement.instance),
+                        origin: point(placement.origin),
+                        right: point(placement.right),
+                        down: point(placement.down),
+                    },
+                );
+            }
+        }
+        // Zone hints from QuestieDB's zone for each spawn.
+        let samples: Vec<(UiMapId, Position)> = self
+            .zone_samples
+            .iter()
+            .filter(|(zone, _)| dataset.zones.contains_key(zone))
+            .copied()
+            .collect();
+        self.check_zone_lookup(&dataset, &samples);
+        dataset.zone_hints = ZoneHints::from_samples(ZONE_HINT_CELL, samples);
+        self.report.zone_hint_cells = dataset.zone_hints.cells.len();
+        dataset
+    }
+
+    /// How well `Dataset::zone_at` finds QuestieDB's zone, measured on held-out spawns: hints
+    /// built from every other spawn are checked against the rest, and the other way round.
+    fn check_zone_lookup(&mut self, dataset: &Dataset, samples: &[(UiMapId, Position)]) {
+        let half = |parity: usize| {
+            samples
+                .iter()
+                .enumerate()
+                .filter(move |(index, _)| index % 2 == parity)
+                .map(|(_, sample)| *sample)
+        };
+        let mut trial = Dataset {
+            zones: dataset.zones.clone(),
+            ..Dataset::default()
+        };
+        for parity in 0..2 {
+            trial.zone_hints = ZoneHints::from_samples(ZONE_HINT_CELL, half(1 - parity));
+            for (zone, position) in half(parity) {
+                self.report.zone_lookup_checked += 1;
+                if trial
+                    .zone_at(&position)
+                    .is_some_and(|(found, _, _)| found.id == zone)
+                {
+                    self.report.zone_lookup_agreed += 1;
+                }
+            }
+        }
+    }
+
+    /// Quests whose objectives can only be done by killing elites are elite quests, whatever
+    /// QuestieDB says (Ceasing Operations: its key drops from an elite in a mine).
+    fn mark_elite_targets(&mut self, dataset: &mut Dataset) {
+        let elite = |npc: &NpcId| dataset.npcs.get(npc).is_some_and(|npc| npc.rank.is_elite());
+        let needs_elites = |objective: &Objective| match objective {
+            Objective::Kill { npc, .. } => elite(npc),
+            Objective::KillAny { npcs, .. } => !npcs.is_empty() && npcs.iter().all(elite),
+            Objective::Collect { item, .. } => dataset.items.get(item).is_some_and(|item| {
+                !item.sources.is_empty()
+                    && item.sources.iter().all(|source| match source {
+                        model::ItemSource::Drop { npc, .. } => elite(npc),
+                        _ => false,
+                    })
+            }),
+            _ => false,
+        };
+        let marked: Vec<QuestId> = dataset
+            .quests
+            .values()
+            .filter(|quest| !quest.has_tag(QuestTag::Elite))
+            .filter(|quest| quest.objectives.iter().any(needs_elites))
+            .map(|quest| quest.id)
+            .collect();
+        self.report.elite_by_targets = marked.len();
+        for id in marked {
+            if let Some(quest) = dataset.quests.get_mut(&id) {
+                quest.tags.push(QuestTag::Elite);
+                quest.suggested_group = quest.suggested_group.max(2);
+            }
+        }
+    }
+
+    /// Hand-made corrections, before items are gathered, so materials they add get sources.
+    fn apply_corrections(&mut self, dataset: &mut Dataset) {
+        for correction in self.inputs.corrections {
+            let Some(quest) = dataset.quests.get_mut(&correction.quest) else {
+                continue;
+            };
+            if !correction.profession_books.is_empty() {
+                quest
+                    .rewards
+                    .profession_books
+                    .clone_from(&correction.profession_books);
+            }
+            if let Some((profession, level)) = correction.raise_skill {
+                for &(item, count) in &correction.materials {
+                    quest.objectives.push(Objective::Collect {
+                        item,
+                        count: Sourced::new(count, Source::Manual),
+                        materials_for: Some(profession),
+                    });
+                }
+                quest
+                    .objectives
+                    .push(Objective::Skill { profession, level });
+            }
+        }
+    }
+
+    fn quest(&mut self, quest: &QuestieQuest) -> Option<Quest> {
+        if quest.is_repeatable() {
+            self.report.skipped_repeatable += 1;
+            return None;
+        }
+        let (Some(races), Some(classes)) =
+            (races(quest.required_races), classes(quest.required_classes))
+        else {
+            self.report.skipped_unplayable += 1;
+            return None;
+        };
+
+        let xp_entry = self.inputs.quest_xp.get(&quest.id);
+        let xp = match xp_entry {
+            Some(entry) if entry.traced => Sourced::new(entry.xp, Source::QuestieTrace),
+            Some(entry) => Sourced::new(entry.xp, Source::Questie),
+            None => {
+                self.report.quests_without_xp.push(quest.id);
+                Sourced::new(0, Source::Heuristic)
+            }
+        };
+        let min_level = quest.required_level.max(1);
+        let mut level = xp_entry
+            .map(|entry| entry.level)
+            .or_else(|| {
+                u8::try_from(quest.quest_level)
+                    .ok()
+                    .filter(|&level| level > 0)
+            })
+            .unwrap_or(min_level);
+        if level < min_level {
+            // A few quests list a quest level below the level needed to take them.
+            self.report.levels_raised_to_min += 1;
+            level = min_level;
+        }
+
+        let mut starts: Vec<Endpoint> = Vec::new();
+        starts.extend(
+            quest
+                .started_by
+                .npcs
+                .iter()
+                .map(|&id| Endpoint::Npc(NpcId(id))),
+        );
+        starts.extend(
+            quest
+                .started_by
+                .objects
+                .iter()
+                .map(|&id| Endpoint::Object(ObjectId(id))),
+        );
+        starts.extend(
+            quest
+                .started_by
+                .items
+                .iter()
+                .map(|&id| Endpoint::Item(ItemId(id))),
+        );
+        let mut ends: Vec<Endpoint> = Vec::new();
+        ends.extend(
+            quest
+                .finished_by
+                .npcs
+                .iter()
+                .map(|&id| Endpoint::Npc(NpcId(id))),
+        );
+        ends.extend(
+            quest
+                .finished_by
+                .objects
+                .iter()
+                .map(|&id| Endpoint::Object(ObjectId(id))),
+        );
+
+        let objectives = self.objectives(quest);
+        let mut tags = Vec::new();
+        let elite = objectives.iter().any(|objective| match objective {
+            Objective::Kill { npc, .. } => self.is_elite(*npc),
+            Objective::KillAny { npcs, .. } => npcs.iter().any(|&npc| self.is_elite(npc)),
+            _ => false,
+        });
+        if elite {
+            tags.push(QuestTag::Elite);
+        }
+        if u16::try_from(quest.zone_or_sort)
+            .is_ok_and(|area| self.dungeon_areas.contains_key(&area))
+        {
+            tags.push(QuestTag::Dungeon);
+        }
+        if quest.quest_flags & QuestieQuest::FLAG_RAID != 0 {
+            tags.push(QuestTag::Raid);
+        }
+
+        let time_limit = crate::questie::timer::time_limit(&quest.objectives_text).map(|seconds| {
+            self.report
+                .timed_quests
+                .push((quest.id, quest.name.clone(), seconds));
+            Sourced::new(seconds, Source::Heuristic)
+        });
+        Some(Quest {
+            id: QuestId(quest.id),
+            name: quest.name.clone(),
+            level,
+            min_level,
+            xp,
+            starts,
+            ends,
+            objectives,
+            requirements: Requirements {
+                races,
+                classes,
+                skill: quest.required_skill.map(|(skill, min)| SkillRequirement {
+                    skill: SkillId(skill),
+                    min,
+                }),
+            },
+            prerequisites: Prerequisites {
+                all_of: quest
+                    .pre_quest_group
+                    .iter()
+                    .map(|&id| QuestId(id))
+                    .collect(),
+                any_of: quest
+                    .pre_quest_single
+                    .iter()
+                    .map(|&id| QuestId(id))
+                    .collect(),
+                exclusive_with: quest.exclusive_to.iter().map(|&id| QuestId(id)).collect(),
+            },
+            provided_items: quest.source_item.map(ItemId).into_iter().collect(),
+            rewards: Rewards::default(),
+            suggested_group: if elite { 2 } else { 0 },
+            tags,
+            time_limit,
+        })
+    }
+
+    fn objectives(&mut self, quest: &QuestieQuest) -> Vec<Objective> {
+        let questie = self.inputs.questie;
+        let objectives = &quest.objectives;
+        let text = &quest.objectives_text;
+        let targets = objectives.creatures.len()
+            + objectives.items.len()
+            + objectives.objects.len()
+            + objectives.kill_credit.len();
+        let single = targets == 1;
+        let mut count = |name: &str| {
+            let value = if let Some(count) = counts::count_for(text, name) {
+                self.report.counts_from_name += 1;
+                count
+            } else if let Some(count) = single.then(|| counts::only_number(text)).flatten() {
+                self.report.counts_from_single_number += 1;
+                count
+            } else {
+                self.report.counts_defaulted += 1;
+                1
+            };
+            Sourced::new(value, Source::Heuristic)
+        };
+        let npc_name = |id: u32| {
+            questie
+                .npcs
+                .get(&id)
+                .map(|npc| npc.name.as_str())
+                .unwrap_or("")
+        };
+
+        // Questie stores "speak with" objectives as creature targets; a target friendly to
+        // the quest's faction is someone to talk to, not to kill.
+        let faction = quest_faction(quest.required_races);
+        let friendly = |id: u32| {
+            questie
+                .npcs
+                .get(&id)
+                .is_some_and(|npc| is_friendly(npc.friendly_to.as_deref(), faction))
+        };
+
+        let mut converted = Vec::new();
+        for target in &objectives.creatures {
+            // Before the friendly check: beasts to tame, like the Adult Plainstrider, can be
+            // friendly to the quest's faction. Friendly NPCs with no item to use on them
+            // (heal a guard, find a scholar) are visits, as below.
+            if target.icon == Some(ICON_INTERACT)
+                && (quest.source_item.is_some() || !friendly(target.id))
+            {
+                self.report.use_on_objectives += 1;
+                converted.push(Objective::UseOn {
+                    npc: NpcId(target.id),
+                    item: quest.source_item.map(ItemId),
+                    count: count(npc_name(target.id)),
+                });
+                continue;
+            }
+            if friendly(target.id) {
+                self.report.talk_objectives += 1;
+                converted.push(Objective::Talk {
+                    npc: NpcId(target.id),
+                });
+                continue;
+            }
+            converted.push(Objective::Kill {
+                npc: NpcId(target.id),
+                count: count(npc_name(target.id)),
+            });
+        }
+        for credit in &objectives.kill_credit {
+            if friendly(credit.base_npc) {
+                self.report.talk_objectives += 1;
+                converted.push(Objective::Talk {
+                    npc: NpcId(credit.base_npc),
+                });
+                continue;
+            }
+            let count = count(npc_name(credit.base_npc));
+            converted.push(match credit.npcs.as_slice() {
+                [] => Objective::Kill {
+                    npc: NpcId(credit.base_npc),
+                    count,
+                },
+                [only] => Objective::Kill {
+                    npc: NpcId(*only),
+                    count,
+                },
+                many => Objective::KillAny {
+                    npcs: many.iter().map(|&id| NpcId(id)).collect(),
+                    count,
+                },
+            });
+        }
+        for target in &objectives.items {
+            let name = questie
+                .items
+                .get(&target.id)
+                .map(|item| item.name.as_str())
+                .unwrap_or("");
+            converted.push(Objective::Collect {
+                materials_for: None,
+                item: ItemId(target.id),
+                count: count(name),
+            });
+        }
+        for target in &objectives.objects {
+            let name = questie
+                .objects
+                .get(&target.id)
+                .map(|object| object.name.as_str())
+                .unwrap_or("");
+            converted.push(Objective::Interact {
+                object: ObjectId(target.id),
+                count: count(name),
+            });
+        }
+        if let Some(trigger) = &quest.trigger_end
+            && let Some(&position) = self.place(&trigger.spawns).first()
+        {
+            converted.push(Objective::Explore {
+                position,
+                radius: EXPLORE_RADIUS,
+            });
+        }
+        self.report.objectives_skipped += objectives.reputation.len() + objectives.spells.len();
+        converted
+    }
+
+    fn is_elite(&self, npc: NpcId) -> bool {
+        self.inputs
+            .questie
+            .npcs
+            .get(&npc.0)
+            .is_some_and(|npc| rank(npc.rank).is_elite())
+    }
+
+    /// Drop prerequisites and exclusions pointing at quests that weren't imported.
+    fn remove_dangling_references(&mut self, dataset: &mut Dataset) {
+        let ids: BTreeSet<QuestId> = dataset.quests.keys().copied().collect();
+        for quest in dataset.quests.values_mut() {
+            let prerequisites = &mut quest.prerequisites;
+            for list in [
+                &mut prerequisites.all_of,
+                &mut prerequisites.any_of,
+                &mut prerequisites.exclusive_with,
+            ] {
+                let before = list.len();
+                list.retain(|id| ids.contains(id));
+                self.report.dangling_references_removed += before - list.len();
+            }
+        }
+    }
+
+    fn item(
+        &mut self,
+        id: ItemId,
+        npc_ids: &mut BTreeSet<u32>,
+        object_ids: &mut BTreeSet<u32>,
+    ) -> Option<Item> {
+        let questie = self.inputs.questie;
+        let item = questie.items.get(&id.0)?;
+        let rates = self.inputs.drops.get(&id.0);
+        let mut sources = Vec::new();
+        let mut rated = BTreeSet::new();
+        let mut lowest_known: Option<f32> = None;
+        for (&npc, rate) in rates.into_iter().flatten() {
+            if !questie.npcs.contains_key(&npc) {
+                self.report.unknown_drop_sources_skipped += 1;
+                continue;
+            }
+            let chance = (rate.percent / 100.0).clamp(0.0, 1.0);
+            lowest_known = Some(lowest_known.map_or(chance, |lowest| lowest.min(chance)));
+            let source = match rate.origin {
+                DropOrigin::Wowhead => Source::Wowhead,
+                DropOrigin::Cmangos | DropOrigin::Correction => Source::Questie,
+            };
+            sources.push(ItemSource::Drop {
+                npc: NpcId(npc),
+                chance: Sourced::new(DropChance::new(chance, None), source),
+            });
+            rated.insert(npc);
+            npc_ids.insert(npc);
+        }
+        // Droppers Questie lists without a rate. When other NPCs have known rates for this
+        // item, the unlisted ones are usually the rare droppers, so use the lowest known rate.
+        for &npc in &item.npc_drops {
+            if !questie.npcs.contains_key(&npc) {
+                self.report.unknown_drop_sources_skipped += 1;
+                continue;
+            }
+            if rated.insert(npc) {
+                let chance = match lowest_known {
+                    Some(lowest) => {
+                        self.report.guessed_drop_rates_from_other_npcs += 1;
+                        lowest
+                    }
+                    None => {
+                        self.report.guessed_drop_rates_default += 1;
+                        GUESSED_DROP_CHANCE
+                    }
+                };
+                sources.push(ItemSource::Drop {
+                    npc: NpcId(npc),
+                    chance: Sourced::new(DropChance::new(chance, None), Source::Heuristic),
+                });
+                npc_ids.insert(npc);
+            }
+        }
+        for &npc in &item.vendors {
+            if questie.npcs.contains_key(&npc) {
+                sources.push(ItemSource::Vendor { npc: NpcId(npc) });
+                npc_ids.insert(npc);
+                self.report.vendor_sources += 1;
+            }
+        }
+        for &object in &item.object_drops {
+            if !questie.objects.contains_key(&object) {
+                self.report.unknown_drop_sources_skipped += 1;
+                continue;
+            }
+            sources.push(ItemSource::Object {
+                object: ObjectId(object),
+                chance: Sourced::new(DropChance::certain(), Source::Heuristic),
+            });
+            object_ids.insert(object);
+        }
+        Some(Item {
+            id,
+            name: item.name.clone(),
+            sources,
+        })
+    }
+
+    fn npc(&mut self, npc: &QuestieNpc) -> Npc {
+        let spawns = self.place(&npc.spawns);
+        let mut services = Vec::new();
+        if npc.npc_flags & QuestieNpc::FLAG_INNKEEPER != 0 {
+            services.push(Service::Innkeeper);
+        }
+        if npc.npc_flags & QuestieNpc::FLAG_VENDOR != 0 {
+            services.push(Service::Vendor);
+        }
+        if npc.npc_flags & QuestieNpc::FLAG_TRAINER != 0
+            && let Some(class) = trainer_class(npc)
+        {
+            services.push(Service::ClassTrainer(class));
+        }
+        if npc.npc_flags & QuestieNpc::FLAG_TRAINER != 0
+            && let Some(profession) = trainer_profession(npc)
+        {
+            self.report.profession_trainers += 1;
+            services.push(Service::ProfessionTrainer(profession.skill()));
+        }
+        if npc.npc_flags & QuestieNpc::FLAG_FLIGHT_MASTER != 0 {
+            match self.nearest_taxi_node(&spawns) {
+                Some(node) => {
+                    self.report.flight_masters_matched += 1;
+                    services.push(Service::FlightMaster(node));
+                }
+                None => self.report.flight_masters_unmatched += 1,
+            }
+        }
+        let min = npc.min_level.max(1);
+        Npc {
+            id: NpcId(npc.id),
+            name: npc.name.clone(),
+            level: LevelRange::new(min, npc.max_level.max(min)),
+            rank: rank(npc.rank),
+            spawns,
+            respawn: None,
+            services,
+            friendly_to: friendly_factions(npc.friendly_to.as_deref()),
+        }
+    }
+
+    fn nearest_taxi_node(&self, spawns: &[Position]) -> Option<TaxiNodeId> {
+        let mut best: Option<(f32, TaxiNodeId)> = None;
+        for (&id, node) in self.inputs.dump.live_taxi_nodes() {
+            let position = Position::new(MapId(node.instance), node.x as f32, node.y as f32);
+            for spawn in spawns {
+                if let Some(distance) = spawn.distance(&position)
+                    && distance <= FLIGHT_MASTER_RANGE
+                    && best.is_none_or(|(closest, _)| distance < closest)
+                {
+                    best = Some((distance, TaxiNodeId(id)));
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Flight nodes and paths: from OpenMap when given (complete, real lengths, measured times),
+    /// otherwise from the dump's recorded hops. Also transports, from OpenMap.
+    fn flight_network(&mut self, dataset: &mut Dataset) {
+        match self.inputs.openmap {
+            Some(openmap) => self.openmap_network(openmap, dataset),
+            None => self.dump_network(dataset),
+        }
+    }
+
+    fn openmap_network(&mut self, openmap: &OpenMapData, dataset: &mut Dataset) {
+        let faction = |factions| match factions {
+            1 => Some(Faction::Alliance),
+            2 => Some(Faction::Horde),
+            _ => None,
+        };
+        for (&id, node) in &openmap.nodes {
+            dataset.taxi_nodes.insert(
+                TaxiNodeId(id),
+                TaxiNode {
+                    id: TaxiNodeId(id),
+                    name: node.name.clone(),
+                    position: Position::new(MapId(node.continent), node.x as f32, node.y as f32),
+                    faction: faction(node.factions),
+                },
+            );
+        }
+        // Nodes OpenMap doesn't know (newer than its data), with the dump's positions.
+        for (&id, node) in self.inputs.dump.live_taxi_nodes() {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                dataset.taxi_nodes.entry(TaxiNodeId(id))
+            {
+                self.report.flight_nodes_only_in_dump += 1;
+                entry.insert(dump_node(id, node));
+            }
+        }
+
+        let mut used_times = BTreeSet::new();
+        let mut known_hops = BTreeSet::new();
+        for path in &openmap.paths {
+            let (Some(a), Some(b)) = (
+                dataset.taxi_nodes.get(&TaxiNodeId(path.from)),
+                dataset.taxi_nodes.get(&TaxiNodeId(path.to)),
+            ) else {
+                self.report.flight_hops_unknown_node += 1;
+                continue;
+            };
+            let key = (a.name.clone(), b.name.clone());
+            let time = openmap.flight_times.get(&key).map(|&seconds| {
+                used_times.insert(key.clone());
+                Sourced::new(seconds as f32, Source::OpenMap)
+            });
+            known_hops.insert((path.from, path.to));
+            dataset.taxi_paths.push(TaxiPath {
+                from: TaxiNodeId(path.from),
+                to: TaxiNodeId(path.to),
+                length: Sourced::new(path.length as f32, Source::OpenMap),
+                time,
+            });
+        }
+        self.report.flights_from_openmap = true;
+        self.report.measured_flight_times = used_times.len();
+        self.report.unmatched_flight_times = openmap.flight_times.len() - used_times.len();
+        let mut speeds: Vec<f32> = dataset
+            .taxi_paths
+            .iter()
+            .filter_map(|path| Some(path.length.value / path.time?.value))
+            .filter(|speed| speed.is_finite())
+            .collect();
+        speeds.sort_by(f32::total_cmp);
+        self.report.measured_flight_speed = speeds.get(speeds.len() / 2).copied();
+        // Our own recordings confirm OpenMap's network; hops it lacks would mean it's stale.
+        self.report.dump_hops_missing_from_openmap = self
+            .inputs
+            .dump
+            .routes
+            .iter()
+            .filter(|hop| !known_hops.contains(hop))
+            .count();
+
+        for transport in &openmap.transports {
+            let Some(kind) = (match transport.kind.as_str() {
+                "boat" => Some(TransportKind::Boat),
+                "zeppelin" => Some(TransportKind::Zeppelin),
+                "airship" => Some(TransportKind::Airship),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let position =
+                |(map, x, y): (u16, f64, f64)| Position::new(MapId(map), x as f32, y as f32);
+            dataset.transports.push(Transport {
+                kind,
+                route: transport.route.clone(),
+                from: position(transport.from),
+                to: position(transport.to),
+                faction: transport.faction.and_then(faction),
+            });
+        }
+        self.report.transports = dataset.transports.len();
+    }
+
+    fn dump_network(&mut self, dataset: &mut Dataset) {
+        let dump = self.inputs.dump;
+        for (&id, node) in dump.live_taxi_nodes() {
+            dataset
+                .taxi_nodes
+                .insert(TaxiNodeId(id), dump_node(id, node));
+        }
+        // The client only reports hops in the direction flown from the flight master you're
+        // at. Classic flight routes run both ways, so add each missing reverse hop.
+        let recorded: BTreeSet<(u16, u16)> = dump.routes.iter().copied().collect();
+        let mut hops = recorded.clone();
+        for &(from, to) in &recorded {
+            if hops.insert((to, from)) {
+                self.report.reverse_flight_hops_added += 1;
+            }
+        }
+        for (from, to) in hops {
+            let (Some(a), Some(b)) = (
+                dataset.taxi_nodes.get(&TaxiNodeId(from)),
+                dataset.taxi_nodes.get(&TaxiNodeId(to)),
+            ) else {
+                self.report.flight_hops_unknown_node += 1;
+                continue;
+            };
+            // Straight-line length: the dump has no flight curves.
+            if let Some(length) = a.position.distance(&b.position) {
+                dataset.taxi_paths.push(TaxiPath {
+                    from: TaxiNodeId(from),
+                    to: TaxiNodeId(to),
+                    length: Sourced::new(length, Source::Heuristic),
+                    time: None,
+                });
+            }
+        }
+    }
+
+    /// Questie zone percentages → world positions.
+    fn place(&mut self, spawns: &ZoneSpawns) -> Vec<Position> {
+        let mut placed = Vec::new();
+        for (&zone, points) in spawns {
+            if let Some(dungeon) = self.dungeon_areas.get(&zone).copied() {
+                // Inside an instance: use the entrance, which is what travel time depends on.
+                for &(entrance_zone, x, y) in &dungeon.entrances {
+                    if let Some(position) = self.zone_position(entrance_zone, x, y)
+                        && !placed.contains(&position)
+                    {
+                        placed.push(position);
+                    }
+                }
+                self.report.spawns_at_dungeon_entrance += points.len();
+                continue;
+            }
+            for point in points {
+                match (!point.is_instance())
+                    .then(|| self.zone_position(zone, point.x, point.y))
+                    .flatten()
+                {
+                    Some(position) => {
+                        self.report.spawns_placed += 1;
+                        if let Some(&ui_map) = self.inputs.area_to_ui_map.get(&zone) {
+                            self.zone_samples.push((UiMapId(ui_map), position));
+                        }
+                        placed.push(position);
+                    }
+                    None => {
+                        self.report.spawns_unplaced += 1;
+                        *self.report.unplaced_zones.entry(zone).or_default() += 1;
+                    }
+                }
+            }
+        }
+        placed
+    }
+
+    fn zone_position(&self, zone: u16, x: f32, y: f32) -> Option<Position> {
+        let ui_map = self.inputs.area_to_ui_map.get(&zone)?;
+        let placement = self.inputs.dump.maps.get(ui_map)?.placement?;
+        let [world_x, world_y] = placement.world(f64::from(x) / 100.0, f64::from(y) / 100.0);
+        Some(Position::new(
+            MapId(placement.instance),
+            world_x as f32,
+            world_y as f32,
+        ))
+    }
+}
+
+/// Questie's `friendlyToFaction` (`"A"`, `"H"`, `"AH"`) as factions.
+fn friendly_factions(friendly_to: Option<&str>) -> Vec<Faction> {
+    let friendly_to = friendly_to.unwrap_or_default();
+    let mut factions = Vec::new();
+    if friendly_to.contains('A') {
+        factions.push(Faction::Alliance);
+    }
+    if friendly_to.contains('H') {
+        factions.push(Faction::Horde);
+    }
+    factions
+}
+
+/// The faction a quest is for, from its race mask; `None` when both factions can take it.
+fn quest_faction(required_races: u64) -> Option<Faction> {
+    let races = races(required_races)?;
+    let first = races.first()?.faction();
+    races
+        .iter()
+        .all(|race| race.faction() == first)
+        .then_some(first)
+}
+
+/// Whether an NPC with Questie's `friendlyToFaction` (`"A"`, `"H"`, `"AH"`) is friendly to
+/// players of `faction`; for quests both factions take, it must be friendly to both.
+fn is_friendly(friendly_to: Option<&str>, faction: Option<Faction>) -> bool {
+    let Some(friendly_to) = friendly_to else {
+        return false;
+    };
+    match faction {
+        Some(Faction::Alliance) => friendly_to.contains('A'),
+        Some(Faction::Horde) => friendly_to.contains('H'),
+        None => friendly_to.contains('A') && friendly_to.contains('H'),
+    }
+}
+
+/// A flight node from the dump. The client's `Enum.FlightPathFaction`: 1 Horde, 2 Alliance.
+fn dump_node(id: u16, node: &DumpTaxiNode) -> TaxiNode {
+    TaxiNode {
+        id: TaxiNodeId(id),
+        name: node.name.clone(),
+        position: Position::new(MapId(node.instance), node.x as f32, node.y as f32),
+        faction: match node.faction {
+            1 => Some(Faction::Horde),
+            2 => Some(Faction::Alliance),
+            _ => None,
+        },
+    }
+}
+
+/// NPC, object and item ids the imported quests need.
+fn referenced(dataset: &Dataset) -> (BTreeSet<u32>, BTreeSet<u32>, BTreeSet<ItemId>) {
+    let mut npcs = BTreeSet::new();
+    let mut objects = BTreeSet::new();
+    let mut items = BTreeSet::new();
+    for quest in dataset.quests.values() {
+        for endpoint in quest.starts.iter().chain(&quest.ends) {
+            match *endpoint {
+                Endpoint::Npc(id) => {
+                    npcs.insert(id.0);
+                }
+                Endpoint::Object(id) => {
+                    objects.insert(id.0);
+                }
+                Endpoint::Item(id) => {
+                    items.insert(id);
+                }
+            }
+        }
+        for objective in &quest.objectives {
+            match objective {
+                Objective::Kill { npc, .. } => {
+                    npcs.insert(npc.0);
+                }
+                Objective::KillAny { npcs: any, .. } => npcs.extend(any.iter().map(|id| id.0)),
+                Objective::Collect { item, .. } => {
+                    items.insert(*item);
+                }
+                Objective::Interact { object, .. } => {
+                    objects.insert(object.0);
+                }
+                Objective::Talk { npc } => {
+                    npcs.insert(npc.0);
+                }
+                Objective::UseOn { npc, item, .. } => {
+                    npcs.insert(npc.0);
+                    items.extend(*item);
+                }
+                Objective::Explore { .. } | Objective::Skill { .. } => {}
+            }
+        }
+        items.extend(quest.provided_items.iter().copied());
+    }
+    (npcs, objects, items)
+}
+
+fn is_service_npc(npc: &QuestieNpc) -> bool {
+    let flags = QuestieNpc::FLAG_INNKEEPER | QuestieNpc::FLAG_FLIGHT_MASTER;
+    !npc.spawns.is_empty()
+        && (npc.npc_flags & flags != 0
+            || (npc.npc_flags & QuestieNpc::FLAG_TRAINER != 0
+                && (trainer_class(npc).is_some() || trainer_profession(npc).is_some())))
+}
+
+/// Class trainers are named by their subtitle, e.g. "Warrior Trainer".
+fn trainer_class(npc: &QuestieNpc) -> Option<Class> {
+    let sub_name = npc.sub_name.as_deref()?;
+    Class::ALL
+        .into_iter()
+        .find(|class| sub_name == format!("{class:?} Trainer"))
+}
+
+/// The profession from a trainer's subName: "Mining Trainer", Forever's "Junior Mining
+/// Trainer", or Classic's titles ("Fisherman", "Cook", "Journeyman Engineer"). Rank prefixes
+/// are ignored: any trainer is assumed to teach the apprentice rank **(verify)**. Callers check
+/// the trainer flag, so a "Blacksmith" who only repairs isn't counted.
+fn trainer_profession(npc: &QuestieNpc) -> Option<Profession> {
+    let sub_name = npc.sub_name.as_deref()?;
+    let mut name = sub_name;
+    for prefix in [
+        "Junior ",
+        "Apprentice ",
+        "Journeyman ",
+        "Expert ",
+        "Artisan ",
+        "Grand Master ",
+        "Master ",
+    ] {
+        name = name.strip_prefix(prefix).unwrap_or(name);
+    }
+    let name = name.strip_suffix(" Trainer").unwrap_or(name);
+    Profession::ALL.into_iter().find(|profession| {
+        profession.name() == name || profession_titles(*profession).contains(&name)
+    })
+}
+
+/// What Classic calls a profession's trainers, without rank.
+fn profession_titles(profession: Profession) -> &'static [&'static str] {
+    match profession {
+        Profession::Alchemy => &["Alchemist"],
+        Profession::Blacksmithing => &["Blacksmith", "Armorsmith", "Weaponsmith"],
+        Profession::Enchanting => &["Enchanter"],
+        Profession::Engineering => &["Engineer"],
+        Profession::Herbalism => &["Herbalist"],
+        Profession::Leatherworking => &["Leatherworker"],
+        Profession::Mining => &["Miner"],
+        Profession::Skinning => &["Skinner"],
+        Profession::Tailoring => &["Tailor"],
+        Profession::Cooking => &["Cook", "Chef"],
+        Profession::FirstAid => &["Physician", "Doctor", "Medic"],
+        Profession::Fishing => &["Fisherman", "Fisherwoman", "Angler"],
+    }
+}
+
+/// cmangos rank: 0 normal, 1 elite, 2 rare elite, 3 boss, 4 rare.
+fn rank(rank: u8) -> Rank {
+    match rank {
+        1 => Rank::Elite,
+        2 => Rank::RareElite,
+        3 => Rank::Boss,
+        4 => Rank::Rare,
+        _ => Rank::Normal,
+    }
+}
+
+/// QuestieDB race bits (`raceMaskById`).
+const fn race_bit(race: Race) -> u64 {
+    match race {
+        Race::Human => 1,
+        Race::Orc => 2,
+        Race::Dwarf => 4,
+        Race::NightElf => 8,
+        Race::Undead => 16,
+        Race::Tauren => 32,
+        Race::Gnome => 64,
+        Race::Troll => 128,
+        Race::SkyborneAlliance => 1 << 32,
+        Race::SkyborneHorde => 1 << 33,
+    }
+}
+
+/// QuestieDB class bits (`classKeys`).
+const fn class_bit(class: Class) -> u32 {
+    match class {
+        Class::Warrior => 1,
+        Class::Paladin => 2,
+        Class::Hunter => 4,
+        Class::Rogue => 8,
+        Class::Priest => 16,
+        Class::Shaman => 64,
+        Class::Mage => 128,
+        Class::Warlock => 256,
+        Class::Druid => 1024,
+    }
+}
+
+/// `Some(empty)` for "anyone", `None` when no playable race matches.
+fn races(mask: u64) -> Option<Vec<Race>> {
+    from_mask(mask, &Race::ALL, race_bit)
+}
+
+fn classes(mask: u32) -> Option<Vec<Class>> {
+    from_mask(mask, &Class::ALL, class_bit)
+}
+
+fn from_mask<T: Copy, M>(mask: M, all: &[T], bit: impl Fn(T) -> M) -> Option<Vec<T>>
+where
+    M: Copy + Default + PartialEq + std::ops::BitAnd<Output = M>,
+{
+    if mask == M::default() {
+        return Some(Vec::new());
+    }
+    let matching: Vec<T> = all
+        .iter()
+        .copied()
+        .filter(|&value| mask & bit(value) != M::default())
+        .collect();
+    match matching.len() {
+        0 => None,
+        n if n == all.len() => Some(Vec::new()),
+        _ => Some(matching),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dump::MapPlacement;
+    use crate::dump::UiMap;
+    use crate::questie::records::Givers;
+    use crate::questie::records::ObjectiveTarget;
+    use crate::questie::records::Objectives;
+    use crate::questie::records::QuestieItem;
+    use crate::questie::records::SpawnPoint;
+    use crate::questie::support::DropRate;
+
+    fn spawns(zone: u16, points: &[(f32, f32)]) -> ZoneSpawns {
+        BTreeMap::from([(
+            zone,
+            points.iter().map(|&(x, y)| SpawnPoint { x, y }).collect(),
+        )])
+    }
+
+    fn npc(id: u32, name: &str, rank: u8, spawns: ZoneSpawns) -> QuestieNpc {
+        QuestieNpc {
+            id,
+            name: name.to_owned(),
+            min_level: 2,
+            max_level: 3,
+            rank,
+            spawns,
+            zone_id: 12,
+            quest_starts: Vec::new(),
+            quest_ends: Vec::new(),
+            friendly_to: None,
+            sub_name: None,
+            npc_flags: 0,
+        }
+    }
+
+    /// One zone (12 → UiMap 1429) whose map spans 1000 × 1000 yards from (0, 0).
+    fn inputs_fixture() -> (QuestieDb, ClientDump) {
+        let quest = QuestieQuest {
+            id: 7,
+            name: "Kobold Camp Cleanup".to_owned(),
+            started_by: Givers {
+                npcs: vec![197],
+                ..Givers::default()
+            },
+            finished_by: Givers {
+                npcs: vec![197],
+                ..Givers::default()
+            },
+            required_level: 1,
+            quest_level: 2,
+            required_races: 0,
+            required_classes: 0,
+            objectives_text: vec!["Kill 10 Kobold Vermin and bring 4 Candles.".to_owned()],
+            trigger_end: None,
+            objectives: Objectives {
+                creatures: vec![ObjectiveTarget {
+                    id: 6,
+                    text: None,
+                    icon: None,
+                }],
+                items: vec![ObjectiveTarget {
+                    id: 772,
+                    text: None,
+                    icon: None,
+                }],
+                ..Objectives::default()
+            },
+            source_item: None,
+            pre_quest_group: vec![999],
+            pre_quest_single: Vec::new(),
+            exclusive_to: Vec::new(),
+            zone_or_sort: 12,
+            required_skill: None,
+            required_source_items: Vec::new(),
+            next_quest_in_chain: None,
+            quest_flags: 0,
+            special_flags: 0,
+            parent_quest: None,
+            breadcrumb_for: None,
+            breadcrumbs: Vec::new(),
+            required_max_level: None,
+        };
+        let mut questie = QuestieDb::default();
+        questie.quests.insert(7, quest);
+        questie.npcs.insert(
+            197,
+            npc(197, "Marshal McBride", 0, spawns(12, &[(50.0, 50.0)])),
+        );
+        questie
+            .npcs
+            .insert(6, npc(6, "Kobold Vermin", 1, spawns(12, &[(10.0, 20.0)])));
+        questie
+            .npcs
+            .insert(7, npc(7, "Kobold Worker", 0, spawns(12, &[(12.0, 22.0)])));
+        questie.items.insert(
+            772,
+            QuestieItem {
+                id: 772,
+                name: "Large Candle".to_owned(),
+                npc_drops: vec![6, 7],
+                object_drops: Vec::new(),
+                item_drops: Vec::new(),
+                start_quest: None,
+                vendors: Vec::new(),
+            },
+        );
+        let dump = ClientDump {
+            build: Some("test".to_owned()),
+            maps: BTreeMap::from([(
+                1429,
+                UiMap {
+                    name: "Elwynn Forest".to_owned(),
+                    map_type: 3,
+                    parent: 1415,
+                    placement: Some(MapPlacement {
+                        instance: 0,
+                        origin: [0.0, 0.0],
+                        right: [1000.0, 0.0],
+                        down: [0.0, 1000.0],
+                    }),
+                },
+            )]),
+            ..ClientDump::default()
+        };
+        (questie, dump)
+    }
+
+    #[test]
+    fn converts_a_quest_with_its_world() -> testresult::TestResult {
+        let (questie, dump) = inputs_fixture();
+        let quest_xp = BTreeMap::from([(
+            7,
+            QuestXp {
+                level: 2,
+                xp: 450,
+                traced: true,
+            },
+        )]);
+        let drops = BTreeMap::from([(
+            772,
+            BTreeMap::from([(
+                6,
+                DropRate {
+                    percent: 40.0,
+                    origin: DropOrigin::Wowhead,
+                },
+            )]),
+        )]);
+        let area_to_ui_map = BTreeMap::from([(12, 1429)]);
+        let dungeons = BTreeMap::new();
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: Some("1.0"),
+            quest_xp: &quest_xp,
+            drops: &drops,
+            area_to_ui_map: &area_to_ui_map,
+            dungeons: &dungeons,
+            corrections: &[],
+            dump: &dump,
+            openmap: None,
+        });
+
+        let quest = &dataset.quests[&QuestId(7)];
+        assert_eq!(quest.xp, Sourced::new(450, Source::QuestieTrace));
+        assert_eq!(
+            quest.objectives[0],
+            Objective::Kill {
+                npc: NpcId(6),
+                count: Sourced::new(10, Source::Heuristic),
+            }
+        );
+        assert_eq!(
+            quest.objectives[1].count(),
+            4,
+            "plural 'Candles' for 'Large Candle'"
+        );
+        assert!(
+            quest.has_tag(QuestTag::Elite),
+            "Kobold Vermin is rank 1 here"
+        );
+        assert_eq!(quest.suggested_group, 2);
+        assert!(
+            quest.prerequisites.all_of.is_empty(),
+            "unknown quest 999 removed"
+        );
+        assert_eq!(report.dangling_references_removed, 1);
+
+        // 50% / 50% of a 1000-yard map.
+        let marshal = &dataset.npcs[&NpcId(197)];
+        assert_eq!(marshal.spawns, vec![Position::new(MapId(0), 500.0, 500.0)]);
+
+        let candle = &dataset.items[&ItemId(772)];
+        assert_eq!(candle.sources.len(), 2);
+        let known = candle.sources[0].chance().ok_or("drop")?;
+        assert_eq!(known.source, Source::Wowhead);
+        assert!((known.value.chance - 0.4).abs() < 1e-6);
+        // Kobold Worker drops it too, without a rate: gets the lowest known rate.
+        let guessed = candle.sources[1].chance().ok_or("drop")?;
+        assert_eq!(guessed.source, Source::Heuristic);
+        assert!((guessed.value.chance - 0.4).abs() < 1e-6);
+        assert_eq!(report.guessed_drop_rates_from_other_npcs, 1);
+        assert_eq!(report.guessed_drop_rates_default, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn flight_hops_get_reverse_direction() {
+        let (questie, mut dump) = inputs_fixture();
+        let node = |name: &str, x| crate::dump::DumpTaxiNode {
+            name: name.to_owned(),
+            faction: 1,
+            instance: 0,
+            x,
+            y: 0.0,
+        };
+        dump.taxi_nodes.insert(21, node("Kargath", 0.0));
+        dump.taxi_nodes.insert(75, node("Thorium Point", 300.0));
+        // One recorded hop, plus one to a node without a position.
+        dump.routes = vec![(75, 21), (75, 999)];
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::new(),
+            dungeons: &BTreeMap::new(),
+            corrections: &[],
+            dump: &dump,
+            openmap: None,
+        });
+        let hops: Vec<(u16, u16, f32)> = dataset
+            .taxi_paths
+            .iter()
+            .map(|path| (path.from.0, path.to.0, path.length.value))
+            .collect();
+        assert_eq!(hops, vec![(21, 75, 300.0), (75, 21, 300.0)]);
+        assert_eq!(report.reverse_flight_hops_added, 2);
+        assert_eq!(report.flight_hops_unknown_node, 2);
+        let faction = dataset.taxi_nodes[&TaxiNodeId(21)].faction;
+        assert_eq!(faction, Some(Faction::Horde));
+    }
+
+    #[test]
+    fn openmap_flights_take_priority() {
+        use crate::openmap::OpenMapNode;
+        use crate::openmap::OpenMapPath;
+        use crate::openmap::OpenMapTransport;
+
+        let (questie, mut dump) = inputs_fixture();
+        let dump_node = |name: &str| crate::dump::DumpTaxiNode {
+            name: name.to_owned(),
+            faction: 1,
+            instance: 0,
+            x: 0.0,
+            y: 0.0,
+        };
+        dump.taxi_nodes.insert(21, dump_node("Kargath"));
+        dump.taxi_nodes.insert(90, dump_node("New Node"));
+        dump.taxi_nodes.insert(91, dump_node("zzOLDSomewhere"));
+        dump.routes = vec![(75, 21)];
+
+        let node = |name: &str, x| OpenMapNode {
+            name: name.to_owned(),
+            continent: 0,
+            x,
+            y: 0.0,
+            factions: 2,
+        };
+        let path = |from, to, length| OpenMapPath {
+            from,
+            to,
+            length,
+            cost: 0,
+        };
+        let openmap = OpenMapData {
+            nodes: BTreeMap::from([(21, node("Kargath", 0.0)), (75, node("Thorium", 900.0))]),
+            paths: vec![path(75, 21, 2100.0), path(21, 75, 2000.0)],
+            transports: vec![OpenMapTransport {
+                kind: "zeppelin".to_owned(),
+                route: "Grom'gol - Orgrimmar".to_owned(),
+                from: (0, 1.0, 2.0),
+                to: (1, 3.0, 4.0),
+                faction: Some(2),
+            }],
+            flight_times: BTreeMap::from([(("Thorium".to_owned(), "Kargath".to_owned()), 70.0)]),
+        };
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::new(),
+            dungeons: &BTreeMap::new(),
+            corrections: &[],
+            dump: &dump,
+            openmap: Some(&openmap),
+        });
+
+        assert_eq!(dataset.taxi_paths.len(), 2);
+        let measured = dataset.taxi_paths[0];
+        assert_eq!(measured.length, Sourced::new(2100.0, Source::OpenMap));
+        assert_eq!(measured.time, Some(Sourced::new(70.0, Source::OpenMap)));
+        assert_eq!(dataset.taxi_paths[1].time, None);
+        assert_eq!(report.measured_flight_speed, Some(30.0));
+        assert_eq!(report.dump_hops_missing_from_openmap, 0);
+
+        assert!(
+            dataset.taxi_nodes.contains_key(&TaxiNodeId(90)),
+            "dump-only node kept"
+        );
+        assert!(
+            !dataset.taxi_nodes.contains_key(&TaxiNodeId(91)),
+            "zzOLD node dropped"
+        );
+        assert_eq!(report.flight_nodes_only_in_dump, 1);
+
+        assert_eq!(dataset.transports.len(), 1);
+        assert_eq!(dataset.transports[0].kind, TransportKind::Zeppelin);
+        assert_eq!(dataset.transports[0].faction, Some(Faction::Horde));
+        assert_eq!(dataset.transports[0].to, Position::new(MapId(1), 3.0, 4.0));
+    }
+
+    #[test]
+    fn friendly_targets_are_talk_objectives() {
+        let (mut questie, dump) = inputs_fixture();
+        let quest = questie.quests.get_mut(&7).expect("quest");
+        quest.required_races = 1; // Human: an Alliance quest.
+        quest.objectives.creatures.push(ObjectiveTarget {
+            id: 197,
+            text: None,
+            icon: None,
+        });
+        quest.objectives.creatures.push(ObjectiveTarget {
+            id: 6,
+            text: None,
+            icon: Some(ICON_INTERACT),
+        });
+        quest.source_item = Some(4);
+        questie.npcs.get_mut(&197).expect("npc").friendly_to = Some("A".to_owned());
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &BTreeMap::new(),
+            corrections: &[],
+            dump: &dump,
+            openmap: None,
+        });
+        let objectives = &dataset.quests[&QuestId(7)].objectives;
+        assert!(objectives.contains(&Objective::Talk { npc: NpcId(197) }));
+        assert!(
+            matches!(objectives[0], Objective::Kill { npc: NpcId(6), .. }),
+            "hostile Kobold Vermin stays a kill"
+        );
+        assert_eq!(report.talk_objectives, 1);
+        assert!(
+            objectives.iter().any(|objective| matches!(
+                objective,
+                Objective::UseOn {
+                    npc: NpcId(6),
+                    item: Some(ItemId(4)),
+                    ..
+                }
+            )),
+            "an interaction with a creature uses the quest's item on it: {objectives:?}"
+        );
+        assert_eq!(report.use_on_objectives, 1);
+        assert!(!is_friendly(Some("A"), None), "both-faction quest needs AH");
+        assert!(is_friendly(Some("AH"), Some(Faction::Horde)));
+    }
+
+    #[test]
+    fn race_masks() {
+        assert_eq!(races(0), Some(Vec::new()));
+        // Classic Alliance plus Skyborne (Alliance), as in Northshire quests.
+        assert_eq!(
+            races(4_294_967_373),
+            Some(vec![
+                Race::Human,
+                Race::Dwarf,
+                Race::NightElf,
+                Race::Gnome,
+                Race::SkyborneAlliance
+            ])
+        );
+        // Blood Elf only (TBC): nobody can play it.
+        assert_eq!(races(512), None);
+    }
+
+    #[test]
+    fn class_masks() {
+        assert_eq!(classes(1), Some(vec![Class::Warrior]));
+        assert_eq!(classes(1503), Some(Vec::new()), "ALL_CLASSES");
+        assert_eq!(classes(32), None, "Death Knight");
+    }
+
+    #[test]
+    fn ranks() {
+        assert!(rank(1).is_elite());
+        assert!(!rank(4).is_elite());
+    }
+}

@@ -1,0 +1,16 @@
+# Design docs
+
+| Doc | Covers |
+|---|---|
+| [problem.md](problem.md) | What we're optimizing, and which user settings exist |
+| [architecture.md](architecture.md) | Crates, targets (CLI, web, standalone) and how data flows between them |
+| [data-model.md](data-model.md) | The `model` crate: dataset types, provenance, validation, test fixture |
+| [data-sources.md](data-sources.md) | Where each piece of data comes from and the import pipeline |
+| [simulation.md](simulation.md) | Simulator state, the time model and XP rules |
+| [planner.md](planner.md) | Splitting the route into level segments, plus search and improvement |
+| [pathfinding.md](pathfinding.md) | Routes over the real terrain: navigation data from the client, touch-ups, logged movement |
+| [replanning.md](replanning.md) | Re-planning mid-route from a character snapshot, with adjustments (a core goal) |
+| [roadmap.md](roadmap.md) | Milestones and open questions |
+
+Values marked **(verify)** are assumptions from Classic Era. Check them against Forever, using
+the wiki and our own logs, before relying on them.

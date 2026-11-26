@@ -1,0 +1,278 @@
+:root {
+  --bg: #f7f5f0;
+  --panel: #ffffff;
+  --text: #22201c;
+  --muted: #6b665c;
+  --accent: #8a5a12;
+  --line: #e3ddd1;
+  --level: #efe7d6;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17160f;
+    --panel: #201e17;
+    --text: #ece7dc;
+    --muted: #a49d8e;
+    --accent: #e0a64a;
+    --line: #34302a;
+    --level: #2c2820;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+main {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 24px 16px 48px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.8rem;
+}
+
+h2 {
+  margin: 0 0 4px;
+}
+
+.lede,
+.hint,
+.status,
+footer {
+  color: var(--muted);
+}
+
+.hint {
+  font-size: 0.9rem;
+  margin: 4px 0;
+}
+
+.error {
+  color: #c0392b;
+}
+
+.form,
+.guide {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 16px;
+  margin: 16px 0;
+}
+
+.form {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 12px 16px;
+  align-items: start;
+}
+
+.form > label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 600;
+}
+
+fieldset {
+  grid-column: 1 / -1;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+label.check {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  font-weight: normal;
+}
+
+select,
+input[type="number"],
+button {
+  font: inherit;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+}
+
+button {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.form > button {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+
+.downloads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+ol {
+  list-style: none;
+  padding: 0;
+  margin: 16px 0 0;
+}
+
+li.level {
+  background: var(--level);
+  font-weight: 700;
+  padding: 4px 8px;
+  margin-top: 12px;
+  border-radius: 4px;
+}
+
+li.step {
+  display: grid;
+  grid-template-columns: 3em 1fr auto;
+  grid-template-areas:
+    "number text time"
+    "number place skip"
+    "number note note";
+  gap: 0 12px;
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.number {
+  grid-area: number;
+  color: var(--muted);
+  text-align: right;
+}
+
+.text {
+  grid-area: text;
+}
+
+.time {
+  grid-area: time;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.place {
+  grid-area: place;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.note {
+  grid-area: note;
+  font-size: 0.9rem;
+}
+
+.version {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.character {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 16px;
+  margin: 16px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.character label {
+  font-weight: 600;
+}
+
+textarea {
+  font: 0.85rem/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  resize: vertical;
+}
+
+.character-summary {
+  margin: 0;
+  font-weight: 600;
+}
+
+.game {
+  margin: 12px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+/* Skipping quests: small, quiet buttons, so they don't compete with the guide. */
+button.skip,
+button.unskip {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 400;
+  padding: 2px 8px;
+}
+
+button.skip {
+  grid-area: skip;
+  justify-self: end;
+}
+
+button.skip:hover:not(:disabled),
+button.unskip:hover {
+  color: var(--text);
+  border-color: var(--muted);
+}
+
+.skipped {
+  grid-column: 1 / -1;
+}
+
+.skipped ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+
+.skipped li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

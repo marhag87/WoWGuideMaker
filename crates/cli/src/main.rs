@@ -1,0 +1,52 @@
+mod import;
+mod plan;
+mod questie;
+mod replan;
+mod simulate;
+mod web_data;
+
+use std::error::Error;
+
+use clap::Parser;
+use clap::Subcommand;
+
+#[derive(Debug, Parser)]
+#[command(name = "wgm", about = "WoWGuideMaker command-line tools")]
+struct Opts {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Build a dataset from QuestieDB and an in-game dump, and print the import and
+    /// validation reports.
+    Import(import::ImportArgs),
+    /// Play a route file against a dataset and print the predicted timeline.
+    Simulate(simulate::SimulateArgs),
+    /// Plan a route from a plan file (settings and options).
+    Plan(plan::PlanArgs),
+    /// Re-plan from the character as it is now (the WoWGuideMaker addon's snapshot).
+    Replan(replan::ReplanArgs),
+    /// Write the dataset in the compact form the web app loads.
+    WebData(web_data::WebDataArgs),
+    /// Inspect QuestieDB data.
+    Questie {
+        #[command(subcommand)]
+        command: questie::QuestieCommand,
+    },
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
+    match Opts::parse().command {
+        Command::Import(args) => import::run(args),
+        Command::Simulate(args) => simulate::run(args),
+        Command::Plan(args) => plan::run(args),
+        Command::Replan(args) => replan::run(args),
+        Command::WebData(args) => web_data::run(args),
+        Command::Questie { command } => questie::run(command),
+    }
+}

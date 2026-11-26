@@ -1,0 +1,112 @@
+# WoWGuideMaker
+
+Generates customizable leveling guides (RestedXP-style) for **World of Warcraft: Forever** from
+quest, mob and travel data, optimized for the player's own settings: group size, starting zone,
+dungeons, professions, class quests and similar.
+
+Ships as a hosted web app (Yew) and later a downloadable standalone application; packaging for
+the standalone app is not decided yet. Licensed GPL-3.0 ([LICENSE.md](LICENSE.md)). Every crate
+uses `license = "GPL-3.0-only"`.
+
+Start with [docs/README.md](docs/README.md), which links the design docs. Keep those docs in
+sync with the code: when a design decision changes, update the doc in the same change.
+
+## Hard rules
+
+- **Rust for everything.** The only exception is code that must run inside the WoW client
+  (guide output and the logging addon). That is Lua, kept minimal, under `addon/`.
+- **Core crates are pure.** `sim`, `planner`, `travel` and the data model do no I/O, no
+  threads they spawn themselves, no system time. They must build for `wasm32-unknown-unknown`.
+  I/O lives in the `importer`, `calibrate`, `cli` and `web` crates (and `terrain`, planned:
+  it reads the client's map data, see [docs/pathfinding.md](docs/pathfinding.md)).
+- **Keep the web app light.** Yew with client-side rendering, built with Trunk, hand-written
+  CSS. Don't add UI component libraries or heavy dependencies without discussing it first.
+- **Deterministic output.** The same dataset, settings and seed must give the same guide:
+  - use seeded RNGs only;
+  - don't let `HashMap` iteration order reach output (use `BTreeMap`, or sort first).
+- **Data has provenance.** Every imported value records its source and a confidence (for
+  drop rates, the sample size). See [docs/data-sources.md](docs/data-sources.md).
+- **Be gentle with Wowhead.** Don't add automated crawling of Wowhead pages. Use the tooltip
+  check or the saved-page workflow, and always read from the local cache.
+- **No third-party raw data in git.** Saved pages and QuestieDB checkouts go in ignored cache
+  folders. Only commit small test fixtures. The client's map data is read locally and never
+  committed or hosted; navigation data built from it ships only inside the dataset.
+
+## Conventions
+
+- Work directly on `main`. Don't create feature branches: there is no parallel work.
+- Commit on your own when a coherent piece of work is done and tests, clippy and fmt pass.
+  No need to ask first. Don't push unless asked.
+- Rust edition 2024, Cargo workspace with crates under `crates/`.
+- CLI: `clap` (derive). Logging: `tracing` + `tracing-subscriber`. Errors: `thiserror` in
+  libraries, `Box<dyn Error>` or `anyhow` only in binaries.
+- One `use` per imported item (`use std::fs::read;`, not grouped braces).
+- Tests: unit tests next to the code; `testresult::TestResult` for fallible tests.
+  - For tests that need world data, use `model::fixture::thornvale()` (dev-dependency on
+    `model` with `features = ["fixture"]`).
+  - Extend the fixture when a feature needs new cases, rather than writing one-off datasets.
+- Shared dependency versions go in `[workspace.dependencies]`, and crates use
+  `dep.workspace = true`. Every crate has `[lints] workspace = true`.
+- Units:
+  - time in seconds (`f32`);
+  - distance in yards;
+  - positions as `(map_id, x, y)` in world coordinates.
+
+  Convert zone percentages from Questie/Wowhead at import time.
+
+## Commands
+
+```
+cargo build
+cargo test
+cargo clippy --all-targets --all-features -- -D warnings
+cargo fmt
+```
+
+Check that the core crates still build for the web:
+
+```
+cargo build -p model -p travel -p sim -p planner -p export --features model/fixture --target wasm32-unknown-unknown
+```
+
+### Real data (local only, never committed)
+
+The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns\QuestieDB`.
+
+- **Real-data tests:** set `QUESTIEDB_TOC` to its `QuestieDB_Forever.toc` to run the tests
+  in `crates/importer/tests/questie_real.rs`. They are skipped otherwise.
+- **Inspect QuestieDB:** `cargo run --release -p cli -- questie stats --toc <toc>`, or
+  `questie inspect` / `questie key` for raw rows.
+- **Full import:**
+
+  ```
+  cargo run --release -p cli -- import --questie <QuestieDB dir> --dump <SavedVariables/WoWGuideMakerDump.lua> --openmap <OpenMap dir> --openmap-saved <SavedVariables/OpenMap.lua> --out out/dataset.ron
+  ```
+
+  The dump comes from the in-game addon; see `addon/WoWGuideMakerDump/README.md`. The
+  OpenMap addon is at `Interface/AddOns/OpenMap`. Both OpenMap flags are optional. Hand-made
+  enclosures (mesas) come from `data/forever/enclosures.ron` by default; run from the repo
+  root.
+  SavedVariables are in `D:\Games\World of Warcraft\_forever_\WTF\Account\<ACCOUNT>\SavedVariables`.
+- **Simulate a route:** `cargo run --release -p cli -- simulate --dataset out/dataset.ron
+  --route routes/northshire-human-warrior.ron` prints the predicted timeline.
+- **Real-route test:** set `WGM_DATASET=out/dataset.ron` to run
+  `crates/sim/tests/real_route.rs`, which replays the routes in `routes/` and checks the
+  predictions are plausible.
+- **Re-plan from the character's snapshot** (addon `addon/WoWGuideMaker`, `/reload` in game):
+  `cargo run --release -p cli -- replan --dataset out/dataset.ron --plan
+  plans/tauren-hunter-1-10.ron --snapshot <SavedVariables/WoWGuideMaker.lua> --guide
+  out/replan.md --restedxp out/WoWGuideMaker_Guide`.
+- **Web app:** `cargo run --release -p cli -- web-data --dataset out/dataset.ron` writes
+  `crates/web/data/dataset.cbor` (ignored by git); then `trunk serve --release --port 8080`
+  from `crates/web` (Trunk must run from that folder). Check it with
+  `cargo clippy -p web --target wasm32-unknown-unknown -- -D warnings`.
+- **Browser tests:** `crates/e2e` drives the built site in headless Chrome (DevTools protocol,
+  no driver to install). After `trunk build --release` (or with `trunk serve` running, which
+  keeps `crates/web/dist` current), run `WGM_E2E=1 cargo test -p e2e`. Run them after every
+  change to the web app, and extend `crates/e2e/tests/web.rs` with each new feature.
+- **Addon Lua:** can't run here; `crates/importer/tests/addon_syntax.rs` parses every file
+  under `addon/` with full_moon, so syntax errors fail `cargo test`.
+- **Plan a route:** `cargo run --release -p cli -- plan --dataset out/dataset.ron --plan
+  plans/human-warrior-1-10.ron --out out/route.ron --guide out/guide.md --restedxp
+  out/WoWGuideMaker_Guide`.

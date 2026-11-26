@@ -1,0 +1,50 @@
+// Hand-written reference route: a Human Warrior through Northshire Valley to Goldshire, in the
+// usual order. Used to sanity-check the simulator against real play (milestone 3).
+// Quest ids are the game's.
+(
+    name: "Northshire, Human Warrior",
+    settings: (
+        race: Human,
+        class: Warrior,
+        group_size: 1,
+        flights: All,
+        // The Human starting point in front of Northshire Abbey.
+        start: (map: 0, x: -8949.95, y: -132.49),
+        start_level: 1,
+    ),
+    steps: [
+        Accept(783),   // A Threat Within (Deputy Willem)
+        TurnIn(783),   // Marshal McBride
+        Accept(7),     // Kobold Camp Cleanup
+        Accept(5261),  // Eagan Peltskinner (Deputy Willem, after A Threat Within)
+        TurnIn(5261),  // Eagan Peltskinner
+        Accept(33),    // Wolves Across the Border
+        Complete(7),
+        Complete(33),
+        TurnIn(33),
+        TurnIn(7),
+        Accept(3100),  // Simple Letter (warrior, after Kobold Camp Cleanup)
+        TurnIn(3100),  // Llane Beshere
+        Accept(15),    // Investigate Echo Ridge (Marshal McBride)
+        Accept(18),    // Brotherhood of Thieves (Deputy Willem)
+        Complete(18),
+        Complete(15),
+        TurnIn(18),
+        Accept(6),     // Bounty on Garrick Padfoot (after Brotherhood of Thieves)
+        Accept(3903),  // Milly Osworth (after Brotherhood of Thieves)
+        TurnIn(15),
+        Accept(21),    // Skirmish at Echo Ridge (after Investigate Echo Ridge)
+        TurnIn(3903),
+        Accept(3904),  // Milly's Harvest
+        Complete(3904),
+        Complete(21),
+        Complete(6),
+        TurnIn(3904),
+        Accept(3905),  // Grape Manifest
+        TurnIn(6),
+        TurnIn(21),
+        TurnIn(3905),  // Brother Neals
+        Accept(54),    // Report to Goldshire
+        TurnIn(54),    // Marshal Dughan
+    ],
+)

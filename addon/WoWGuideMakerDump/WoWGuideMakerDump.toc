@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: WoWGuideMaker Dump
+## Notes: Records map coordinates and flight paths for WoWGuideMaker. Type /wgmdump, then /reload.
+## Author: WoWGuideMaker
+## Version: 1
+## SavedVariables: WoWGuideMakerDumpDB
+
+WoWGuideMakerDump.lua

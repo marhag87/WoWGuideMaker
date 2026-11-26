@@ -1,0 +1,118 @@
+// Quest data QuestieDB doesn't have, entered by hand. `wgm import` applies it.
+//
+// - Profession books: each starting zone has an early quest that lets you choose a book which
+//   teaches a gathering profession when used. The route picks the one for a profession the
+//   character will learn, and skips that profession's trainer.
+// - Skill objectives: Camping 101 quests ask you to raise the profession before you can turn
+//   them in ("Raise your Fishing to 20"), which QuestieDB doesn't record. `materials` are
+//   collected first (cloth for First Aid); kills along the way count toward them.
+[
+    (
+        quest: 752, // A Humble Task (Mulgore, Chief Hawkwind)
+        profession_books: [
+            (item: 247840, name: "Mining for Dummies", profession: Mining),
+            (item: 247841, name: "Wild Harvest", profession: Herbalism),
+            (item: 247846, name: "Pelt Collecting for Beginners", profession: Skinning),
+        ],
+        source: Manual,
+        note: "Reward choice confirmed in game. The other starting zones' quests are still to add.",
+    ),
+    (
+        quest: 96050, // Camping 101: Fishing
+        raise_skill: Some((Fishing, 20)),
+        source: Manual,
+        note: "Fishing 20 needed to turn in; measured 6 minutes from 1 to 20, plus buying a pole.",
+    ),
+    (
+        quest: 97904, // Camping 101: Fishing
+        raise_skill: Some((Fishing, 20)),
+        source: Manual,
+        note: "Fishing 20 needed to turn in; measured 6 minutes from 1 to 20, plus buying a pole.",
+    ),
+    (
+        quest: 97920, // Camping 101: Fishing
+        raise_skill: Some((Fishing, 20)),
+        source: Manual,
+        note: "Fishing 20 needed to turn in; measured 6 minutes from 1 to 20, plus buying a pole.",
+    ),
+    (
+        quest: 97932, // Camping 101: Fishing
+        raise_skill: Some((Fishing, 20)),
+        source: Manual,
+        note: "Fishing 20 needed to turn in; measured 6 minutes from 1 to 20, plus buying a pole.",
+    ),
+    (
+        quest: 97943, // Camping 101: Fishing
+        raise_skill: Some((Fishing, 20)),
+        source: Manual,
+        note: "Fishing 20 needed to turn in; measured 6 minutes from 1 to 20, plus buying a pole.",
+    ),
+    (
+        quest: 97956, // Camping 101: Fishing
+        raise_skill: Some((Fishing, 20)),
+        source: Manual,
+        note: "Fishing 20 needed to turn in; measured 6 minutes from 1 to 20, plus buying a pole.",
+    ),
+    (
+        quest: 97967, // Camping 101: Fishing
+        raise_skill: Some((Fishing, 20)),
+        source: Manual,
+        note: "Fishing 20 needed to turn in; measured 6 minutes from 1 to 20, plus buying a pole.",
+    ),
+    (
+        quest: 96047, // Camping 101: First Aid
+        raise_skill: Some((FirstAid, 20)),
+        // 19 Linen Bandages, one cloth each.
+        materials: [(2589, 19)],
+        source: Manual,
+        note: "(verify) First Aid 20 assumed like Fishing; skilling needs Linen Cloth from humanoids.",
+    ),
+    (
+        quest: 97903, // Camping 101: First Aid
+        raise_skill: Some((FirstAid, 20)),
+        // 19 Linen Bandages, one cloth each.
+        materials: [(2589, 19)],
+        source: Manual,
+        note: "(verify) First Aid 20 assumed like Fishing; skilling needs Linen Cloth from humanoids.",
+    ),
+    (
+        quest: 97919, // Camping 101: First Aid
+        raise_skill: Some((FirstAid, 20)),
+        // 19 Linen Bandages, one cloth each.
+        materials: [(2589, 19)],
+        source: Manual,
+        note: "(verify) First Aid 20 assumed like Fishing; skilling needs Linen Cloth from humanoids.",
+    ),
+    (
+        quest: 97931, // Camping 101: First Aid
+        raise_skill: Some((FirstAid, 20)),
+        // 19 Linen Bandages, one cloth each.
+        materials: [(2589, 19)],
+        source: Manual,
+        note: "(verify) First Aid 20 assumed like Fishing; skilling needs Linen Cloth from humanoids.",
+    ),
+    (
+        quest: 97942, // Camping 101: First Aid
+        raise_skill: Some((FirstAid, 20)),
+        // 19 Linen Bandages, one cloth each.
+        materials: [(2589, 19)],
+        source: Manual,
+        note: "(verify) First Aid 20 assumed like Fishing; skilling needs Linen Cloth from humanoids.",
+    ),
+    (
+        quest: 97955, // Camping 101: First Aid
+        raise_skill: Some((FirstAid, 20)),
+        // 19 Linen Bandages, one cloth each.
+        materials: [(2589, 19)],
+        source: Manual,
+        note: "(verify) First Aid 20 assumed like Fishing; skilling needs Linen Cloth from humanoids.",
+    ),
+    (
+        quest: 97965, // Camping 101: First Aid
+        raise_skill: Some((FirstAid, 20)),
+        // 19 Linen Bandages, one cloth each.
+        materials: [(2589, 19)],
+        source: Manual,
+        note: "(verify) First Aid 20 assumed like Fishing; skilling needs Linen Cloth from humanoids.",
+    ),
+]

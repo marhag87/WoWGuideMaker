@@ -1,0 +1,396 @@
+//! Helpers for testing the web app in a real browser: a static file server for the Trunk build,
+//! and a page wrapper over `headless_chrome` (Chrome driven over the DevTools protocol, like
+//! Selenium but without a separate driver).
+//!
+//! The tests in `tests/` run only when `WGM_E2E` is set; they need the built site
+//! (`trunk build --release` in `crates/web`, with `dataset.cbor` from `wgm web-data`).
+
+use std::fs;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Write;
+use std::net::TcpListener;
+use std::net::TcpStream;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use headless_chrome::Browser;
+use headless_chrome::LaunchOptions;
+use headless_chrome::Tab;
+use serde_json::Value;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// The built site, `crates/web/dist`.
+pub fn dist() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/dist")
+}
+
+/// Whether the end-to-end tests should run (`WGM_E2E` set). Says why when they don't.
+pub fn enabled() -> bool {
+    if std::env::var_os("WGM_E2E").is_none() {
+        eprintln!("skipped: set WGM_E2E=1 to run the browser tests");
+        return false;
+    }
+    true
+}
+
+/// Serve `root` on a free local port; returns the base URL. The server lives as long as the
+/// test process.
+pub fn serve(root: PathBuf) -> Result<String, Error> {
+    if !root.join("index.html").exists() {
+        return Err(format!(
+            "{} has no index.html: run `trunk build --release` in crates/web first",
+            root.display()
+        )
+        .into());
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/", listener.local_addr()?);
+    let root = Arc::new(root);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let root = Arc::clone(&root);
+            thread::spawn(move || {
+                let _ = respond(&root, stream);
+            });
+        }
+    });
+    Ok(url)
+}
+
+fn respond(root: &Path, mut stream: TcpStream) -> Result<(), Error> {
+    let mut request = String::new();
+    BufReader::new(&stream).read_line(&mut request)?;
+    let path = request.split_whitespace().nth(1).unwrap_or("/");
+    let path = path
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    if path.contains("..") {
+        stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")?;
+        return Ok(());
+    }
+    match fs::read(root.join(path)) {
+        Ok(body) => {
+            let kind = match Path::new(path).extension().and_then(|e| e.to_str()) {
+                Some("html") => "text/html; charset=utf-8",
+                Some("js") => "application/javascript",
+                Some("wasm") => "application/wasm",
+                Some("css") => "text/css",
+                _ => "application/octet-stream",
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
+            stream.write_all(&body)?;
+        }
+        Err(_) => {
+            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")?;
+        }
+    }
+    Ok(())
+}
+
+/// A browser tab on the app, with helpers that run JavaScript in the page.
+pub struct Page {
+    // Kept alive for the tab.
+    _browser: Browser,
+    tab: Arc<Tab>,
+}
+
+impl Page {
+    /// Open the app in headless Chrome and wait for the quest data to load.
+    pub fn open(url: &str) -> Result<Self, Error> {
+        let browser = Browser::new(
+            LaunchOptions::default_builder()
+                .headless(true)
+                .window_size(Some((1280, 900)))
+                .idle_browser_timeout(Duration::from_secs(600))
+                .build()?,
+        )?;
+        let tab = browser.new_tab()?;
+        tab.set_default_timeout(Duration::from_secs(120));
+        tab.navigate_to(url)?.wait_until_navigated()?;
+        let page = Self {
+            _browser: browser,
+            tab,
+        };
+        page.wait_for(
+            "() => document.querySelector('.status')?.textContent.startsWith('Quest data:')",
+        )?;
+        Ok(page)
+    }
+
+    /// Evaluate JavaScript (an expression, may be a promise); returns its value as JSON.
+    /// Objects come back from the browser as references, so the result goes through
+    /// `JSON.stringify` in the page.
+    pub fn eval(&self, script: &str) -> Result<Value, Error> {
+        let wrapped = format!(
+            "(async () => {{ const value = await ({script}); \
+             return value === undefined ? 'null' : JSON.stringify(value); }})()"
+        );
+        let result = self.tab.evaluate(&wrapped, true)?;
+        let text = result
+            .value
+            .as_ref()
+            .and_then(Value::as_str)
+            .unwrap_or("null")
+            .to_owned();
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Wait until `condition` (a JavaScript function returning a boolean) holds, up to two
+    /// minutes.
+    pub fn wait_for(&self, condition: &str) -> Result<(), Error> {
+        let script = format!(
+            "new Promise((resolve, reject) => {{
+                const condition = {condition};
+                const started = Date.now();
+                const check = () => {{
+                    if (condition()) resolve(true);
+                    else if (Date.now() - started > 120000) reject(new Error('timed out'));
+                    else setTimeout(check, 200);
+                }};
+                check();
+            }})"
+        );
+        self.eval(&script)?;
+        Ok(())
+    }
+
+    /// Choose an option in the select labelled `label`.
+    pub fn select(&self, label: &str, value: &str) -> Result<(), Error> {
+        self.eval(&format!(
+            "(() => {{
+                const field = [...document.querySelectorAll('.form > label')]
+                    .find(l => l.firstChild.textContent.trim() === {label:?});
+                const select = field.querySelector('select');
+                select.value = {value:?};
+                select.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            }})()"
+        ))?;
+        Ok(())
+    }
+
+    /// Tick the checkbox labelled `label` inside the fieldset with legend `legend`.
+    pub fn check(&self, legend: &str, label: &str) -> Result<(), Error> {
+        self.eval(&format!(
+            "(() => {{
+                const set = [...document.querySelectorAll('fieldset')]
+                    .find(f => f.querySelector('legend').textContent === {legend:?});
+                const box = [...set.querySelectorAll('label.check')]
+                    .find(l => l.textContent.trim() === {label:?}).querySelector('input');
+                box.click();
+            }})()"
+        ))?;
+        Ok(())
+    }
+
+    /// Labels of the checkboxes in the fieldset with legend `legend`.
+    pub fn options(&self, legend: &str) -> Result<Vec<String>, Error> {
+        let value = self.eval(&format!(
+            "[...[...document.querySelectorAll('fieldset')]
+                .find(f => f.querySelector('legend').textContent === {legend:?})
+                .querySelectorAll('label.check')].map(l => l.textContent.trim())"
+        ))?;
+        Ok(value
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Paste text into the character box.
+    pub fn paste_character(&self, text: &str) -> Result<(), Error> {
+        self.eval(&format!(
+            "(() => {{
+                const area = document.querySelector('#character');
+                area.value = {text:?};
+                area.dispatchEvent(new InputEvent('input', {{ bubbles: true }}));
+            }})()"
+        ))?;
+        Ok(())
+    }
+
+    /// Text of the first element matching `selector`, or its value for form fields.
+    pub fn text(&self, selector: &str) -> Result<String, Error> {
+        let value = self.eval(&format!(
+            "(() => {{
+                const element = document.querySelector({selector:?});
+                return element ? (element.value ?? element.textContent) : null;
+            }})()"
+        ))?;
+        Ok(value.as_str().unwrap_or_default().to_owned())
+    }
+
+    /// Set the improvement pass on or off.
+    pub fn improve(&self, on: bool) -> Result<(), Error> {
+        self.eval(&format!(
+            "(() => {{
+                const box = [...document.querySelectorAll('.form > label.check input')][0];
+                if (box.checked !== {on}) box.click();
+            }})()"
+        ))?;
+        Ok(())
+    }
+
+    /// Press "Plan my guide" and wait for the new guide (the page numbers each plan).
+    pub fn plan(&self) -> Result<Guide, Error> {
+        self.replanned_after("document.querySelector('.form > button').click()")
+    }
+
+    /// Skip a quest with its Skip button in the guide, and return the re-planned guide.
+    pub fn skip(&self, quest: u32) -> Result<Guide, Error> {
+        self.replanned_after(&format!(
+            "document.querySelector('button.skip[data-quest=\"{quest}\"]').click()"
+        ))
+    }
+
+    /// Take a quest off the skipped list. Re-plans only when a guide is showing.
+    pub fn unskip(&self, quest: u32) -> Result<(), Error> {
+        self.eval(&format!(
+            "document.querySelector('.skipped li[data-quest=\"{quest}\"] button').click()"
+        ))?;
+        Ok(())
+    }
+
+    /// The quests on the skipped list.
+    pub fn skipped(&self) -> Result<Vec<u32>, Error> {
+        let value = self.eval(
+            "[...document.querySelectorAll('.skipped li')].map(item => Number(item.dataset.quest))",
+        )?;
+        Ok(value
+            .as_array()
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| id.as_u64().and_then(|id| u32::try_from(id).ok()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Load the page again (settings start over; the skipped list is kept by the browser).
+    pub fn reload(&self) -> Result<(), Error> {
+        self.tab.reload(false, None)?.wait_until_navigated()?;
+        self.wait_for(
+            "() => document.querySelector('.status')?.textContent.startsWith('Quest data:')",
+        )
+    }
+
+    /// Run `action` (JavaScript), wait for the next guide and read it.
+    fn replanned_after(&self, action: &str) -> Result<Guide, Error> {
+        let before = self
+            .eval("Number(document.querySelector('.guide')?.dataset.plan ?? 0)")?
+            .as_u64()
+            .unwrap_or(0);
+        self.eval(action)?;
+        self.wait_for(&format!(
+            "() => Number(document.querySelector('.guide')?.dataset.plan ?? 0) > {before}"
+        ))?;
+        let value = self.eval(
+            "({
+                title: document.querySelector('.guide h2').textContent,
+                summary: document.querySelector('.guide p').textContent,
+                steps: [...document.querySelectorAll('li.step')].map(step => ({
+                    text: step.querySelector('.text').textContent,
+                    place: step.querySelector('.place').textContent,
+                    time: step.querySelector('.time').textContent,
+                    quest: Number(step.querySelector('button.skip')?.dataset.quest ?? 0),
+                })),
+            })",
+        )?;
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        Ok(Guide {
+            title: text(&value["title"]),
+            summary: text(&value["summary"]),
+            steps: value["steps"]
+                .as_array()
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .map(|step| Step {
+                            text: text(&step["text"]),
+                            place: text(&step["place"]),
+                            time: text(&step["time"]),
+                            quest: step["quest"]
+                                .as_u64()
+                                .and_then(|id| u32::try_from(id).ok())
+                                .filter(|id| *id != 0),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Press the download buttons and return each file: (name, bytes). Downloads are caught in
+    /// the page, not saved.
+    pub fn downloads(&self) -> Result<Vec<(String, Vec<u8>)>, Error> {
+        let value = self.eval(
+            "(async () => {
+                const caught = [];
+                const original = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function () {
+                    caught.push({ name: this.download, href: this.href });
+                };
+                [...document.querySelectorAll('.downloads button')].forEach(b => b.click());
+                HTMLAnchorElement.prototype.click = original;
+                const files = [];
+                for (const file of caught) {
+                    const bytes = new Uint8Array(await (await fetch(file.href)).arrayBuffer());
+                    files.push({ name: file.name, bytes: Array.from(bytes) });
+                }
+                return files;
+            })()",
+        )?;
+        Ok(value
+            .as_array()
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|file| {
+                        let bytes = file["bytes"]
+                            .as_array()
+                            .map(|bytes| {
+                                bytes
+                                    .iter()
+                                    .filter_map(|byte| byte.as_u64().map(|b| b as u8))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (file["name"].as_str().unwrap_or_default().to_owned(), bytes)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+}
+
+/// A planned guide as the page shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Guide {
+    pub title: String,
+    pub summary: String,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub text: String,
+    pub place: String,
+    pub time: String,
+    /// The step's quest, from its Skip button.
+    pub quest: Option<u32>,
+}

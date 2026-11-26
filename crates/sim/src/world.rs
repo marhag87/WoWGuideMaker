@@ -1,0 +1,357 @@
+//! Precomputed facts about the dataset the simulator needs often: where each NPC and object
+//! is found in useful numbers (hotspots), and quest XP with estimates for missing values.
+
+use std::collections::BTreeMap;
+
+use model::Dataset;
+use model::DropChance;
+use model::ItemId;
+use model::ItemSource;
+use model::NpcId;
+use model::ObjectId;
+use model::Objective;
+use model::Position;
+use model::QuestId;
+use model::Source;
+
+/// Spawns within this many yards of a cluster's center belong to it.
+const CLUSTER_RADIUS: f32 = 200.0;
+
+/// A group of spawns close enough to work through in one visit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hotspot {
+    pub center: Position,
+    pub count: u16,
+    /// Average distance from a spawn to its nearest neighbour in the cluster, in yards.
+    pub spacing: f32,
+}
+
+/// The dataset plus derived lookups. Build once and share.
+#[derive(Debug)]
+pub struct World<'a> {
+    pub data: &'a Dataset,
+    npc_hotspots: BTreeMap<NpcId, Vec<Hotspot>>,
+    object_hotspots: BTreeMap<ObjectId, Vec<Hotspot>>,
+    quest_xp: BTreeMap<QuestId, (u32, bool)>,
+    /// Items each NPC drops, with the chance per kill.
+    npc_drops: BTreeMap<NpcId, Vec<(ItemId, f32)>>,
+    /// Items each object gives, with the chance per use.
+    object_drops: BTreeMap<ObjectId, Vec<(ItemId, f32)>>,
+    /// See [`World::quest_difficulty`].
+    quest_difficulty: BTreeMap<QuestId, u8>,
+}
+
+impl<'a> World<'a> {
+    pub fn new(data: &'a Dataset) -> Self {
+        let npc_hotspots = data
+            .npcs
+            .values()
+            .map(|npc| (npc.id, clusters(&npc.spawns)))
+            .collect();
+        let object_hotspots = data
+            .objects
+            .values()
+            .map(|object| (object.id, clusters(&object.spawns)))
+            .collect();
+        let mut npc_drops: BTreeMap<NpcId, Vec<(ItemId, f32)>> = BTreeMap::new();
+        let mut object_drops: BTreeMap<ObjectId, Vec<(ItemId, f32)>> = BTreeMap::new();
+        for item in data.items.values() {
+            for source in &item.sources {
+                match source {
+                    ItemSource::Drop { npc, chance } => {
+                        npc_drops
+                            .entry(*npc)
+                            .or_default()
+                            .push((item.id, expected_chance(&chance.value)));
+                    }
+                    ItemSource::Object { object, chance } => {
+                        object_drops
+                            .entry(*object)
+                            .or_default()
+                            .push((item.id, expected_chance(&chance.value)));
+                    }
+                    ItemSource::Vendor { .. } => {}
+                }
+            }
+        }
+        Self {
+            data,
+            npc_hotspots,
+            object_hotspots,
+            quest_xp: estimate_quest_xp(data),
+            npc_drops,
+            object_drops,
+            quest_difficulty: data
+                .quests
+                .values()
+                .map(|quest| (quest.id, difficulty(data, quest)))
+                .collect(),
+        }
+    }
+
+    /// The level a quest really asks for: its own level, or the top level of the mobs its
+    /// objectives are done on, if higher. The Zhevra is level 13, but its Zhevra Runners are
+    /// 13 to 14: 14. For items, the easiest mobs with at least half the best drop chance.
+    pub fn quest_difficulty(&self, id: QuestId) -> u8 {
+        self.quest_difficulty
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| self.data.quest(id).map_or(0, |quest| quest.level))
+    }
+
+    /// Items an NPC drops, with the expected chance per kill.
+    pub fn npc_drops(&self, npc: NpcId) -> &[(ItemId, f32)] {
+        self.npc_drops.get(&npc).map_or(&[], Vec::as_slice)
+    }
+
+    /// Items an object gives, with the expected chance per use.
+    pub fn object_drops(&self, object: ObjectId) -> &[(ItemId, f32)] {
+        self.object_drops.get(&object).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn npc_hotspots(&self, npc: NpcId) -> &[Hotspot] {
+        self.npc_hotspots.get(&npc).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn object_hotspots(&self, object: ObjectId) -> &[Hotspot] {
+        self.object_hotspots.get(&object).map_or(&[], Vec::as_slice)
+    }
+
+    /// Full-value quest XP, and whether it is an estimate (the data had none).
+    pub fn quest_xp(&self, quest: QuestId) -> (u32, bool) {
+        self.quest_xp.get(&quest).copied().unwrap_or((0, true))
+    }
+}
+
+/// Expected drop chance. With a known sample size this is the mean of a Beta posterior under a
+/// uniform prior, so small samples are pulled towards 50% a little; never below 1%.
+pub fn expected_chance(chance: &DropChance) -> f32 {
+    let p = chance.chance.clamp(0.0, 1.0);
+    let expected = match chance.samples {
+        Some(samples) => {
+            let samples = samples as f32;
+            (p * samples + 1.0) / (samples + 2.0)
+        }
+        None => p,
+    };
+    expected.max(0.01)
+}
+
+/// Greedy clustering: repeatedly take the spawn with the most neighbours within
+/// `CLUSTER_RADIUS`, and make it and those neighbours one hotspot. Largest first.
+pub fn clusters(spawns: &[Position]) -> Vec<Hotspot> {
+    let mut remaining: Vec<Position> = spawns.to_vec();
+    let mut hotspots = Vec::new();
+    while !remaining.is_empty() {
+        let within =
+            |a: &Position, b: &Position| a.distance(b).is_some_and(|d| d <= CLUSTER_RADIUS);
+        let (seed, _) = remaining
+            .iter()
+            .enumerate()
+            .map(|(index, a)| (index, remaining.iter().filter(|b| within(a, b)).count()))
+            .fold((0, 0), |best, candidate| {
+                if candidate.1 > best.1 {
+                    candidate
+                } else {
+                    best
+                }
+            });
+        let seed = remaining[seed];
+        let (members, rest): (Vec<Position>, Vec<Position>) = remaining
+            .into_iter()
+            .partition(|spawn| within(&seed, spawn));
+        remaining = rest;
+
+        let count = members.len() as f32;
+        let center = Position::new(
+            seed.map,
+            members.iter().map(|p| p.x).sum::<f32>() / count,
+            members.iter().map(|p| p.y).sum::<f32>() / count,
+        );
+        let spacing = if members.len() < 2 {
+            CLUSTER_RADIUS / 2.0
+        } else {
+            members
+                .iter()
+                .map(|a| {
+                    members
+                        .iter()
+                        .filter(|b| *b != a)
+                        .filter_map(|b| a.distance(b))
+                        .fold(f32::INFINITY, f32::min)
+                })
+                .sum::<f32>()
+                / count
+        };
+        hotspots.push(Hotspot {
+            center,
+            count: u16::try_from(members.len()).unwrap_or(u16::MAX),
+            spacing,
+        });
+    }
+    hotspots
+}
+
+/// See [`World::quest_difficulty`].
+fn difficulty(data: &Dataset, quest: &model::Quest) -> u8 {
+    let top = |npc: NpcId| {
+        data.npc(npc)
+            .filter(|npc| !npc.spawns.is_empty())
+            .map(|npc| npc.level.max)
+    };
+    let mobs = quest
+        .objectives
+        .iter()
+        .filter_map(|objective| match objective {
+            Objective::Kill { npc, .. } | Objective::UseOn { npc, .. } => top(*npc),
+            // Any of them will do: the easiest.
+            Objective::KillAny { npcs, .. } => npcs.iter().filter_map(|npc| top(*npc)).min(),
+            Objective::Collect { item, .. } => {
+                let item = data.item(*item)?;
+                // Bought or gathered: no fighting needed.
+                if item
+                    .sources
+                    .iter()
+                    .any(|source| !matches!(source, ItemSource::Drop { .. }))
+                {
+                    return None;
+                }
+                let droppers: Vec<(f32, u8)> = item
+                    .sources
+                    .iter()
+                    .filter_map(|source| match source {
+                        ItemSource::Drop { npc, chance } => {
+                            Some((expected_chance(&chance.value), top(*npc)?))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                // The easiest of the mobs that drop it about as often as the best: Makrura
+                // eyes drop from level 7 crabs at 62% as well as level 19 ones at 65%.
+                let best = droppers
+                    .iter()
+                    .map(|(chance, _)| *chance)
+                    .fold(0.0, f32::max);
+                droppers
+                    .iter()
+                    .filter(|(chance, _)| *chance >= best / 2.0)
+                    .map(|(_, level)| *level)
+                    .min()
+            }
+            _ => None,
+        });
+    mobs.fold(quest.level, u8::max)
+}
+
+/// Quest XP, with the median XP of quests at the same level for quests the data has none for
+/// (XP 0 from a heuristic source).
+fn estimate_quest_xp(data: &Dataset) -> BTreeMap<QuestId, (u32, bool)> {
+    let mut by_level: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
+    for quest in data.quests.values() {
+        if quest.xp.source != Source::Heuristic && quest.xp.value > 0 {
+            by_level
+                .entry(quest.level)
+                .or_default()
+                .push(quest.xp.value);
+        }
+    }
+    let median = |level: u8| {
+        // Nearest level with data, preferring the level itself.
+        let values = (0..60u8).find_map(|offset| {
+            by_level
+                .get(&level.saturating_add(offset))
+                .or_else(|| by_level.get(&level.saturating_sub(offset)))
+        })?;
+        let mut values = values.clone();
+        values.sort_unstable();
+        Some(values[values.len() / 2])
+    };
+    data.quests
+        .values()
+        .map(|quest| {
+            let known = quest.xp.source != Source::Heuristic || quest.xp.value > 0;
+            let xp = if known {
+                (quest.xp.value, false)
+            } else {
+                (median(quest.level).unwrap_or(0), true)
+            };
+            (quest.id, xp)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use model::MapId;
+
+    use super::*;
+
+    fn at(x: f32, y: f32) -> Position {
+        Position::new(MapId(0), x, y)
+    }
+
+    #[test]
+    fn clusters_split_far_groups() {
+        let spawns = [at(0.0, 0.0), at(10.0, 0.0), at(20.0, 0.0), at(5000.0, 0.0)];
+        let hotspots = clusters(&spawns);
+        assert_eq!(hotspots.len(), 2);
+        assert_eq!(hotspots[0].count, 3);
+        assert_eq!(hotspots[0].center, at(10.0, 0.0));
+        assert!((hotspots[0].spacing - 10.0).abs() < 1e-4);
+        assert_eq!(hotspots[1].count, 1);
+    }
+
+    #[test]
+    fn quests_are_as_hard_as_their_mobs() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        // Wolves at the Fence (level 1): Young Wolves are 1 to 2.
+        assert_eq!(world.quest_difficulty(QuestId(90002)), 2);
+        // Wolf Pelts (level 2) from the same wolves.
+        assert_eq!(world.quest_difficulty(QuestId(90020)), 2);
+        // Welcome to Thornvale (level 1): no mobs.
+        assert_eq!(world.quest_difficulty(QuestId(90001)), 1);
+
+        // Pelts from a level 7 boss too: it counts only when the wolves drop them less than
+        // half as often.
+        let with_boss = |wolf: f32, boss: f32| {
+            let mut data = model::fixture::thornvale();
+            let chance = |chance| {
+                model::Sourced::new(
+                    DropChance {
+                        chance,
+                        samples: Some(100_000),
+                    },
+                    Source::Fixture,
+                )
+            };
+            let pelt = data.items.get_mut(&ItemId(90305)).expect("Wolf Pelt");
+            pelt.sources = vec![
+                ItemSource::Drop {
+                    npc: NpcId(90120),
+                    chance: chance(wolf),
+                },
+                ItemSource::Drop {
+                    npc: NpcId(90126),
+                    chance: chance(boss),
+                },
+            ];
+            World::new(&data).quest_difficulty(QuestId(90020))
+        };
+        assert_eq!(with_boss(0.6, 0.7), 2);
+        assert_eq!(with_boss(0.2, 0.7), 7);
+    }
+
+    #[test]
+    fn missing_quest_xp_is_estimated() {
+        let mut data = model::fixture::thornvale();
+        let quest = data.quests.get_mut(&QuestId(90021)).expect("quest");
+        quest.xp = model::Sourced::new(0, Source::Heuristic);
+        let world = World::new(&data);
+        let (xp, estimated) = world.quest_xp(QuestId(90021));
+        assert!(estimated);
+        // Level 4 quests in Thornvale: 110, 200, 200, 80 → median of sorted [80, 110, 200, 200].
+        assert_eq!(xp, 200);
+        assert_eq!(world.quest_xp(QuestId(90002)), (170, false));
+    }
+}

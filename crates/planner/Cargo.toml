@@ -1,0 +1,19 @@
+[package]
+name = "planner"
+description = "Builds leveling routes: chooses and orders quests using the simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+model.workspace = true
+serde.workspace = true
+sim.workspace = true
+travel.workspace = true
+
+[dev-dependencies]
+model = { workspace = true, features = ["fixture"] }
+
+[lints]
+workspace = true

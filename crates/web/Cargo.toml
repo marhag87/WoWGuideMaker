@@ -1,0 +1,23 @@
+[package]
+name = "web"
+description = "The WoWGuideMaker web app (Yew): settings, planning in the browser, guide downloads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ciborium.workspace = true
+export.workspace = true
+gloo.workspace = true
+importer.workspace = true
+model.workspace = true
+planner.workspace = true
+sim.workspace = true
+travel.workspace = true
+wasm-bindgen.workspace = true
+web-sys = { workspace = true, features = ["Clipboard", "HtmlAnchorElement", "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "Navigator"] }
+yew.workspace = true
+
+[lints]
+workspace = true

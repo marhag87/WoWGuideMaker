@@ -1,0 +1,14 @@
+/target
+/dist
+
+# Local caches of third-party data (saved Wowhead pages, QuestieDB checkouts, logs)
+/cache
+/pages
+
+# Generated datasets and guides
+/out
+*.dataset
+
+# The web app's dataset, derived from QuestieDB (wgm web-data), and its build
+/crates/web/data
+/crates/web/dist

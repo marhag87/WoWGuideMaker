@@ -1,0 +1,22 @@
+[package]
+name = "importer"
+description = "Builds WoWGuideMaker datasets from QuestieDB, support data and in-game dumps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+ciborium.workspace = true
+flate2.workspace = true
+full_moon.workspace = true
+model.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+testresult.workspace = true
+
+[lints]
+workspace = true

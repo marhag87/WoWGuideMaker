@@ -1,0 +1,166 @@
+# Re-planning mid-route
+
+A pre-computed guide goes stale while you play:
+
+- a camp is crowded on a busy realm;
+- a drop is rarer than its data says;
+- you found a duo partner, or lost one;
+- you decided to skip a dungeon.
+
+A core goal of WoWGuideMaker is that you can **re-plan whenever you want**. Take your character
+as it is right now, say what changed, and get a new guide for the rest of the way. Re-planning
+is a first-class use, not an afterthought, and it shapes the rest of the design:
+
+- The planner must start from any state, not only a fresh level 1 character. It already plans
+  in level segments from a handoff state (see [planner.md](planner.md)), so re-planning is
+  "plan from this state" with the real state as input.
+- The simulator must start from a given state (`Simulator::run_from`, and
+  `Simulator::restore` to build one from a snapshot).
+- The addon must report what you've actually done, because a re-plan built on assumed
+  progress is wrong.
+
+## What's built (milestone 6, part 1)
+
+- **Addon** `addon/WoWGuideMaker`: a snapshot per character on every `/reload` and logout
+  (everything in the table below), the hearthstone's position when you set it, known flight
+  points when you open a flight map, and an event log of accepts, turn-ins and level-ups with
+  timestamps. See its README.
+- **Reading it:** `importer::snapshot::parse` reads the SavedVariables file into
+  `model::Snapshot`, one per character.
+- **Restoring:** `Simulator::restore` turns a snapshot into a `State`. Quest log objectives
+  are matched to the dataset's by the target's name in the game's objective text, falling back
+  to their position. Where the game's count differs from the dataset's guess, what is left
+  follows the game, and the difference is reported. It also notes quests the dataset doesn't
+  know, a hearthstone set before the addon saw it, and an XP-per-level mismatch with our table.
+- **Settings:** `sim::settings_from` takes race, class, position, level, rested XP and known
+  flight points from the snapshot, the rest from the plan file.
+- **Adjustments** (`planner::Adjustments`, RON): `skip` (quests never to plan) and `slower`
+  (kill-time multipliers per NPC, e.g. a crowded camp).
+- **`wgm replan`**: dataset, plan file, snapshot, optional adjustments; writes the Markdown and
+  RestedXP guides, named "… (from level N)".
+- **Real objective counts:** `--save-counts data/forever/objective_counts.ron` adds the counts
+  the game reported where they differ from the dataset's guess. `wgm import` applies that file
+  (`Source::Log`), so every re-plan makes the data a little more correct.
+- **Comparison and pace** (`sim::calibrate`): every RestedXP guide is written with a
+  `predictions.ron` next to it: each turn-in's predicted time and level, and for a re-plan the
+  snapshot time it started from. `wgm replan` reads the one in its `--restedxp` folder before
+  replacing it (or `--previous <file>`), and matches the addon's logged turn-ins after that
+  start to the predictions. Real over predicted time, summed over consecutive matched turn-ins
+  (gaps over 20 minutes and three times the prediction count as breaks), is your pace. The
+  report also gives the plan's expected level at your last matched turn-in against your real
+  one. `--use-pace` re-plans with kill times scaled by it (`TimeModel::pace`); travel isn't
+  scaled, since measured runs matched the model.
+
+- **Strings instead of files:** addons can't use the clipboard on Forever, so the addon's
+  window (minimap button: left click copies, right click pastes; or `/wgm`) copies the character as a string
+  (`WGM1S:`, CBOR of the snapshot and recent events, Deflate, base64 via `C_EncodingUtil`) and
+  imports guide strings (`WGM1G:`, the RestedXP guide text, Deflate, base64), registering them
+  with RestedXP and keeping them across logins. The web app reads character strings
+  (`importer::snapshot::from_string`) and re-plans from them in the browser; `wgm replan
+  --snapshot` also accepts a file holding one. `wgm plan`/`replan --restedxp` also write
+  `guide-string.txt`.
+
+Still to do: pooled calibration of shared parameters from many players' logs.
+
+## 1. Character snapshot (from the game)
+
+The addon writes a snapshot of the character. These client APIs exist on the Forever client;
+Questie uses all of them.
+
+| What | API |
+|---|---|
+| Completed quests | `C_QuestLog.GetAllCompletedQuestIDs()`, falling back to `GetQuestsCompleted()`. `C_QuestLog.IsQuestFlaggedCompleted(id)` checks one quest |
+| Quest log | `C_QuestLog.GetNumQuestLogEntries()` and `C_QuestLog.GetInfo(index)` (quest id, headers), or `GetQuestLogTitle(index)` |
+| Objective progress | `C_QuestLog.GetQuestObjectives(questID)`: per objective `numFulfilled`, `numRequired`, `finished` |
+| Level, XP, rested | `UnitLevel("player")`, `UnitXP`, `UnitXPMax`, `GetXPExhaustion()` |
+| Position | `C_Map.GetBestMapForUnit("player")`, `C_Map.GetPlayerMapPosition`, then `C_Map.GetWorldPosFromMapPos` for world yards |
+| Hearthstone | `GetBindLocation()` (the inn's area name, matched to an innkeeper on import); cooldown from `GetItemCooldown(6948)` |
+| Known flight points | Only visible at a flight master: record the node states on `TAXIMAP_OPENED`, per character (the dump addon already hooks this event) |
+| Race, class, faction | `UnitRace`, `UnitClass`, `UnitFactionGroup` |
+| Gold, professions | `GetMoney()`, `GetSkillLineInfo` |
+
+The snapshot maps directly onto the simulator's `State`:
+
+- level, XP, rested;
+- position and bind point;
+- the quest log with progress;
+- completed quests;
+- known flight points.
+
+### A bonus: real objective counts
+
+`GetQuestObjectives` returns `numRequired` for every quest in the log. Those are the counts we
+currently guess from quest text (`Source::Heuristic`, see
+[data-sources.md](data-sources.md)). Every snapshot and log fills in true counts
+(`Source::Log`) for the quests a player picked up.
+
+## 2. Getting the snapshot into the app
+
+- **CLI and standalone app:** read the addon's SavedVariables file directly. The game writes it
+  on `/reload` or logout.
+- **Web app:** a browser can't read the game folder on its own. Two options, and we should
+  offer both:
+  - The user picks the SavedVariables file in a file dialog, and the page reads it locally.
+    Nothing is uploaded.
+  - The addon shows an export string the user copies and pastes into the page. It would be
+    compressed and base64-encoded with `C_EncodingUtil`, the way QuestieDB stores its data.
+    This needs no `/reload`.
+
+## 3. What can change
+
+Re-planning takes the snapshot plus **adjustments**. Adjustments are kept per character and
+apply to every later re-plan, until removed.
+
+| Adjustment | Effect |
+|---|---|
+| Skip a quest | Never planned again; abandoned at the start when it's in the log. In the web app: the Skip button on any step re-plans at once, and the skipped list (kept in the browser) has Unskip. Showing what else a skip removes (follow-ups in the chain) is still to do |
+| Too slow here | A time multiplier for a quest's objectives, an NPC or a zone (e.g. ×2 for a crowded camp) |
+| Rarer than expected | An override for a drop chance, from what you've seen |
+| Settings changed | Group size, dungeons, professions, class quests: any planner setting |
+| Must do | Pin a quest you want regardless (e.g. a class quest reward) |
+
+The simulator takes these as overrides in `Settings` and `TimeModel`:
+
+- a skip set;
+- multipliers per quest, NPC and zone;
+- drop-chance overrides.
+
+The planner treats skipped quests like quests that don't exist, and pinned quests as
+mandatory.
+
+## 4. Flow
+
+1. Play with the current guide. The logging addon records timestamps per step.
+2. Something goes wrong, or you just want a check-in. `/reload` (or copy the export string).
+3. In the app, load the snapshot. It shows where you stand against the plan, for example
+   "level 23, 14 minutes behind; *The Defias Brotherhood* took 2× the predicted time".
+4. Add adjustments if needed, then re-plan. The done part stays. The planner plans from the
+   snapshot state to the target level.
+5. Load the new guide in game (`/reload`).
+
+The same snapshot and adjustments always give the same new guide.
+
+## 5. Feeding calibration
+
+Snapshots and step timestamps show where predictions and reality differ. They feed calibration
+(milestone 6) in two ways:
+
+- **Per player:** this character is slower or faster at killing than the default model, and
+  the factor applies to its re-plans.
+- **For everyone:** pooled logs fix shared parameters (kill times, downtime, real drop rates,
+  objective counts).
+
+The two are kept apart. A crowded camp on one realm at launch shouldn't slow everyone's
+guides forever, so per-quest "too slow" adjustments stay personal unless the logs show a
+consistent pattern.
+
+## Open questions
+
+- **Bind point:** `GetBindLocation()` only gives an area name. Is matching it to an innkeeper
+  in that area always unambiguous, or does the addon need to record the innkeeper when you
+  set your hearthstone?
+- **Picked-up items:** quests started by items, and items picked up for future quests, are
+  not in the quest log until used. Should the snapshot also record relevant bag items
+  (`GetItemCount`)?
+- **Abandoned quests:** a quest you abandoned isn't completed, but is still possible. The
+  planner can offer it again. Should it, by default?

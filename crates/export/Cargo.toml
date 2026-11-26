@@ -1,0 +1,20 @@
+[package]
+name = "export"
+description = "Turns planned routes into guides: Markdown and RestedXP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+flate2.workspace = true
+model.workspace = true
+sim.workspace = true
+
+[dev-dependencies]
+model = { workspace = true, features = ["fixture"] }
+travel.workspace = true
+
+[lints]
+workspace = true

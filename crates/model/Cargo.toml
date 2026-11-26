@@ -1,0 +1,23 @@
+[package]
+name = "model"
+description = "Data model for WoWGuideMaker: quests, NPCs, objects, items, travel nodes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Bundles the hand-made test dataset (`model::fixture`) for tests in other crates.
+fixture = ["dep:ron"]
+
+[dependencies]
+ron = { workspace = true, optional = true }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ron.workspace = true
+testresult.workspace = true
+
+[lints]
+workspace = true
