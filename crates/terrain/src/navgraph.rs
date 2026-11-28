@@ -1,0 +1,1900 @@
+//! Builds the navigation graph ([`model::navigation::NavGraph`]) from the walk grid, the way
+//! HPA* does: clusters of [`CLUSTER_CELLS`] cells, a portal on each side of every opening
+//! between neighbouring clusters, and edges between the portals of a cluster costed by a search
+//! over its cells. Pure: tiles come through the [`Grids`] loader.
+//!
+//! The work goes row by row of clusters, so only two rows of tiles are loaded at a time.
+//!
+//! Rides the terrain doesn't show (elevators) come in as [`Ride`]s: each end becomes a portal
+//! of its cluster, and the two are linked.
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::BinaryHeap;
+
+use model::MapId;
+use model::navigation::NavCache;
+use model::navigation::NavCluster;
+use model::navigation::NavEdge;
+use model::navigation::NavGraph;
+use model::navigation::NavLink;
+use model::navigation::NavNode;
+use model::navigation::NavSample;
+use model::navigation::OpenGround;
+
+use crate::coords::TileId;
+use crate::grid::CELL_SIZE;
+use crate::grid::CELLS_PER_TILE;
+use crate::grid::Cell;
+use crate::grid::GRID_SIDE;
+use crate::grid::Grids;
+use crate::grid::TileGrid;
+use crate::grid::WalkRules;
+use crate::grid::cell_at;
+use crate::grid::cell_centre;
+use crate::grid::step_cost;
+
+/// Cells per cluster side: half a tile (~267 yards).
+pub const CLUSTER_CELLS: u32 = 256;
+/// Sample spots per cluster side (~33 yards apart).
+pub const SAMPLES: u32 = 8;
+/// Longest opening one portal pair stands for by default, in cells; longer ones get several.
+pub const MAX_OPENING: u32 = 128;
+/// By default, crossings into a part of a cluster with fewer surfaces than this aren't
+/// openings: a single cell up a steep face, a rock top, cut off from everything else in the
+/// cluster, would get a portal of its own that leads nowhere. Unless the part crosses into
+/// two parts or more of the cluster across the border: then it's a way between them (a ramp
+/// that dips over the border and back, as Undercity's from the elevators down to its lower
+/// level).
+pub const MIN_PART: u32 = 16;
+
+/// A surface of a cluster: row, column and layer, in the cluster's cells.
+type Spot = (usize, usize, usize);
+
+/// A portal: a cell's surface on a cluster's border.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Portal {
+    gx: u32,
+    gy: u32,
+    layer: usize,
+}
+
+/// A ride the terrain doesn't show (an elevator: its car moves, so the walk grid has only its
+/// shaft): the floors it stops at, as world points with their heights, and the seconds it
+/// takes either way, waiting included. The graph joins the two with a link each way
+/// ([`NavLink`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ride {
+    pub name: String,
+    pub ends: [(f32, f32, f32); 2],
+    pub seconds: f32,
+}
+
+/// How far from a ride's end its floor may be: in cells (about yards) across, and in yards
+/// up or down.
+const RIDE_REACH: i64 = 3;
+const RIDE_HEIGHT: f32 = 3.0;
+
+/// The floor a ride's end stops at: the surface that can be stood on (not steep, not swum)
+/// nearest the point, within [`RIDE_REACH`] cells and [`RIDE_HEIGHT`] yards of its height.
+/// Returns its cell, layer and height.
+pub fn ride_end<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    (x, y, z): (f32, f32, f32),
+    rules: &WalkRules,
+) -> Option<(u32, u32, usize, f32)> {
+    let (gx, gy) = cell_at(x, y)?;
+    let mut best: Option<(f32, (u32, u32, usize, f32))> = None;
+    for dy in -RIDE_REACH..=RIDE_REACH {
+        for dx in -RIDE_REACH..=RIDE_REACH {
+            let (Ok(cx), Ok(cy)) = (
+                u32::try_from(i64::from(gx) + dx),
+                u32::try_from(i64::from(gy) + dy),
+            ) else {
+                continue;
+            };
+            for layer in 0..grids.layers(cx, cy) {
+                let Some(cell) = grids.cell(cx, cy, layer) else {
+                    continue;
+                };
+                let up = (cell.ground - z).abs();
+                if cell.steep || cell.swims(rules) || up > RIDE_HEIGHT {
+                    continue;
+                }
+                let (px, py) = cell_centre(cx, cy);
+                let off = ((px - x) * (px - x) + (py - y) * (py - y)).sqrt() + up;
+                if best.is_none_or(|(known, _)| off < known) {
+                    best = Some((off, (cx, cy, layer, cell.ground)));
+                }
+            }
+        }
+    }
+    best.map(|(_, found)| found)
+}
+
+/// Builds the graph for the given tiles of one map, with open ground found and built
+/// straight ([`build_with`]).
+pub fn build<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    map: MapId,
+    tiles: &[TileId],
+    rules: &WalkRules,
+    max_opening: u32,
+    min_part: u32,
+    progress: impl FnMut(u32, u32),
+) -> NavGraph {
+    build_with(
+        grids,
+        map,
+        tiles,
+        rules,
+        max_opening,
+        min_part,
+        true,
+        &[],
+        progress,
+    )
+}
+
+/// [`build`], choosing whether open ground is found (`open_ground`) or every cluster searched
+/// (to compare the two), with `rides` (elevators) linked. A ride whose ends don't both land
+/// on a floor of these tiles ([`ride_end`]) is left out.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    map: MapId,
+    tiles: &[TileId],
+    rules: &WalkRules,
+    max_opening: u32,
+    min_part: u32,
+    open_ground: bool,
+    rides: &[Ride],
+    mut progress: impl FnMut(u32, u32),
+) -> NavGraph {
+    let per_tile = CELLS_PER_TILE as u32 / CLUSTER_CELLS;
+    let side = GRID_SIDE / CLUSTER_CELLS;
+    let has_tile = |cx: u32, cy: u32| {
+        tiles.contains(&TileId {
+            x: (cx / per_tile) as u8,
+            y: (cy / per_tile) as u8,
+        })
+    };
+    let rows: Vec<u32> = (0..side)
+        .filter(|cy| (0..side).any(|cx| has_tile(cx, *cy)))
+        .collect();
+    let mut nodes = Nodes::default();
+    let mut edges: Vec<Edge> = Vec::new();
+    // Portals of each cluster, found as its borders are worked through.
+    let mut portals: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    // The connected parts along each cluster's borders, for this row and the next.
+    let mut parts: BTreeMap<u32, BorderParts> = BTreeMap::new();
+    let mut clusters = BTreeMap::new();
+    // Rides: each end a portal of its cluster, the two linked both ways. Their clusters are
+    // searched, never taken as open ground (whose straight ways would join the ends on foot).
+    let mut links = Vec::new();
+    let mut ridden = BTreeSet::new();
+    for ride in rides {
+        let mut ends = Vec::new();
+        for end in ride.ends {
+            let Some((gx, gy, layer, _)) = ride_end(grids, end, rules) else {
+                break;
+            };
+            let (cx, cy) = (gx / CLUSTER_CELLS, gy / CLUSTER_CELLS);
+            if !has_tile(cx, cy) {
+                break;
+            }
+            ends.push((nodes.get(Portal { gx, gy, layer }, grids), cy * side + cx));
+        }
+        let [(a, a_cluster), (b, b_cluster)] = ends[..] else {
+            tracing::warn!("{}: no floor at both ends", ride.name);
+            continue;
+        };
+        for (node, cluster) in [(a, a_cluster), (b, b_cluster)] {
+            portals.entry(cluster).or_default().push(node);
+            ridden.insert(cluster);
+        }
+        for (from, to) in [(a, b), (b, a)] {
+            let link = NavLink {
+                from,
+                to,
+                seconds: ride.seconds,
+            };
+            edges.push((from, link.edge(), Vec::new()));
+            links.push(link);
+        }
+    }
+    links.sort_by_key(|link| (link.from, link.to));
+    for (done, &cy) in rows.iter().enumerate() {
+        progress(done as u32, rows.len() as u32);
+        // Openings to the east and south of every cluster in the row.
+        for cx in 0..side {
+            if !has_tile(cx, cy) {
+                continue;
+            }
+            for (east, neighbour) in [(true, (cx + 1, cy)), (false, (cx, cy + 1))] {
+                if neighbour.0 >= side || neighbour.1 >= side || !has_tile(neighbour.0, neighbour.1)
+                {
+                    continue;
+                }
+                let a_cluster = cy * side + cx;
+                let b_cluster = neighbour.1 * side + neighbour.0;
+                for (index, (x, y)) in [(a_cluster, (cx, cy)), (b_cluster, neighbour)] {
+                    parts.entry(index).or_insert_with(|| {
+                        border_parts(grids, x, y, rules, min_part).unwrap_or_default()
+                    });
+                }
+                let (a_side, b_side) = if east {
+                    (&parts[&a_cluster].east, &parts[&b_cluster].west)
+                } else {
+                    (&parts[&a_cluster].south, &parts[&b_cluster].north)
+                };
+                let small = (&parts[&a_cluster].small, &parts[&b_cluster].small);
+                let found = openings(
+                    grids,
+                    cx,
+                    cy,
+                    east,
+                    (a_side, b_side),
+                    small,
+                    rules,
+                    max_opening,
+                );
+                for (a, b, forward, backward) in found {
+                    let from = nodes.get(a, grids);
+                    let to = nodes.get(b, grids);
+                    for (start, end, step) in [(from, to, forward), (to, from, backward)] {
+                        if let Some((cost, length)) = step {
+                            edges.push((
+                                start,
+                                NavEdge {
+                                    to: end,
+                                    cost,
+                                    length,
+                                },
+                                Vec::new(),
+                            ));
+                        }
+                    }
+                    portals.entry(a_cluster).or_default().push(from);
+                    portals.entry(b_cluster).or_default().push(to);
+                }
+            }
+        }
+        // Then each cluster of the row: every border is known now.
+        for cx in 0..side {
+            if !has_tile(cx, cy) {
+                continue;
+            }
+            let index = cy * side + cx;
+            let mut own: Vec<u32> = portals.remove(&index).unwrap_or_default();
+            own.sort_unstable();
+            own.dedup();
+            let cells: Vec<Portal> = own.iter().map(|id| nodes.portals[*id as usize]).collect();
+            let find_open = open_ground && !ridden.contains(&index);
+            if let Some((cluster, inner)) = cluster(grids, cx, cy, &own, &cells, rules, find_open) {
+                edges.extend(inner);
+                clusters.insert(index, cluster);
+            }
+        }
+        parts.retain(|index, _| *index >= (cy + 1) * side);
+        // Tiles above this row aren't needed again.
+        let done_tiles = (cy + 1) / per_tile;
+        grids.unload(|id| u32::from(id.y) < done_tiles);
+    }
+    progress(rows.len() as u32, rows.len() as u32);
+    edges.sort_by_key(|(from, edge, _)| (*from, edge.to));
+    let nodes = nodes.nodes;
+    let mut edge_start = vec![0u32; nodes.len() + 1];
+    for (from, ..) in &edges {
+        edge_start[*from as usize + 1] += 1;
+    }
+    let mut shape_start = Vec::with_capacity(edges.len() + 1);
+    let mut shape_points = Vec::new();
+    for (.., shape) in &edges {
+        shape_start.push(shape_points.len() as u32);
+        shape_points.extend_from_slice(shape);
+    }
+    shape_start.push(shape_points.len() as u32);
+    for index in 1..edge_start.len() {
+        edge_start[index] += edge_start[index - 1];
+    }
+    let mut graph = NavGraph {
+        map,
+        cluster_size: CLUSTER_CELLS as f32 * CELL_SIZE,
+        clusters_per_side: side,
+        samples_per_side: SAMPLES,
+        nodes,
+        edge_start,
+        edges: edges.into_iter().map(|(_, edge, _)| edge).collect(),
+        clusters,
+        shape_start,
+        shape_points,
+        links,
+        cache: NavCache::default(),
+    };
+    // Open clusters' ways and costs, as reading the graph back fills them.
+    graph.fill_open();
+    graph
+}
+
+/// More of a cluster's cells than this blocking, and it isn't open ground (a dense wood, a hill
+/// of rocks).
+const OPEN_BLOCKED: f32 = 0.08;
+
+/// A blocked patch fitting in a square this many cells wide (about yards) is a speck: a tree, a
+/// rock, run round without noticing. A fence or a wall is long, so it isn't.
+pub const SPECK_SIDE: usize = 32;
+
+/// Whether a cluster is open ground ([`model::navigation::OpenGround`]): all land or all water
+/// (the open sea, swum at its own speed), every cell
+/// with one surface only, not steep, walked to and from its neighbours east and south (and so
+/// all round), but for specks. Returns its factors and which cells block (for its spots to keep
+/// off). Gives up as soon as more than [`OPEN_BLOCKED`] of the cells block: most clusters
+/// aren't open, and the check should cost them little.
+fn open_ground(area: &Area, rules: &WalkRules) -> Option<(OpenGround, Vec<bool>)> {
+    open_or_why(area, rules).ok()
+}
+
+/// Why a cluster isn't open ground, with what blocks in it so far: cells with several
+/// surfaces (a floor over another, a rock's top), steep ones, and moves refused between
+/// neighbours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotOpen {
+    pub reason: NotOpenReason,
+    pub layered: usize,
+    pub steep: usize,
+    pub refused: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotOpenReason {
+    /// Some of it is swum, some walked.
+    Water,
+    /// More than [`OPEN_BLOCKED`] of it blocks.
+    Crowded,
+    /// A blocked patch wider than a speck ([`SPECK_SIDE`]).
+    Long,
+    /// Nothing to stand on.
+    Empty,
+}
+
+/// [`open_ground`] for cluster `(cx, cy)` of its tile's grid, saying why not when it isn't
+/// (for `wgm terrain survey`).
+pub fn open_ground_of(
+    grid: &TileGrid,
+    cx: u32,
+    cy: u32,
+    rules: &WalkRules,
+) -> Result<OpenGround, NotOpen> {
+    let per_tile = CELLS_PER_TILE as u32 / CLUSTER_CELLS;
+    let area = Area {
+        grid,
+        row0: ((cy % per_tile) * CLUSTER_CELLS) as usize,
+        column0: ((cx % per_tile) * CLUSTER_CELLS) as usize,
+        rules: *rules,
+    };
+    open_or_why(&area, rules).map(|(ground, _)| ground)
+}
+
+fn open_or_why(area: &Area, rules: &WalkRules) -> Result<(OpenGround, Vec<bool>), NotOpen> {
+    let side = CLUSTER_CELLS as usize;
+    let plain = rules.plain();
+    let limit = (side * side) as f32 * OPEN_BLOCKED;
+    let mut blocked = vec![false; side * side];
+    let mut count = 0usize;
+    let (mut layered, mut steep, mut refused) = (0usize, 0usize, 0usize);
+    let (mut swum, mut dry) = (false, false);
+    let why = |reason, layered, steep, refused| NotOpen {
+        reason,
+        layered,
+        steep,
+        refused,
+    };
+    let (mut flat, mut walked, mut cost) = (0.0f64, 0.0f64, 0.0f64);
+    let only = |r: usize, c: usize| {
+        if area.layers(r, c) == 1 {
+            // Steep under water doesn't matter: it's swum over.
+            area.cell(r, c, 0)
+                .filter(|cell| !cell.steep || cell.swims(rules))
+        } else {
+            None
+        }
+    };
+    for row in 0..side {
+        for column in 0..side {
+            let Some(here) = only(row, column) else {
+                if area.layers(row, column) == 1 {
+                    steep += 1;
+                } else {
+                    layered += 1;
+                }
+                if !blocked[row * side + column] {
+                    blocked[row * side + column] = true;
+                    count += 1;
+                }
+                continue;
+            };
+            // All swum (open water) or none (open land): a single factor each way.
+            if here.swims(rules) {
+                swum = true;
+            } else {
+                dry = true;
+            }
+            if swum && dry {
+                return Err(why(NotOpenReason::Water, layered, steep, refused));
+            }
+            for (r, c) in [(row, column + 1), (row + 1, column)] {
+                if r >= side || c >= side || only(r, c).is_none() {
+                    continue;
+                }
+                let (a, b) = ((row, column, 0), (r, c, 0));
+                let there = (area.step(a, b, rules), area.step(a, b, &plain));
+                let back = (area.step(b, a, rules), area.step(b, a, &plain));
+                match (there, back) {
+                    ((Some(t), Some(tp)), (Some(b), Some(bp))) => {
+                        cost += f64::from((t + b) * rules.run_speed);
+                        walked += f64::from((tp + bp) * rules.run_speed);
+                        flat += f64::from(2.0 * CELL_SIZE);
+                    }
+                    _ => {
+                        refused += 1;
+                        for at in [row * side + column, r * side + c] {
+                            if !blocked[at] {
+                                blocked[at] = true;
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if count as f32 > limit {
+                return Err(why(NotOpenReason::Crowded, layered, steep, refused));
+            }
+        }
+    }
+    // Every blocked patch must be a speck.
+    let mut seen = vec![false; side * side];
+    for first in 0..side * side {
+        if !blocked[first] || seen[first] {
+            continue;
+        }
+        seen[first] = true;
+        let mut stack = vec![first];
+        let (mut top, mut bottom, mut left, mut right) = (side, 0, side, 0);
+        while let Some(at) = stack.pop() {
+            let (row, column) = (at / side, at % side);
+            (top, bottom) = (top.min(row), bottom.max(row));
+            (left, right) = (left.min(column), right.max(column));
+            if bottom - top >= SPECK_SIDE || right - left >= SPECK_SIDE {
+                return Err(why(NotOpenReason::Long, layered, steep, refused));
+            }
+            for (r, c) in [
+                (row.wrapping_sub(1), column),
+                (row + 1, column),
+                (row, column.wrapping_sub(1)),
+                (row, column + 1),
+            ] {
+                if r < side && c < side && blocked[r * side + c] && !seen[r * side + c] {
+                    seen[r * side + c] = true;
+                    stack.push(r * side + c);
+                }
+            }
+        }
+    }
+    if flat == 0.0 {
+        return Err(why(NotOpenReason::Empty, layered, steep, refused));
+    }
+    let ground = OpenGround::new((walked / flat) as f32, (cost / flat) as f32);
+    Ok((ground, blocked))
+}
+
+/// The graph's nodes, each a portal; looked up both ways.
+#[derive(Default)]
+struct Nodes {
+    nodes: Vec<NavNode>,
+    portals: Vec<Portal>,
+    ids: BTreeMap<Portal, u32>,
+}
+
+impl Nodes {
+    fn get<F: FnMut(TileId) -> Option<TileGrid>>(
+        &mut self,
+        portal: Portal,
+        grids: &mut Grids<F>,
+    ) -> u32 {
+        if let Some(id) = self.ids.get(&portal) {
+            return *id;
+        }
+        let (x, y) = cell_centre(portal.gx, portal.gy);
+        let z = grids
+            .cell(portal.gx, portal.gy, portal.layer)
+            .map_or(0.0, |cell| cell.ground);
+        let id = self.nodes.len() as u32;
+        self.nodes.push(NavNode { x, y, z });
+        self.portals.push(portal);
+        self.ids.insert(portal, id);
+        id
+    }
+}
+
+type Step = Option<(f32, f32)>;
+
+/// A crossing of a cluster border at one cell: the surfaces on this side and across, and the
+/// step each way.
+type Crossing = (usize, usize, Step, Step);
+
+/// The connected part (`Moves::components`) of each surface along a cluster's four borders:
+/// per cell along the side (west to east, or north to south), per layer; and which parts are
+/// small, with fewer than `min_part` surfaces.
+#[derive(Default)]
+struct BorderParts {
+    north: Vec<Vec<u16>>,
+    south: Vec<Vec<u16>>,
+    west: Vec<Vec<u16>>,
+    east: Vec<Vec<u16>>,
+    small: BTreeSet<u16>,
+}
+
+fn border_parts<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    cx: u32,
+    cy: u32,
+    rules: &WalkRules,
+    min_part: u32,
+) -> Option<BorderParts> {
+    let per_tile = CELLS_PER_TILE as u32 / CLUSTER_CELLS;
+    let id = TileId {
+        x: (cx / per_tile) as u8,
+        y: (cy / per_tile) as u8,
+    };
+    let grid = grids.tile(id)?;
+    let area = Area {
+        grid,
+        row0: ((cy % per_tile) * CLUSTER_CELLS) as usize,
+        column0: ((cx % per_tile) * CLUSTER_CELLS) as usize,
+        rules: *rules,
+    };
+    let moves = Moves::new(&area);
+    let components = moves.components();
+    let mut sizes = vec![0u32; usize::from(components.iter().copied().max().unwrap_or(0)) + 1];
+    for part in &components {
+        sizes[usize::from(*part)] += 1;
+    }
+    let small = (0..sizes.len())
+        .filter(|part| sizes[*part] < min_part)
+        .map(|part| part as u16)
+        .collect();
+    let last = CLUSTER_CELLS as usize - 1;
+    let side = |cell: &dyn Fn(usize) -> (usize, usize)| -> Vec<Vec<u16>> {
+        (0..CLUSTER_CELLS as usize)
+            .map(|k| {
+                let (row, column) = cell(k);
+                (0..area.layers(row, column))
+                    .map(|layer| components[moves.of(&area, (row, column, layer))])
+                    .collect()
+            })
+            .collect()
+    };
+    Some(BorderParts {
+        north: side(&|k| (0, k)),
+        south: side(&|k| (last, k)),
+        west: side(&|k| (k, 0)),
+        east: side(&|k| (k, last)),
+        small,
+    })
+}
+
+/// The openings on cluster `(cx, cy)`'s east (or south) border: per opening, the portal on
+/// this side, the one across, and the step each way (cost and length, in yards). `a_parts`
+/// and `b_parts` are the connected parts along the border on this side and across, and
+/// `a_small` and `b_small` the small ones ([`MIN_PART`]).
+#[allow(clippy::too_many_arguments)]
+fn openings<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    cx: u32,
+    cy: u32,
+    east: bool,
+    (a_parts, b_parts): (&[Vec<u16>], &[Vec<u16>]),
+    (a_small, b_small): (&BTreeSet<u16>, &BTreeSet<u16>),
+    rules: &WalkRules,
+    max_opening: u32,
+) -> Vec<(Portal, Portal, Step, Step)> {
+    let plain = rules.plain();
+    let yards = rules.run_speed;
+    let across = |k: u32| {
+        if east {
+            let gx = cx * CLUSTER_CELLS + CLUSTER_CELLS - 1;
+            (
+                (gx, cy * CLUSTER_CELLS + k),
+                (gx + 1, cy * CLUSTER_CELLS + k),
+            )
+        } else {
+            let gy = cy * CLUSTER_CELLS + CLUSTER_CELLS - 1;
+            (
+                (cx * CLUSTER_CELLS + k, gy),
+                (cx * CLUSTER_CELLS + k, gy + 1),
+            )
+        }
+    };
+    let part = |parts: &[Vec<u16>], k: u32, layer: usize| {
+        parts
+            .get(k as usize)
+            .and_then(|layers| layers.get(layer))
+            .copied()
+            .unwrap_or(u16::MAX)
+    };
+    // Per pair of parts the border joins (this side's, across), per cell along it: the best
+    // pair of surfaces and the step each way. Where floors lie over each other (a city's
+    // levels, a bridge over a road) the border is crossed on each, not only on one of them.
+    let mut lanes: BTreeMap<(u16, u16), Vec<Option<Crossing>>> = BTreeMap::new();
+    for k in 0..CLUSTER_CELLS {
+        let ((ax, ay), (bx, by)) = across(k);
+        for la in 0..grids.layers(ax, ay) {
+            for lb in 0..grids.layers(bx, by) {
+                let (Some(a), Some(b)) = (grids.cell(ax, ay, la), grids.cell(bx, by, lb)) else {
+                    continue;
+                };
+                let step = |from: &Cell, to: &Cell| {
+                    let cost = step_cost(from, to, CELL_SIZE, rules)?;
+                    let length = step_cost(from, to, CELL_SIZE, &plain)?;
+                    Some((cost * yards, length * yards))
+                };
+                let (forward, backward) = (step(&a, &b), step(&b, &a));
+                if forward.is_none() && backward.is_none() {
+                    continue;
+                }
+                let both = forward.is_some() && backward.is_some();
+                let lane = lanes
+                    .entry((part(a_parts, k, la), part(b_parts, k, lb)))
+                    .or_insert_with(|| vec![None; CLUSTER_CELLS as usize]);
+                let better = match &lane[k as usize] {
+                    None => true,
+                    Some((_, _, f, b)) => both && (f.is_none() || b.is_none()),
+                };
+                if better {
+                    lane[k as usize] = Some((la, lb, forward, backward));
+                }
+            }
+        }
+    }
+    // Not into a small part on either side, whose portal would lead nowhere; unless the part
+    // crosses into two parts or more across the border, which it joins.
+    let mut reaches: BTreeMap<(bool, u16), BTreeSet<u16>> = BTreeMap::new();
+    for (pa, pb) in lanes.keys() {
+        if a_small.contains(pa) {
+            reaches.entry((true, *pa)).or_default().insert(*pb);
+        }
+        if b_small.contains(pb) {
+            reaches.entry((false, *pb)).or_default().insert(*pa);
+        }
+    }
+    let dead_end = |this_side: bool, small: &BTreeSet<u16>, own: u16| {
+        small.contains(&own)
+            && reaches
+                .get(&(this_side, own))
+                .is_none_or(|others| others.len() < 2)
+    };
+    lanes.retain(|(pa, pb), _| !dead_end(true, a_small, *pa) && !dead_end(false, b_small, *pb));
+    // Runs of crossings next to each other in a lane: all in the same parts of both clusters,
+    // so any crossing in a run reaches its portal within each. Not broken where the layer
+    // numbers change: in a cave they change from cell to cell (a pocket appears under the
+    // floor), and a portal for each short run made Timbermaw Hold's clusters 2,418 portals.
+    let mut out = Vec::new();
+    for open in lanes.values() {
+        let mut k = 0;
+        while k < CLUSTER_CELLS {
+            if open[k as usize].is_none() {
+                k += 1;
+                continue;
+            }
+            let mut end = k + 1;
+            while end < CLUSTER_CELLS && open[end as usize].is_some() {
+                end += 1;
+            }
+            for (first, last) in stretches(open, k, end, max_opening) {
+                // The portal: the crossing nearest the middle that goes the stretch's ways.
+                let centre = (first + last - 1) / 2;
+                let kind = (first..last).map(|at| ways(open, at)).max().unwrap_or(0);
+                let middle = (first..last)
+                    .filter(|at| ways(open, *at) == kind)
+                    .min_by_key(|at| at.abs_diff(centre))
+                    .unwrap_or(centre);
+                if let Some((la, lb, forward, backward)) = open[middle as usize] {
+                    let ((ax, ay), (bx, by)) = across(middle);
+                    out.push((
+                        Portal {
+                            gx: ax,
+                            gy: ay,
+                            layer: la,
+                        },
+                        Portal {
+                            gx: bx,
+                            gy: by,
+                            layer: lb,
+                        },
+                        forward,
+                        backward,
+                    ));
+                }
+            }
+            k = end;
+        }
+    }
+    out
+}
+
+/// One-way stretches up to this many cells long join a two-way stretch next to them: on a
+/// slope the crossings flip between both ways and one way from cell to cell, and a portal
+/// for each flip made the graph three times as big.
+const SHORT_ONE_WAY: u32 = 8;
+
+/// Which ways a crossing goes: 3 both, 2 only back, 1 only forward, 0 none.
+fn ways(open: &[Option<Crossing>], at: u32) -> u8 {
+    open[at as usize].map_or(0, |(_, _, forward, backward)| {
+        match (forward.is_some(), backward.is_some()) {
+            (true, true) => 3,
+            (false, true) => 2,
+            (true, false) => 1,
+            (false, false) => 0,
+        }
+    })
+}
+
+/// The stretches of a run `first..end` that each get a portal: runs of crossings going the
+/// same ways, with short one-way ones taken into a two-way stretch beside them, cut into
+/// pieces of at most `max_opening`. A drop and a climb never share a portal.
+fn stretches(open: &[Option<Crossing>], first: u32, end: u32, max_opening: u32) -> Vec<(u32, u32)> {
+    // Same ways, as (start, end, ways).
+    let mut runs: Vec<(u32, u32, u8)> = Vec::new();
+    for at in first..end {
+        let kind = ways(open, at);
+        match runs.last_mut() {
+            Some((_, last, known)) if *known == kind => *last = at + 1,
+            _ => runs.push((at, at + 1, kind)),
+        }
+    }
+    // Short one-way runs next to a two-way one count as two-way.
+    let two_way = |index: Option<&(u32, u32, u8)>| index.is_some_and(|run| run.2 == 3);
+    let kinds: Vec<u8> = (0..runs.len())
+        .map(|index| {
+            let (start, last, kind) = runs[index];
+            let beside = two_way(index.checked_sub(1).and_then(|before| runs.get(before)))
+                || two_way(runs.get(index + 1));
+            if kind != 3 && last - start <= SHORT_ONE_WAY && beside {
+                3
+            } else {
+                kind
+            }
+        })
+        .collect();
+    let mut merged: Vec<(u32, u32, u8)> = Vec::new();
+    for ((start, last, _), kind) in runs.into_iter().zip(kinds) {
+        match merged.last_mut() {
+            Some((_, end, known)) if *known == kind => *end = last,
+            _ => merged.push((start, last, kind)),
+        }
+    }
+    merged
+        .into_iter()
+        .flat_map(|(start, last, _)| {
+            (start..last)
+                .step_by(max_opening.max(1) as usize)
+                .map(move |piece| (piece, (piece + max_opening).min(last)))
+        })
+        .collect()
+}
+
+/// The cells of one cluster, read from its tile: surfaces by slot, and moves between them.
+struct Area<'a> {
+    grid: &'a TileGrid,
+    /// The cluster's first cell, in tile cells.
+    row0: usize,
+    column0: usize,
+    rules: WalkRules,
+}
+
+impl Area<'_> {
+    fn index(&self, row: usize, column: usize) -> usize {
+        (self.row0 + row) * CELLS_PER_TILE + self.column0 + column
+    }
+
+    fn layers(&self, row: usize, column: usize) -> usize {
+        self.grid.cell_surfaces(self.index(row, column)).len()
+    }
+
+    fn slot(&self, row: usize, column: usize, layer: usize) -> usize {
+        self.grid.first_surface(self.index(row, column)) + layer
+    }
+
+    fn cell(&self, row: usize, column: usize, layer: usize) -> Option<Cell> {
+        self.grid.cell(self.index(row, column), layer)
+    }
+
+    /// The cost (seconds) to move between two neighbouring cells' surfaces, with the search's
+    /// rule against squeezing diagonally between two blocked cells.
+    fn step(
+        &self,
+        from: (usize, usize, usize),
+        to: (usize, usize, usize),
+        rules: &WalkRules,
+    ) -> Option<f32> {
+        let here = self.cell(from.0, from.1, from.2)?;
+        let there = self.cell(to.0, to.1, to.2)?;
+        let diagonal = from.0 != to.0 && from.1 != to.1;
+        if diagonal {
+            for (row, column) in [(from.0, to.1), (to.0, from.1)] {
+                let open = (0..self.layers(row, column)).any(|layer| {
+                    self.cell(row, column, layer)
+                        .is_some_and(|side| step_cost(&here, &side, CELL_SIZE, rules).is_some())
+                });
+                if !open {
+                    return None;
+                }
+            }
+        }
+        let distance = if diagonal {
+            CELL_SIZE * std::f32::consts::SQRT_2
+        } else {
+            CELL_SIZE
+        };
+        step_cost(&here, &there, distance, rules)
+    }
+
+    fn neighbours(&self, row: usize, column: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let side = CLUSTER_CELLS as usize;
+        [
+            (-1i32, -1i32),
+            (-1, 0),
+            (-1, 1),
+            (0, -1),
+            (0, 1),
+            (1, -1),
+            (1, 0),
+            (1, 1),
+        ]
+        .into_iter()
+        .filter_map(move |(dr, dc)| {
+            let r = row.checked_add_signed(dr as isize)?;
+            let c = column.checked_add_signed(dc as isize)?;
+            (r < side && c < side).then_some((r, c))
+        })
+    }
+
+    /// The spot standing for each sample block: the surface nearest the block's centre that
+    /// can be stood on (else any that isn't under deep water, else any), on ground joined to
+    /// the cluster's portals where the block has any (not a roof or a rock top on its own).
+    fn sample_spot(
+        &self,
+        block_row: usize,
+        block_column: usize,
+        joined: &dyn Fn((usize, usize, usize)) -> bool,
+    ) -> Option<(usize, usize, usize)> {
+        let block = (CLUSTER_CELLS / SAMPLES) as usize;
+        let (top, left) = (block_row * block, block_column * block);
+        let centre = block as f32 / 2.0 - 0.5;
+        let mut best: Option<(bool, u8, f32, Spot)> = None;
+        for row in 0..block {
+            for column in 0..block {
+                for layer in 0..self.layers(top + row, left + column) {
+                    let Some(cell) = self.cell(top + row, left + column, layer) else {
+                        continue;
+                    };
+                    let rank = if cell.swims(&self.rules) {
+                        2
+                    } else if cell.steep {
+                        1
+                    } else {
+                        0
+                    };
+                    let distance = (row as f32 - centre).hypot(column as f32 - centre);
+                    let spot = (top + row, left + column, layer);
+                    let apart = !joined(spot);
+                    let better = best.is_none_or(|(known_apart, known_rank, known_distance, _)| {
+                        (apart, rank, distance) < (known_apart, known_rank, known_distance)
+                    });
+                    if better {
+                        best = Some((apart, rank, distance, spot));
+                    }
+                }
+            }
+        }
+        best.map(|(.., spot)| spot)
+    }
+}
+
+/// Zeppelins and airships are boarded from a floor raised over the ground within this many
+/// yards of where they stop (a tower's top, a platform off a cliff). Durotar's tower top is 20
+/// yards from where one of its zeppelins stops, Mulgore's airship platform 11 to 16.
+pub const BOARDING_YARDS: f32 = 20.0;
+
+/// Where a zeppelin or airship that stops at `place` is boarded: the highest floor raised over
+/// other ground (a surface with another below it in its cell) within `radius` yards that can be
+/// stood on and is joined both ways, through its cluster's portals, to a main part of the graph
+/// (not a roof on its own, nor a piece of a tower cut off from the rest). Its spot becomes
+/// the graph's anchor for `place`, kept in the cluster the floor is in (a stop near a cluster's
+/// edge can be boarded from the next one), with its costs to and from that cluster's portals
+/// worked out over its cells as a sample spot's are: routes there go up the tower or round to
+/// the platform rather than to the ground below.
+///
+/// Returns the floor (x, y, height), or `None` when there's none to stand on (the place keeps
+/// its block's spot, and any anchor it had goes).
+pub fn anchor_boarding<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    graph: &mut NavGraph,
+    rules: &WalkRules,
+    place: (f32, f32),
+    radius: f32,
+) -> Option<(f32, f32, f32)> {
+    // The clusters the circle touches.
+    let mut indices = Vec::new();
+    for (dx, dy) in [
+        (-radius, -radius),
+        (-radius, radius),
+        (radius, -radius),
+        (radius, radius),
+    ] {
+        if let Some((index, _)) = graph.locate(place.0 + dx, place.1 + dy)
+            && !indices.contains(&index)
+        {
+            indices.push(index);
+        }
+    }
+    indices.sort_unstable();
+    let main = graph.main_reach();
+    let mut best: Option<(f32, f32, u32, NavSample)> = None;
+    for index in indices {
+        let Some((height, distance, sample)) =
+            boarding_in(grids, graph, &main, rules, index, place, radius)
+        else {
+            continue;
+        };
+        let better = best
+            .as_ref()
+            .is_none_or(|(known, far, ..)| (height, -distance) > (*known, -*far));
+        if better {
+            best = Some((height, distance, index, sample));
+        }
+    }
+    let block = (graph.samples_per_side * graph.samples_per_side) as usize;
+    for cluster in graph.clusters.values_mut() {
+        cluster.remove_anchor(place.0, place.1, block);
+    }
+    let (height, _, index, sample) = best?;
+    let (x, y) = (sample.x, sample.y);
+    graph
+        .clusters
+        .get_mut(&index)?
+        .set_anchor(place.0, place.1, sample, block);
+    Some((x, y, height))
+}
+
+/// [`anchor_boarding`] in one cluster: the best floor there (its height and distance from
+/// `place`) and its spot.
+fn boarding_in<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    graph: &NavGraph,
+    (reached, leaves): &(Vec<bool>, Vec<bool>),
+    rules: &WalkRules,
+    index: u32,
+    place: (f32, f32),
+    radius: f32,
+) -> Option<(f32, f32, NavSample)> {
+    let cluster = graph.clusters.get(&index)?;
+    let side = graph.clusters_per_side;
+    let (cx, cy) = (index % side, index / side);
+    let per_tile = CELLS_PER_TILE as u32 / CLUSTER_CELLS;
+    let id = TileId {
+        x: (cx / per_tile) as u8,
+        y: (cy / per_tile) as u8,
+    };
+    let grid = grids.tile(id)?;
+    let area = Area {
+        grid,
+        row0: ((cy % per_tile) * CLUSTER_CELLS) as usize,
+        column0: ((cx % per_tile) * CLUSTER_CELLS) as usize,
+        rules: *rules,
+    };
+    let (gx0, gy0) = (cx * CLUSTER_CELLS, cy * CLUSTER_CELLS);
+    let local = |gx: u32, gy: u32| {
+        let (row, column) = (gy.checked_sub(gy0)? as usize, gx.checked_sub(gx0)? as usize);
+        (row < CLUSTER_CELLS as usize && column < CLUSTER_CELLS as usize).then_some((row, column))
+    };
+    // The raised floors within reach, before any search: most clusters have none.
+    let (centre_gx, centre_gy) = crate::grid::cell_at(place.0, place.1)?;
+    let reach = (radius / CELL_SIZE).ceil() as i64;
+    let mut floors = Vec::new();
+    for dy in -reach..=reach {
+        for dx in -reach..=reach {
+            let (Ok(gx), Ok(gy)) = (
+                u32::try_from(i64::from(centre_gx) + dx),
+                u32::try_from(i64::from(centre_gy) + dy),
+            ) else {
+                continue;
+            };
+            let Some((row, column)) = local(gx, gy) else {
+                continue;
+            };
+            let (x, y) = cell_centre(gx, gy);
+            let distance = (x - place.0).hypot(y - place.1);
+            if distance > radius {
+                continue;
+            }
+            // Raised floors only: the cell's lowest surface is the ground.
+            for layer in 1..area.layers(row, column) {
+                if let Some(cell) = area.cell(row, column, layer)
+                    && !cell.steep
+                    && !cell.swims(rules)
+                {
+                    floors.push((cell.ground, distance, (row, column, layer)));
+                }
+            }
+        }
+    }
+    if floors.is_empty() {
+        return None;
+    }
+    let moves = Moves::new(&area);
+    let components = moves.components();
+    // Each portal's surface: its cell, on the layer at the node's height.
+    let searches: Vec<Option<(Vec<f32>, Vec<f32>)>> = cluster
+        .portals
+        .iter()
+        .map(|node| {
+            let at = graph.nodes[*node as usize];
+            let (gx, gy) = crate::grid::cell_at(at.x, at.y)?;
+            let (row, column) = local(gx, gy)?;
+            let layer = (0..area.layers(row, column)).min_by(|a, b| {
+                let height = |layer: usize| {
+                    area.cell(row, column, layer)
+                        .map_or(f32::INFINITY, |cell| (cell.ground - at.z).abs())
+                };
+                height(*a).total_cmp(&height(*b))
+            })?;
+            let slot = moves.of(&area, (row, column, layer));
+            // Costs from the portal (forward) and to it (backward), to every surface.
+            Some((moves.search(slot, false).0, moves.search(slot, true).0))
+        })
+        .collect();
+    // Joined to the rest of the world: reached from a portal a main part of the graph reaches
+    // (forward), and reaching one that leads into a main part (backward). A portal can lead
+    // only into a piece of a tower cut off from the rest.
+    let joined = |slot: usize, forward: bool| {
+        cluster.portals.iter().zip(&searches).any(|(node, search)| {
+            let main = if forward { reached } else { leaves };
+            search.as_ref().is_some_and(|(from, to)| {
+                let costs = if forward { from } else { to };
+                costs[slot].is_finite() && main[*node as usize]
+            })
+        })
+    };
+    let (height, distance, spot) = floors
+        .into_iter()
+        .filter(|(.., spot)| {
+            let slot = moves.of(&area, *spot);
+            joined(slot, true) && joined(slot, false)
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)))?;
+    let slot = moves.of(&area, spot);
+    let (x, y) = cell_centre(gx0 + spot.1 as u32, gy0 + spot.0 as u32);
+    let cost = |search: &Option<(Vec<f32>, Vec<f32>)>, forward: bool| {
+        search
+            .as_ref()
+            .map(|(from, to)| if forward { from[slot] } else { to[slot] })
+            .filter(|cost| cost.is_finite())
+    };
+    let to_portals: Vec<Option<f32>> = searches.iter().map(|search| cost(search, false)).collect();
+    let from_portals: Vec<Option<f32>> = searches.iter().map(|search| cost(search, true)).collect();
+    let sample = NavSample::new(x, y, components[slot], &to_portals, &from_portals);
+    Some((height, distance, sample))
+}
+
+/// Edges' shapes keep within this many yards of the way they stand for.
+const SHAPE_TOLERANCE: f32 = 3.0;
+
+/// The points of a way that keep it within `tolerance` yards (Ramer-Douglas-Peucker); the
+/// first and last are always kept.
+fn simplify(points: &[[f32; 2]], tolerance: f32) -> Vec<[f32; 2]> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let mut keep = vec![false; points.len()];
+    keep[0] = true;
+    keep[points.len() - 1] = true;
+    let mut stack = vec![(0, points.len() - 1)];
+    while let Some((a, b)) = stack.pop() {
+        let ([ax, ay], [bx, by]) = (points[a], points[b]);
+        let length = (bx - ax).hypot(by - ay);
+        let mut far = (a, 0.0);
+        for (index, [x, y]) in points.iter().enumerate().take(b).skip(a + 1) {
+            let distance = if length < f32::EPSILON {
+                (x - ax).hypot(y - ay)
+            } else {
+                ((bx - ax) * (ay - y) - (ax - x) * (by - ay)).abs() / length
+            };
+            if distance > far.1 {
+                far = (index, distance);
+            }
+        }
+        if far.1 > tolerance {
+            keep[far.0] = true;
+            stack.push((a, far.0));
+            stack.push((far.0, b));
+        }
+    }
+    points
+        .iter()
+        .zip(keep)
+        .filter(|(_, kept)| *kept)
+        .map(|(point, _)| *point)
+        .collect()
+}
+
+/// An edge from a node, with the points its way turns at.
+type Edge = (u32, NavEdge, Vec<[f32; 2]>);
+
+/// A move: from, to, cost and length in yards.
+type Move = (u32, u32, f32, f32);
+
+/// The moves grouped by the surface they leave (or, `inward`, reach): where each surface's
+/// group starts, and per move the other surface, cost and length.
+fn lists(moves: &[Move], count: usize, inward: bool) -> (Vec<u32>, Vec<(u32, f32, f32)>) {
+    let ends = |entry: &Move| {
+        if inward {
+            (entry.1, entry.0)
+        } else {
+            (entry.0, entry.1)
+        }
+    };
+    let mut sorted = moves.to_vec();
+    sorted.sort_by_key(ends);
+    let mut start = vec![0u32; count + 1];
+    for entry in &sorted {
+        start[ends(entry).0 as usize + 1] += 1;
+    }
+    for index in 1..start.len() {
+        start[index] += start[index - 1];
+    }
+    let list = sorted
+        .iter()
+        .map(|entry| (ends(entry).1, entry.2, entry.3))
+        .collect();
+    (start, list)
+}
+
+/// Every move between neighbouring surfaces of one cluster, worked out once: surfaces are
+/// numbered `0..count`, and each has its moves out and in (to or from which surface, cost and
+/// length in yards).
+struct Moves {
+    /// Surface number of each tile slot in the cluster, `u32::MAX` outside it.
+    number: Vec<u32>,
+    /// Each surface's cell: row and column in the cluster.
+    cells: Vec<(u16, u16)>,
+    count: usize,
+    out_start: Vec<u32>,
+    out: Vec<(u32, f32, f32)>,
+    in_start: Vec<u32>,
+    into: Vec<(u32, f32, f32)>,
+}
+
+impl Moves {
+    fn new(area: &Area) -> Self {
+        let side = CLUSTER_CELLS as usize;
+        let plain = area.rules.plain();
+        let yards = area.rules.run_speed;
+        let mut number = vec![u32::MAX; area.grid.surface_count()];
+        let mut cells = Vec::new();
+        let mut count = 0u32;
+        for row in 0..side {
+            for column in 0..side {
+                for layer in 0..area.layers(row, column) {
+                    number[area.slot(row, column, layer)] = count;
+                    cells.push((row as u16, column as u16));
+                    count += 1;
+                }
+            }
+        }
+        let mut moves: Vec<Move> = Vec::new();
+        for row in 0..side {
+            for column in 0..side {
+                for layer in 0..area.layers(row, column) {
+                    let here = (row, column, layer);
+                    let from = number[area.slot(row, column, layer)];
+                    for (r, c) in area.neighbours(row, column) {
+                        for l in 0..area.layers(r, c) {
+                            let there = (r, c, l);
+                            if let Some(cost) = area.step(here, there, &area.rules) {
+                                let length = area.step(here, there, &plain).unwrap_or(cost);
+                                let to = number[area.slot(r, c, l)];
+                                moves.push((from, to, cost * yards, length * yards));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let count = count as usize;
+        let (out_start, out) = lists(&moves, count, false);
+        let (in_start, into) = lists(&moves, count, true);
+        Self {
+            number,
+            cells,
+            count,
+            out_start,
+            out,
+            in_start,
+            into,
+        }
+    }
+
+    fn of(&self, area: &Area, (row, column, layer): (usize, usize, usize)) -> usize {
+        self.number[area.slot(row, column, layer)] as usize
+    }
+
+    /// Costs and lengths from surface `start` to every surface, or to it when `backward`,
+    /// and each surface's previous one on the way (`u32::MAX` for none).
+    fn search(&self, start: usize, backward: bool) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+        let (starts, list) = if backward {
+            (&self.in_start, &self.into)
+        } else {
+            (&self.out_start, &self.out)
+        };
+        let mut cost = vec![f32::INFINITY; self.count];
+        let mut length = vec![f32::INFINITY; self.count];
+        let mut parent = vec![u32::MAX; self.count];
+        let mut open = BinaryHeap::new();
+        cost[start] = 0.0;
+        length[start] = 0.0;
+        open.push(Reverse((0u32, start as u32)));
+        while let Some(Reverse((bits, at))) = open.pop() {
+            let at = at as usize;
+            if f32::from_bits(bits) > cost[at] {
+                continue;
+            }
+            for &(next, step_cost, step_length) in
+                &list[starts[at] as usize..starts[at + 1] as usize]
+            {
+                let next = next as usize;
+                let new_cost = cost[at] + step_cost;
+                if new_cost < cost[next] {
+                    cost[next] = new_cost;
+                    length[next] = length[at] + step_length;
+                    parent[next] = at as u32;
+                    open.push(Reverse((new_cost.to_bits(), next as u32)));
+                }
+            }
+        }
+        (cost, length, parent)
+    }
+
+    /// Which part of the cluster each surface is in: surfaces joined by a move either way.
+    fn components(&self) -> Vec<u16> {
+        let mut component = vec![u16::MAX; self.count];
+        let mut next = 0u16;
+        for first in 0..self.count {
+            if component[first] != u16::MAX {
+                continue;
+            }
+            component[first] = next;
+            let mut stack = vec![first];
+            while let Some(at) = stack.pop() {
+                let out = &self.out[self.out_start[at] as usize..self.out_start[at + 1] as usize];
+                let into = &self.into[self.in_start[at] as usize..self.in_start[at + 1] as usize];
+                for &(other, ..) in out.iter().chain(into) {
+                    let other = other as usize;
+                    if component[other] == u16::MAX {
+                        component[other] = next;
+                        stack.push(other);
+                    }
+                }
+            }
+            next = next.saturating_add(1).min(u16::MAX - 1);
+        }
+        component
+    }
+}
+
+/// One cluster: its portals' edges among themselves, and its sample spots.
+fn cluster<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    cx: u32,
+    cy: u32,
+    portals: &[u32],
+    cells: &[Portal],
+    rules: &WalkRules,
+    find_open: bool,
+) -> Option<(NavCluster, Vec<Edge>)> {
+    let per_tile = CELLS_PER_TILE as u32 / CLUSTER_CELLS;
+    let id = TileId {
+        x: (cx / per_tile) as u8,
+        y: (cy / per_tile) as u8,
+    };
+    let grid = grids.tile(id)?;
+    let area = Area {
+        grid,
+        row0: ((cy % per_tile) * CLUSTER_CELLS) as usize,
+        column0: ((cx % per_tile) * CLUSTER_CELLS) as usize,
+        rules: *rules,
+    };
+    let (gx0, gy0) = (cx * CLUSTER_CELLS, cy * CLUSTER_CELLS);
+    // Open ground needs no search: its ways are straight (`NavGraph::fill_open`).
+    if let Some((ground, blocked)) = find_open.then(|| open_ground(&area, rules)).flatten() {
+        let side = CLUSTER_CELLS as usize;
+        let free = |(row, column, layer): Spot| layer == 0 && !blocked[row * side + column];
+        let samples = (0..SAMPLES as usize)
+            .flat_map(|row| (0..SAMPLES as usize).map(move |column| (row, column)))
+            .map(|(row, column)| match area.sample_spot(row, column, &free) {
+                Some((r, c, _)) => {
+                    let (x, y) = cell_centre(gx0 + c as u32, gy0 + r as u32);
+                    NavSample::new(x, y, 0, &[], &[])
+                }
+                None => NavSample::none(),
+            })
+            .collect();
+        return Some((
+            NavCluster {
+                portals: portals.to_vec(),
+                samples,
+                anchors: Vec::new(),
+                open: Some(ground),
+            },
+            Vec::new(),
+        ));
+    }
+    let local = |portal: &Portal| {
+        (
+            (portal.gy - gy0) as usize,
+            (portal.gx - gx0) as usize,
+            portal.layer,
+        )
+    };
+    let moves = Moves::new(&area);
+    let components = moves.components();
+    // The parts of the cluster its portals are in.
+    let portal_parts: Vec<u16> = cells
+        .iter()
+        .map(|cell| components[moves.of(&area, local(cell))])
+        .collect();
+    let joined =
+        |spot: (usize, usize, usize)| portal_parts.contains(&components[moves.of(&area, spot)]);
+    let spots: Vec<Option<(usize, usize, usize)>> = (0..SAMPLES as usize)
+        .flat_map(|row| (0..SAMPLES as usize).map(move |column| (row, column)))
+        .map(|(row, column)| area.sample_spot(row, column, &joined))
+        .collect();
+    if spots.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut edges = Vec::new();
+    let mut to_portals = vec![vec![None; portals.len()]; spots.len()];
+    let mut from_portals = vec![vec![None; portals.len()]; spots.len()];
+    for (index, (portal, cell)) in portals.iter().zip(cells).enumerate() {
+        let start = moves.of(&area, local(cell));
+        let (cost, length, parent) = moves.search(start, false);
+        for (other, other_cell) in portals.iter().zip(cells) {
+            if other == portal {
+                continue;
+            }
+            let slot = moves.of(&area, local(other_cell));
+            if cost[slot].is_finite() {
+                // The way there, cell by cell, simplified to the points it turns at.
+                let mut way = Vec::new();
+                let mut at = slot as u32;
+                while at != u32::MAX {
+                    let (row, column) = moves.cells[at as usize];
+                    let (x, y) = cell_centre(gx0 + u32::from(column), gy0 + u32::from(row));
+                    way.push([x, y]);
+                    at = parent[at as usize];
+                }
+                way.reverse();
+                let shape = simplify(&way, SHAPE_TOLERANCE);
+                let inner = shape
+                    .get(1..shape.len().saturating_sub(1))
+                    .unwrap_or(&[])
+                    .to_vec();
+                edges.push((
+                    *portal,
+                    NavEdge {
+                        to: *other,
+                        cost: cost[slot],
+                        length: length[slot],
+                    },
+                    inner,
+                ));
+            }
+        }
+        for (sample, spot) in spots.iter().enumerate() {
+            if let Some(spot) = spot {
+                let slot = moves.of(&area, *spot);
+                from_portals[sample][index] = cost[slot].is_finite().then_some(cost[slot]);
+            }
+        }
+        let (cost, ..) = moves.search(start, true);
+        for (sample, spot) in spots.iter().enumerate() {
+            if let Some(spot) = spot {
+                let slot = moves.of(&area, *spot);
+                to_portals[sample][index] = cost[slot].is_finite().then_some(cost[slot]);
+            }
+        }
+    }
+    let samples = spots
+        .iter()
+        .enumerate()
+        .map(|(sample, spot)| match spot {
+            None => NavSample::none(),
+            Some((r, c, l)) => {
+                let (x, y) = cell_centre(gx0 + *c as u32, gy0 + *r as u32);
+                let component = components[moves.of(&area, (*r, *c, *l))];
+                NavSample::new(x, y, component, &to_portals[sample], &from_portals[sample])
+            }
+        })
+        .collect();
+    Some((
+        NavCluster {
+            portals: portals.to_vec(),
+            samples,
+            anchors: Vec::new(),
+            open: None,
+        },
+        edges,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use testresult::TestResult;
+
+    use super::CLUSTER_CELLS;
+    use super::build;
+    use crate::coords::TileId;
+    use crate::grid::CELLS_PER_TILE;
+    use crate::grid::Cell;
+    use crate::grid::Grids;
+    use crate::grid::TileGrid;
+    use crate::grid::WalkRules;
+
+    const TILE: TileId = TileId { x: 30, y: 30 };
+
+    /// One tile: open ground with a wall of holes down column 300 (in the east half), open
+    /// only in rows 400..410.
+    fn walled() -> Grids<impl FnMut(TileId) -> Option<TileGrid>> {
+        Grids::new(|id| {
+            (id == TILE).then(|| {
+                TileGrid::from_fn(id, |row, column| Cell {
+                    hole: column == 300 && !(400..410).contains(&row),
+                    ..Cell::ground(0.0)
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn short_one_way_stretches_join_two_way_ones() {
+        let step = Some((1.0, 1.0));
+        let both = Some((0, 0, step, step));
+        let down = Some((0, 0, None, step));
+        let up = Some((0, 0, step, None));
+        // Both ways, 3 cells one way down, both ways, then 20 cells one way up.
+        let open: Vec<_> = [(both, 10), (down, 3), (both, 10), (up, 20)]
+            .into_iter()
+            .flat_map(|(crossing, cells)| std::iter::repeat_n(crossing, cells))
+            .collect();
+        let end = open.len() as u32;
+        assert_eq!(
+            super::stretches(&open, 0, end, super::MAX_OPENING),
+            vec![(0, 23), (23, 43)]
+        );
+        // A short climb next to a drop stays apart from it.
+        let open: Vec<_> = [(down, 10), (up, 3)]
+            .into_iter()
+            .flat_map(|(crossing, cells)| std::iter::repeat_n(crossing, cells))
+            .collect();
+        assert_eq!(
+            super::stretches(&open, 0, 13, super::MAX_OPENING),
+            vec![(0, 10), (10, 13)]
+        );
+        // Long runs are cut into pieces.
+        let open = vec![both; 200];
+        assert_eq!(
+            super::stretches(&open, 0, 200, 128),
+            vec![(0, 128), (128, 200)]
+        );
+    }
+
+    #[test]
+    fn openings_stop_at_cliffs_along_the_border() {
+        // Low ground west of column 40, a cliff 20 yards high east of it, across the border
+        // between the tile's north and south clusters (rows 255 and 256).
+        let mut grids = Grids::new(|id| {
+            (id == TILE).then(|| {
+                TileGrid::from_fn(id, |_, column| {
+                    Cell::ground(if column < 40 { 0.0 } else { 20.0 })
+                })
+            })
+        });
+        let portals = south_portals(&mut grids);
+        // The low strip has its own portal; one run over both would have had its middle
+        // (cell 63) up on the cliff, out of the strip's reach.
+        assert!(portals.iter().any(|column| *column < 40), "{portals:?}");
+        assert!(portals.iter().any(|column| *column >= 40), "{portals:?}");
+        // A steep slope along the border is one part: two openings of 128 cells, as on flat
+        // ground, not one per step up it.
+        let mut grids = Grids::new(|id| {
+            (id == TILE).then(|| {
+                TileGrid::from_fn(id, |_, column| Cell {
+                    steep: true,
+                    ..Cell::ground(column as f32 * 1.2)
+                })
+            })
+        });
+        assert_eq!(south_portals(&mut grids), vec![63, 191]);
+    }
+
+    /// The columns of the portals on the border between the test tile's north and south
+    /// clusters (its west half).
+    fn south_portals(grids: &mut Grids<impl FnMut(TileId) -> Option<TileGrid>>) -> Vec<u32> {
+        let rules = WalkRules::default();
+        let (cx, cy) = (u32::from(TILE.x) * 2, u32::from(TILE.y) * 2);
+        let north = super::border_parts(grids, cx, cy, &rules, super::MIN_PART).unwrap_or_default();
+        let south =
+            super::border_parts(grids, cx, cy + 1, &rules, super::MIN_PART).unwrap_or_default();
+        super::openings(
+            grids,
+            cx,
+            cy,
+            false,
+            (&north.south, &south.north),
+            (&north.small, &south.small),
+            &rules,
+            super::MAX_OPENING,
+        )
+        .iter()
+        .map(|(portal, ..)| portal.gx - cx * CLUSTER_CELLS)
+        .collect()
+    }
+
+    #[test]
+    fn a_border_is_crossed_on_each_floor() {
+        // A deck 21 yards up over the ground, rows 100..120 across the border between the
+        // north-west and north-east clusters (columns 200..300): crossed on the ground and
+        // on the deck, each with portals.
+        let mut grids = Grids::new(|id| {
+            (id == TILE).then(|| {
+                TileGrid::from_fn(id, |row, column| Cell {
+                    ceiling: if (100..120).contains(&row) && (200..300).contains(&column) {
+                        20.0
+                    } else {
+                        f32::INFINITY
+                    },
+                    ..Cell::ground(0.0)
+                })
+            })
+        });
+        let graph = build(
+            &mut grids,
+            model::MapId(1),
+            &[TILE],
+            &WalkRules::default(),
+            super::MAX_OPENING,
+            super::MIN_PART,
+            |_, _| {},
+        );
+        let (north, west) = (TILE.north(), TILE.west());
+        let row_of = |x: f32| ((north - x) / crate::grid::CELL_SIZE) as usize;
+        let column_of = |y: f32| ((west - y) / crate::grid::CELL_SIZE) as usize;
+        let on_border = |z: f32, rows: std::ops::Range<usize>| {
+            graph.nodes.iter().any(|node| {
+                (255..=256).contains(&column_of(node.y))
+                    && rows.contains(&row_of(node.x))
+                    && (node.z - z).abs() < 0.01
+            })
+        };
+        // One crossing per cell, the ground's, left the deck without any.
+        assert!(on_border(21.0, 100..120), "no portal on the deck");
+        assert!(on_border(0.0, 0..256), "no portal on the ground");
+    }
+
+    #[test]
+    fn an_elevator_links_a_platform_nothing_else_reaches() -> TestResult {
+        // In the north-west cluster: a platform 21 yards up (rows 100..120, columns 100..140)
+        // with sheer sides, and an elevator from the ground off its west edge up onto it.
+        let mut grids = Grids::new(|id| {
+            (id == TILE).then(|| {
+                TileGrid::from_fn(id, |row, column| Cell {
+                    ceiling: if (100..120).contains(&row) && (100..140).contains(&column) {
+                        20.0
+                    } else {
+                        f32::INFINITY
+                    },
+                    ..Cell::ground(0.0)
+                })
+            })
+        });
+        let cell = |row: u32, column: u32| {
+            crate::grid::cell_centre(
+                u32::from(TILE.x) * CELLS_PER_TILE as u32 + column,
+                u32::from(TILE.y) * CELLS_PER_TILE as u32 + row,
+            )
+        };
+        let (bottom, top) = (cell(110, 96), cell(110, 102));
+        let ride = super::Ride {
+            name: "test".to_owned(),
+            ends: [(bottom.0, bottom.1, 0.0), (top.0, top.1, 21.0)],
+            seconds: 15.0,
+        };
+        let rules = WalkRules::default();
+        let graph = super::build_with(
+            &mut grids,
+            model::MapId(1),
+            &[TILE],
+            &rules,
+            super::MAX_OPENING,
+            super::MIN_PART,
+            true,
+            &[ride],
+            |_, _| {},
+        );
+        // A link each way, between a node on the ground and one on the platform.
+        assert_eq!(graph.links.len(), 2);
+        let (low, high) = (graph.links[0].from, graph.links[0].to);
+        assert_eq!((graph.links[1].from, graph.links[1].to), (high, low));
+        let heights = [low, high].map(|node| graph.nodes[node as usize].z);
+        assert!(
+            heights.contains(&0.0) && heights.iter().any(|z| (z - 21.0).abs() < 0.01),
+            "{heights:?}"
+        );
+        let edge = graph
+            .edges_of(low)
+            .iter()
+            .find(|edge| edge.to == high)
+            .ok_or("the link's edge")?;
+        assert_eq!(edge.length, 0.0);
+        // The platform's spots reach the cluster's portals through the ride's end.
+        let (index, _) = graph.locate(top.0, top.1).ok_or("on the graph")?;
+        let cluster = &graph.clusters[&index];
+        assert!(cluster.open.is_none());
+        let (_, sample) = graph
+            .locate(cell(110, 120).0, cell(110, 120).1)
+            .ok_or("spot")?;
+        let spot = &cluster.samples[sample];
+        assert!((0..cluster.portals.len()).any(|portal| spot.to_portal(portal).is_some()));
+        assert!((0..cluster.portals.len()).any(|portal| spot.from_portal(portal).is_some()));
+        // And the main part of the graph reaches the platform and back.
+        let (reached, leads) = graph.main_reach();
+        let platform = if heights[0] > 10.0 { low } else { high };
+        assert!(reached[platform as usize] && leads[platform as usize]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dock_off_a_platform_is_boarded_from_the_platform() -> TestResult {
+        // In the north-west cluster: a platform 21 yards up (rows 100..120, columns 100..140),
+        // a ramp down from its east end to the ground at column 160, and a roof higher still
+        // (columns 90..94) that nothing reaches. The airship stops off the platform's west
+        // edge, over the ground at column 96.
+        let platform = |row: usize, column: usize| (100..120).contains(&row) && column >= 100;
+        let mut grids = Grids::new(|id| {
+            (id == TILE).then(|| {
+                TileGrid::from_fn(id, |row, column| {
+                    let ceiling = if !(100..120).contains(&row) {
+                        f32::INFINITY
+                    } else if (90..94).contains(&column) {
+                        40.0
+                    } else if platform(row, column) && column < 140 {
+                        20.0
+                    } else if platform(row, column) && column < 160 {
+                        (160 - column) as f32
+                    } else {
+                        f32::INFINITY
+                    };
+                    Cell {
+                        ceiling,
+                        ..Cell::ground(0.0)
+                    }
+                })
+            })
+        });
+        let rules = WalkRules::default();
+        let mut graph = build(
+            &mut grids,
+            model::MapId(1),
+            &[TILE],
+            &rules,
+            super::MAX_OPENING,
+            super::MIN_PART,
+            |_, _| {},
+        );
+        let cell = |row: u32, column: u32| {
+            crate::grid::cell_centre(
+                u32::from(TILE.x) * CELLS_PER_TILE as u32 + column,
+                u32::from(TILE.y) * CELLS_PER_TILE as u32 + row,
+            )
+        };
+        let place = cell(110, 96);
+        let (x, y, height) = super::anchor_boarding(&mut grids, &mut graph, &rules, place, 15.0)
+            .ok_or("a floor to board from")?;
+        // The platform, not the ground below the stop nor the roof nobody reaches.
+        assert!((height - 21.0).abs() < 0.01, "{height}");
+        let (platform_x, platform_y) = cell(110, 100);
+        assert!(
+            (x - platform_x).abs() < 1.5 && (y - platform_y).abs() < 1.5,
+            "{x}, {y}"
+        );
+        // Its spot is the place's anchor, joined to the cluster's portals the long way round,
+        // by the ramp.
+        let (index, _) = graph.locate(place.0, place.1).ok_or("on the graph")?;
+        let cluster = &graph.clusters[&index];
+        assert_eq!(cluster.anchors, vec![[place.0, place.1]]);
+        let spot = cluster
+            .anchor_at(place.0, place.1, 64)
+            .map(|sample| &cluster.samples[sample])
+            .ok_or("the anchor's spot")?;
+        let (portal, cost) = (0..cluster.portals.len())
+            .filter_map(|portal| spot.from_portal(portal).map(|cost| (portal, cost)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or("reached from a portal")?;
+        let node = graph.nodes[cluster.portals[portal] as usize];
+        let straight = (node.x - spot.x).hypot(node.y - spot.y);
+        assert!(cost > straight + 40.0, "{cost} for {straight} straight");
+        assert!((0..cluster.portals.len()).any(|portal| spot.to_portal(portal).is_some()));
+        // Where there's nothing raised near, no anchor.
+        let open = cell(200, 30);
+        assert_eq!(
+            super::anchor_boarding(&mut grids, &mut graph, &rules, open, 15.0),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn open_ground_goes_straight_and_fences_do_not() -> TestResult {
+        // Rolling grass with a few trees (3 × 3 cells blocked), and in the east half a fence
+        // (one cell wide, 100 long) down column 380.
+        let mut grids = Grids::new(|id| {
+            (id == TILE).then(|| {
+                TileGrid::from_fn(id, |row, column| Cell {
+                    hole: (row % 97 < 3 && column % 89 < 3)
+                        || (column == 380 && (100..200).contains(&row)),
+                    ..Cell::ground(
+                        ((row as f32) / 20.0).sin() * 2.0 + ((column as f32) / 30.0).cos(),
+                    )
+                })
+            })
+        });
+        let graph = build(
+            &mut grids,
+            model::MapId(1),
+            &[TILE],
+            &WalkRules::default(),
+            super::MAX_OPENING,
+            super::MIN_PART,
+            |_, _| {},
+        );
+        let side = graph.clusters_per_side;
+        let (west, east) = (30 * 2 * side + 30 * 2, 30 * 2 * side + 30 * 2 + 1);
+        let open = &graph.clusters[&west];
+        let ground = open.open.ok_or("the west cluster is open ground")?;
+        // The hills: a little above flat, and the cost no less than the length.
+        assert!((1.0..1.05).contains(&ground.length_factor()), "{ground:?}");
+        assert!(ground.cost_factor() >= ground.length_factor(), "{ground:?}");
+        // The fence's cluster is searched as before.
+        assert!(graph.clusters[&east].open.is_none());
+        // Ways across open ground are straight: times the factor, no shape.
+        for from in &open.portals {
+            for edge in graph.edge_range(*from) {
+                let to = graph.edges[edge].to;
+                if !open.portals.contains(&to) {
+                    continue;
+                }
+                let (a, b) = (graph.nodes[*from as usize], graph.nodes[to as usize]);
+                let straight = (a.x - b.x).hypot(a.y - b.y);
+                let length = graph.edges[edge].length;
+                assert!(
+                    (length - straight * ground.length_factor()).abs() <= 0.25,
+                    "{length} {straight}"
+                );
+                assert!(graph.shape(edge).is_empty());
+            }
+        }
+        // Every spot reaches every portal, at the straight line times the cost factor.
+        for spot in &open.samples {
+            assert!(spot.has_ground());
+            for (index, node) in open.portals.iter().enumerate() {
+                let at = graph.nodes[*node as usize];
+                let straight = (at.x - spot.x).hypot(at.y - spot.y);
+                let cost = spot.to_portal(index).ok_or("reaches")?;
+                assert!((cost - straight * ground.cost_factor()).abs() <= 0.25);
+            }
+        }
+        // And it reads back the same, without storing what follows from the factors.
+        let bytes = graph.encode();
+        let back = model::navigation::NavGraph::decode(&bytes)?;
+        assert_eq!(back.encode(), bytes);
+        assert_eq!(back.edges.len(), graph.edges.len());
+        assert_eq!(back.clusters[&west].open, Some(ground));
+        Ok(())
+    }
+
+    #[test]
+    fn portals_sit_on_openings_and_clusters_join_them() -> TestResult {
+        assert_eq!(CELLS_PER_TILE as u32 / CLUSTER_CELLS, 2);
+        let mut grids = walled();
+        let graph = build(
+            &mut grids,
+            model::MapId(1),
+            &[TILE],
+            &WalkRules::default(),
+            super::MAX_OPENING,
+            super::MIN_PART,
+            |_, _| {},
+        );
+        // Four clusters, each with portals on its two inner borders.
+        assert_eq!(graph.clusters.len(), 4);
+        for cluster in graph.clusters.values() {
+            assert!(!cluster.portals.is_empty());
+            assert_eq!(cluster.samples.len(), 64);
+        }
+        // Every node's edges lead to real nodes, and the CSR covers them all.
+        assert_eq!(
+            *graph.edge_start.last().ok_or("edges")? as usize,
+            graph.edges.len()
+        );
+        assert!(
+            graph
+                .edges
+                .iter()
+                .all(|edge| (edge.to as usize) < graph.nodes.len())
+        );
+        // The east clusters are split by the wall: their samples fall in two parts.
+        let side = graph.clusters_per_side;
+        let east = &graph.clusters[&(30 * 2 * side + 30 * 2 + 1)];
+        let mut parts: Vec<u16> = east.samples.iter().map(|sample| sample.component).collect();
+        parts.sort_unstable();
+        parts.dedup();
+        assert!(parts.len() >= 2, "{parts:?}");
+        // A sample reaches its cluster's portals at a cost no less than the straight line.
+        let west = &graph.clusters[&(30 * 2 * side + 30 * 2)];
+        for (sample, spot) in west.samples.iter().enumerate() {
+            for (index, portal) in west.portals.iter().enumerate() {
+                let node = graph.nodes[*portal as usize];
+                let straight = (node.x - spot.x).hypot(node.y - spot.y);
+                let cost = spot.to_portal(index).ok_or(format!("sample {sample}"))?;
+                assert!(cost + 2.0 >= straight, "{cost} < {straight}");
+            }
+        }
+        // Ways round the wall have shapes: the east clusters' edges between the wall's sides
+        // turn at its opening.
+        assert!(!graph.shape_points.is_empty());
+        assert_eq!(graph.shape_start.len(), graph.edges.len() + 1);
+        // And the bytes round-trip: edges to a quarter yard, shapes to a yard.
+        let back = model::navigation::NavGraph::decode(&graph.encode())?;
+        assert_eq!(back.edge_start, graph.edge_start);
+        for (a, b) in back.edges.iter().zip(&graph.edges) {
+            assert_eq!(a.to, b.to);
+            assert!((a.cost - b.cost).abs() <= 0.125 && (a.length - b.length).abs() <= 0.125);
+        }
+        // A shape is its own, or (when the edge back is as long, with as many points) that
+        // one's reversed.
+        let near = |a: &[[f32; 2]], b: &[[f32; 2]]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| (a[0] - b[0]).abs() < 1.1 && (a[1] - b[1]).abs() < 1.1)
+        };
+        for node in 0..graph.nodes.len() as u32 {
+            for edge in graph.edge_range(node) {
+                let target = graph.edges[edge].to;
+                let reversed: Vec<[f32; 2]> = graph
+                    .edge_range(target)
+                    .find(|other| graph.edges[*other].to == node)
+                    .map(|other| graph.shape(other).iter().rev().copied().collect())
+                    .unwrap_or_default();
+                let shape = back.shape(edge);
+                assert!(
+                    near(shape, graph.shape(edge)) || near(shape, &reversed),
+                    "edge {edge}"
+                );
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,43 @@
+// Elevators: rides the client's map data doesn't show (their cars move, so the walk grid has
+// only the shafts). `wgm terrain graph` puts each one's floors on the navigation graph and
+// links them both ways (docs/pathfinding.md, "Elevators").
+//
+// `top` and `bottom` are world points (x, y) with the height of the floor beside the shaft
+// where the car stops, read off the walk grid (`wgm terrain cells --at x,y`); each lands on
+// the nearest floor that can be stood on within 3 yards. `seconds` is waiting for the car and
+// riding it, either way. Not here yet: Freewind Post's elevators and the Great Lift (to be
+// pinned in game).
+[
+    (
+        name: "Undercity elevators",
+        map: 0,
+        // The hallway behind the Ruins of Lordaeron's throne room, at its south end, and the
+        // city's ramp 112 yards below, which leads into the Trade Quarter.
+        top: (1598.7, 244.5, 60.2),
+        bottom: (1605.0, 236.0, -52.2),
+        // (verify) Waiting for and riding the elevator.
+        seconds: 20.0,
+        note: "The top where a guide addon says to take the lift down (Undercity 65.5, 43.6); floors from the walk grid, the top joined to the ruins' courtyard and the bottom to the city both ways (Bethor Iceshard, 348 yards). Another lift at Undercity 60.1, 47.7 isn't linked.",
+    ),
+    (
+        name: "Thunder Bluff, west elevator",
+        map: 1,
+        // The bottom pinned in game (Thunder Bluff 29.9, 64.7) on Mulgore's ground; the top
+        // on the mesa beside the elevator's housing.
+        top: (-1285.0, 184.0, 131.0),
+        bottom: (-1300.2, 204.6, 58.9),
+        // (verify) Waiting for and riding the elevator, as the enclosure counts it.
+        seconds: 20.0,
+        note: "Bottom pinned in game; the top from the walk grid, joined to the mesa (Tal, 186 yards).",
+    ),
+    (
+        name: "Thunder Bluff, north elevator",
+        map: 1,
+        // The bottom pinned in game (Mulgore 41.1, 31.2); the top on the mesa south of it.
+        top: (-1042.7, -45.0, 141.0),
+        bottom: (-1013.5, -50.1, 60.0),
+        // (verify) Waiting for and riding the elevator, as the enclosure counts it.
+        seconds: 20.0,
+        note: "Bottom pinned in game; the top from the walk grid, joined to the mesa (Tal, 188 yards).",
+    ),
+]

@@ -5,9 +5,23 @@
 //! nodes and transport docks), so a query is: run to a nearby hub, take the best hub-to-hub
 //! connection, run to the target, or simply run the whole way.
 //!
+//! Running uses the dataset's navigation graph where it has one (the way on foot over the
+//! real terrain, see `docs/pathfinding.md`), and otherwise a straight line stretched by a
+//! winding factor, through the exits of hand-made enclosures.
+//!
 //! Pure and deterministic; builds for `wasm32-unknown-unknown`.
 
+mod nav;
+
+pub use nav::Reach;
+pub use nav::Walk;
+pub use nav::describe as walk_describe;
+pub use nav::length as walk_length;
+pub use nav::reach as walk_reach;
+pub use nav::way as walk_way;
+
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use model::Dataset;
 use model::Faction;
@@ -18,6 +32,7 @@ use model::UiMapId;
 use model::Zone;
 use model::ZoneHints;
 use model::enclosure::inside;
+use model::navigation::NavGraph;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -44,6 +59,20 @@ pub struct TravelParams {
     /// Forever's Tauren racial Plainsrunning, for travellers with `speed_ramp`.
     #[serde(default)]
     pub plainsrunning: SpeedRamp,
+    /// A teleport: its 10 s cast and the loading screen.
+    #[serde(default = "default_teleport_seconds")]
+    pub teleport_seconds: f32,
+    /// A portal: as a teleport, and everyone clicking it.
+    #[serde(default = "default_portal_seconds")]
+    pub portal_seconds: f32,
+}
+
+fn default_teleport_seconds() -> f32 {
+    25.0
+}
+
+fn default_portal_seconds() -> f32 {
+    30.0
 }
 
 /// Speed that builds up while moving: `step_bonus` more every `step_seconds`, up to
@@ -78,6 +107,8 @@ impl Default for TravelParams {
             transport_crossing: 90.0,
             transport_speed: 20.0,
             plainsrunning: SpeedRamp::default(),
+            teleport_seconds: default_teleport_seconds(),
+            portal_seconds: default_portal_seconds(),
         }
     }
 }
@@ -93,7 +124,7 @@ pub enum FlightAccess {
     Known(BTreeSet<TaxiNodeId>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Traveller {
     pub faction: Faction,
     pub mounted: bool,
@@ -101,14 +132,41 @@ pub struct Traveller {
     /// Running speed builds up with `TravelParams::plainsrunning` (Tauren on foot).
     #[serde(default)]
     pub speed_ramp: bool,
+    /// Spells that go straight somewhere from anywhere: a mage's teleports or portals, the
+    /// druid's Teleport: Moonglade.
+    #[serde(default)]
+    pub teleports: Vec<Teleport>,
+}
+
+/// A spell that goes straight to `to` from anywhere.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Teleport {
+    /// The spell, as the game names it: "Teleport: Moonglade".
+    pub name: String,
+    pub to: Position,
+    /// The cast, the loading screen and, through a portal, everyone stepping in.
+    pub seconds: f32,
 }
 
 /// One part of a route.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Leg {
-    Run { to: Position },
-    Fly { from: TaxiNodeId, to: TaxiNodeId },
-    Transport { route: String, to: Position },
+    Run {
+        to: Position,
+    },
+    Fly {
+        from: TaxiNodeId,
+        to: TaxiNodeId,
+    },
+    Transport {
+        route: String,
+        to: Position,
+    },
+    /// A teleport or portal (`spell`), from wherever the route is.
+    Teleport {
+        spell: String,
+        to: Position,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -121,6 +179,8 @@ pub struct Route {
 enum HubKind {
     Flight(TaxiNodeId),
     Dock,
+    /// Where a teleport lands: the traveller's `teleports[index]`.
+    Teleport(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +194,17 @@ struct Hub {
 enum Edge {
     Fly,
     Transport(String),
+    /// The traveller's `teleports[index]`.
+    Teleport(usize),
+}
+
+/// How a route uses the hubs: from `start` to `end`, getting to `start` by teleport rather
+/// than on foot when `teleported`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Via {
+    start: usize,
+    end: usize,
+    teleported: bool,
 }
 
 /// An enclosure in world coordinates.
@@ -235,11 +306,15 @@ impl ZoneGrid {
 #[derive(Debug, Clone)]
 pub struct Network {
     params: TravelParams,
+    /// The dataset's navigation graphs, by map.
+    graphs: Vec<Rc<NavGraph>>,
     speed: f32,
     /// With a speed ramp: the distance covered by the end of each ramp step, from a standstill.
     ramp: Vec<f32>,
     walls: Vec<Walls>,
     hubs: Vec<Hub>,
+    /// The traveller's teleports, by `HubKind::Teleport` index.
+    teleports: Vec<Teleport>,
     /// `time[i][j]`: fastest hub-to-hub time; `f32::INFINITY` when unreachable.
     time: Vec<Vec<f32>>,
     /// `next[i][j]`: the hub after `i` on the fastest way to `j`.
@@ -254,6 +329,10 @@ pub struct Network {
 
 /// Hubs considered at each end of a query: the nearest few on the same map.
 const NEAR_HUBS: usize = 6;
+
+/// Runs longer than this (straight line, yards) keep the straight-line estimate: the graph is
+/// searched for the legs that matter, and long runs are rarely the best way anyway.
+const LONG_RUN: f32 = 2500.0;
 
 /// All-pairs fastest times in place, with `next` the first step of each. Hub counts are small
 /// (60 to 90 with the full flight network).
@@ -350,6 +429,12 @@ impl Network {
         } else {
             Vec::new()
         };
+        for (index, teleport) in traveller.teleports.iter().enumerate() {
+            hubs.push(Hub {
+                position: teleport.to,
+                kind: HubKind::Teleport(index),
+            });
+        }
         let walls = dataset
             .enclosures
             .iter()
@@ -385,10 +470,12 @@ impl Network {
 
         let mut network = Self {
             params,
+            graphs: dataset.navigation.clone(),
             speed,
             ramp,
             walls,
             hubs,
+            teleports: traveller.teleports.clone(),
             time: Vec::new(),
             next: Vec::new(),
             direct: Vec::new(),
@@ -451,6 +538,15 @@ impl Network {
         for (i, j, seconds, route) in transport_edges {
             relax(i, j, seconds, Edge::Transport(route));
         }
+        // A teleport goes from any hub too: off a boat, say.
+        for (t, hub) in hubs.iter().enumerate() {
+            if let HubKind::Teleport(index) = hub.kind {
+                let seconds = traveller.teleports[index].seconds;
+                for i in (0..n).filter(|&i| i != t) {
+                    relax(i, t, seconds, Edge::Teleport(index));
+                }
+            }
+        }
 
         floyd_warshall(&mut time, &mut next);
         network.time = time;
@@ -464,11 +560,81 @@ impl Network {
         &self.params
     }
 
-    /// Running time between two points on the same map: through the exits of enclosures, and
-    /// with the speed ramp when the traveller has one.
+    /// Running time between two points on the same map, with the speed ramp when the
+    /// traveller has one: over the navigation graph where there is one, else straight and
+    /// through the exits of enclosures.
     pub fn run_time(&self, from: &Position, to: &Position) -> Option<f32> {
-        let (length, _, waiting) = self.run_path(from, to)?;
-        Some(self.seconds_for(length * self.params.winding) + waiting)
+        let (length, waiting) = self.run_way(from, to)?;
+        Some(self.seconds_for(length) + waiting)
+    }
+
+    /// The way on foot that [`Network::run_time`] times: its length in yards, and the
+    /// seconds waited on it (elevators). For someone else's pace, an escorted NPC's.
+    pub fn run_way(&self, from: &Position, to: &Position) -> Option<(f32, f32)> {
+        if let Some(walk) = self.walk_length(from, to) {
+            return Some((walk.length, walk.riding));
+        }
+        let (length, exits, mut waiting) = self.run_path(from, to)?;
+        if exits.is_empty() {
+            return Some((length * self.params.winding, waiting));
+        }
+        // Through an enclosure's exits (an elevator, a mesa's ramp): each piece between them
+        // over the graph where it has a way, else straight and winding.
+        let (mut walked, mut straight) = (0.0, 0.0);
+        let mut at = *from;
+        for point in exits.iter().chain(std::iter::once(to)) {
+            match self.walk_length(&at, point) {
+                Some(walk) => {
+                    walked += walk.length;
+                    waiting += walk.riding;
+                }
+                None => straight += at.distance(point)?,
+            }
+            at = *point;
+        }
+        Some((walked + straight * self.params.winding, waiting))
+    }
+
+    /// The way on foot over the navigation graph, in yards at running speed and seconds riding
+    /// its elevators; `None` without a graph for the map, for long runs, or when the graph
+    /// finds no way.
+    fn walk_length(&self, from: &Position, to: &Position) -> Option<nav::Walk> {
+        let (graph, limit) = self.walk_graph(from, to)?;
+        nav::length(graph, (from.x, from.y), (to.x, to.y), limit)
+    }
+
+    /// The seconds a ride takes (an elevator) when a route's run from `from` to `to` is one:
+    /// boarded at `from`, left at `to`, two turns of a way over the graph. `None` for a walk.
+    /// Routes' run legs carry every turn of their ways ([`Network::route`]), so this is how to
+    /// tell "take the elevator" from "walk there".
+    pub fn ride(&self, from: &Position, to: &Position) -> Option<f32> {
+        if from.map != to.map {
+            return None;
+        }
+        let graph = self.graphs.iter().find(|graph| graph.map == from.map)?;
+        nav::ride(graph, (from.x, from.y), (to.x, to.y))
+    }
+
+    /// The points the way on foot over the graph turns at, when it has one.
+    fn walk_turns(&self, from: &Position, to: &Position) -> Option<Vec<Position>> {
+        let (graph, limit) = self.walk_graph(from, to)?;
+        let (_, turns) = nav::way(graph, (from.x, from.y), (to.x, to.y), limit)?;
+        Some(
+            turns
+                .into_iter()
+                .map(|(x, y)| Position::new(from.map, x, y))
+                .collect(),
+        )
+    }
+
+    /// The graph for a run, and how far to search it.
+    fn walk_graph(&self, from: &Position, to: &Position) -> Option<(&NavGraph, f32)> {
+        let straight = from.distance(to)?;
+        if straight > LONG_RUN {
+            return None;
+        }
+        let graph = self.graphs.iter().find(|graph| graph.map == from.map)?;
+        Some((graph, (straight * 4.0).max(1000.0) + 500.0))
     }
 
     /// Straight-line path length, the exits it passes through, and the extra seconds those
@@ -554,9 +720,20 @@ impl Network {
     pub fn route(&self, from: &Position, to: &Position) -> Option<Route> {
         let (seconds, via) = self.best(from, to)?;
         let mut legs = Vec::new();
-        if let Some((start, end)) = via {
-            legs.push(Leg::Run {
-                to: self.hubs[start].position,
+        if let Some(Via {
+            start,
+            end,
+            teleported,
+        }) = via
+        {
+            legs.push(match (teleported, &self.hubs[start].kind) {
+                (true, HubKind::Teleport(index)) => Leg::Teleport {
+                    spell: self.teleports[*index].name.clone(),
+                    to: self.hubs[start].position,
+                },
+                _ => Leg::Run {
+                    to: self.hubs[start].position,
+                },
             });
             let mut at = start;
             while at != end {
@@ -579,6 +756,10 @@ impl Network {
                         route: route.clone(),
                         to: self.hubs[step].position,
                     }),
+                    Some(Edge::Teleport(index)) => legs.push(Leg::Teleport {
+                        spell: self.teleports[*index].name.clone(),
+                        to: self.hubs[step].position,
+                    }),
                     None => legs.push(Leg::Run {
                         to: self.hubs[step].position,
                     }),
@@ -594,8 +775,28 @@ impl Network {
         for leg in legs {
             match leg {
                 Leg::Run { to } => {
-                    if let Some((_, exits, _)) = self.run_path(&at, &to) {
-                        expanded.extend(exits.into_iter().map(|exit| Leg::Run { to: exit }));
+                    // Over the graph the run turns at the portals it passes; otherwise it
+                    // goes through enclosure exits.
+                    match self.walk_turns(&at, &to) {
+                        Some(turns) => {
+                            expanded.extend(turns.into_iter().map(|turn| Leg::Run { to: turn }));
+                        }
+                        None => {
+                            // Through the exits, each piece over the graph where it can be.
+                            if let Some((_, exits, _)) = self.run_path(&at, &to) {
+                                let mut piece = at;
+                                for point in exits.into_iter().chain(std::iter::once(to)) {
+                                    let turns = self.walk_turns(&piece, &point).unwrap_or_default();
+                                    expanded.extend(
+                                        turns.into_iter().map(|turn| Leg::Run { to: turn }),
+                                    );
+                                    if point != to {
+                                        expanded.push(Leg::Run { to: point });
+                                    }
+                                    piece = point;
+                                }
+                            }
+                        }
                     }
                     expanded.push(Leg::Run { to });
                     at = to;
@@ -611,6 +812,10 @@ impl Network {
                     at = to;
                     expanded.push(Leg::Transport { route, to });
                 }
+                Leg::Teleport { spell, to } => {
+                    at = to;
+                    expanded.push(Leg::Teleport { spell, to });
+                }
             }
         }
         Some(Route {
@@ -619,17 +824,38 @@ impl Network {
         })
     }
 
-    /// Best time, and the hubs used (`None` when running all the way is fastest).
-    fn best(&self, from: &Position, to: &Position) -> Option<(f32, Option<(usize, usize)>)> {
-        let mut best: Option<(f32, Option<(usize, usize)>)> =
+    /// Best time, and the hubs used (`None` when running all the way is fastest). A teleport
+    /// starts from anywhere, on any map.
+    fn best(&self, from: &Position, to: &Position) -> Option<(f32, Option<Via>)> {
+        let mut best: Option<(f32, Option<Via>)> =
             self.run_time(from, to).map(|seconds| (seconds, None));
-        let starts = self.near(from);
+        let mut starts: Vec<(usize, f32, bool)> = self
+            .near(from)
+            .into_iter()
+            .map(|(hub, seconds)| (hub, seconds, false))
+            .collect();
+        starts.extend(
+            self.hubs
+                .iter()
+                .enumerate()
+                .filter_map(|(hub, kind)| match kind.kind {
+                    HubKind::Teleport(index) => Some((hub, self.teleports[index].seconds, true)),
+                    _ => None,
+                }),
+        );
         let ends = self.near(to);
-        for &(i, to_hub) in &starts {
+        for &(i, to_hub, teleported) in &starts {
             for &(j, from_hub) in &ends {
                 let seconds = to_hub + self.time[i][j] + from_hub;
                 if seconds.is_finite() && best.is_none_or(|(current, _)| seconds < current) {
-                    best = Some((seconds, Some((i, j))));
+                    best = Some((
+                        seconds,
+                        Some(Via {
+                            start: i,
+                            end: j,
+                            teleported,
+                        }),
+                    ));
                 }
             }
         }
@@ -638,11 +864,20 @@ impl Network {
 
     /// The nearest hubs on the same map, with the running time to them.
     fn near(&self, position: &Position) -> Vec<(usize, f32)> {
-        let mut near: Vec<(usize, f32)> = self
+        // Candidates by straight distance first, so only a few running times are worked out.
+        let mut candidates: Vec<(usize, f32)> = self
             .hubs
             .iter()
             .enumerate()
-            .filter_map(|(index, hub)| Some((index, self.run_time(position, &hub.position)?)))
+            .filter_map(|(index, hub)| Some((index, position.distance(&hub.position)?)))
+            .collect();
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        candidates.truncate(NEAR_HUBS * 2);
+        let mut near: Vec<(usize, f32)> = candidates
+            .into_iter()
+            .filter_map(|(index, _)| {
+                Some((index, self.run_time(position, &self.hubs[index].position)?))
+            })
             .collect();
         near.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         near.truncate(NEAR_HUBS);
@@ -662,7 +897,47 @@ mod tests {
             mounted: false,
             flights,
             speed_ramp: false,
+            teleports: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_teleport_goes_from_anywhere() {
+        let data = model::fixture::thornvale();
+        let brookmere = at(1400.0, 300.0);
+        let highport = at(6000.0, 2000.0);
+        let spell = Teleport {
+            name: "Teleport: Highport".to_owned(),
+            to: at(5980.0, 2020.0),
+            seconds: 25.0,
+        };
+        let network = Network::new(
+            &data,
+            TravelParams::default(),
+            &Traveller {
+                teleports: vec![spell.clone()],
+                ..traveller(FlightAccess::None)
+            },
+        );
+        let route = network.route(&brookmere, &highport).expect("route");
+        assert_eq!(
+            route.legs.first(),
+            Some(&Leg::Teleport {
+                spell: spell.name.clone(),
+                to: spell.to
+            })
+        );
+        // The cast, then about 28 yards on foot.
+        assert!(
+            route.seconds > 25.0 && route.seconds < 35.0,
+            "{}",
+            route.seconds
+        );
+        // Short trips still run.
+        let near = network
+            .route(&brookmere, &at(1500.0, 300.0))
+            .expect("route");
+        assert!(near.legs.iter().all(|leg| matches!(leg, Leg::Run { .. })));
     }
 
     fn at(x: f32, y: f32) -> Position {
@@ -778,6 +1053,7 @@ mod tests {
             mounted: false,
             flights: FlightAccess::None,
             speed_ramp: false,
+            teleports: Vec::new(),
         };
         // The Highport → Brookmere boat is Alliance-only; Horde must run back.
         let network = Network::new(&data, TravelParams::default(), &horde);
@@ -925,6 +1201,105 @@ mod tests {
         assert!(
             (walk - around - 20.0).abs() < 0.1,
             "{walk} vs {around} + 20"
+        );
+    }
+
+    #[test]
+    fn a_route_by_elevator_marks_the_ride() -> testresult::TestResult {
+        use model::navigation::HALF_MAP;
+        let mut data = model::fixture::thornvale();
+        data.navigation
+            .push(std::rc::Rc::new(nav::tests::with_elevator()?));
+        let network = Network::new(
+            &data,
+            TravelParams::default(),
+            &traveller(FlightAccess::None),
+        );
+        let point =
+            |south: f32, east: f32| Position::new(MapId(1), HALF_MAP - south, HALF_MAP - east);
+        // From the place of its own, joined only by the elevator, to the east cluster.
+        let route = network
+            .route(&point(25.0, 25.0), &point(25.0, 125.0))
+            .ok_or("a route")?;
+        let runs: Vec<Position> = route
+            .legs
+            .iter()
+            .filter_map(|leg| match leg {
+                Leg::Run { to } => Some(*to),
+                _ => None,
+            })
+            .collect();
+        let rides: Vec<f32> = runs
+            .windows(2)
+            .filter_map(|pair| network.ride(&pair[0], &pair[1]))
+            .collect();
+        assert_eq!(rides, vec![20.0], "{:?}", route.legs);
+        // The ride's seconds are in the route's time, on top of the walk.
+        assert!(route.seconds > 20.0, "{}", route.seconds);
+        Ok(())
+    }
+
+    #[test]
+    fn runs_out_of_an_enclosure_go_on_over_the_graph() {
+        use model::navigation::HALF_MAP;
+        let mut data = model::fixture::thornvale();
+        // The nav tests' graph (two clusters, a wall in the west one), and a zone over it.
+        data.navigation.push(std::rc::Rc::new(nav::tests::graph()));
+        data.zones.insert(
+            model::UiMapId(9100),
+            model::Zone {
+                id: model::UiMapId(9100),
+                name: "Graph test".to_owned(),
+                map: MapId(1),
+                origin: [HALF_MAP, HALF_MAP],
+                right: [HALF_MAP, HALF_MAP - 200.0],
+                down: [HALF_MAP - 200.0, HALF_MAP],
+            },
+        );
+        // A cliff south of the graph, with its way down into the west cluster's east part.
+        data.enclosures.push(model::Enclosure {
+            name: "Cliff".to_owned(),
+            zone: model::UiMapId(9100),
+            outline: vec![[0.0, 50.0], [30.0, 50.0], [30.0, 95.0], [0.0, 95.0]],
+            exits: vec![[37.5, 37.5]],
+            exit_seconds: 0.0,
+            source: model::Source::Fixture,
+            note: String::new(),
+        });
+        let network = Network::new(
+            &data,
+            TravelParams::default(),
+            &traveller(FlightAccess::None),
+        );
+        let point =
+            |south: f32, east: f32| Position::new(MapId(1), HALF_MAP - south, HALF_MAP - east);
+        let (top, exit, east) = (point(150.0, 30.0), point(75.0, 75.0), point(25.0, 125.0));
+        // Off the graph up there: to the exit straight, then on over the graph, through the
+        // portal.
+        let route = network.route(&top, &east).expect("route");
+        let portal = point(50.0, 99.0);
+        assert_eq!(
+            route.legs,
+            vec![
+                Leg::Run { to: exit },
+                Leg::Run { to: portal },
+                Leg::Run { to: east },
+            ]
+        );
+        let down = top.distance(&exit).expect("same map") * 1.3;
+        let on = nav::length(
+            &network.graphs[0],
+            (exit.x, exit.y),
+            (east.x, east.y),
+            10_000.0,
+        )
+        .expect("over the graph")
+        .length;
+        assert!(
+            (route.seconds - (down + on) / 7.0).abs() < 0.1,
+            "{} vs {}",
+            route.seconds,
+            (down + on) / 7.0
         );
     }
 

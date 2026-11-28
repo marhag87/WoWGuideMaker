@@ -68,16 +68,50 @@
      fails to load; OpenMap's licence shipped and linked.
    - ✅ A map of the guide beside its steps (lines, worked areas, markers; linked to the list),
      over the world map art of the zones with steps, following the list as you scroll (or
-     showing every step),
-     and a target 10 levels above the character by default, with a warning for longer plans.
+     showing every step).
+   - ✅ 1-60 plans, with a progress bar while planning and a step list that stays quick. The
+     suggested target is 20, or 10 levels above the character when that's higher.
    - ⏳ Shareable settings URLs, static hosting.
 8. **Pathfinding.** Next, top priority; see [pathfinding.md](pathfinding.md). Navigation
    data built from the client's own terrain, water and buildings (read locally, never
    committed), with hand-made touch-ups and logged movement as backups. Guides get markers
    for detours, swims and cave entrances.
-   - ⏳ Read the client (CASC, Kalimdor tiles), walk grid, travel graph, guide markers, WMOs
-     (caves, floors), Eastern Kingdoms, movement logging, touch-ups.
-9. **Standalone app.** Choose packaging based on how heavy the planner turned out to be.
+   - ✅ Read the client: `crates/terrain` opens the local CASC storage and decodes a tile's
+     heights, holes and water; `wgm terrain tiles` / `wgm terrain tile` (all 988 Kalimdor
+     tiles decode; Ratchet's bay and shore check out).
+   - ✅ Walk grid: layered 1-yard grid with terrain, water and models' collision, A*, `wgm
+     terrain path`, the WoWGuideMakerPath test addon; walked in game: Ratchet to Sen'jin
+     both ways, Red Cloud Mesa by the ramp without its enclosure.
+   - ✅ Travel graph: navigation graphs for Kalimdor, the Eastern Kingdoms and Zephras Isle
+     in the dataset, used by `travel` for runs, drawn on the web map; plans run over the real
+     terrain.
+   - ⏳ Guide markers, WMOs (caves, floors, elevators), movement logging, touch-ups, and
+     smaller graphs for the web (52.9 MB of web data with all three).
+9. **Static groups.** Built; see [groups.md](groups.md). Different characters leveling
+   together, as a multiboxer plays them: one route, a guide per character, each starting from
+   its own state. First pair: a Tauren Druid and an Orc Rogue.
+   - ✅ Solo as a group of one: settings and state per character, solo plans unchanged.
+   - ✅ Different characters in the simulator: drops and uses by need, talking and casting
+     one character after the other, reports per character.
+   - ✅ Planning for a group: everyone to the target, XP weighed per character, training per
+     class, plan files starting after solo plans. Tauren Druid and Orc Rogue 6-12 in the
+     baseline.
+   - ✅ Guides per character: names in the Markdown guide, a RestedXP guide each with the
+     others' steps as waypoints, guide strings each.
+   - ✅ Snapshots per character: `wgm replan --snapshot` per account, calibration from every
+     character's log.
+   - ✅ The web app's list of characters, a guide string each.
+   - ✅ Training trips once someone's training is overdue, and untrained characters killing
+     slower in the simulator.
+   - ✅ Class travel spells: mage teleports and portals, Teleport: Moonglade (hand-made data).
+   - ✅ Going alone before a hearth (the druid's Moonglade: training, the bear form chain), and
+     class quests always worth doing (`class_quests`).
+   - ✅ Starting apart: each character alone from its own starting area, the planner picking
+     the level and place they meet (quickest, with a danger rule for the run), guides alone
+     then together. Tauren Druid and Orc Rogue 1-12 in the baseline.
+   - ⏳ Other solo legs; leaving a character out of a quest; quest sharing; the druid's flight
+     from Moonglade.
+10. **Standalone app.** Choose packaging based on how heavy the planner turned out to be.
    Release builds for Windows, Linux and macOS.
 
 ## Decided

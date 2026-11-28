@@ -42,6 +42,22 @@ impl Race {
         Race::SkyborneHorde,
     ];
 
+    /// The race's name as people write it: "Night Elf".
+    pub const fn name(self) -> &'static str {
+        match self {
+            Race::Human => "Human",
+            Race::Dwarf => "Dwarf",
+            Race::NightElf => "Night Elf",
+            Race::Gnome => "Gnome",
+            Race::Orc => "Orc",
+            Race::Undead => "Undead",
+            Race::Tauren => "Tauren",
+            Race::Troll => "Troll",
+            Race::SkyborneAlliance => "Skyborne (Alliance)",
+            Race::SkyborneHorde => "Skyborne (Horde)",
+        }
+    }
+
     pub const fn faction(self) -> Faction {
         match self {
             Race::Human | Race::Dwarf | Race::NightElf | Race::Gnome | Race::SkyborneAlliance => {
@@ -94,6 +110,20 @@ impl Class {
         Class::Warlock,
         Class::Druid,
     ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Class::Warrior => "Warrior",
+            Class::Paladin => "Paladin",
+            Class::Hunter => "Hunter",
+            Class::Rogue => "Rogue",
+            Class::Priest => "Priest",
+            Class::Shaman => "Shaman",
+            Class::Mage => "Mage",
+            Class::Warlock => "Warlock",
+            Class::Druid => "Druid",
+        }
+    }
 }
 
 #[cfg(test)]

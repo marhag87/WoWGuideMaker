@@ -5,8 +5,11 @@
 //! The greedy planner never revisits a choice. This catches what it gets wrong locally, such
 //! as walking to the next village and back again for turn-ins that could have been done before
 //! leaving. Long moves take an accept back to an earlier visit to its giver, so a quest that
-//! was above the character on the first visit is carried instead of fetched later. Every
-//! candidate route is replayed in the simulator, so kept moves are valid routes.
+//! was above the character on the first visit is carried instead of fetched later. Last, every
+//! finished quest is handed in, and every quest picked up, the first time the route stands at
+//! its ender or giver (see [`Search::hand_in_early`] and [`Search::pick_up_early`]), even when
+//! that saves no time. Every candidate route is replayed in the simulator, so kept moves are
+//! valid routes.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -15,12 +18,14 @@ use model::Position;
 use model::Profession;
 use model::QuestId;
 use model::TaxiNodeId;
+use sim::ActiveQuest;
+use sim::MemberState;
 use sim::Simulator;
 use sim::State;
 use sim::Step;
 
 use crate::PlanOptions;
-use crate::ranks_due;
+use crate::group;
 
 /// Longest block of consecutive steps moved at once.
 const MAX_BLOCK: usize = 3;
@@ -38,6 +43,12 @@ const LONG_MOVE_VISITS: usize = 3;
 /// runs pass the same giver (down a ramp to one quest giver and another) before the one the
 /// accept belongs on.
 const LONG_MOVE_LATER: usize = 12;
+/// Handing a quest in or picking one up when passing may make the route reach the target at most
+/// this much later: not far out of the way.
+const PICK_UP_SLACK: f32 = 10.0;
+/// A hand-in or pickup moves to where the route stands this close to the ender or giver: right
+/// there, not a walk over and back.
+const PASSING_YARDS: f32 = 60.0;
 
 /// Which moves an improvement pass tries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +80,7 @@ pub(crate) fn improve(
         .iter()
         .zip(&before)
         .filter_map(|(step, state)| match step {
-            Step::Accept(id) => Some((*id, state.level)),
+            Step::Accept(id) => Some((*id, group::quest_level(simulator, state, *id))),
             _ => None,
         })
         .collect();
@@ -80,6 +91,7 @@ pub(crate) fn improve(
         reference: &[],
         must_reach: false,
         worked_at: &worked_at,
+        rejoin: None,
     };
     let Some(first) = finish(simulator, start.clone(), &steps, options, &unbounded) else {
         return steps;
@@ -90,7 +102,7 @@ pub(crate) fn improve(
         // A route that reaches the target must keep reaching it.
         must_reach: before
             .last()
-            .is_some_and(|end| end.level >= options.target_level),
+            .is_some_and(|end| group::lowest_level(end) >= options.target_level),
         // Training and professions learned by the time the route reaches the target: moves may
         // not push them past it. They give no XP, so the time to the target alone would always
         // prefer that, and the steps after the target are cut.
@@ -114,6 +126,9 @@ pub(crate) fn improve(
             break;
         }
     }
+    // Hand-ins first: one moved earlier can put its follow-up on offer there.
+    search.hand_in_early();
+    search.pick_up_early();
     search.steps
 }
 
@@ -135,16 +150,41 @@ impl Search<'_, '_> {
     /// Keep `moved` (the current route with steps moved; nothing before `changed` differs, and
     /// from `region_end` on the steps are the current route's) if it reaches the target sooner.
     fn attempt(&mut self, moved: Vec<Step>, changed: usize, region_end: usize) -> bool {
+        self.attempt_within(moved, changed, region_end, None)
+    }
+
+    /// [`Search::attempt`], or with `slack`, keep `moved` even when it reaches the target up to
+    /// `slack` seconds later.
+    fn attempt_within(
+        &mut self,
+        moved: Vec<Step>,
+        changed: usize,
+        region_end: usize,
+        slack: Option<f32>,
+    ) -> bool {
         let Some(state) = self.before.get(changed) else {
             return false;
         };
+        let limit = match slack {
+            Some(slack) => self.best + slack,
+            None => self.best - MIN_GAIN,
+        };
         let bounds = Bounds {
-            best: self.best - MIN_GAIN,
+            // Over the limit (by any amount, with slack) is too late.
+            best: if slack.is_some() {
+                limit + MIN_GAIN
+            } else {
+                limit
+            },
             offset: changed,
             region_end,
             reference: &self.before,
             must_reach: self.must_reach,
             worked_at: self.worked_at,
+            rejoin: slack.map(|slack| Rejoin {
+                slack,
+                current: self.best,
+            }),
         };
         let Some(done) = finish(
             self.simulator,
@@ -155,7 +195,11 @@ impl Search<'_, '_> {
         ) else {
             return false;
         };
-        if done.time >= bounds.best || !self.errands.kept(&moved, changed, &done) {
+        let late = match slack {
+            Some(_) => done.time > limit,
+            None => done.time >= limit,
+        };
+        if late || !self.errands.kept(&moved, changed, &done) {
             return false;
         }
         self.steps = moved;
@@ -239,7 +283,7 @@ impl Search<'_, '_> {
                 .collect();
             let min_level = quest.map_or(1, |quest| quest.min_level);
             let near = |state: &State| {
-                state.level >= min_level
+                group::highest_level(state) >= min_level
                     && givers.iter().any(|giver| {
                         giver
                             .distance(&state.position)
@@ -264,7 +308,7 @@ impl Search<'_, '_> {
             // run passes one (at most `on_the_way_yards` off it). An accept pulled back onto a
             // detour by an earlier move can go back onto the run that passes its giver.
             let passes = |from: &State, to: &State| {
-                from.level >= min_level
+                group::highest_level(from) >= min_level
                     && givers.iter().any(|giver| {
                         passes_by(
                             self.simulator,
@@ -321,6 +365,169 @@ impl Search<'_, '_> {
         }
         improved
     }
+
+    /// A finished quest is handed in the first time the route stands at its ender, as a player
+    /// does, rather than kept for a later visit (Dalar's Analysis, held 23 minutes though Dalar
+    /// stood a few yards from its giver). Each hand-in goes back to the earliest such stay, of
+    /// the first `LONG_MOVE_VISITS`, where everyone who hands it in there has it done; it stays
+    /// when the route is still valid and reaches the target at most `PICK_UP_SLACK` later.
+    /// Returns whether any hand-in moved.
+    fn hand_in_early(&mut self) -> bool {
+        let data = self.simulator.world().data;
+        let reach = PASSING_YARDS;
+        let mut moved_any = false;
+        let mut index = 0;
+        while index < self.steps.len() {
+            let Step::TurnIn(id) = self.steps[index] else {
+                index += 1;
+                continue;
+            };
+            let (Some(at), Some(after)) = (self.before.get(index), self.before.get(index + 1))
+            else {
+                break;
+            };
+            // Who hands it in here.
+            let handing: Vec<usize> = (0..after.members.len())
+                .filter(|&member| at.members[member].has(id) && !after.members[member].has(id))
+                .collect();
+            let enders: Vec<Position> = data
+                .quest(id)
+                .into_iter()
+                .flat_map(|quest| quest.ends.iter())
+                .flat_map(|end| data.endpoint_positions(*end).iter().copied())
+                .collect();
+            let at_ender = |state: &State| {
+                state.away.is_none()
+                    && enders.iter().any(|ender| {
+                        ender
+                            .distance(&state.position)
+                            .is_some_and(|distance| distance <= reach)
+                    })
+            };
+            let done = |state: &State| {
+                at_ender(state)
+                    && handing.iter().all(|&member| {
+                        state.members[member].has(id)
+                            && self.simulator.is_complete_for(state, member, id)
+                    })
+            };
+            let visits = if handing.is_empty() {
+                Vec::new()
+            } else {
+                first_stays(&self.before[..index], done, |to| {
+                    !self.before[to..=index].iter().all(at_ender)
+                })
+            };
+            for to in visits {
+                let mut moved = self.steps.clone();
+                let turn_in = moved.remove(index);
+                moved.insert(to, turn_in);
+                if self.attempt_within(moved, to, index + 1, Some(PICK_UP_SLACK)) {
+                    moved_any = true;
+                    break;
+                }
+            }
+            index += 1;
+        }
+        moved_any
+    }
+
+    /// The player's rule: a quest the route takes anyway is picked up the first time the route
+    /// stands at its giver with it on offer, rather than fetched later (The Decrepit Ferry, on
+    /// offer when The Dead Fields was handed in at its giver). Each accept goes back to the
+    /// earliest such stay, of the first `LONG_MOVE_VISITS`, where everyone who takes it there
+    /// could already, with room in their quest logs (`sim::simulator::QUEST_LOG_SIZE`) all the way to where
+    /// it was; it stays when the route is still valid and reaches the target at most
+    /// `PICK_UP_SLACK` later. Returns whether any accept moved.
+    fn pick_up_early(&mut self) -> bool {
+        let data = self.simulator.world().data;
+        let reach = PASSING_YARDS;
+        let mut moved_any = false;
+        let mut index = 0;
+        while index < self.steps.len() {
+            let Step::Accept(id) = self.steps[index] else {
+                index += 1;
+                continue;
+            };
+            let (Some(at), Some(after)) = (self.before.get(index), self.before.get(index + 1))
+            else {
+                break;
+            };
+            // Who takes it here.
+            let takers: Vec<usize> = (0..after.members.len())
+                .filter(|&member| after.members[member].has(id) && !at.members[member].has(id))
+                .collect();
+            let givers: Vec<Position> = data
+                .quest(id)
+                .into_iter()
+                .flat_map(|quest| quest.starts.iter())
+                .flat_map(|start| data.endpoint_positions(*start).iter().copied())
+                .collect();
+            let at_giver = |state: &State| {
+                state.away.is_none()
+                    && givers.iter().any(|giver| {
+                        giver
+                            .distance(&state.position)
+                            .is_some_and(|distance| distance <= reach)
+                    })
+            };
+            let on_offer = |state: &State| {
+                at_giver(state)
+                    && takers
+                        .iter()
+                        .all(|&member| self.simulator.can_accept_for(state, member, id))
+            };
+            let room = |state: &State| {
+                takers
+                    .iter()
+                    .all(|&member| state.members[member].log.len() < sim::simulator::QUEST_LOG_SIZE)
+            };
+            // Not the stay the accept is in already.
+            let visits = if takers.is_empty() {
+                Vec::new()
+            } else {
+                first_stays(&self.before[..index], on_offer, |to| {
+                    !self.before[to..=index].iter().all(at_giver)
+                })
+            };
+            for to in visits {
+                if !self.before[to..=index].iter().all(room) {
+                    continue;
+                }
+                let mut moved = self.steps.clone();
+                let accept = moved.remove(index);
+                moved.insert(to, accept);
+                if self.attempt_within(moved, to, index + 1, Some(PICK_UP_SLACK)) {
+                    moved_any = true;
+                    break;
+                }
+            }
+            index += 1;
+        }
+        moved_any
+    }
+}
+
+/// The first step of each stay (consecutive states where `here` holds) in `states`, the first
+/// `LONG_MOVE_VISITS` of them that `other` allows, earliest first.
+fn first_stays(
+    states: &[State],
+    here: impl Fn(&State) -> bool,
+    other: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let mut stays = Vec::new();
+    let mut was = false;
+    for (at, state) in states.iter().enumerate() {
+        let is = here(state);
+        if is && !was && other(at) {
+            stays.push(at);
+            if stays.len() == LONG_MOVE_VISITS {
+                break;
+            }
+        }
+        was = is;
+    }
+    stays
 }
 
 /// The state before each step, as far as the route replays.
@@ -348,7 +555,7 @@ fn is_errand(step: &Step) -> bool {
 /// Errands done at the level-up that reaches the target (training for the new level) stay
 /// with the route: the first steps after the target, as long as they are training, learning
 /// or getting flight paths.
-fn trailing_errands(steps: &[Step]) -> usize {
+pub(crate) fn trailing_errands(steps: &[Step]) -> usize {
     steps
         .iter()
         .take_while(|step| matches!(step, Step::Train(_) | Step::Learn(_) | Step::FlightPath(_)))
@@ -358,7 +565,10 @@ fn trailing_errands(steps: &[Step]) -> usize {
 /// Drop the steps after the one that reaches `target`, except the training right there.
 /// `before` holds the states before each step. Returns whether anything was dropped.
 pub(crate) fn cut_after_target(steps: &mut Vec<Step>, before: &[State], target: u8) -> bool {
-    let Some(reached) = before.iter().position(|state| state.level >= target) else {
+    let Some(reached) = before
+        .iter()
+        .position(|state| group::lowest_level(state) >= target)
+    else {
         return false;
     };
     let keep = (reached + trailing_errands(&steps[reached.min(steps.len())..])).min(steps.len());
@@ -367,26 +577,46 @@ pub(crate) fn cut_after_target(steps: &mut Vec<Step>, before: &[State], target: 
     cut
 }
 
-/// What the current route has done by the time it reaches the target level.
-struct Errands {
+/// What each character has done by some point: trained, learned, flight paths got.
+#[derive(Debug, Clone)]
+struct Done {
     trained_level: u8,
     professions: BTreeSet<Profession>,
     flights: BTreeSet<TaxiNodeId>,
 }
 
+impl Done {
+    fn of(state: &State) -> Vec<Self> {
+        state
+            .members
+            .iter()
+            .map(|character| Self {
+                trained_level: character.trained_level,
+                professions: character.professions.clone(),
+                flights: character.flights.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether this has done at least what `then` had.
+    fn covers(&self, then: &Self) -> bool {
+        self.trained_level >= then.trained_level
+            && self.professions.is_superset(&then.professions)
+            && self.flights.is_superset(&then.flights)
+    }
+}
+
+/// What the current route has done by the time it reaches the target level, for each
+/// character (nothing when it doesn't reach it).
+struct Errands(Vec<Done>);
+
 impl Errands {
     fn at_target(before: &[State], target: u8) -> Self {
-        before.iter().find(|state| state.level >= target).map_or(
-            Self {
-                trained_level: 0,
-                professions: BTreeSet::new(),
-                flights: BTreeSet::new(),
-            },
-            |state| Self {
-                trained_level: state.trained_level,
-                professions: state.professions.clone(),
-                flights: state.flights.clone(),
-            },
+        Self(
+            before
+                .iter()
+                .find(|state| group::lowest_level(state) >= target)
+                .map_or_else(Vec::new, Done::of),
         )
     }
 
@@ -399,9 +629,11 @@ impl Errands {
         let tail = &moved[(offset + reached.index).min(moved.len())..];
         let left_behind = tail.iter().skip(trailing_errands(tail)).any(is_errand);
         !left_behind
-            && reached.trained_level >= self.trained_level
-            && reached.professions.is_superset(&self.professions)
-            && reached.flights.is_superset(&self.flights)
+            && self
+                .0
+                .iter()
+                .zip(&reached.done)
+                .all(|(then, now)| now.covers(then))
     }
 }
 
@@ -412,12 +644,10 @@ struct Finished {
 }
 
 /// The step index (in the replayed steps) at which the target level was reached, with the
-/// training, professions and flight paths done by then.
+/// training, professions and flight paths each character had done by then.
 struct Reached {
     index: usize,
-    trained_level: u8,
-    professions: BTreeSet<Profession>,
-    flights: BTreeSet<TaxiNodeId>,
+    done: Vec<Done>,
 }
 
 /// Limits for replaying a candidate route.
@@ -435,6 +665,18 @@ struct Bounds<'a> {
     /// The character level the planner accepted each quest at: its objectives may not be done
     /// at a lower level when the quest is above the level window.
     worked_at: &'a BTreeMap<QuestId, u8>,
+    /// For moves that needn't save time: a replay back on the current route at most this many
+    /// seconds behind it is done, the rest playing out the same, shifted. `None` for moves that
+    /// must be faster, which a replay back on the route can't be.
+    rejoin: Option<Rejoin>,
+}
+
+/// See [`Bounds::rejoin`].
+#[derive(Debug, Clone, Copy)]
+struct Rejoin {
+    slack: f32,
+    /// The current route's time to the target.
+    current: f32,
 }
 
 /// When the route from `state` reaches the target level, or `None` when it is invalid, trains
@@ -450,27 +692,29 @@ fn finish(
 ) -> Option<Finished> {
     let mut reached = None;
     for (index, step) in steps.iter().enumerate() {
-        if state.level >= options.target_level {
+        if group::lowest_level(&state) >= options.target_level {
             reached = Some(Reached {
                 index,
-                trained_level: state.trained_level,
-                professions: state.professions.clone(),
-                flights: state.flights.clone(),
+                done: Done::of(&state),
             });
             break;
         }
-        if matches!(step, Step::Train(_)) && ranks_due(options, &state) == 0 {
+        if let Step::Train(npc) = step
+            && !group::trains_someone_due(simulator, options, &state, *npc, &[])
+        {
             return None;
         }
         // Moving a quest's objectives earlier mustn't take them before the character is
         // levelled enough: above the level window, not at a lower level than the planner
         // accepted it at. Accepting early is fine: the quest is carried until then.
-        if let Step::Complete(id) = step
-            && simulator.world().quest_difficulty(*id)
-                > state.level.saturating_add(options.max_levels_above)
-            && state.level < bounds.worked_at.get(id).copied().unwrap_or(0)
-        {
-            return None;
+        if let Step::Complete(id) = step {
+            let level = group::quest_level(simulator, &state, *id);
+            if simulator.world().quest_difficulty(*id)
+                > level.saturating_add(options.max_levels_above)
+                && level < bounds.worked_at.get(id).copied().unwrap_or(0)
+            {
+                return None;
+            }
         }
         // A timed quest goes straight to its turn-in: nothing else in between. Abandoning it
         // (when it can't be done in time) ends it too.
@@ -487,32 +731,55 @@ fn finish(
         let after = bounds.offset + index + 1;
         if after >= bounds.region_end
             && let Some(reference) = bounds.reference.get(after)
-            && (state.time > reference.time + BEHIND_SLACK
+        {
+            if state.time > reference.time + BEHIND_SLACK {
+                return None;
+            }
+            match bounds.rejoin {
                 // Back on the current route, and not ahead: the rest plays out the same,
                 // shifted by the difference, so the move can't win. Respawn timers may differ,
                 // which makes this an estimate: it only ever rejects. A move that looks better
                 // replays to the end.
-                || (state.time > reference.time - MIN_GAIN && rejoined(&state, reference)))
-        {
-            return None;
+                None => {
+                    if state.time > reference.time - MIN_GAIN && rejoined(&state, reference, false)
+                    {
+                        return None;
+                    }
+                }
+                // A move that needn't save time is done once back on the route within the
+                // slack. The quests in the log may be in another order: an accept moved.
+                Some(rejoin) => {
+                    if rejoined(&state, reference, true) {
+                        return (state.time <= reference.time + rejoin.slack).then_some(Finished {
+                            time: rejoin.current + (state.time - reference.time),
+                            reached: None,
+                        });
+                    }
+                }
+            }
         }
     }
-    if reached.is_none() && state.level >= options.target_level {
+    if reached.is_none() && group::lowest_level(&state) >= options.target_level {
         reached = Some(Reached {
             index: steps.len(),
-            trained_level: state.trained_level,
-            professions: state.professions.clone(),
-            flights: state.flights.clone(),
+            done: Done::of(&state),
         });
     }
-    if bounds.must_reach && state.level < options.target_level {
+    if bounds.must_reach && group::lowest_level(&state) < options.target_level {
         return None;
     }
-    let missing = sim::xp::total_to_reach(options.target_level)
-        .saturating_sub(sim::xp::total_to_reach(state.level) + u64::from(state.xp));
-    let rate = simulator.grind_rate(state.level).max(0.1);
+    // Everyone grinds the rest together: as long as the one furthest behind takes.
+    let grinding = state
+        .members
+        .iter()
+        .map(|character| {
+            let missing = sim::xp::total_to_reach(options.target_level)
+                .saturating_sub(sim::xp::total_to_reach(character.level) + u64::from(character.xp));
+            missing as f32 / simulator.grind_rate(character.level).max(0.1)
+        })
+        .fold(0.0, f32::max);
     Some(Finished {
-        time: state.time + missing as f32 / rate,
+        time: state.time + grinding,
         reached,
     })
 }
@@ -555,7 +822,7 @@ fn passes_by(
                 at = *to;
             }
             travel::Leg::Fly { .. } => return false,
-            travel::Leg::Transport { to, .. } => at = *to,
+            travel::Leg::Transport { to, .. } | travel::Leg::Teleport { to, .. } => at = *to,
         }
     }
     false
@@ -571,35 +838,58 @@ fn scanned(report: &mut dyn FnMut(f32), reported: usize, at: usize, len: usize) 
     percent
 }
 
-/// Whether a replayed state is back on the current route: the same place, level, XP, quests,
-/// progress, training, professions and flight points, whatever the time. Killed spawns aren't
+/// A log's quests, by id when `any_order`.
+fn in_order(log: &[ActiveQuest], any_order: bool) -> Vec<&ActiveQuest> {
+    let mut quests: Vec<&ActiveQuest> = log.iter().collect();
+    if any_order {
+        quests.sort_by_key(|quest| quest.id);
+    }
+    quests
+}
+
+/// Whether a replayed state is back on the current route: the same place, and for everyone the
+/// same level, XP, quests, progress, training, professions and flight points, whatever the time.
+/// With `any_order`, the quests in the logs may be in another order. Killed spawns aren't
 /// compared (they only matter until they respawn).
-fn rejoined(state: &State, reference: &State) -> bool {
+fn rejoined(state: &State, reference: &State, any_order: bool) -> bool {
     const CLOSE: f32 = 1.0;
-    let same_log = state.log.len() == reference.log.len()
-        && state.log.iter().zip(&reference.log).all(|(a, b)| {
-            a.id == b.id
-                && a.progress.len() == b.progress.len()
-                && a.progress
-                    .iter()
-                    .zip(&b.progress)
-                    .all(|(a, b)| (a - b).abs() < 1e-3)
-        });
-    let hearth_wait = |state: &State| (state.hearth_ready_at - state.time).max(0.0);
-    state.level == reference.level
-        && state.xp == reference.xp
-        && state.rested == reference.rested
+    let hearth_wait =
+        |state: &State, character: &MemberState| (character.hearth_ready_at - state.time).max(0.0);
+    let same = |character: &MemberState, other: &MemberState| {
+        let same_log = character.log.len() == other.log.len()
+            && in_order(&character.log, any_order)
+                .iter()
+                .zip(in_order(&other.log, any_order))
+                .all(|(a, b)| {
+                    a.id == b.id
+                        && a.progress.len() == b.progress.len()
+                        && a.progress
+                            .iter()
+                            .zip(&b.progress)
+                            .all(|(a, b)| (a - b).abs() < 1e-3)
+                });
+        character.level == other.level
+            && character.xp == other.xp
+            && character.rested == other.rested
+            && character.bind == other.bind
+            && (hearth_wait(state, character) - hearth_wait(reference, other)).abs() < CLOSE
+            && same_log
+            && character.completed == other.completed
+            && character.trained_level == other.trained_level
+            && character.professions == other.professions
+            && character.skills == other.skills
+            && character.flights == other.flights
+    };
+    state.away.map(|away| away.member) == reference.away.map(|away| away.member)
         && state.position.map == reference.position.map
         && (state.position.x - reference.position.x).abs() < CLOSE
         && (state.position.y - reference.position.y).abs() < CLOSE
-        && state.bind == reference.bind
-        && (hearth_wait(state) - hearth_wait(reference)).abs() < CLOSE
-        && same_log
-        && state.completed == reference.completed
-        && state.trained_level == reference.trained_level
-        && state.professions == reference.professions
-        && state.skills == reference.skills
-        && state.flights == reference.flights
+        && state.members.len() == reference.members.len()
+        && state
+            .members
+            .iter()
+            .zip(&reference.members)
+            .all(|(character, other)| same(character, other))
 }
 
 fn is_timed(simulator: &Simulator<'_>, id: model::QuestId) -> bool {
@@ -617,6 +907,7 @@ mod tests {
     use model::Position;
     use model::QuestId;
     use model::Race;
+    use sim::Member;
     use sim::Settings;
     use sim::TimeModel;
     use sim::World;
@@ -630,22 +921,23 @@ mod tests {
         let world = World::new(&data);
         let simulator = Simulator::new(
             &world,
-            Settings {
-                race: Race::Human,
-                class: Class::Warrior,
-                group_size: 1,
-                flights: FlightAccess::None,
-                start: Position::new(MapId(0), 400.0, 400.0),
-                start_level: 5,
-                rested: 0,
-                professions: Default::default(),
-                materials_on_hand: Default::default(),
-            },
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 5,
+                    rested: 0,
+                    professions: Default::default(),
+                    materials_on_hand: Default::default(),
+                },
+                Position::new(MapId(0), 400.0, 400.0),
+            ),
             TimeModel::default(),
         );
         let mut start = simulator.start();
         // The Bandit Captain (level 7) after Bandit Trouble.
-        start.completed.insert(QuestId(90017));
+        start.main_mut().completed.insert(QuestId(90017));
         let captain = QuestId(90018);
         let finish_with = |steps: &[Step], max_levels_above, planned_at| {
             let worked_at = BTreeMap::from([(captain, planned_at)]);
@@ -656,6 +948,7 @@ mod tests {
                 reference: &[],
                 must_reach: false,
                 worked_at: &worked_at,
+                rejoin: None,
             };
             let options = PlanOptions {
                 target_level: 10,
@@ -687,17 +980,18 @@ mod tests {
         let abbey = Position::new(MapId(0), 400.0, 400.0);
         let simulator = Simulator::new(
             &world,
-            Settings {
-                race: Race::Human,
-                class: Class::Warrior,
-                group_size: 1,
-                flights: FlightAccess::None,
-                start: abbey,
-                start_level: 3,
-                rested: 0,
-                professions: Default::default(),
-                materials_on_hand: Default::default(),
-            },
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 3,
+                    rested: 0,
+                    professions: Default::default(),
+                    materials_on_hand: Default::default(),
+                },
+                abbey,
+            ),
             TimeModel::default(),
         );
         // Word from Brookmere: Marshal Hale at the abbey sends you to Brookmere. This route
@@ -742,17 +1036,18 @@ mod tests {
         let brookmere = Position::new(MapId(0), 1400.0, 300.0);
         let simulator = Simulator::new(
             &world,
-            Settings {
-                race: Race::Human,
-                class: Class::Warrior,
-                group_size: 1,
-                flights: FlightAccess::None,
-                start: brookmere,
-                start_level: 3,
-                rested: 0,
-                professions: Default::default(),
-                materials_on_hand: Default::default(),
-            },
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 3,
+                    rested: 0,
+                    professions: Default::default(),
+                    materials_on_hand: Default::default(),
+                },
+                brookmere,
+            ),
             TimeModel::default(),
         );
         // Word from Brookmere, from Marshal Hale at the abbey (400, 400): accepted on a detour
@@ -795,6 +1090,118 @@ mod tests {
     }
 
     #[test]
+    fn a_quest_is_picked_up_the_first_time_its_giver_is_passed() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let abbey = Position::new(MapId(0), 400.0, 400.0);
+        let simulator = Simulator::new(
+            &world,
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 3,
+                    rested: 0,
+                    professions: Default::default(),
+                    materials_on_hand: Default::default(),
+                },
+                abbey,
+            ),
+            TimeModel::default(),
+        );
+        // Word from Brookmere, from Marshal Hale at the abbey, is on offer from the start, but
+        // the route takes it only after a walk out and back. Taking it at the start saves no
+        // time, yet the player would: it is picked up there.
+        let word = QuestId(90015);
+        let at = |x, y| Step::GoTo(Position::new(MapId(0), x, y));
+        let steps = vec![
+            at(400.0, 900.0),
+            at(400.0, 400.0),
+            Step::Accept(word),
+            Step::TurnIn(word),
+        ];
+        let options = PlanOptions {
+            target_level: 10,
+            improve_window: 0,
+            ..PlanOptions::default()
+        };
+        let improved = improve(
+            &simulator,
+            &simulator.start(),
+            steps.clone(),
+            &options,
+            Moves::All,
+            &mut |_, _| {},
+        );
+        assert_eq!(
+            improved,
+            [
+                Step::Accept(word),
+                steps[0].clone(),
+                steps[1].clone(),
+                Step::TurnIn(word),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_finished_quest_is_handed_in_the_first_time_its_ender_is_passed() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(
+            &world,
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 3,
+                    rested: 0,
+                    professions: Default::default(),
+                    materials_on_hand: Default::default(),
+                },
+                Position::new(MapId(0), 400.0, 400.0),
+            ),
+            TimeModel::default(),
+        );
+        // Word from Brookmere goes to Magistrate Corwin in Brookmere (1400, 300). The route
+        // passes him, walks on and comes back to hand it in: it is handed in the first time.
+        let word = QuestId(90015);
+        let at = |x, y| Step::GoTo(Position::new(MapId(0), x, y));
+        let steps = vec![
+            Step::Accept(word),
+            at(1400.0, 300.0),
+            at(1400.0, 800.0),
+            at(1400.0, 300.0),
+            Step::TurnIn(word),
+        ];
+        let options = PlanOptions {
+            target_level: 10,
+            improve_window: 0,
+            ..PlanOptions::default()
+        };
+        let improved = improve(
+            &simulator,
+            &simulator.start(),
+            steps.clone(),
+            &options,
+            Moves::All,
+            &mut |_, _| {},
+        );
+        assert_eq!(
+            improved,
+            [
+                Step::Accept(word),
+                steps[1].clone(),
+                Step::TurnIn(word),
+                steps[2].clone(),
+                steps[3].clone(),
+            ]
+        );
+    }
+
+    #[test]
     fn a_later_run_counts_along_its_route_not_a_straight_line() {
         let mut data = model::fixture::thornvale();
         // A mesa around the abbey, left by a ramp whose foot is where Farmer Edda stands
@@ -811,17 +1218,18 @@ mod tests {
         let world = World::new(&data);
         let simulator = Simulator::new(
             &world,
-            Settings {
-                race: Race::Human,
-                class: Class::Warrior,
-                group_size: 1,
-                flights: FlightAccess::None,
-                start: Position::new(MapId(0), 400.0, 400.0),
-                start_level: 2,
-                rested: 0,
-                professions: Default::default(),
-                materials_on_hand: Default::default(),
-            },
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 2,
+                    rested: 0,
+                    professions: Default::default(),
+                    materials_on_hand: Default::default(),
+                },
+                Position::new(MapId(0), 400.0, 400.0),
+            ),
             TimeModel::default(),
         );
         // Pilfered Grain, from Edda, accepted on a trip down the ramp and back up, though the
@@ -869,17 +1277,18 @@ mod tests {
         let abbey = Position::new(MapId(0), 400.0, 400.0);
         let simulator = Simulator::new(
             &world,
-            Settings {
-                race: Race::Human,
-                class: Class::Warrior,
-                group_size: 1,
-                flights: FlightAccess::None,
-                start: abbey,
-                start_level: 1,
-                rested: 0,
-                professions: Default::default(),
-                materials_on_hand: Default::default(),
-            },
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 1,
+                    rested: 0,
+                    professions: Default::default(),
+                    materials_on_hand: Default::default(),
+                },
+                abbey,
+            ),
             TimeModel::default(),
         );
         let q = QuestId;
@@ -906,6 +1315,7 @@ mod tests {
                 reference: &[],
                 must_reach: false,
                 worked_at: &none,
+                rejoin: None,
             };
             finish(&simulator, start.clone(), steps, &options, &unbounded)
                 .expect("valid")

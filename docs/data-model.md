@@ -17,7 +17,9 @@ Dataset
 ├── transports: [Transport]    boats, zeppelins, airships; also one direction each
 ├── zones: UiMapId → Zone       zone maps, for zone-percentage coordinates
 ├── zone_hints: ZoneHints       which zone a position is in, learned from spawns
-└── enclosures: [Enclosure]     areas left only through their exits (mesas), hand-made
+├── enclosures: [Enclosure]     areas left only through their exits (mesas), hand-made
+└── navigation: [NavGraph]      how to get around on foot, per map, from the client's terrain
+                               (one binary block each; see pathfinding.md)
 ```
 
 - **Maps:** all maps are `BTreeMap`, for deterministic iteration. They serialize as plain lists
@@ -31,18 +33,18 @@ Dataset
 |---|---|
 | `Quest` | `level` (drives XP falloff), `min_level`, `xp: Sourced<u32>`, `starts` / `ends` endpoints, `objectives`, `requirements`, `prerequisites`, `provided_items`, `rewards`, `tags`, `suggested_group`, `time_limit` (timed quests: seconds from accept to turn-in) |
 | `Endpoint` | `Npc`, `Object`, or `Item`. An item is only valid as a start (item-started quests) |
-| `Objective` | `Kill` (credit shared in a group), `KillAny` (credit from any of several NPCs), `Collect` (per member), `Interact` (use an object), `Explore` (reach a point), `Talk` (speak with a friendly NPC; Questie stores these as creature targets, the importer converts them), `UseOn` (use an item on a creature without killing it, such as taming with a Taming Rod; from creature targets Questie marks as interactions, with the item the quest provides), `Skill` (raise a profession to a level, from the quest corrections), `Cast` (cast a spell wherever you are: QuestieDB's spell objectives, such as Forever's The Goddess Provides asking a Night Elf to cast Elune's Light and Shadowmeld; QuestieDB has the `SpellId` but no name, so the quest's objective text comes along to name it). A `Collect` can be marked `materials_for` a profession's skill-up. Counts are `Sourced<u16>`, since imported counts are guessed from quest text |
+| `Objective` | `Kill` (credit shared in a group), `KillAny` (credit from any of several NPCs), `Collect` (per member), `Interact` (use an object), `Explore` (reach a point), `Escort` (take an NPC to a point or stand by them through their event: QuestieDB's end trigger, when its text or the quest's objective text says escort, protect, defend, escape, safety or rescue; the trigger's text comes along, "Erland must reach Rane Yorick"; QuestieDB has no escort flag, and its party-accept event flag also marks quick scripted events such as Mulgore's well cleansings), `Talk` (speak with a friendly NPC; Questie stores these as creature targets, the importer converts them), `UseOn` (use an item on a creature without killing it, such as taming with a Taming Rod; from creature targets Questie marks as interactions, with the item the quest provides), `Skill` (raise a profession to a level, from the quest corrections), `Cast` (cast a spell wherever you are: QuestieDB's spell objectives, such as Forever's The Goddess Provides asking a Night Elf to cast Elune's Light and Shadowmeld; QuestieDB has the `SpellId` but no name, so the quest's objective text comes along to name it). A `Collect` can be marked `materials_for` a profession's skill-up. Counts are `Sourced<u16>`, since imported counts are guessed from quest text |
 | `Profession` | The 12 Classic professions, with their skill ids and names |
 | `ProfessionBook` | A reward item that teaches a profession when used (`Rewards::profession_books`, pick one) |
 | `Requirements` | `races`, `classes` (empty means anyone), and an optional `skill` minimum. Races include Forever's `SkyborneAlliance` and `SkyborneHorde` |
-| `Prerequisites` | `all_of`, `any_of`, `exclusive_with` (breadcrumb pairs; not part of the prerequisite graph) |
+| `Prerequisites` | `all_of`, `any_of`, `exclusive_with` (not part of the prerequisite graph): QuestieDB's `exclusiveTo` (breadcrumb pairs), and for a breadcrumb the quest it leads to (`breadcrumbForQuestId`, or the target's `breadcrumbs`), since the game stops offering a breadcrumb once you have its quest or have done it (Lost Deathstalkers after Wild Hearts) |
 | `Npc` | `level: LevelRange`, `rank` (elite and so on), `spawns`, optional `respawn`, `services` (innkeeper, flight master, trainers, vendor), `friendly_to` (factions; empty when unknown) |
 | `GameObject` | `spawns`, optional `respawn` |
 | `Item` | `sources`: `Drop { npc, chance }`, `Object { object, chance }` or `Vendor { npc }`. Empty for items only handed out by quests |
 | `TaxiNode` / `TaxiPath` | Flight network; path `length` in yards, and an optional measured `time` in seconds |
 | `Zone` | A zone map (`UiMapId`, name, map) and its world placement, for zone percentages. `Dataset::zone_at` picks the zone a position is in (see below) |
 | `Enclosure` | An area left and entered only through its `exits`: `zone`, `outline` and exits as zone percentages (no outline: the whole zone), `exit_seconds` (elevators), `source`, `note` |
-| `Transport` | A boat, zeppelin or airship trip, one direction: `kind`, `route`, `from` and `to` docks, optional `faction` |
+| `Transport` | A boat, zeppelin or airship trip, one direction: `kind`, `route`, `from` and `to` docks, optional `faction` and where it comes from (`faction_source`) |
 
 Class quests are quests with a non-empty `requirements.classes`. There is no separate flag.
 

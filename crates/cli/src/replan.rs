@@ -3,10 +3,12 @@
 
 use std::error::Error;
 use std::fs::read_to_string;
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Args;
+use model::Snapshot;
 use planner::Adjustments;
 use planner::reference::Reference;
 use planner::reference::compare;
@@ -30,13 +32,15 @@ pub struct ReplanArgs {
     plan: PathBuf,
     /// The addon's SavedVariables file
     /// (`WTF/Account/<account>/SavedVariables/WoWGuideMaker.lua`), or a file holding a
-    /// character string copied from the addon (`/wgm`).
+    /// character string copied from the addon (`/wgm`). For a group, one per character in the
+    /// plan's order, the main first: each account has its own.
+    #[arg(long, required = true)]
+    snapshot: Vec<PathBuf>,
+    /// Which character in each `--snapshot` file, in the same order: its name, or
+    /// `Realm/Name` where the client reports a realm. Needed when a file holds several
+    /// characters with snapshots.
     #[arg(long)]
-    snapshot: PathBuf,
-    /// Which character: its name, or `Realm/Name` where the client reports a realm. Needed
-    /// when the file holds several characters with snapshots.
-    #[arg(long)]
-    character: Option<String>,
+    character: Vec<String>,
     /// Adjustments (RON): quests to skip, slower camps. See `docs/replanning.md`.
     #[arg(long)]
     adjustments: Option<PathBuf>,
@@ -50,11 +54,13 @@ pub struct ReplanArgs {
     #[arg(long)]
     quiet: bool,
     /// Predictions of the guide you were following (`predictions.ron`, written next to every
-    /// RestedXP guide), to compare with the turn-ins the addon logged. By default, the one in
-    /// the `--restedxp` folder, before it is replaced.
+    /// RestedXP guide), to compare with the turn-ins the addon logged; for a group, one per
+    /// character in the same order. By default, those in the `--restedxp` folder
+    /// (`predictions.ron`, or `predictions-rogue.ron` and so on), before they are replaced.
     #[arg(long)]
-    previous: Option<PathBuf>,
-    /// Plan with your own pace from that comparison (kill times scaled).
+    previous: Vec<PathBuf>,
+    /// Plan with your own pace from that comparison (kill times scaled); in a group, from
+    /// every character's log together.
     #[arg(long)]
     use_pace: bool,
     /// Compare your /played at each level-up the addon logged with a reference run (RON, see
@@ -70,124 +76,109 @@ pub struct ReplanArgs {
 pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
     let dataset = simulate::load_dataset(&args.dataset)?;
     let request: PlanFile = ron::from_str(&read_to_string(&args.plan)?)?;
-    let source = read_to_string(&args.snapshot)?;
-    // The addon's SavedVariables file, or a file holding a copied character string.
-    let snapshots = if source
-        .trim_start()
-        .starts_with(importer::snapshot::SNAPSHOT_PREFIX)
-    {
-        let snapshot = importer::snapshot::from_string(&source)?;
-        std::collections::BTreeMap::from([(snapshot.character.clone(), snapshot)])
-    } else {
-        importer::snapshot::parse(&source)?
-    };
-    let snapshot = match &args.character {
-        // Forever reports no realm: older snapshots are keyed "/Name".
-        Some(name) => snapshots
-            .get(name)
-            .or_else(|| snapshots.get(&format!("/{name}")))
-            .ok_or_else(|| {
-                format!(
-                    "no snapshot for {name}; the file has {:?}",
-                    keys(&snapshots)
-                )
-            })?,
-        None if snapshots.len() == 1 => snapshots.values().next().ok_or("no snapshot")?,
-        None => {
-            return Err(format!(
-                "the file has several characters, pick one with --character: {:?}",
-                keys(&snapshots)
-            )
-            .into());
-        }
-    };
+    let snapshots = args
+        .snapshot
+        .iter()
+        .enumerate()
+        .map(|(index, path)| load_snapshot(path, args.character.get(index)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let characters: Vec<&Snapshot> = snapshots.iter().collect();
+    let given: Vec<Option<&Snapshot>> = characters.iter().copied().map(Some).collect();
+    let main = characters[0];
     let adjustments: Adjustments = match &args.adjustments {
         Some(path) => ron::from_str(&read_to_string(path)?)?,
         None => Adjustments::default(),
     };
 
-    let settings = sim::settings_from(snapshot, &request.settings);
+    let settings = if characters.len() == 1 {
+        sim::settings_from(main, &request.settings)
+    } else {
+        sim::group_settings_from(&given, &request.settings)?
+    };
+    let group = settings.members.len() > 1;
+    // In a group, lines about one character start with its name.
+    let whose = |snapshot: &Snapshot| {
+        if group {
+            format!("{}: ", snapshot.character)
+        } else {
+            String::new()
+        }
+    };
     let mut options = request.options.clone();
     let mut model = TimeModel::default();
     adjustments.apply(&mut options, &mut model);
-    let previous = args.previous.clone().or_else(|| {
-        args.restedxp
-            .as_ref()
-            .map(|folder| folder.join("predictions.ron"))
-            .filter(|path| path.exists())
-    });
-    if let Some(path) = &previous {
-        let route: sim::Predictions = ron::from_str(&read_to_string(path)?)?;
-        let route_name = format!("{} v{}", route.name, route.version);
-        match sim::calibrate::pace(&snapshot.events, &route) {
-            Some(pace) => {
-                println!(
-                    "compared {} logged accepts and turn-ins with {}: {} of play against {} predicted, pace {:.2} ({})",
-                    pace.matched,
-                    route_name,
-                    simulate::clock(pace.real),
-                    simulate::clock(pace.predicted),
-                    pace.factor,
-                    if pace.factor > 1.0 {
-                        "slower"
-                    } else {
-                        "faster"
-                    }
-                );
-                println!(
-                    "  at the last of them the plan expected level {}, you were {}",
-                    pace.predicted_level, pace.real_level
-                );
-                if args.use_pace {
-                    model.pace = pace.factor;
-                    println!("  planning with pace {:.2}", pace.factor);
-                }
-            }
-            None => println!(
-                "not enough logged accepts and turn-ins matching {route_name} to compare yet"
-            ),
+    // Each character's log against what its guide predicted. One player plays them all: their
+    // pace is the time of every comparison together.
+    let (mut real, mut predicted) = (0.0, 0.0);
+    for (index, snapshot) in characters.iter().enumerate() {
+        let previous = args.previous.get(index).cloned().or_else(|| {
+            let file = format!(
+                "{}.ron",
+                export::member_file(&settings, index, "predictions")
+            );
+            args.restedxp
+                .as_ref()
+                .map(|folder| folder.join(file))
+                .filter(|path| path.exists())
+        });
+        let Some(path) = previous else {
+            continue;
+        };
+        let route: sim::Predictions = ron::from_str(&read_to_string(&path)?)?;
+        if let Some(pace) = compare_pace(&dataset, &whose(snapshot), snapshot, &route) {
+            real += pace.real;
+            predicted += pace.predicted;
         }
-        // Fewer kills than planned (other players taking the mobs, say) means less XP and
-        // later levels.
-        if let Some(kills) = sim::calibrate::kill_xp(&snapshot.events, &route) {
+    }
+    if args.use_pace && predicted > 0.0 {
+        model.pace = real / predicted;
+        println!("  planning with pace {:.2}", model.pace);
+    }
+    for snapshot in &characters {
+        if let Some(played) = snapshot.played {
             println!(
-                "  XP from kills between accepting {} and {}: yours {}, the plan's {} ({:.0}%)",
-                quest_name(&dataset, kills.from),
-                quest_name(&dataset, kills.to),
-                kills.real,
-                kills.predicted,
-                kills.ratio() * 100.0
+                "  {}/played at the snapshot: {}",
+                whose(snapshot),
+                simulate::clock(played as f32)
             );
         }
     }
-    if let Some(played) = snapshot.played {
-        println!(
-            "  /played at the snapshot: {}",
-            simulate::clock(played as f32)
-        );
-    }
     if let Some(path) = &args.compare {
         let reference: Reference = ron::from_str(&read_to_string(path)?)?;
-        let played = played_levels(&snapshot.events);
-        if played.is_empty() {
-            println!("no level-ups logged with /played yet (addons from 2026-11-27 on log it)");
-        } else {
-            crate::plan::print_comparison(&reference, "yours", &compare(&reference, 1, &played));
+        for snapshot in &characters {
+            let played = played_levels(&snapshot.events);
+            if played.is_empty() {
+                println!(
+                    "{}no level-ups logged with /played yet (addons from 2026-11-27 on log it)",
+                    whose(snapshot)
+                );
+            } else {
+                if group {
+                    println!("{}", snapshot.character);
+                }
+                crate::plan::print_comparison(
+                    &reference,
+                    "yours",
+                    &compare(&reference, 1, &played),
+                );
+            }
         }
     }
     let world = World::new(&dataset);
     let simulator = Simulator::new(&world, settings.clone(), model);
-    let restored = simulator.restore(snapshot);
+    let restored = simulator.restore_group(&given);
 
-    println!(
-        "{}: level {} ({} / {} XP), {} quests done, {} in the log",
-        snapshot.character,
-        snapshot.level,
-        snapshot.xp,
-        snapshot.xp_max,
-        snapshot.completed.len(),
-        restored.state.log.len()
-    );
+    for (snapshot, character) in characters.iter().zip(&restored.state.members) {
+        println!(
+            "{}: level {} ({} / {} XP), {} quests done, {} in the log",
+            snapshot.character,
+            snapshot.level,
+            snapshot.xp,
+            snapshot.xp_max,
+            snapshot.completed.len(),
+            character.log.len()
+        );
+    }
     for note in &restored.notes {
         println!("  note: {note}");
     }
@@ -238,7 +229,14 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
     let plan = planner::plan(&simulator, restored.state, &options);
     let elapsed = started.elapsed();
-    let name = format!("{} (from level {})", request.name, snapshot.level);
+    let levels: Vec<String> = characters
+        .iter()
+        .map(|snapshot| snapshot.level.to_string())
+        .collect();
+    let name = match levels.as_slice() {
+        [level] => format!("{} (from level {level})", request.name),
+        _ => format!("{} (from levels {})", request.name, levels.join(" and ")),
+    };
     let outputs = Outputs {
         guide: args.guide,
         restedxp: args.restedxp,
@@ -251,8 +249,96 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
         &plan,
         elapsed,
         &outputs,
-        Some(snapshot.time),
+        Some(main.time),
     )
+}
+
+/// A character's snapshot from the addon's SavedVariables file or a copied character string:
+/// the one named `character`, or the only one in the file.
+fn load_snapshot(path: &Path, character: Option<&String>) -> Result<Snapshot, Box<dyn Error>> {
+    let source = read_to_string(path)?;
+    // The addon's SavedVariables file, or a file holding a copied character string.
+    let mut snapshots = if source
+        .trim_start()
+        .starts_with(importer::snapshot::SNAPSHOT_PREFIX)
+    {
+        let snapshot = importer::snapshot::from_string(&source)?;
+        std::collections::BTreeMap::from([(snapshot.character.clone(), snapshot)])
+    } else {
+        importer::snapshot::parse(&source)?
+    };
+    let key = match character {
+        // Forever reports no realm: older snapshots are keyed "/Name".
+        Some(name) => [name.clone(), format!("/{name}")]
+            .into_iter()
+            .find(|key| snapshots.contains_key(key))
+            .ok_or_else(|| {
+                format!(
+                    "{}: no snapshot for {name}; the file has {:?}",
+                    path.display(),
+                    keys(&snapshots)
+                )
+            })?,
+        None if snapshots.len() == 1 => snapshots.keys().next().cloned().ok_or("no snapshot")?,
+        None => {
+            return Err(format!(
+                "{} has several characters, pick one with --character: {:?}",
+                path.display(),
+                keys(&snapshots)
+            )
+            .into());
+        }
+    };
+    snapshots.remove(&key).ok_or_else(|| "no snapshot".into())
+}
+
+/// Compare a character's logged accepts, turn-ins and kill XP with what its guide predicted,
+/// printing what was found (`whose` starts each line in a group).
+fn compare_pace(
+    dataset: &model::Dataset,
+    whose: &str,
+    snapshot: &Snapshot,
+    route: &sim::Predictions,
+) -> Option<sim::Pace> {
+    let route_name = format!("{} v{}", route.name, route.version);
+    let pace = sim::calibrate::pace(&snapshot.events, route);
+    match &pace {
+        Some(pace) => {
+            println!(
+                "{whose}compared {} logged accepts and turn-ins with {}: {} of play against {} predicted, pace {:.2} ({})",
+                pace.matched,
+                route_name,
+                simulate::clock(pace.real),
+                simulate::clock(pace.predicted),
+                pace.factor,
+                if pace.factor > 1.0 {
+                    "slower"
+                } else {
+                    "faster"
+                }
+            );
+            println!(
+                "  at the last of them the plan expected level {}, you were {}",
+                pace.predicted_level, pace.real_level
+            );
+        }
+        None => println!(
+            "{whose}not enough logged accepts and turn-ins matching {route_name} to compare yet"
+        ),
+    }
+    // Fewer kills than planned (other players taking the mobs, say) means less XP and later
+    // levels. In a group, a share by level that is off shows as different ratios.
+    if let Some(kills) = sim::calibrate::kill_xp(&snapshot.events, route) {
+        println!(
+            "  {whose}XP from kills between accepting {} and {}: yours {}, the plan's {} ({:.0}%)",
+            quest_name(dataset, kills.from),
+            quest_name(dataset, kills.to),
+            kills.real,
+            kills.predicted,
+            kills.ratio() * 100.0
+        );
+    }
+    pace
 }
 
 fn keys(snapshots: &std::collections::BTreeMap<String, model::Snapshot>) -> Vec<&str> {

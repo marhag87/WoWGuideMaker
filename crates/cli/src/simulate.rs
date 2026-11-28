@@ -46,7 +46,7 @@ pub fn run(args: SimulateArgs) -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    print_summary(state.time, state.level, state.completed.len());
+    print_summary(state.time, state.main().level, state.main().completed.len());
     Ok(())
 }
 
@@ -111,6 +111,11 @@ pub fn describe(dataset: &Dataset, step: &Step) -> String {
                 .map_or(npc.to_string(), |npc| npc.name.clone())
         ),
         Step::Hearth => "hearth".to_owned(),
+        Step::Alone(member, step) => format!(
+            "character {} alone: {}",
+            member + 1,
+            describe(dataset, step)
+        ),
         Step::GoTo(position) => format!("go to {:.0}, {:.0}", position.x, position.y),
         Step::Abandon(id) => format!("abandon {}", quest(id)),
         Step::Learn(npc) => format!(

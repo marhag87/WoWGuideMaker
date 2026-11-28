@@ -49,10 +49,14 @@ retried. It takes about 30 seconds.
 
 ## What it does
 
-- **Settings:** race (with its starting area), class, group size, target level, highest quest
-  level (your level by default; higher only when nothing else is left), how strongly to prefer
-  quests at your level, professions, Camping 101 recipes, and whether to run the improvement
-  pass.
+- **Settings:** race (with its starting area), class, the rest of the group, target level,
+  highest quest level (your level by default; higher only when nothing else is left), how
+  strongly to prefer quests at your level, group quests (elites: on when there's more than one
+  character, until you change it), professions, Camping 101 recipes, and whether to run the
+  improvement pass.
+- **Group:** for multiboxing or a static group, Add a character: its race (the first one's
+  faction), class and, optionally, its pasted character string. Everyone starts where the
+  first character is, and each gets a guide of its own (see `docs/groups.md`).
 - **Flight paths:** a new character knows its home city's (a Tauren Thunder Bluff's, an Orc or
   Troll Orgrimmar's) and gets the others as the route passes a flight master ("Get the **Crossroads** flight path from **Devrak**"); flights only use those. A
   pasted character starts with the flight points it knows.
@@ -126,7 +130,9 @@ retried. It takes about 30 seconds.
 - **Copy guide for the game:** the guide as a string for the addon's Import guide box, which
   hands it to RestedXP. No files. A long guide (over 250 steps) is in parts, each a RestedXP
   guide leading to the next, with a copy button per part ("Copy part 2 of 9: levels 14–19"):
-  import them one at a time, later parts when you get to them.
+  import them one at a time, later parts when you get to them. A group (group size 2 or more)
+  gets a guide per character, each with its own button ("Copy Hunter 2's guide"), to import
+  in that character's game.
 - **Downloads:** Markdown, and the RestedXP addon as a stored (uncompressed) zip written by
   `src/zip.rs`.
 

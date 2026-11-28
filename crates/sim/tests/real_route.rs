@@ -46,10 +46,14 @@ fn northshire_is_plausible() -> TestResult {
 
     // Players typically reach Goldshire at level 5 to 6 after 25 to 45 minutes.
     let minutes = state.time / 60.0;
-    eprintln!("Northshire: {minutes:.1} min, level {}", state.level);
+    eprintln!("Northshire: {minutes:.1} min, level {}", state.main().level);
     assert!((15.0..60.0).contains(&minutes), "{minutes:.1} minutes");
-    assert!((5..=6).contains(&state.level), "level {}", state.level);
-    assert_eq!(state.completed.len(), 13);
+    assert!(
+        (5..=6).contains(&state.main().level),
+        "level {}",
+        state.main().level
+    );
+    assert_eq!(state.main().completed.len(), 13);
     assert!(
         reports.iter().all(|report| report.seconds < 15.0 * 60.0),
         "no single step takes 15 minutes"

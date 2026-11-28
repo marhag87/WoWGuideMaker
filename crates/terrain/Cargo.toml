@@ -1,0 +1,19 @@
+[package]
+name = "terrain"
+description = "Reads terrain, holes and water from the local World of Warcraft client (CASC)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+flate2.workspace = true
+model.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+testresult.workspace = true
+
+[lints]
+workspace = true

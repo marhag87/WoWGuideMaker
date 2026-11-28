@@ -72,6 +72,8 @@ pub enum Issue {
     PrerequisiteCycle { quests: Vec<QuestId> },
     #[error("enclosure {name} is in unknown {zone}: it would be ignored")]
     UnknownEnclosureZone { name: String, zone: UiMapId },
+    #[error("travel spell {name} lands in unknown {zone}: it would be ignored")]
+    UnknownTravelSpellZone { name: String, zone: UiMapId },
 }
 
 impl Issue {
@@ -92,6 +94,7 @@ impl Issue {
             Issue::InvalidTaxiPath { .. } => "invalid taxi path",
             Issue::PrerequisiteCycle { .. } => "prerequisite cycle",
             Issue::UnknownEnclosureZone { .. } => "unknown enclosure zone",
+            Issue::UnknownTravelSpellZone { .. } => "unknown travel spell zone",
         }
     }
 }
@@ -173,6 +176,14 @@ impl Dataset {
                 });
             }
         }
+        for spell in &self.travel_spells {
+            if !self.zones.contains_key(&spell.zone) {
+                issues.push(Issue::UnknownTravelSpellZone {
+                    name: spell.name.clone(),
+                    zone: spell.zone,
+                });
+            }
+        }
         issues.extend(self.prerequisite_cycles());
         issues
     }
@@ -222,7 +233,10 @@ impl Dataset {
                 Objective::KillAny { npcs, .. } => self.check_any_npc(id, npcs, issues),
                 Objective::Collect { item, .. } => self.check_lootable(id, *item, issues),
                 Objective::Interact { object, .. } => self.check_object(id, *object, issues),
-                Objective::Explore { .. } | Objective::Skill { .. } | Objective::Cast { .. } => {}
+                Objective::Explore { .. }
+                | Objective::Escort { .. }
+                | Objective::Skill { .. }
+                | Objective::Cast { .. } => {}
             }
             if objective.count() == 0 {
                 issues.push(Issue::ZeroCount { quest: id, index });

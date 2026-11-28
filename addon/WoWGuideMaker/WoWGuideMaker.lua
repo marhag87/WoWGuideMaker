@@ -223,6 +223,36 @@ local function hearthCooldown()
   return 0
 end
 
+-- /played: asked once a session, quietly, then counted on from there, so every event and
+-- snapshot can carry it without asking the server again.
+local playedTotal, playedAt
+local askingPlayed = false
+
+local function playedNow()
+  if playedTotal and playedAt then
+    return math.floor(playedTotal + GetTime() - playedAt)
+  end
+end
+
+local function askPlayed()
+  if askingPlayed or not RequestTimePlayed then
+    return
+  end
+  askingPlayed = true
+  RequestTimePlayed()
+end
+
+-- The chat frame prints the answer; not when the addon asked.
+if ChatFrame_DisplayTimePlayed then
+  local display = ChatFrame_DisplayTimePlayed
+  ChatFrame_DisplayTimePlayed = function(...)
+    if askingPlayed then
+      return
+    end
+    return display(...)
+  end
+end
+
 -- Each part is read on its own: a client API that differs or fails costs that part only, and
 -- the error is kept in the snapshot so it can be fixed.
 local function snapshot()
@@ -283,36 +313,6 @@ end
 -- Refresh the snapshot, ignoring failures: it also runs from timers.
 local function refresh()
   pcall(snapshot)
-end
-
--- /played: asked once a session, quietly, then counted on from there, so every event and
--- snapshot can carry it without asking the server again.
-local playedTotal, playedAt
-local askingPlayed = false
-
-local function playedNow()
-  if playedTotal and playedAt then
-    return math.floor(playedTotal + GetTime() - playedAt)
-  end
-end
-
-local function askPlayed()
-  if askingPlayed or not RequestTimePlayed then
-    return
-  end
-  askingPlayed = true
-  RequestTimePlayed()
-end
-
--- The chat frame prints the answer; not when the addon asked.
-if ChatFrame_DisplayTimePlayed then
-  local display = ChatFrame_DisplayTimePlayed
-  ChatFrame_DisplayTimePlayed = function(...)
-    if askingPlayed then
-      return
-    end
-    return display(...)
-  end
 end
 
 local function logEvent(kind, fields)

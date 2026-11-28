@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -13,12 +14,14 @@ use crate::ids::ObjectId;
 use crate::ids::QuestId;
 use crate::ids::TaxiNodeId;
 use crate::ids::UiMapId;
+use crate::navigation::NavGraph;
 use crate::position::Position;
 use crate::quest::Endpoint;
 use crate::quest::Quest;
 use crate::travel::TaxiNode;
 use crate::travel::TaxiPath;
 use crate::travel::Transport;
+use crate::travel::TravelSpell;
 use crate::zone::Zone;
 use crate::zone::ZoneHints;
 
@@ -52,6 +55,12 @@ pub struct Dataset {
     /// Areas left and entered only through their exits (mesas, walled camps).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enclosures: Vec<Enclosure>,
+    /// Class spells that go somewhere fixed: teleports and portals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub travel_spells: Vec<TravelSpell>,
+    /// How to get around on foot, per map, built from the game client's terrain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub navigation: Vec<Rc<NavGraph>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

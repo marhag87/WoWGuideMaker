@@ -168,7 +168,7 @@ replace the dump's partial flight network.
 | File | Gives |
 |---|---|
 | `Data/Forever/FlightData.lua` | Every flight node and every direct path, with its length along the actual flight curve (`Source::OpenMap`) |
-| `Data/Forever/Places.lua` | Boats, zeppelins and airships, dock to dock, with a faction when one-sided. Also dungeon entrances with level ranges (not imported yet) |
+| `Data/Forever/Places.lua` | Boats, zeppelins and airships, dock to dock, with a faction when one-sided. Also dungeon entrances with level ranges (not imported yet). Docks have no height: where a zeppelin or airship is boarded comes from the client's geometry (`wgm terrain docks`, see pathfinding.md) |
 | `SavedVariables/OpenMap.lua` (`--openmap-saved`) | Flight times OpenMap measured for direct legs you flew, keyed by node names |
 
 - **Cross-check:** the dump's recorded hops must all appear in OpenMap's network. The report
@@ -193,6 +193,34 @@ game, so they're easy to measure and correct.
   elevators, pinned in game, with 20 s for the elevator **(verify)**. Travel precomputes a
   25-yard grid of the city for fast lookups.
 - **To add:** other mesas and walled areas as they come up.
+
+With a navigation graph for the map, routes take the graph's elevators (below) instead, and
+Thunder Bluff's enclosure only counts without one.
+
+## Elevators
+
+`data/forever/elevators.ron` (ours, committed) lists elevators: their cars move, so the
+client's map data shows only the shafts. `wgm terrain graph` reads it (`--elevators` for
+another file) and links each one's two floors in the navigation graph, with the seconds for
+waiting and riding (docs/pathfinding.md, "Floors under the terrain and elevators"). Each end
+is a world point with the floor's height, read off the walk grid (`wgm terrain cells`).
+
+- **Undercity:** the top where a guide addon says to take the lift (Undercity 65.5, 43.6),
+  the bottom on the city's ramp below it; both checked against the walk grid. 20 s
+  **(verify)**. A second lift (Undercity 60.1, 47.7) isn't linked.
+- **Thunder Bluff:** the bottoms pinned in game (as the enclosure's exits), the tops on the
+  mesas beside each elevator's housing; 20 s, as the enclosure counts it **(verify)**.
+- **To add:** Freewind Post's elevators and the Great Lift, once pinned in game.
+
+## Travel spells
+
+`data/forever/travel_spells.ron` (ours, committed) lists class spells that go somewhere fixed:
+the druid's Teleport: Moonglade (level 10), and a mage's city teleports (20, the third city at
+30) and portals (40, the third at 50), per faction. `wgm import` reads it into the dataset
+(`--travel-spells` for another file), and a test reads it with the other hand-made files.
+Levels are Classic's **(verify for Forever)**. Landing spots are zone percentages; until
+measured, each is the spot of a landmark next to it (the city's innkeeper, Moonglade's druid
+trainer) **(verify in game)**.
 
 ## Quest corrections
 
@@ -302,6 +330,20 @@ rates have no sample sizes.
     68 paths with reverse hops added.
   - With OpenMap: 290 paths and 73 nodes, all 49 measured times attached, every dump hop
     confirmed, and 25 transports.
+  - **Transport factions:** OpenMap's transport table has a `faction` field but sets it for
+    none. `data/forever/transport_factions.ron` sets each route's (both directions, by
+    OpenMap's route name, source `Manual`) by OpenMap's own drawing rule in `Map/Routes.lua`:
+    zeppelins are the Horde's, the goblin lines (Booty Bay - Ratchet, Steamwheedle Port -
+    Powderfuse Port) both factions', every other boat the Alliance's. The import reports a
+    route in the file that no transport has. Zephras Isle's airships, by the dock NPCs
+    friendly to one faction only (QuestieDB): Alterac Mountains - Zephras Isle is the
+    Alliance's and Mulgore - Zephras Isle the Horde's. A Horde character rode the Alliance's
+    from the isle to Alterac Mountains without trouble, getting off by jumping into the lake
+    below the dock, so that one direction is open to both (`arriving: Some(0)`: a rule can
+    name one direction by the map it arrives on). An Alliance character on the Horde's: guards
+    on the pier attack on sight and there's no safe way off, so it stays the Horde's (a
+    safe-fall or a corpse run would do, by hand, not planned). With the factions, a Tauren 1-20 plan takes
+    the Orgrimmar zeppelins where it took the Alliance's Menethil - Southshore - Auberdine boat.
 - **16 quests** had a quest level below their minimum level. The importer raises them to the
   minimum level.
 

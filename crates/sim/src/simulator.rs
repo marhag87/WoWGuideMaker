@@ -3,14 +3,15 @@
 //! Values are expectations, not random rolls: a 25% drop needs 4 kills per item. The same
 //! inputs always give the same result.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use model::Class;
 use model::Endpoint;
 use model::Faction;
+use model::ItemId;
 use model::ItemSource;
 use model::Npc;
 use model::NpcId;
@@ -30,6 +31,8 @@ use travel::Leg;
 use travel::Network;
 use travel::Traveller;
 
+use crate::group::Member;
+use crate::group::Members;
 use crate::time_model::TimeModel;
 use crate::world::CLUSTER_RADIUS;
 use crate::world::Hotspot;
@@ -41,28 +44,31 @@ pub const QUEST_LOG_SIZE: usize = 40;
 const DONE_EPSILON: f32 = 1e-3;
 /// Yards between mobs assumed for the grinding baseline.
 const GRIND_SPACING: f32 = 30.0;
+/// The flight points of a character that doesn't use flights.
+static NO_FLIGHTS: BTreeSet<TaxiNodeId> = BTreeSet::new();
 
-/// Who is leveling.
+/// Who is leveling, and where.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
-    pub race: Race,
-    pub class: Class,
-    /// Players in the group, 1 for solo.
-    pub group_size: u8,
-    pub flights: FlightAccess,
+    /// The characters, the main first. Solo is a group of one.
+    pub members: Members,
+    /// Where the group starts.
     pub start: Position,
-    pub start_level: u8,
-    /// Starting rested XP pool.
-    #[serde(default)]
-    pub rested: u32,
-    /// Professions this character will learn: the route visits their trainers, and their
-    /// profession quests become available once learned.
-    #[serde(default)]
-    pub professions: BTreeSet<Profession>,
-    /// Professions whose skill-up materials the player already has (an alt, the bank): those
-    /// material objectives are done on accept.
-    #[serde(default)]
-    pub materials_on_hand: BTreeSet<Profession>,
+}
+
+impl Settings {
+    /// One character, leveling alone.
+    pub fn solo(member: Member, start: Position) -> Self {
+        Self {
+            members: Members::solo(member),
+            start,
+        }
+    }
+
+    /// The main character: the one played from.
+    pub fn main(&self) -> &Member {
+        self.members.main()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,15 +80,46 @@ pub struct ActiveQuest {
     pub accepted_at: f32,
 }
 
+/// Where a group is: shared by everyone, as it stays together, plus each character's own state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
     /// Seconds since the start.
     pub time: f32,
+    pub position: Position,
+    /// Spawns killed on the way, not yet respawned.
+    pub cleared: Vec<Cleared>,
+    /// One per character, in the settings' order: the main first.
+    pub members: Vec<MemberState>,
+    /// A character gone off alone (`Step::Alone`), until everyone hearths.
+    pub away: Option<Away>,
+}
+
+/// A character apart from the group: a druid in Moonglade, say, before everyone hearths.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Away {
+    pub member: usize,
+    /// Where it is.
+    pub position: Position,
+}
+
+impl State {
+    /// The main character's state.
+    pub fn main(&self) -> &MemberState {
+        &self.members[0]
+    }
+
+    pub fn main_mut(&mut self) -> &mut MemberState {
+        &mut self.members[0]
+    }
+}
+
+/// One character's own state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberState {
     pub level: u8,
     /// XP into the current level.
     pub xp: u32,
     pub rested: u32,
-    pub position: Position,
     pub bind: Option<Position>,
     pub hearth_ready_at: f32,
     pub log: Vec<ActiveQuest>,
@@ -93,11 +130,20 @@ pub struct State {
     pub professions: BTreeSet<Profession>,
     /// Skill in learned professions (1 when just learned).
     pub skills: BTreeMap<Profession, u16>,
-    /// Spawns killed on the way, not yet respawned.
-    pub cleared: Vec<Cleared>,
     /// Flight points known: flights only connect these. Learned from flight masters
     /// (`Step::FlightPath`), unless the settings know them all (`FlightAccess::All`).
     pub flights: BTreeSet<TaxiNodeId>,
+}
+
+impl MemberState {
+    /// The quest in the log, if it is there.
+    pub fn active(&self, id: QuestId) -> Option<&ActiveQuest> {
+        self.log.iter().find(|active| active.id == id)
+    }
+
+    pub fn has(&self, id: QuestId) -> bool {
+        self.active(id).is_some()
+    }
 }
 
 /// A spawn killed on the way: `spawn` indexes the NPC's spawn list; `at` is the kill time.
@@ -129,6 +175,20 @@ pub enum Step {
     Learn(NpcId),
     /// Go to this flight master and get its flight path, so flights can use it from now on.
     FlightPath(NpcId),
+    /// The character at this index does the step by itself, from wherever it is, while the
+    /// others wait; it stays away until everyone hearths. A druid's Moonglade errands, by its
+    /// teleport, right before the group hearths. Alone, the step as it is.
+    Alone(usize, Box<Step>),
+}
+
+impl Step {
+    /// The step itself, when one character does it alone.
+    pub fn inner(&self) -> &Step {
+        match self {
+            Step::Alone(_, step) => step.inner(),
+            step => step,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -176,6 +236,12 @@ pub enum StepError {
     NoBindPoint,
     #[error("the hearthstone is ready in {0:.0} s")]
     HearthOnCooldown(f32),
+    #[error("the group's hearthstones are set to different places")]
+    BindsDiffer,
+    #[error(
+        "character {0} is away: only its own steps, or the hearth that brings everyone together"
+    )]
+    Apart(usize),
 }
 
 /// What one step did.
@@ -193,7 +259,8 @@ pub struct StepReport {
     /// Mobs killed on the way for quests in the log, by NPC.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub en_route: Vec<EnRouteKills>,
-    /// Time and XP of those kills, included in `seconds` and `xp_gained`. The kills are for
+    /// Time and the main character's XP of those kills, included in `seconds` and
+    /// `xp_gained`. The kills are for
     /// other quests, so the planner leaves them out when judging this step.
     #[serde(default)]
     pub en_route_seconds: f32,
@@ -205,6 +272,14 @@ pub struct StepReport {
     /// When kills roamed between camps: the camps, in the order visited.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waypoints: Vec<Position>,
+    /// The way run, for maps: every point the runs turned at or ended at, in order, each with
+    /// how many of `rides` came before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trail: Vec<(u32, Position)>,
+    /// Elevators ridden on the way, in order: where boarded and where left, both points of
+    /// `trail` (Undercity's, Thunder Bluff's). For guides to say "take the elevator".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elevators: Vec<(Position, Position)>,
     /// Flights and boat or zeppelin rides taken during the step, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rides: Vec<Ride>,
@@ -216,6 +291,26 @@ pub struct StepReport {
     /// guides to say what to do when it's on cooldown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_instead_seconds: Option<f32>,
+    /// What the step did for each character, in the settings' order. `xp_gained`, `level` and
+    /// `xp` above are the main character's.
+    #[serde(default)]
+    pub members: Vec<MemberReport>,
+}
+
+/// What a step did for one character.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemberReport {
+    /// Whether the step was this character's: it accepted or handed in the quest, had it to
+    /// work on, trained, learned or got the flight path. Going somewhere and the hearthstone
+    /// are everyone's.
+    pub took_part: bool,
+    pub xp_gained: u32,
+    /// The part of `xp_gained` from kills on the way, for other quests.
+    #[serde(default)]
+    pub en_route_xp: u32,
+    /// Level and XP after the step.
+    pub level: u8,
+    pub xp: u32,
 }
 
 /// A round area worked during a step: a camp, or a spot to explore.
@@ -238,6 +333,8 @@ pub enum Ride {
         from: Position,
         to: Position,
     },
+    /// A teleport or portal (`spell`) to `to`.
+    Teleport { spell: String, to: Position },
 }
 
 /// Mobs of one kind killed on the way during a step, because quests in the log need them.
@@ -253,13 +350,20 @@ pub struct EnRouteKills {
 /// first needed.
 type Networks = [Option<Rc<Network>>; 2];
 
+/// Travel networks by the flight points they may use, then by the travel spells (indices in
+/// `Dataset::travel_spells`).
+type NetworkCache = BTreeMap<BTreeSet<TaxiNodeId>, BTreeMap<Vec<usize>, Networks>>;
+
 pub struct Simulator<'w> {
     world: &'w World<'w>,
     settings: Settings,
     model: TimeModel,
     /// Travel networks by the flight points they may use, walking and riding, built when
     /// first needed: a route learns flight points as it goes.
-    networks: RefCell<BTreeMap<BTreeSet<TaxiNodeId>, Networks>>,
+    networks: RefCell<NetworkCache>,
+    /// A simulator for each character alone, for its steps away from the group, made when
+    /// first needed.
+    solos: RefCell<BTreeMap<usize, Rc<Simulator<'w>>>>,
 }
 
 /// Running totals within a step.
@@ -267,20 +371,34 @@ pub struct Simulator<'w> {
 struct Tally {
     /// Expected kills, fractional.
     kills: f32,
-    xp: u32,
+    /// XP gained by each character.
+    xp: Vec<u32>,
+    /// Who the step was for, when not everyone: see [`MemberReport::took_part`].
+    took_part: Option<Vec<bool>>,
     /// Kills on the way per NPC, with the objectives they counted for.
     en_route: BTreeMap<NpcId, (u32, BTreeSet<(QuestId, usize)>)>,
     en_route_seconds: f32,
-    en_route_xp: u32,
+    /// XP each character gained from kills on the way.
+    en_route_xp: Vec<u32>,
     /// The objective being worked. Mobs that count for it are left for its camp, so they
     /// aren't counted twice.
     busy: Option<(QuestId, usize)>,
     travel_seconds: f32,
     /// Camps visited in order when kills roamed between several.
     waypoints: Vec<Position>,
+    trail: Vec<(u32, Position)>,
+    elevators: Vec<(Position, Position)>,
     rides: Vec<Ride>,
     areas: Vec<WorkArea>,
     run_instead_seconds: Option<f32>,
+}
+
+/// How many characters still need each item and each object to use: see
+/// [`Simulator::needers`].
+#[derive(Debug, Default)]
+struct Needers {
+    items: BTreeMap<ItemId, usize>,
+    objects: BTreeMap<ObjectId, usize>,
 }
 
 /// Split an expected amount into whole units plus a fraction: 2.4 → [1, 1, 0.4].
@@ -308,13 +426,27 @@ impl<'w> Simulator<'w> {
             settings,
             model,
             networks: RefCell::new(BTreeMap::new()),
+            solos: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    /// The characters with their states, the main first.
+    fn members<'s>(
+        &'s self,
+        state: &'s State,
+    ) -> impl Iterator<Item = (&'s Member, &'s MemberState)> + Clone {
+        self.settings.members.iter().zip(&state.members)
+    }
+
+    /// How many characters there are.
+    fn size(&self) -> u8 {
+        u8::try_from(self.settings.members.len()).unwrap_or(u8::MAX)
     }
 
     /// The flight points a fresh character knows: all usable ones, none, or the given ones
     /// and its race's home city's ([`model::Race::home_flight_point`]).
-    fn starting_flights(&self) -> BTreeSet<TaxiNodeId> {
-        match &self.settings.flights {
+    fn starting_flights(&self, member: &Member) -> BTreeSet<TaxiNodeId> {
+        match &member.flights {
             FlightAccess::All => self
                 .world
                 .data
@@ -326,7 +458,7 @@ impl<'w> Simulator<'w> {
             FlightAccess::None => BTreeSet::new(),
             FlightAccess::Known(known) => {
                 let mut known = known.clone();
-                if let Some(home) = self.settings.race.home_flight_point()
+                if let Some(home) = member.race.home_flight_point()
                     && let Some(node) = self.world.data.taxi_node(home)
                     && node.faction.is_none_or(|faction| faction == self.faction())
                 {
@@ -337,28 +469,39 @@ impl<'w> Simulator<'w> {
         }
     }
 
-    /// Whether this character learns flight points as it goes (`FlightAccess::Known`).
+    /// Whether some character learns flight points as it goes (`FlightAccess::Known`).
     pub fn discovers_flights(&self) -> bool {
-        matches!(self.settings.flights, FlightAccess::Known(_))
+        self.settings
+            .members
+            .iter()
+            .any(|member| matches!(member.flights, FlightAccess::Known(_)))
     }
 
     pub fn start(&self) -> State {
         State {
             time: 0.0,
-            level: self.settings.start_level.max(1),
-            xp: 0,
-            rested: self.settings.rested,
             position: self.settings.start,
-            // A new character's hearthstone is set to its starting area.
-            bind: Some(self.settings.start),
-            hearth_ready_at: 0.0,
-            log: Vec::new(),
-            completed: BTreeSet::new(),
-            trained_level: self.settings.start_level.max(1),
-            professions: BTreeSet::new(),
-            skills: BTreeMap::new(),
             cleared: Vec::new(),
-            flights: self.starting_flights(),
+            away: None,
+            members: self
+                .settings
+                .members
+                .iter()
+                .map(|member| MemberState {
+                    level: member.start_level.max(1),
+                    xp: 0,
+                    rested: member.rested,
+                    // A new character's hearthstone is set to its starting area.
+                    bind: Some(self.settings.start),
+                    hearth_ready_at: 0.0,
+                    log: Vec::new(),
+                    completed: BTreeSet::new(),
+                    trained_level: member.start_level.max(1),
+                    professions: BTreeSet::new(),
+                    skills: BTreeMap::new(),
+                    flights: self.starting_flights(member),
+                })
+                .collect(),
         }
     }
 
@@ -386,8 +529,23 @@ impl<'w> Simulator<'w> {
 
     /// Apply one step. On error the state is left unchanged.
     pub fn step(&self, state: &mut State, step: &Step) -> Result<StepReport, StepError> {
+        // While someone is away alone, only its own steps go on, and the hearth that brings
+        // everyone together.
+        if let Some(away) = state.away {
+            let theirs = matches!(step, Step::Alone(member, _) if *member == away.member);
+            if !theirs && *step != Step::Hearth {
+                return Err(StepError::Apart(away.member));
+            }
+        }
+        if let Step::Alone(member, inner) = step {
+            return self.alone(state, *member, inner);
+        }
         let mut next = state.clone();
-        let mut tally = Tally::default();
+        let mut tally = Tally {
+            xp: vec![0; next.members.len()],
+            en_route_xp: vec![0; next.members.len()],
+            ..Tally::default()
+        };
         match step {
             Step::Accept(id) => self.accept(&mut next, *id, &mut tally)?,
             Step::Complete(id) => self.complete(&mut next, *id, &mut tally)?,
@@ -398,13 +556,16 @@ impl<'w> Simulator<'w> {
             Step::Train(npc) => self.train(&mut next, *npc, &mut tally)?,
             Step::Learn(npc) => self.learn(&mut next, *npc, &mut tally)?,
             Step::FlightPath(npc) => self.flight_path(&mut next, *npc, &mut tally)?,
+            // Handled above.
+            Step::Alone(..) => {}
             Step::Abandon(id) => {
-                let index = next
-                    .log
-                    .iter()
-                    .position(|active| active.id == *id)
-                    .ok_or(StepError::NotActive(*id))?;
-                next.log.remove(index);
+                if !next.members.iter().any(|character| character.has(*id)) {
+                    return Err(StepError::NotActive(*id));
+                }
+                tally.took_part = Some(next.members.iter().map(|c| c.has(*id)).collect());
+                for character in &mut next.members {
+                    character.log.retain(|active| active.id != *id);
+                }
             }
         }
         // A timed quest fails when its clock runs out, so the step is not possible.
@@ -413,14 +574,29 @@ impl<'w> Simulator<'w> {
         }
         let seconds = next.time - state.time;
         *state = next;
+        let members = state
+            .members
+            .iter()
+            .enumerate()
+            .map(|(index, character)| MemberReport {
+                took_part: tally
+                    .took_part
+                    .as_ref()
+                    .is_none_or(|took_part| took_part[index]),
+                xp_gained: tally.xp[index],
+                en_route_xp: tally.en_route_xp[index],
+                level: character.level,
+                xp: character.xp,
+            })
+            .collect();
         Ok(StepReport {
             step: step.clone(),
             seconds,
             kills: tally.kills.round() as u32,
-            xp_gained: tally.xp,
+            xp_gained: tally.xp[0],
             time: state.time,
-            level: state.level,
-            xp: state.xp,
+            level: state.main().level,
+            xp: state.main().xp,
             position: state.position,
             en_route: tally
                 .en_route
@@ -432,59 +608,289 @@ impl<'w> Simulator<'w> {
                 })
                 .collect(),
             en_route_seconds: tally.en_route_seconds,
-            en_route_xp: tally.en_route_xp,
+            en_route_xp: tally.en_route_xp[0],
             travel_seconds: tally.travel_seconds,
             waypoints: tally.waypoints,
+            trail: tally.trail,
+            elevators: tally.elevators,
             rides: tally.rides,
             areas: tally.areas,
             run_instead_seconds: tally.run_instead_seconds,
+            members,
         })
     }
 
-    /// A timed quest in the log whose time is up.
-    fn expired(&self, state: &State) -> Option<QuestId> {
-        state.log.iter().find_map(|active| {
-            let limit = self.world.data.quest(active.id)?.time_limit?.value;
-            (state.time > active.accepted_at + limit).then_some(active.id)
-        })
-    }
-
-    /// Whether a timed quest is in the log.
-    pub fn timed_active(&self, state: &State) -> bool {
-        state.log.iter().any(|active| {
-            self.world
-                .data
-                .quest(active.id)
-                .is_some_and(|quest| quest.time_limit.is_some())
-        })
-    }
-
-    /// The travel network for this state: walking or riding, with its known flight points.
-    fn network(&self, state: &State) -> Rc<Network> {
-        let mounted = state.level >= self.model.mount_level;
-        let none = BTreeSet::new();
-        let flights = if self.settings.flights == FlightAccess::None {
-            &none
-        } else {
-            &state.flights
+    /// `member` does `step` by itself, from wherever it is, with its own way of getting there
+    /// (its teleports, its flight points), while the others wait where the group is. It stays
+    /// away until everyone hearths. Alone, the step as it is.
+    fn alone(
+        &self,
+        state: &mut State,
+        member: usize,
+        step: &Step,
+    ) -> Result<StepReport, StepError> {
+        if state.members.len() < 2 {
+            return self.step(state, step);
+        }
+        let Some(character) = state.members.get(member) else {
+            return Err(StepError::Apart(member));
         };
+        // The hearth is everyone's, and nobody goes further alone from alone.
+        if matches!(step, Step::Alone(..) | Step::Hearth) {
+            return Err(StepError::Apart(member));
+        }
+        let solo = self.solo(member);
+        let mut apart = State {
+            time: state.time,
+            position: state.away.map_or(state.position, |away| away.position),
+            cleared: state.cleared.clone(),
+            members: vec![character.clone()],
+            away: None,
+        };
+        let report = solo.step(&mut apart, step)?;
+        let mut next = state.clone();
+        next.time = apart.time;
+        next.cleared = apart.cleared;
+        next.away = Some(Away {
+            member,
+            position: apart.position,
+        });
+        if let Some(own) = apart.members.pop() {
+            next.members[member] = own;
+        }
+        if let Some(expired) = self.expired(&next) {
+            return Err(StepError::TimeExpired(expired));
+        }
+        *state = next;
+        let took_part = report.members.first().is_none_or(|own| own.took_part);
+        let members: Vec<MemberReport> = state
+            .members
+            .iter()
+            .enumerate()
+            .map(|(index, character)| {
+                let own = index == member;
+                MemberReport {
+                    took_part: own && took_part,
+                    xp_gained: if own { report.xp_gained } else { 0 },
+                    en_route_xp: if own { report.en_route_xp } else { 0 },
+                    level: character.level,
+                    xp: character.xp,
+                }
+            })
+            .collect();
+        Ok(StepReport {
+            step: Step::Alone(member, Box::new(step.clone())),
+            xp_gained: members[0].xp_gained,
+            en_route_xp: members[0].en_route_xp,
+            level: state.main().level,
+            xp: state.main().xp,
+            members,
+            ..report
+        })
+    }
+
+    /// A simulator for the character at `member` alone.
+    fn solo(&self, member: usize) -> Rc<Simulator<'w>> {
+        self.solos
+            .borrow_mut()
+            .entry(member)
+            .or_insert_with(|| {
+                Rc::new(Simulator::new(
+                    self.world,
+                    Settings::solo(self.settings.members[member].clone(), self.settings.start),
+                    self.model.clone(),
+                ))
+            })
+            .clone()
+    }
+
+    /// Where the travel spells the character at `member` knows go: its own teleports and
+    /// portals, whether or not the group can use them.
+    pub fn own_teleports(&self, state: &State, member: usize) -> Vec<Position> {
+        let (Some(own), Some(character)) =
+            (self.settings.members.get(member), state.members.get(member))
+        else {
+            return Vec::new();
+        };
+        let data = self.world.data;
+        let mut places: Vec<Position> = data
+            .travel_spells
+            .iter()
+            .filter(|spell| spell.faction.is_none_or(|only| only == self.faction()))
+            .filter(|spell| spell.class == own.class && character.level >= spell.min_level)
+            .filter_map(|spell| {
+                data.zones
+                    .get(&spell.zone)
+                    .map(|zone| zone.world(spell.at[0], spell.at[1]))
+            })
+            .collect();
+        places.dedup();
+        places
+    }
+
+    /// Whether the character at `index` has done every objective of a quest in its log.
+    pub fn is_complete_for(&self, state: &State, index: usize, id: QuestId) -> bool {
+        state
+            .members
+            .get(index)
+            .is_some_and(|character| self.member_complete(character, id))
+    }
+
+    /// Seconds for characters to do things that take these, one after the other: one player
+    /// drives every client, switching between them.
+    fn one_after_another(&self, seconds: impl Iterator<Item = f32>) -> f32 {
+        let (total, count) = seconds.fold((0.0, 0), |(total, count), seconds| {
+            (total + seconds, count + 1)
+        });
+        if count == 0 {
+            0.0
+        } else {
+            total + self.model.switch_seconds * (count - 1) as f32
+        }
+    }
+
+    /// Seconds for `count` characters to each do something that takes `seconds`.
+    fn each(&self, count: usize, seconds: f32) -> f32 {
+        self.one_after_another(std::iter::repeat_n(seconds, count))
+    }
+
+    /// A timed quest in someone's log whose time is up.
+    fn expired(&self, state: &State) -> Option<QuestId> {
+        state
+            .members
+            .iter()
+            .flat_map(|character| &character.log)
+            .find_map(|active| {
+                let limit = self.world.data.quest(active.id)?.time_limit?.value;
+                (state.time > active.accepted_at + limit).then_some(active.id)
+            })
+    }
+
+    /// Whether a timed quest is in someone's log.
+    pub fn timed_active(&self, state: &State) -> bool {
+        state
+            .members
+            .iter()
+            .flat_map(|character| &character.log)
+            .any(|active| {
+                self.world
+                    .data
+                    .quest(active.id)
+                    .is_some_and(|quest| quest.time_limit.is_some())
+            })
+    }
+
+    /// The travel network for this state: walking, or riding once everyone has a mount, over
+    /// the flight points everyone knows. The group goes at its slowest character's speed.
+    pub(crate) fn network(&self, state: &State) -> Rc<Network> {
+        let mounted = state
+            .members
+            .iter()
+            .all(|character| character.level >= self.model.mount_level);
+        let flights = self.shared_flights(state);
+        let spells = self.travel_spells(state);
         let mut networks = self.networks.borrow_mut();
         if let Some(network) = networks
-            .get(flights)
+            .get(&*flights)
+            .and_then(|by_spells| by_spells.get(spells.as_slice()))
             .and_then(|pair| pair[usize::from(mounted)].clone())
         {
             return network;
         }
+        let data = self.world.data;
+        let teleports = spells
+            .iter()
+            .filter_map(|&index| {
+                let spell = &data.travel_spells[index];
+                let zone = data.zones.get(&spell.zone)?;
+                Some(travel::Teleport {
+                    name: spell.name.clone(),
+                    to: zone.world(spell.at[0], spell.at[1]),
+                    seconds: if spell.portal {
+                        self.model.travel.portal_seconds
+                    } else {
+                        self.model.travel.teleport_seconds
+                    },
+                })
+            })
+            .collect();
         let traveller = Traveller {
             faction: self.faction(),
             mounted,
-            flights: FlightAccess::Known(flights.clone()),
-            // Plainsrunning, Forever's Tauren racial. Assumed not to work mounted (verify).
-            speed_ramp: self.settings.race == Race::Tauren && !mounted,
+            flights: FlightAccess::Known(flights.clone().into_owned()),
+            // Plainsrunning, Forever's Tauren racial: only a group of Tauren keeps it up.
+            // Assumed not to work mounted (verify).
+            speed_ramp: !mounted
+                && self
+                    .settings
+                    .members
+                    .iter()
+                    .all(|member| member.race == Race::Tauren),
+            teleports,
         };
         let network = Rc::new(Network::new(self.world.data, self.model.travel, &traveller));
-        networks.entry(flights.clone()).or_default()[usize::from(mounted)] = Some(network.clone());
+        networks
+            .entry(flights.into_owned())
+            .or_default()
+            .entry(spells)
+            .or_default()[usize::from(mounted)] = Some(network.clone());
         network
+    }
+
+    /// The travel spells that take the group somewhere, by index in
+    /// `Dataset::travel_spells`: a portal someone can open, or a teleport everyone has.
+    fn travel_spells(&self, state: &State) -> Vec<usize> {
+        let faction = self.faction();
+        let knows = |spell: &model::TravelSpell, (member, character): (&Member, &MemberState)| {
+            member.class == spell.class && character.level >= spell.min_level
+        };
+        self.world
+            .data
+            .travel_spells
+            .iter()
+            .enumerate()
+            .filter(|(_, spell)| spell.faction.is_none_or(|only| only == faction))
+            .filter(|(_, spell)| {
+                if spell.portal {
+                    self.members(state).any(|pair| knows(spell, pair))
+                } else {
+                    self.members(state).all(|pair| knows(spell, pair))
+                }
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The flight points the group can fly between: the ones everyone knows. A character that
+    /// doesn't use flights (`FlightAccess::None`) knows none.
+    fn shared_flights<'s>(&self, state: &'s State) -> Cow<'s, BTreeSet<TaxiNodeId>> {
+        let mut known =
+            self.settings
+                .members
+                .iter()
+                .zip(&state.members)
+                .map(|(member, character)| {
+                    if member.flights == FlightAccess::None {
+                        &NO_FLIGHTS
+                    } else {
+                        &character.flights
+                    }
+                });
+        let Some(first) = known.next() else {
+            return Cow::Owned(BTreeSet::new());
+        };
+        let others: Vec<&BTreeSet<TaxiNodeId>> = known.collect();
+        if others.is_empty() {
+            Cow::Borrowed(first)
+        } else {
+            Cow::Owned(
+                first
+                    .iter()
+                    .filter(|node| others.iter().all(|known| known.contains(node)))
+                    .copied()
+                    .collect(),
+            )
+        }
     }
 
     /// Travel there, killing mobs that quests in the log need along the running legs.
@@ -518,7 +924,7 @@ impl<'w> Simulator<'w> {
                         start = node.position;
                     }
                 }
-                Leg::Transport { to: end, .. } => start = *end,
+                Leg::Transport { to: end, .. } | Leg::Teleport { to: end, .. } => start = *end,
             }
         }
         let mut rides_counted = false;
@@ -530,6 +936,10 @@ impl<'w> Simulator<'w> {
             match leg {
                 Leg::Run { to: end } => {
                     advance(state, network.run_time(&from, end).unwrap_or(0.0));
+                    tally.trail.push((tally.rides.len() as u32, *end));
+                    if network.ride(&from, end).is_some() {
+                        tally.elevators.push((from, *end));
+                    }
                     self.kill_along(state, from, *end, tally);
                     from = *end;
                     flying = false;
@@ -554,6 +964,14 @@ impl<'w> Simulator<'w> {
                     tally.rides.push(Ride::Transport {
                         route: route.clone(),
                         from,
+                        to: *end,
+                    });
+                    from = *end;
+                    flying = false;
+                }
+                Leg::Teleport { spell, to: end } => {
+                    tally.rides.push(Ride::Teleport {
+                        spell: spell.clone(),
                         to: *end,
                     });
                     from = *end;
@@ -585,7 +1003,7 @@ impl<'w> Simulator<'w> {
             let Some(npc) = self.world.data.npc(npc) else {
                 continue;
             };
-            if npc.rank.is_elite() && self.settings.group_size < 2 {
+            if npc.rank.is_elite() && self.settings.members.len() < 2 {
                 continue;
             }
             for (index, spawn) in npc.spawns.iter().enumerate() {
@@ -613,7 +1031,7 @@ impl<'w> Simulator<'w> {
                 continue;
             }
             let detour = 2.0 * offset * self.model.travel.winding / self.model.travel.run_speed;
-            let xp_before = tally.xp;
+            let xp_before = tally.xp.clone();
             let fighting = self.fight(state, npc, 1.0, tally);
             state.time += fighting + detour;
             state.cleared.push(Cleared {
@@ -622,7 +1040,11 @@ impl<'w> Simulator<'w> {
                 at: state.time,
             });
             tally.en_route_seconds += fighting + detour;
-            tally.en_route_xp += tally.xp - xp_before;
+            for ((en_route, now), before) in
+                tally.en_route_xp.iter_mut().zip(&tally.xp).zip(&xp_before)
+            {
+                *en_route += now - before;
+            }
             let entry = tally.en_route.entry(npc.id).or_default();
             entry.0 += 1;
             entry.1.extend(objectives);
@@ -637,7 +1059,7 @@ impl<'w> Simulator<'w> {
             .map_or(self.model.default_respawn, |respawn| respawn.value)
     }
 
-    /// Class trainers for this character's class that serve its faction.
+    /// Class trainers for the group's classes that serve its faction.
     pub fn trainers(&self) -> Vec<NpcId> {
         let faction = self.faction();
         self.world
@@ -650,27 +1072,47 @@ impl<'w> Simulator<'w> {
     }
 
     fn faction(&self) -> Faction {
-        self.settings.race.faction()
+        self.settings.members.faction()
     }
 
+    /// Whether the NPC trains someone in the group.
     fn trains_here(&self, npc: &Npc, faction: Faction) -> bool {
         npc.serves(faction)
             && !npc.spawns.is_empty()
-            && npc
-                .services
-                .contains(&Service::ClassTrainer(self.settings.class))
+            && self
+                .settings
+                .members
+                .iter()
+                .any(|member| npc.services.contains(&Service::ClassTrainer(member.class)))
     }
 
-    /// Professions from the settings, not yet learned, that this NPC teaches.
+    /// Professions from the settings, not yet learned by someone who wants them, that this NPC
+    /// teaches.
     pub fn teaches(&self, state: &State, npc: &Npc) -> Vec<Profession> {
+        let mut taught: Vec<Profession> = self
+            .members(state)
+            .flat_map(|(member, character)| self.teaches_member(member, character, npc))
+            .collect();
+        taught.sort();
+        taught.dedup();
+        taught
+    }
+
+    /// Professions from this character's settings, not yet learned, that this NPC teaches.
+    fn teaches_member(
+        &self,
+        member: &Member,
+        character: &MemberState,
+        npc: &Npc,
+    ) -> Vec<Profession> {
         if !npc.serves(self.faction()) || npc.spawns.is_empty() {
             return Vec::new();
         }
-        self.settings
+        member
             .professions
             .iter()
             .copied()
-            .filter(|profession| !state.professions.contains(profession))
+            .filter(|profession| !character.professions.contains(profession))
             .filter(|profession| {
                 npc.services
                     .contains(&Service::ProfessionTrainer(profession.skill()))
@@ -678,56 +1120,71 @@ impl<'w> Simulator<'w> {
             .collect()
     }
 
-    /// Trainers that teach a profession still to learn, leaving out professions a quest in the
-    /// log or one that can be accepted now gives as a book, unless the planner won't do that
+    /// Trainers that teach someone a profession still to learn, leaving out professions a quest
+    /// in their log or one they can accept now gives as a book, unless the planner won't do that
     /// quest (`wont_do`: skipped, or failed to simulate).
     pub fn profession_trainers(&self, state: &State, wont_do: &BTreeSet<QuestId>) -> Vec<NpcId> {
-        let from_books: BTreeSet<Profession> = self
-            .world
-            .data
-            .quests
-            .values()
-            .filter(|quest| !quest.rewards.profession_books.is_empty())
-            .filter(|quest| !wont_do.contains(&quest.id))
-            .filter(|quest| {
-                state.log.iter().any(|active| active.id == quest.id)
-                    || self.can_accept(state, quest.id).is_ok()
+        let from_books: Vec<BTreeSet<Profession>> = self
+            .members(state)
+            .map(|(member, character)| {
+                self.world
+                    .data
+                    .quests
+                    .values()
+                    .filter(|quest| !quest.rewards.profession_books.is_empty())
+                    .filter(|quest| !wont_do.contains(&quest.id))
+                    .filter(|quest| {
+                        character.has(quest.id)
+                            || self.member_can_accept(member, character, quest.id).is_ok()
+                    })
+                    .filter_map(|quest| book_choice(member, character, quest))
+                    .map(|book| book.profession)
+                    .collect()
             })
-            .filter_map(|quest| self.book_choice(state, quest))
-            .map(|book| book.profession)
             .collect();
         self.world
             .data
             .npcs
             .values()
             .filter(|npc| {
-                self.teaches(state, npc)
-                    .iter()
-                    .any(|profession| !from_books.contains(profession))
+                self.members(state)
+                    .zip(&from_books)
+                    .any(|((member, character), books)| {
+                        self.teaches_member(member, character, npc)
+                            .iter()
+                            .any(|profession| !books.contains(profession))
+                    })
             })
             .map(|npc| npc.id)
             .collect()
     }
 
+    /// Everyone learns the professions from their settings that the trainer teaches.
     fn learn(&self, state: &mut State, npc: NpcId, tally: &mut Tally) -> Result<(), StepError> {
         let trainer = self
             .world
             .data
             .npc(npc)
             .ok_or(StepError::NothingToLearn(npc))?;
-        let professions = self.teaches(state, trainer);
-        if professions.is_empty() {
+        if self.teaches(state, trainer).is_empty() {
             return Err(StepError::NothingToLearn(npc));
         }
         let (position, _) = self
             .nearest(state, &trainer.spawns)
             .ok_or_else(|| StepError::Unreachable(trainer.name.clone()))?;
         self.go(state, position, tally)?;
-        state.time += self.model.train_seconds;
-        for profession in professions {
-            state.professions.insert(profession);
-            state.skills.entry(profession).or_insert(1);
+        let mut learners = Vec::with_capacity(state.members.len());
+        for (member, character) in self.settings.members.iter().zip(&mut state.members) {
+            let professions = self.teaches_member(member, character, trainer);
+            learners.push(!professions.is_empty());
+            for profession in professions {
+                character.professions.insert(profession);
+                character.skills.entry(profession).or_insert(1);
+            }
         }
+        let count = learners.iter().filter(|learns| **learns).count();
+        state.time += self.each(count, self.model.train_seconds);
+        tally.took_part = Some(learners);
         Ok(())
     }
 
@@ -747,8 +1204,8 @@ impl<'w> Simulator<'w> {
         })
     }
 
-    /// Flight masters whose flight path this character could learn and doesn't know yet,
-    /// with their flight point. Empty unless it learns flight points as it goes.
+    /// Flight masters whose flight path someone who learns them as they go could learn and
+    /// doesn't know yet, with their flight point.
     pub fn flight_masters(&self, state: &State) -> Vec<(NpcId, TaxiNodeId)> {
         if !self.discovers_flights() {
             return Vec::new();
@@ -758,10 +1215,16 @@ impl<'w> Simulator<'w> {
             .npcs
             .values()
             .filter_map(|npc| Some((npc.id, self.flight_point_of(npc)?)))
-            .filter(|(_, node)| !state.flights.contains(node))
+            .filter(|(_, node)| {
+                self.members(state).any(|(member, character)| {
+                    matches!(member.flights, FlightAccess::Known(_))
+                        && !character.flights.contains(node)
+                })
+            })
             .collect()
     }
 
+    /// Everyone who doesn't know the flight path learns it.
     fn flight_path(
         &self,
         state: &mut State,
@@ -776,19 +1239,30 @@ impl<'w> Simulator<'w> {
         let node = self
             .flight_point_of(master)
             .ok_or(StepError::NotFlightMaster(npc))?;
-        if state.flights.contains(&node) {
+        if state
+            .members
+            .iter()
+            .all(|character| character.flights.contains(&node))
+        {
             return Err(StepError::FlightPathKnown(npc));
         }
         let (position, _) = self
             .nearest(state, &master.spawns)
             .ok_or_else(|| StepError::Unreachable(master.name.clone()))?;
         self.go(state, position, tally)?;
-        // Talking to the flight master learns the path.
-        state.time += self.model.accept_seconds;
-        state.flights.insert(node);
+        // Talking to the flight master learns the path, for each who doesn't know it.
+        let learners: Vec<bool> = state
+            .members
+            .iter_mut()
+            .map(|character| character.flights.insert(node))
+            .collect();
+        let count = learners.iter().filter(|learns| **learns).count();
+        state.time += self.each(count, self.model.accept_seconds);
+        tally.took_part = Some(learners);
         Ok(())
     }
 
+    /// Everyone the trainer trains learns the spells for their level.
     fn train(&self, state: &mut State, npc: NpcId, tally: &mut Tally) -> Result<(), StepError> {
         let trainer = self
             .world
@@ -800,20 +1274,40 @@ impl<'w> Simulator<'w> {
             .nearest(state, &trainer.spawns)
             .ok_or_else(|| StepError::Unreachable(trainer.name.clone()))?;
         self.go(state, position, tally)?;
-        state.time += self.model.train_seconds;
-        state.trained_level = state.level;
+        let trained: Vec<bool> = self
+            .settings
+            .members
+            .iter()
+            .map(|member| {
+                trainer
+                    .services
+                    .contains(&Service::ClassTrainer(member.class))
+            })
+            .collect();
+        for (character, trains) in state.members.iter_mut().zip(&trained) {
+            if *trains {
+                character.trained_level = character.level;
+            }
+        }
+        let count = trained.iter().filter(|trains| **trains).count();
+        state.time += self.each(count, self.model.train_seconds);
+        tally.took_part = Some(trained);
         Ok(())
     }
 
     /// NPCs that could advance an unfinished objective of a quest in the log.
     fn wanted_npcs(&self, state: &State) -> BTreeSet<NpcId> {
         let mut wanted = BTreeSet::new();
-        for active in &state.log {
+        for (character, active) in state
+            .members
+            .iter()
+            .flat_map(|character| character.log.iter().map(move |active| (character, active)))
+        {
             let Some(quest) = self.world.data.quest(active.id) else {
                 continue;
             };
             for (index, objective) in quest.objectives.iter().enumerate() {
-                if self.remaining(state, active.id, index, objective) <= DONE_EPSILON {
+                if self.left(character, active.id, index, objective) <= DONE_EPSILON {
                     continue;
                 }
                 match objective {
@@ -836,17 +1330,21 @@ impl<'w> Simulator<'w> {
         wanted
     }
 
-    /// Unfinished objectives that killing this NPC advances. Items a vendor sells don't count:
-    /// buying them is quicker than hoping for drops.
+    /// Unfinished objectives, anyone's, that killing this NPC advances. Items a vendor sells
+    /// don't count: buying them is quicker than hoping for drops.
     fn advanced_by(&self, state: &State, npc: NpcId) -> Vec<(QuestId, usize)> {
         let drops = self.world.npc_drops(npc);
         let mut advanced = Vec::new();
-        for active in &state.log {
+        for (character, active) in state
+            .members
+            .iter()
+            .flat_map(|character| character.log.iter().map(move |active| (character, active)))
+        {
             let Some(quest) = self.world.data.quest(active.id) else {
                 continue;
             };
             for (index, objective) in quest.objectives.iter().enumerate() {
-                if self.remaining(state, active.id, index, objective) <= DONE_EPSILON {
+                if self.left(character, active.id, index, objective) <= DONE_EPSILON {
                     continue;
                 }
                 let advances = match objective {
@@ -865,7 +1363,7 @@ impl<'w> Simulator<'w> {
                     }
                     _ => false,
                 };
-                if advances {
+                if advances && !advanced.contains(&(active.id, index)) {
                     advanced.push((active.id, index));
                 }
             }
@@ -886,11 +1384,21 @@ impl<'w> Simulator<'w> {
         self.world.data.quest(id).ok_or(StepError::UnknownQuest(id))
     }
 
+    /// Everyone who can takes the quest.
     fn accept(&self, state: &mut State, id: QuestId, tally: &mut Tally) -> Result<(), StepError> {
         let quest = self.can_accept(state, id)?;
+        let takers: Vec<usize> = self
+            .members(state)
+            .enumerate()
+            .filter(|(_, (member, character))| {
+                self.member_can_accept(member, character, id).is_ok()
+            })
+            .map(|(index, _)| index)
+            .collect();
         let givers = self.endpoint_positions(&quest.starts);
         if givers.is_empty() {
-            // Started by an item: get it first (usually a drop), then use it where it is.
+            // Started by an item, one each: get them first (usually drops), then use them where
+            // they are.
             let item = quest
                 .starts
                 .iter()
@@ -899,64 +1407,145 @@ impl<'w> Simulator<'w> {
                     _ => None,
                 })
                 .ok_or_else(|| StepError::Unreachable(quest.name.clone()))?;
-            self.obtain(state, item, 1.0, tally)?;
+            self.obtain(state, item, takers.len() as f32, takers.len(), tally)?;
         } else {
             let (position, _) = self
                 .nearest(state, &givers)
                 .ok_or_else(|| StepError::Unreachable(quest.name.clone()))?;
             self.go(state, position, tally)?;
         }
-        state.time += self.model.accept_seconds;
-        let progress = quest
-            .objectives
-            .iter()
-            .map(|objective| match objective {
-                Objective::Collect {
-                    materials_for: Some(profession),
-                    count,
-                    ..
-                } if self.settings.materials_on_hand.contains(profession) => f32::from(count.value),
-                _ => 0.0,
-            })
-            .collect();
-        state.log.push(ActiveQuest {
-            id,
-            accepted_at: state.time,
-            progress,
-        });
+        state.time += self.each(takers.len(), self.model.accept_seconds);
+        tally.took_part = Some(
+            (0..state.members.len())
+                .map(|index| takers.contains(&index))
+                .collect(),
+        );
+        for index in takers {
+            let member = &self.settings.members[index];
+            let progress = quest
+                .objectives
+                .iter()
+                .map(|objective| match objective {
+                    Objective::Collect {
+                        materials_for: Some(profession),
+                        count,
+                        ..
+                    } if member.materials_on_hand.contains(profession) => f32::from(count.value),
+                    _ => 0.0,
+                })
+                .collect();
+            state.members[index].log.push(ActiveQuest {
+                id,
+                accepted_at: state.time,
+                progress,
+            });
+        }
         Ok(())
     }
 
-    /// Whether the quest can be accepted in this state (ignoring travel): not done or active,
-    /// room in the log, level, race and class, prerequisites, exclusions.
+    /// Whether someone in the group can accept the quest in this state (ignoring travel), or
+    /// else why the main character can't.
     pub fn can_accept(&self, state: &State, id: QuestId) -> Result<&'w Quest, StepError> {
+        let mut why = None;
+        for (member, character) in self.members(state) {
+            match self.member_can_accept(member, character, id) {
+                Ok(quest) => return Ok(quest),
+                Err(error) => {
+                    why.get_or_insert(error);
+                }
+            }
+        }
+        Err(why.unwrap_or(StepError::UnknownQuest(id)))
+    }
+
+    /// Whether the character at `index` can accept the quest in this state (ignoring travel).
+    pub fn can_accept_for(&self, state: &State, index: usize, id: QuestId) -> bool {
+        match (self.settings.members.get(index), state.members.get(index)) {
+            (Some(member), Some(character)) => {
+                self.member_can_accept(member, character, id).is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the class trainer `npc` trains the character at `index`.
+    pub fn trains(&self, npc: NpcId, index: usize) -> bool {
+        match (self.world.data.npc(npc), self.settings.members.get(index)) {
+            (Some(trainer), Some(member)) => {
+                trainer.serves(self.faction())
+                    && trainer
+                        .services
+                        .contains(&Service::ClassTrainer(member.class))
+            }
+            _ => false,
+        }
+    }
+
+    /// The group meets where the settings start: each character as its own route left it
+    /// (`ends`, a state per character, alone or the main of its group), with the clock at 0.
+    /// The way there isn't counted: the player brings the others along.
+    pub fn meet(&self, ends: &[State]) -> State {
+        let members = self
+            .settings
+            .members
+            .iter()
+            .zip(ends)
+            .map(|(_, end)| {
+                let mut character = end.main().clone();
+                // Their own clocks: what was left of a cooldown or a quest timer is left now.
+                character.hearth_ready_at -= end.time;
+                for active in &mut character.log {
+                    active.accepted_at -= end.time;
+                }
+                character
+            })
+            .collect::<Vec<_>>();
+        let fresh = self.start();
+        State {
+            time: 0.0,
+            position: self.settings.start,
+            cleared: Vec::new(),
+            away: None,
+            // Anyone without a route of their own starts fresh.
+            members: members
+                .into_iter()
+                .chain(fresh.members.into_iter().skip(ends.len()))
+                .collect(),
+        }
+    }
+
+    /// Whether this character can accept the quest (ignoring travel): not done or active, room
+    /// in the log, level, race and class, prerequisites, exclusions.
+    fn member_can_accept(
+        &self,
+        member: &Member,
+        character: &MemberState,
+        id: QuestId,
+    ) -> Result<&'w Quest, StepError> {
         let quest = self.quest(id)?;
-        if state.completed.contains(&id) {
+        if character.completed.contains(&id) {
             return Err(StepError::AlreadyDone(id));
         }
-        if state.log.iter().any(|active| active.id == id) {
+        if character.has(id) {
             return Err(StepError::AlreadyActive(id));
         }
-        if state.log.len() >= QUEST_LOG_SIZE {
+        if character.log.len() >= QUEST_LOG_SIZE {
             return Err(StepError::LogFull);
         }
-        if state.level < quest.min_level {
+        if character.level < quest.min_level {
             return Err(StepError::LevelTooLow {
                 quest: id,
                 needed: quest.min_level,
             });
         }
-        if !quest
-            .requirements
-            .allows(self.settings.race, self.settings.class)
-        {
+        if !quest.requirements.allows(member.race, member.class) {
             return Err(StepError::NotAllowed(id));
         }
         // Skill levels aren't modelled: a profession quest needs the profession learned, and
         // only asks for skill 1.
         if let Some(skill) = &quest.requirements.skill {
             let learned = Profession::from_skill(skill.skill)
-                .is_some_and(|profession| state.professions.contains(&profession));
+                .is_some_and(|profession| character.professions.contains(&profession));
             if !learned || skill.min > 1 {
                 return Err(StepError::MissingProfession {
                     quest: id,
@@ -968,7 +1557,7 @@ impl<'w> Simulator<'w> {
         if let Some(&missing) = prerequisites
             .all_of
             .iter()
-            .find(|quest| !state.completed.contains(quest))
+            .find(|quest| !character.completed.contains(quest))
         {
             return Err(StepError::MissingPrerequisite { quest: id, missing });
         }
@@ -976,27 +1565,37 @@ impl<'w> Simulator<'w> {
             && !prerequisites
                 .any_of
                 .iter()
-                .any(|quest| state.completed.contains(quest))
+                .any(|quest| character.completed.contains(quest))
         {
             return Err(StepError::MissingPrerequisite {
                 quest: id,
                 missing: prerequisites.any_of[0],
             });
         }
-        if let Some(&by) = prerequisites.exclusive_with.iter().find(|other| {
-            state.completed.contains(other) || state.log.iter().any(|active| active.id == **other)
-        }) {
+        if let Some(&by) = prerequisites
+            .exclusive_with
+            .iter()
+            .find(|other| character.completed.contains(other) || character.has(**other))
+        {
             return Err(StepError::Excluded { quest: id, by });
         }
         Ok(quest)
     }
 
-    /// Whether every objective of an active quest is done.
+    /// Whether someone has the quest in their log, and everyone who has it has done all its
+    /// objectives.
     pub fn is_complete(&self, state: &State, id: QuestId) -> bool {
-        let (Some(quest), Some(active)) = (
-            self.world.data.quest(id),
-            state.log.iter().find(|active| active.id == id),
-        ) else {
+        let mut holders = state
+            .members
+            .iter()
+            .filter(|character| character.has(id))
+            .peekable();
+        holders.peek().is_some() && holders.all(|character| self.member_complete(character, id))
+    }
+
+    /// Whether every objective of a quest in this character's log is done.
+    fn member_complete(&self, character: &MemberState, id: QuestId) -> bool {
+        let (Some(quest), Some(active)) = (self.world.data.quest(id), character.active(id)) else {
             return false;
         };
         quest
@@ -1006,16 +1605,22 @@ impl<'w> Simulator<'w> {
             .all(|(objective, progress)| *progress >= f32::from(objective.count()) - DONE_EPSILON)
     }
 
-    /// XP per second from grinding same-level normal mobs: the baseline a quest has to beat.
+    /// XP per second for each character from grinding same-level normal mobs, everyone at
+    /// `level`: the baseline a quest has to beat.
     pub fn grind_rate(&self, level: u8) -> f32 {
-        let xp = xp::group_share(xp::mob_xp(level, level, false), self.settings.group_size);
-        let seconds = self.model.kill_time(
-            self.settings.class,
-            self.settings.group_size,
+        let size = self.size();
+        let xp = xp::group_share(
+            xp::mob_xp(level, level, false),
+            size,
             level,
-            f32::from(level),
-            false,
-        ) + GRIND_SPACING * self.model.travel.winding / self.model.travel.run_speed;
+            u32::from(level) * u32::from(size),
+        );
+        let alone = self.settings.members.iter().map(|member| {
+            self.model
+                .kill_time(member.class, level, f32::from(level), false)
+        });
+        let seconds = self.model.group_kill_time(alone)
+            + GRIND_SPACING * self.model.travel.winding / self.model.travel.run_speed;
         xp as f32 / seconds
     }
 
@@ -1054,12 +1659,29 @@ impl<'w> Simulator<'w> {
             .collect()
     }
 
+    /// The group works the quest's objectives until everyone who has it is done.
     fn complete(&self, state: &mut State, id: QuestId, tally: &mut Tally) -> Result<(), StepError> {
         let quest = self.quest(id)?;
-        if !state.log.iter().any(|active| active.id == id) {
+        if !state.members.iter().any(|character| character.has(id)) {
             return Err(StepError::NotActive(id));
         }
-        for (index, objective) in quest.objectives.iter().enumerate() {
+        tally.took_part = Some(state.members.iter().map(|c| c.has(id)).collect());
+        let pending: Vec<usize> = quest
+            .objectives
+            .iter()
+            .enumerate()
+            .filter(|(index, objective)| {
+                self.remaining(state, id, *index, objective) > DONE_EPSILON
+            })
+            .map(|(index, _)| index)
+            .collect();
+        // People to talk to (Touring the Grounds' four, around the Bulwark): nearest first.
+        let order: Vec<usize> = match talk_order(self.world.data, quest, state.position, &pending) {
+            Some(talks) => talks.into_iter().map(|(index, _)| index).collect(),
+            None => pending,
+        };
+        for index in order {
+            let objective = &quest.objectives[index];
             let remaining = self.remaining(state, id, index, objective);
             if remaining <= DONE_EPSILON {
                 continue;
@@ -1067,22 +1689,63 @@ impl<'w> Simulator<'w> {
             self.work(state, id, index, objective, remaining, tally)?;
             // The expected work is done; close any rounding gap so the objective counts as
             // complete.
-            let left = self.remaining(state, id, index, objective);
-            if left > 0.0 {
-                self.add_progress(state, id, index, left);
-            }
+            self.finish_objective(state, id, index, objective);
         }
         Ok(())
     }
 
+    /// What the group still has to do for an objective. Everyone needs their own items, uses
+    /// of objects and uses on creatures, so those add up; kill credit is shared, and exploring
+    /// a place counts for everyone there, so of the rest it is the most anyone still needs.
     fn remaining(&self, state: &State, id: QuestId, index: usize, objective: &Objective) -> f32 {
-        state
-            .log
+        let left = state
+            .members
             .iter()
-            .find(|active| active.id == id)
-            .map_or(0.0, |active| {
-                f32::from(objective.count()) - active.progress.get(index).copied().unwrap_or(0.0)
-            })
+            .map(|character| self.left(character, id, index, objective));
+        match objective {
+            Objective::Collect { .. } | Objective::Interact { .. } | Objective::UseOn { .. } => {
+                left.sum()
+            }
+            _ => left.fold(0.0, f32::max),
+        }
+    }
+
+    /// How many characters still have this objective to do.
+    fn needing(&self, state: &State, id: QuestId, index: usize, objective: &Objective) -> usize {
+        state
+            .members
+            .iter()
+            .filter(|character| self.left(character, id, index, objective) > DONE_EPSILON)
+            .count()
+    }
+
+    /// What this character still has to do for an objective (0 without the quest).
+    fn left(
+        &self,
+        character: &MemberState,
+        id: QuestId,
+        index: usize,
+        objective: &Objective,
+    ) -> f32 {
+        character.active(id).map_or(0.0, |active| {
+            f32::from(objective.count()) - active.progress.get(index).copied().unwrap_or(0.0)
+        })
+    }
+
+    /// Mark the objective done for everyone who has the quest.
+    fn finish_objective(
+        &self,
+        state: &mut State,
+        id: QuestId,
+        index: usize,
+        objective: &Objective,
+    ) {
+        for character in &mut state.members {
+            let left = self.left(character, id, index, objective);
+            if left > 0.0 {
+                add_progress(character, id, index, left);
+            }
+        }
     }
 
     fn work(
@@ -1127,12 +1790,13 @@ impl<'w> Simulator<'w> {
                     .data
                     .item(*item)
                     .ok_or_else(|| StepError::Unreachable(item.to_string()))?;
-                self.obtain(state, item, remaining, tally)
+                let buyers = self.needing(state, id, index, objective);
+                self.obtain(state, item, remaining, buyers, tally)
             }
             Objective::Interact { object, .. } => self.use_object(state, *object, remaining, tally),
             Objective::UseOn { npc, .. } => {
                 self.use_on(state, *npc, remaining, tally)?;
-                self.add_progress(state, id, index, remaining);
+                self.finish_objective(state, id, index, objective);
                 Ok(())
             }
             Objective::Explore { position, radius } => {
@@ -1141,7 +1805,38 @@ impl<'w> Simulator<'w> {
                     center: *position,
                     radius: *radius,
                 });
-                self.add_progress(state, id, index, remaining);
+                self.finish_objective(state, id, index, objective);
+                Ok(())
+            }
+            Objective::Escort { to, radius, .. } => {
+                // To where they start (the quest giver's spot nearest the end), wait for them to
+                // be free, then their walk at their pace and their script. Everyone in the group
+                // escorts together.
+                let quest = self.quest(id)?;
+                let start = self
+                    .endpoint_positions(&quest.starts)
+                    .into_iter()
+                    .filter_map(|from| Some((from.distance(to)?, from)))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, from)| from);
+                if let Some(start) = start {
+                    self.go(state, start, tally)?;
+                }
+                let (length, waiting) = self
+                    .network(state)
+                    .run_way(&state.position, to)
+                    .ok_or_else(|| StepError::Unreachable(format!("{to:?}")))?;
+                state.time += self.model.escort_wait_seconds
+                    + length / self.model.escort_speed.max(0.1)
+                    + waiting
+                    + self.model.escort_script_seconds;
+                state.position = *to;
+                tally.trail.push((tally.rides.len() as u32, *to));
+                tally.areas.push(WorkArea {
+                    center: *to,
+                    radius: *radius,
+                });
+                self.finish_objective(state, id, index, objective);
                 Ok(())
             }
             Objective::Talk { npc } => {
@@ -1150,60 +1845,74 @@ impl<'w> Simulator<'w> {
                     .and_then(|spawns| self.nearest(state, &spawns))
                     .ok_or_else(|| StepError::Unreachable(npc.to_string()))?;
                 self.go(state, position, tally)?;
-                state.time += self.model.accept_seconds;
-                self.add_progress(state, id, index, remaining);
+                let talkers = self.needing(state, id, index, objective);
+                state.time += self.each(talkers, self.model.accept_seconds);
+                self.finish_objective(state, id, index, objective);
                 Ok(())
             }
             Objective::Skill { profession, level } => {
-                if !state.professions.contains(profession) {
-                    return Err(StepError::Unreachable(format!(
-                        "{} isn't learned",
-                        profession.name()
-                    )));
-                }
-                let current = state.skills.get(profession).copied().unwrap_or(1);
-                let points = level.saturating_sub(current);
+                // Everyone who still needs it levels their own skill, one after the other.
                 let per_point = self
                     .model
                     .skill_point_seconds
                     .get(profession)
                     .copied()
                     .unwrap_or(self.model.default_skill_point_seconds);
-                state.time += f32::from(points) * per_point;
-                state.skills.insert(*profession, current.max(*level));
-                self.add_progress(state, id, index, remaining);
+                let mut points = Vec::with_capacity(state.members.len());
+                for character in &mut state.members {
+                    if self.left(character, id, index, objective) <= DONE_EPSILON {
+                        continue;
+                    }
+                    if !character.professions.contains(profession) {
+                        return Err(StepError::Unreachable(format!(
+                            "{} isn't learned",
+                            profession.name()
+                        )));
+                    }
+                    let current = character.skills.get(profession).copied().unwrap_or(1);
+                    points.push(level.saturating_sub(current));
+                    character.skills.insert(*profession, current.max(*level));
+                }
+                state.time += self.one_after_another(
+                    points
+                        .into_iter()
+                        .map(|points| f32::from(points) * per_point),
+                );
+                self.finish_objective(state, id, index, objective);
                 Ok(())
             }
             Objective::Cast { .. } => {
-                // Right where the character is: a cast and the global cooldown.
-                state.time += self.model.cast_seconds;
-                self.add_progress(state, id, index, remaining);
+                // Right where the group is: each casts, with the global cooldown.
+                let casters = self.needing(state, id, index, objective);
+                state.time += self.each(casters, self.model.cast_seconds);
+                self.finish_objective(state, id, index, objective);
                 Ok(())
             }
         }
     }
 
-    /// Get `amount` of an item (expected, per group member) from its quickest source: kills
-    /// for a drop, uses for an object, or a trip to a vendor. Kills and uses credit every
-    /// active quest as usual.
+    /// Get `amount` of an item (expected, for the whole group) from its quickest source: kills
+    /// for a drop, uses for an object, or a trip to a vendor, where each of the `buyers` buys
+    /// their own. Kills and uses credit every active quest as usual.
     fn obtain(
         &self,
         state: &mut State,
         item: &model::Item,
         amount: f32,
+        buyers: usize,
         tally: &mut Tally,
     ) -> Result<(), StepError> {
-        let group = f32::from(self.settings.group_size.max(1));
+        let buying = self.each(buyers, self.model.buy_seconds);
         // Each source on its own; take the one expected to be quickest.
         let mut best: Option<(f32, &ItemSource)> = None;
         for source in &item.sources {
             let cost = match source {
                 ItemSource::Drop { npc, chance } => {
-                    let kills = amount * group / crate::world::expected_chance(&chance.value);
+                    let kills = amount / crate::world::expected_chance(&chance.value);
                     self.kill_estimate(state, *npc, kills)
                 }
                 ItemSource::Object { object, chance } => {
-                    let uses = amount * group / crate::world::expected_chance(&chance.value);
+                    let uses = amount / crate::world::expected_chance(&chance.value);
                     self.use_estimate(state, *object, uses)
                 }
                 ItemSource::Vendor { npc } => self
@@ -1211,9 +1920,7 @@ impl<'w> Simulator<'w> {
                     .data
                     .npc(*npc)
                     .and_then(|npc| self.nearest(state, &npc.spawns))
-                    .map_or(f32::INFINITY, |(_, seconds)| {
-                        seconds + self.model.buy_seconds
-                    }),
+                    .map_or(f32::INFINITY, |(_, seconds)| seconds + buying),
             };
             if cost.is_finite() && best.is_none_or(|(current, _)| cost < current) {
                 best = Some((cost, source));
@@ -1222,11 +1929,11 @@ impl<'w> Simulator<'w> {
         let (_, source) = best.ok_or_else(|| StepError::Unreachable(item.name.clone()))?;
         match source {
             ItemSource::Drop { npc, chance } => {
-                let kills = amount * group / crate::world::expected_chance(&chance.value);
+                let kills = amount / crate::world::expected_chance(&chance.value);
                 self.kill(state, *npc, kills, tally)
             }
             ItemSource::Object { object, chance } => {
-                let uses = amount * group / crate::world::expected_chance(&chance.value);
+                let uses = amount / crate::world::expected_chance(&chance.value);
                 self.use_object(state, *object, uses, tally)
             }
             ItemSource::Vendor { npc } => {
@@ -1235,17 +1942,9 @@ impl<'w> Simulator<'w> {
                     .and_then(|spawns| self.nearest(state, &spawns))
                     .ok_or_else(|| StepError::Unreachable(npc.to_string()))?;
                 self.go(state, position, tally)?;
-                state.time += self.model.buy_seconds;
+                state.time += buying;
                 Ok(())
             }
-        }
-    }
-
-    fn add_progress(&self, state: &mut State, id: QuestId, index: usize, amount: f32) {
-        if let Some(active) = state.log.iter_mut().find(|active| active.id == id)
-            && let Some(progress) = active.progress.get_mut(index)
-        {
-            *progress += amount;
         }
     }
 
@@ -1357,16 +2056,23 @@ impl<'w> Simulator<'w> {
         spot.spacing * self.model.travel.winding / self.model.travel.run_speed
     }
 
-    /// Expected fighting seconds per kill of this NPC at the current level, without walking.
+    /// Expected fighting seconds per kill of this NPC for the group at its levels, without
+    /// walking.
     fn fight_seconds(&self, state: &State, npc: &Npc) -> f32 {
         let mob_level = (f32::from(npc.level.min) + f32::from(npc.level.max)) / 2.0;
-        self.model.kill_time(
-            self.settings.class,
-            self.settings.group_size,
-            state.level,
-            mob_level,
-            npc.rank.is_elite(),
-        ) * self.npc_factor(npc.id)
+        let elite = npc.rank.is_elite();
+        let alone = self.members(state).map(|(member, character)| {
+            self.model
+                .kill_time(member.class, character.level, mob_level, elite)
+                * self.model.untrained_factor(self.ranks_due(character))
+        });
+        self.model.group_kill_time(alone) * self.npc_factor(npc.id)
+    }
+
+    /// Class spell ranks a character has reached but not trained.
+    pub fn ranks_due(&self, character: &MemberState) -> u8 {
+        self.model
+            .ranks_due(character.level, character.trained_level)
     }
 
     /// Expected seconds for `kills` kills of an NPC, travel included; infinite when it can't be
@@ -1562,12 +2268,28 @@ impl<'w> Simulator<'w> {
     fn fight(&self, state: &mut State, npc: &Npc, weight: f32, tally: &mut Tally) -> f32 {
         let seconds = weight * self.fight_seconds(state, npc);
         let elite = npc.rank.is_elite();
-        let expected = xp::mob_xp_expected(state.level, npc.level.min, npc.level.max, elite);
-        let base =
-            (xp::group_share_expected(expected, self.settings.group_size) * weight).round() as u32;
-        let rested = base.min(state.rested);
-        state.rested -= rested;
-        self.gain_xp(state, base + rested, tally);
+        // Worked out at the group's highest level, then shared by level.
+        let highest = state
+            .members
+            .iter()
+            .map(|character| character.level)
+            .max()
+            .unwrap_or(1);
+        let level_sum: u32 = state
+            .members
+            .iter()
+            .map(|character| u32::from(character.level))
+            .sum();
+        let expected = xp::mob_xp_expected(highest, npc.level.min, npc.level.max, elite);
+        let size = self.size();
+        for (index, character) in state.members.iter_mut().enumerate() {
+            let share = xp::group_share_expected(expected, size, character.level, level_sum);
+            let base = (share * weight).round() as u32;
+            let rested = base.min(character.rested);
+            character.rested -= rested;
+            gain_xp(character, base + rested);
+            tally.xp[index] += base + rested;
+        }
         tally.kills += weight;
         self.credit_kill(state, npc.id, weight);
         seconds
@@ -1633,9 +2355,15 @@ impl<'w> Simulator<'w> {
     /// A kill (or `weight` of an expected one) counts for every active quest that wants the
     /// NPC or its drops.
     fn credit_kill(&self, state: &mut State, npc: NpcId, weight: f32) {
-        let group = f32::from(self.settings.group_size.max(1));
+        // Drops are shared out between the characters who still need them.
+        let needers = self.needers(state);
+        let share = |item: &ItemId| needers.items.get(item).copied().unwrap_or(1) as f32;
         let drops = self.world.npc_drops(npc);
-        for active in &mut state.log {
+        for active in state
+            .members
+            .iter_mut()
+            .flat_map(|character| &mut character.log)
+        {
             let Some(quest) = self.world.data.quest(active.id) else {
                 continue;
             };
@@ -1646,7 +2374,7 @@ impl<'w> Simulator<'w> {
                     Objective::Collect { item, .. } => drops
                         .iter()
                         .find(|(drop, _)| drop == item)
-                        .map_or(0.0, |(_, chance)| chance / group),
+                        .map_or(0.0, |(_, chance)| chance / share(item)),
                     _ => 0.0,
                 };
                 *progress = (*progress + gained * weight).min(f32::from(objective.count()));
@@ -1654,20 +2382,67 @@ impl<'w> Simulator<'w> {
         }
     }
 
+    /// A use (or `weight` of an expected one) counts for one character who still needs to use
+    /// the object, and its loot goes to one who needs it: shared out evenly.
+    /// How many characters still need each item, and each object to use, for their quests.
+    /// Alone, the lists are empty: the one character is the only one.
+    fn needers(&self, state: &State) -> Needers {
+        let mut needers = Needers::default();
+        if state.members.len() < 2 {
+            return needers;
+        }
+        for character in &state.members {
+            let mut items = BTreeSet::new();
+            let mut objects = BTreeSet::new();
+            for active in &character.log {
+                let Some(quest) = self.world.data.quest(active.id) else {
+                    continue;
+                };
+                for (objective, progress) in quest.objectives.iter().zip(&active.progress) {
+                    if *progress >= f32::from(objective.count()) - DONE_EPSILON {
+                        continue;
+                    }
+                    match objective {
+                        Objective::Collect { item, .. } => {
+                            items.insert(*item);
+                        }
+                        Objective::Interact { object, .. } => {
+                            objects.insert(*object);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for item in items {
+                *needers.items.entry(item).or_default() += 1;
+            }
+            for object in objects {
+                *needers.objects.entry(object).or_default() += 1;
+            }
+        }
+        needers
+    }
+
     fn credit_object(&self, state: &mut State, object: ObjectId, weight: f32) {
-        let group = f32::from(self.settings.group_size.max(1));
+        let needers = self.needers(state);
+        let share = |item: &ItemId| needers.items.get(item).copied().unwrap_or(1) as f32;
+        let users = needers.objects.get(&object).copied().unwrap_or(1) as f32;
         let drops = self.world.object_drops(object);
-        for active in &mut state.log {
+        for active in state
+            .members
+            .iter_mut()
+            .flat_map(|character| &mut character.log)
+        {
             let Some(quest) = self.world.data.quest(active.id) else {
                 continue;
             };
             for (objective, progress) in quest.objectives.iter().zip(active.progress.iter_mut()) {
                 let gained = match objective {
-                    Objective::Interact { object: target, .. } if *target == object => 1.0,
+                    Objective::Interact { object: target, .. } if *target == object => 1.0 / users,
                     Objective::Collect { item, .. } => drops
                         .iter()
                         .find(|(drop, _)| drop == item)
-                        .map_or(0.0, |(_, chance)| chance / group),
+                        .map_or(0.0, |(_, chance)| chance / share(item)),
                     _ => 0.0,
                 };
                 *progress = (*progress + gained * weight).min(f32::from(objective.count()));
@@ -1675,32 +2450,16 @@ impl<'w> Simulator<'w> {
         }
     }
 
-    fn gain_xp(&self, state: &mut State, amount: u32, tally: &mut Tally) {
-        tally.xp += amount;
-        state.xp += amount;
-        while let Some(needed) = xp::to_next_level(state.level) {
-            if state.xp < needed {
-                return;
-            }
-            state.xp -= needed;
-            state.level += 1;
-        }
-        state.xp = 0;
-    }
-
+    /// Everyone who has done the quest hands it in; the others keep it.
     fn turn_in(&self, state: &mut State, id: QuestId, tally: &mut Tally) -> Result<(), StepError> {
         let quest = self.quest(id)?;
-        let index = state
-            .log
-            .iter()
-            .position(|active| active.id == id)
-            .ok_or(StepError::NotActive(id))?;
-        let done = quest
-            .objectives
-            .iter()
-            .zip(&state.log[index].progress)
-            .all(|(objective, progress)| *progress >= f32::from(objective.count()) - DONE_EPSILON);
-        if !done {
+        if !state.members.iter().any(|character| character.has(id)) {
+            return Err(StepError::NotActive(id));
+        }
+        let done: Vec<usize> = (0..state.members.len())
+            .filter(|&index| self.member_complete(&state.members[index], id))
+            .collect();
+        if done.is_empty() {
             return Err(StepError::ObjectivesIncomplete(id));
         }
         let enders = self.endpoint_positions(&quest.ends);
@@ -1708,38 +2467,41 @@ impl<'w> Simulator<'w> {
             .nearest(state, &enders)
             .ok_or_else(|| StepError::Unreachable(quest.name.clone()))?;
         self.go(state, position, tally)?;
-        state.time += self.model.turn_in_seconds;
-        // The quest leaves the log here, so check its clock before it does.
-        if let Some(limit) = quest.time_limit
-            && state.time > state.log[index].accepted_at + limit.value
-        {
-            return Err(StepError::TimeExpired(id));
-        }
+        state.time += self.each(done.len(), self.model.turn_in_seconds);
+        tally.took_part = Some(
+            (0..state.members.len())
+                .map(|index| done.contains(&index))
+                .collect(),
+        );
         let (base, _) = self.world.quest_xp(id);
-        self.gain_xp(state, xp::quest_xp(base, state.level, quest.level), tally);
-        state.log.remove(index);
-        state.completed.insert(id);
-        // A profession book among the rewards: pick one for a profession still to learn and
-        // use it.
-        if let Some(book) = self.book_choice(state, quest) {
-            state.professions.insert(book.profession);
-            state.skills.entry(book.profession).or_insert(1);
-            state.time += self.model.interact_seconds;
+        let mut books = 0;
+        for index in done {
+            let member = &self.settings.members[index];
+            let character = &mut state.members[index];
+            let Some(at) = character.log.iter().position(|active| active.id == id) else {
+                continue;
+            };
+            // The quest leaves the log here, so check its clock before it does.
+            if let Some(limit) = quest.time_limit
+                && state.time > character.log[at].accepted_at + limit.value
+            {
+                return Err(StepError::TimeExpired(id));
+            }
+            let gained = xp::quest_xp(base, character.level, quest.level);
+            gain_xp(character, gained);
+            tally.xp[index] += gained;
+            character.log.remove(at);
+            character.completed.insert(id);
+            // A profession book among the rewards: pick one for a profession still to learn and
+            // use it.
+            if let Some(book) = book_choice(member, character, quest) {
+                character.professions.insert(book.profession);
+                character.skills.entry(book.profession).or_insert(1);
+                books += 1;
+            }
         }
+        state.time += self.each(books, self.model.interact_seconds);
         Ok(())
-    }
-
-    /// The profession book to choose from a quest's rewards: the first for a chosen profession
-    /// not learned yet.
-    pub fn book_choice<'q>(
-        &self,
-        state: &State,
-        quest: &'q Quest,
-    ) -> Option<&'q model::ProfessionBook> {
-        quest.rewards.profession_books.iter().find(|book| {
-            self.settings.professions.contains(&book.profession)
-                && !state.professions.contains(&book.profession)
-        })
     }
 
     fn set_hearth(
@@ -1758,24 +2520,121 @@ impl<'w> Simulator<'w> {
             .nearest(state, &innkeeper.spawns)
             .ok_or_else(|| StepError::Unreachable(innkeeper.name.clone()))?;
         self.go(state, position, tally)?;
-        state.time += self.model.accept_seconds;
-        state.bind = Some(position);
+        state.time += self.each(state.members.len(), self.model.accept_seconds);
+        for character in &mut state.members {
+            character.bind = Some(position);
+        }
         Ok(())
     }
 
+    /// Everyone hearths home: only to one shared place, once every hearthstone is ready.
     fn hearth(&self, state: &mut State, tally: &mut Tally) -> Result<(), StepError> {
-        let bind = state.bind.ok_or(StepError::NoBindPoint)?;
-        if state.time < state.hearth_ready_at {
-            return Err(StepError::HearthOnCooldown(
-                state.hearth_ready_at - state.time,
-            ));
+        let bind = state.main().bind.ok_or(StepError::NoBindPoint)?;
+        if state
+            .members
+            .iter()
+            .any(|character| character.bind != Some(bind))
+        {
+            return Err(StepError::BindsDiffer);
+        }
+        let ready_at = state
+            .members
+            .iter()
+            .map(|character| character.hearth_ready_at)
+            .fold(f32::NEG_INFINITY, f32::max);
+        if state.time < ready_at {
+            return Err(StepError::HearthOnCooldown(ready_at - state.time));
         }
         tally.run_instead_seconds = self.route(state, &bind).map(|route| route.seconds);
-        state.time += self.model.hearth_seconds;
+        // Everyone casts at once, a switch between windows apart.
+        state.time += self.model.hearth_seconds
+            + self.model.switch_seconds * (state.members.len() - 1) as f32;
+        // Everyone home together, whoever was away.
         state.position = bind;
-        state.hearth_ready_at = state.time + self.model.hearth_cooldown;
+        state.away = None;
+        let ready_at = state.time + self.model.hearth_cooldown;
+        for character in &mut state.members {
+            character.hearth_ready_at = ready_at;
+        }
         Ok(())
     }
+}
+
+/// Add XP to a character, levelling up as it fills.
+fn gain_xp(character: &mut MemberState, amount: u32) {
+    character.xp += amount;
+    while let Some(needed) = xp::to_next_level(character.level) {
+        if character.xp < needed {
+            return;
+        }
+        character.xp -= needed;
+        character.level += 1;
+    }
+    character.xp = 0;
+}
+
+/// When every objective of `quest` in `pending` (by index) is a word with someone, and there
+/// are at least two: the order to go round them from `from`, nearest first and each from the
+/// one before, with the spawn talked at (straight lines: they stand around one camp). Touring
+/// the Grounds lists Hilda the Breaker, Jorin Croge, Ander Solliden and Danitha Morr, Ander 230
+/// yards across the Bulwark from the others. `None` otherwise: those go in the quest's order.
+/// Guides write the talks in this order too.
+pub fn talk_order(
+    data: &model::Dataset,
+    quest: &Quest,
+    from: Position,
+    pending: &[usize],
+) -> Option<Vec<(usize, Position)>> {
+    let mut left: Vec<(usize, &[Position])> = pending
+        .iter()
+        .map(|&index| match quest.objectives.get(index) {
+            Some(Objective::Talk { npc }) => data
+                .npc(*npc)
+                .map(|npc| (index, npc.spawns.as_slice()))
+                .filter(|(_, spawns)| !spawns.is_empty()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    if left.len() < 2 {
+        return None;
+    }
+    let mut at = from;
+    let mut order = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let (which, spot) = left
+            .iter()
+            .enumerate()
+            .flat_map(|(which, (_, spawns))| spawns.iter().map(move |spawn| (which, *spawn)))
+            .min_by(|a, b| {
+                let far = |spot: &Position| at.distance(spot).unwrap_or(f32::INFINITY);
+                far(&a.1).total_cmp(&far(&b.1)).then(a.0.cmp(&b.0))
+            })?;
+        let (index, _) = left.remove(which);
+        order.push((index, spot));
+        at = spot;
+    }
+    Some(order)
+}
+
+fn add_progress(character: &mut MemberState, id: QuestId, index: usize, amount: f32) {
+    if let Some(active) = character.log.iter_mut().find(|active| active.id == id)
+        && let Some(progress) = active.progress.get_mut(index)
+    {
+        *progress += amount;
+    }
+}
+
+/// The profession book this character picks from a quest's rewards: the first for one of its
+/// professions not learned yet.
+fn book_choice<'q>(
+    member: &Member,
+    character: &MemberState,
+    quest: &'q Quest,
+) -> Option<&'q model::ProfessionBook> {
+    quest.rewards.profession_books.iter().find(|book| {
+        member.professions.contains(&book.profession)
+            && !character.professions.contains(&book.profession)
+    })
 }
 
 /// Distance from a point to the segment `from`–`to`, or `None` on another map.

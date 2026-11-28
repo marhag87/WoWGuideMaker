@@ -1,0 +1,104 @@
+// Which faction may take each boat, zeppelin and airship route. OpenMap's transport table has a
+// `faction` field but sets it for none, so `wgm import` applies this file to both directions of
+// each route, by OpenMap's route name. A route left out stays open to both factions.
+//
+// Boats and zeppelins follow OpenMap's own rule (Map/Routes.lua, for drawing its routes):
+// zeppelins are the Horde's, the goblin lines (Booty Bay - Ratchet, Steamwheedle Port -
+// Powderfuse Port) both factions', every other boat the Alliance's. The other faction could
+// board some of them, but the docks' guards make them unsafe to plan.
+//
+// Airships, by the dock NPCs only one faction is friendly to (QuestieDB): "Alterac Mountains -
+// Zephras Isle" is the Alliance's (Arcanist Laurain at the Alterac dock; Elaadrin Evengale, who
+// starts the Alliance's In Service of Zephras, at the isle's end), "Mulgore - Zephras Isle" the
+// Horde's (Ayessa Dawnsinger, who starts the Horde's, at the isle's end). A Horde character rode
+// the Alliance's from the isle to Alterac Mountains: no guards attacked on arrival, and the safe
+// way off the dock is jumping into the lake below, about where the dock is on the map. So that
+// direction is open to both factions; boarding at the Alliance's Alterac dock isn't planned. An
+// Alliance character on the Horde's: guards on the pier attack on sight, and there's no safe
+// way off; possible only with a safe-fall or a corpse run, so it stays the Horde's (not planned
+// for the Alliance; a player who wants it can take it by hand).
+//
+// `arriving: Some(map)` sets only the direction arriving on that map; a later entry for the
+// same route overrides an earlier one.
+[
+    // Zeppelins: the Horde's.
+    (
+        route: "Grom'gol - Orgrimmar",
+        faction: Some(Horde),
+        source: Manual,
+        note: "OpenMap's rule: zeppelins are the Horde's.",
+    ),
+    (
+        route: "Orgrimmar Zepplins",
+        faction: Some(Horde),
+        source: Manual,
+        note: "OpenMap's rule: zeppelins are the Horde's (Orgrimmar - Undercity, Grom'gol - Undercity; OpenMap's spelling).",
+    ),
+
+    // Airships.
+    (
+        route: "Alterac Mountains - Zephras Isle",
+        faction: Some(Alliance),
+        source: Manual,
+        note: "By its dock NPCs (QuestieDB): the Alliance's.",
+    ),
+    (
+        route: "Alterac Mountains - Zephras Isle",
+        faction: None,
+        arriving: Some(0), // to Alterac Mountains, the Eastern Kingdoms
+        source: Manual,
+        note: "Ridden by a Horde character (2026-11-28): no guards on arrival; off the dock by jumping into the lake below.",
+    ),
+    (
+        route: "Mulgore - Zephras Isle",
+        faction: Some(Horde),
+        source: Manual,
+        note: "By its dock NPCs (QuestieDB): the Horde's. An Alliance character (2026-11-28): guards on the pier attack on sight and there's no safe way to jump off. Only as a manual choice (a safe-fall, or a corpse run), never planned.",
+    ),
+
+    // Goblin boats: both factions'.
+    (
+        route: "Booty Bay - Ratchet",
+        faction: None,
+        source: Manual,
+        note: "OpenMap's rule: a goblin line, with a flight master for each faction at both ends.",
+    ),
+    (
+        route: "Steamwheedle Port - Powderfuse Port",
+        faction: None,
+        source: Manual,
+        note: "OpenMap's rule: a goblin line.",
+    ),
+
+    // Every other boat: the Alliance's.
+    (
+        route: "Menethil Ships",
+        faction: Some(Alliance),
+        source: Manual,
+        note: "OpenMap's rule: boats other than the goblin lines are the Alliance's (Menethil Harbor - Theramore).",
+    ),
+    (
+        route: "Menethil - Southshore - Auberdine",
+        faction: Some(Alliance),
+        source: Manual,
+        note: "OpenMap's rule: boats other than the goblin lines are the Alliance's.",
+    ),
+    (
+        route: "Rut'theran - Auberdine",
+        faction: Some(Alliance),
+        source: Manual,
+        note: "OpenMap's rule: boats other than the goblin lines are the Alliance's.",
+    ),
+    (
+        route: "Feathermoon - Feralas",
+        faction: Some(Alliance),
+        source: Manual,
+        note: "OpenMap's rule: boats other than the goblin lines are the Alliance's.",
+    ),
+    (
+        route: "Stormwind - Auberdine",
+        faction: Some(Alliance),
+        source: Manual,
+        note: "OpenMap's rule: boats other than the goblin lines are the Alliance's.",
+    ),
+]

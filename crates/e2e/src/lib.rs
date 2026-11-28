@@ -260,7 +260,9 @@ impl Page {
     pub fn improve(&self, on: bool) -> Result<(), Error> {
         self.eval(&format!(
             "(() => {{
-                const box = [...document.querySelectorAll('.form > label.check input')][0];
+                const box = [...document.querySelectorAll('.form > label.check')]
+                    .find(l => l.textContent.trim().startsWith('Improve the route'))
+                    .querySelector('input');
                 if (box.checked !== {on}) box.click();
             }})()"
         ))?;

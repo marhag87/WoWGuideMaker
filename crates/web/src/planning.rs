@@ -22,6 +22,8 @@ use planner::Progress;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sim::Member;
+use sim::Members;
 use sim::Settings;
 use sim::Simulator;
 use sim::TimeModel;
@@ -105,6 +107,22 @@ mod tests {
     }
 
     #[test]
+    fn group_quests_follow_the_group_until_chosen() {
+        let mut form = Form::new(BTreeSet::new());
+        assert!(!form.group_quests(), "alone: off");
+        form.others.push(Companion {
+            race: Race::Orc,
+            class: Class::Rogue,
+        });
+        assert!(form.group_quests(), "two: on");
+        form.group_quests = Some(false);
+        assert!(!form.group_quests(), "turned off stays off");
+        form.others.clear();
+        form.group_quests = Some(true);
+        assert!(form.group_quests(), "turned on alone");
+    }
+
+    #[test]
     fn art_lists_are_read_strictly() {
         assert_eq!(parse_art("[1411, 1412]\n").len(), 2);
         assert!(parse_art("[]").is_empty());
@@ -118,17 +136,33 @@ mod tests {
 pub struct Form {
     pub race: Race,
     pub class: Class,
-    pub group_size: u8,
+    /// The rest of the group, after the main (the race and class above): empty alone.
+    pub others: Vec<Companion>,
+    /// A group starting apart: each character alone from its own race's start, then meeting
+    /// where and when the planner finds best. Only with nobody pasted.
+    #[serde(default)]
+    pub apart: bool,
     pub target_level: u8,
     pub professions: BTreeSet<Profession>,
     pub camping: BTreeSet<Profession>,
     pub improve: bool,
+    /// Group quests (elite ones): the player's choice once the box is clicked; until then
+    /// (`None`) they follow the group's size, on with more than one character.
+    #[serde(default)]
+    pub group_quests: Option<bool>,
     /// Highest quest level, relative to the character.
     pub max_above: u8,
     /// `PlanOptions::above_level_factor`: how strongly lower quests are preferred.
     pub prefer_lower: f32,
     /// Quests never to plan: not available, not wanted, or failed.
     pub skip: BTreeSet<QuestId>,
+}
+
+/// Another character in the group: multiboxing, or a static group.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Companion {
+    pub race: Race,
+    pub class: Class,
 }
 
 /// The lowest target level the page suggests.
@@ -145,16 +179,24 @@ pub fn default_target(level: u8) -> u8 {
 }
 
 impl Form {
+    /// Whether group quests are planned: the player's choice, else on with more than one
+    /// character.
+    pub fn group_quests(&self) -> bool {
+        self.group_quests.unwrap_or(!self.others.is_empty())
+    }
+
     /// The page's defaults, with these quests skipped.
     pub fn new(skip: BTreeSet<QuestId>) -> Self {
         Self {
             race: Race::Tauren,
             class: Class::Hunter,
-            group_size: 1,
+            others: Vec::new(),
+            apart: false,
             target_level: default_target(1),
             professions: BTreeSet::new(),
             camping: BTreeSet::new(),
             improve: true,
+            group_quests: None,
             max_above: PlanOptions::default().max_levels_above,
             prefer_lower: PlanOptions::default().above_level_factor,
             skip,
@@ -165,6 +207,8 @@ impl Form {
 /// One guide string for the game, and what it covers when the guide is in parts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GamePart {
+    /// In a group, whose guide it is ("Rogue"); empty alone.
+    pub character: String,
     /// "Part 2 of 9: levels 14–19", or empty for a guide in one part.
     pub label: String,
     pub string: String,
@@ -178,6 +222,11 @@ pub struct Output {
     pub name: String,
     pub summary: String,
     pub rows: Vec<export::Row>,
+    /// A group starting apart: where each part of the list starts (a row number) and its
+    /// heading, each character alone, then together. Empty otherwise.
+    pub sections: Vec<(usize, String)>,
+    /// A group starting apart: the meetings the planner tried.
+    pub meetings: Vec<export::MeetingRow>,
     pub markdown: String,
     pub lua: String,
     pub toc: String,
@@ -188,55 +237,101 @@ pub struct Output {
     pub map: export::GuideMap,
 }
 
-/// Plan a guide: from level 1 with the form's settings, or from a pasted character, telling
-/// `progress` how far it has got as it goes.
+/// Plan a guide, telling `progress` how far it has got as it goes: from level 1 with the form's
+/// settings, or from pasted characters (`pasted`, one per character, the main first: race,
+/// class, position and progress come from them). A group starts where the main is.
 pub fn plan(
     world: &World<'_>,
     form: &Form,
     number: u32,
-    character: Option<&Snapshot>,
+    pasted: &[Option<&Snapshot>],
     progress: &mut dyn FnMut(Progress),
 ) -> Output {
     let data = world.data;
-    let fresh = Settings {
-        race: form.race,
-        class: form.class,
-        group_size: form.group_size,
+    let fresh = |race: Race, class: Class, professions: BTreeSet<Profession>| Member {
+        race,
+        class,
         flights: FlightAccess::Known(Default::default()),
-        start: starts::start_of(form.race),
         start_level: 1,
         rested: 0,
-        professions: form.professions.clone(),
+        professions,
         materials_on_hand: BTreeSet::new(),
     };
-    // A pasted character: race, class, position and progress come from it.
-    let settings = match character {
-        Some(snapshot) => sim::settings_from(snapshot, &fresh),
-        None => fresh,
+    let main = fresh(form.race, form.class, form.professions.clone());
+    let members = std::iter::once(main.clone())
+        .chain(
+            form.others
+                .iter()
+                .map(|other| fresh(other.race, other.class, BTreeSet::new())),
+        )
+        .collect();
+    let planned = Settings {
+        // The page offers only the main's faction: when that fails, the main alone.
+        members: Members::new(members).unwrap_or_else(|_| Members::solo(main)),
+        start: starts::start_of(form.race),
     };
-    let simulator = Simulator::new(world, settings.clone(), TimeModel::default());
-    let start = match character {
-        Some(snapshot) => simulator.restore(snapshot).state,
-        None => simulator.start(),
+    let settings = match pasted {
+        [] | [None] => planned,
+        [Some(snapshot)] => sim::settings_from(snapshot, &planned),
+        _ => sim::group_settings_from(pasted, &planned).unwrap_or(planned),
     };
     let options = PlanOptions {
         target_level: form.target_level,
         camping_recipes: form.camping.clone(),
         improve_passes: if form.improve { 3 } else { 0 },
+        group_quests: form.group_quests,
         skip: form.skip.clone(),
         max_levels_above: form.max_above,
         above_level_factor: form.prefer_lower,
         ..PlanOptions::default()
     };
+    let who: Vec<String> = settings
+        .members
+        .iter()
+        .map(|member| format!("{} {}", race_name(member.race), class_name(member.class)))
+        .collect();
+    let mut note = String::new();
+    if form.apart && settings.members.len() > 1 && !pasted.iter().any(Option::is_some) {
+        let split = planner::journey::Split::new(
+            settings
+                .members
+                .iter()
+                .map(|member| starts::start_of(member.race))
+                .collect(),
+        );
+        let name = format!("{} 1-{}", who.join(" and "), form.target_level);
+        match planner::journey::plan_journey(
+            world,
+            &TimeModel::default(),
+            &settings,
+            &split,
+            &options,
+            progress,
+        ) {
+            Ok(journey) => return journey_output(data, &journey, name, number),
+            Err(error) => {
+                note = format!("Couldn't plan them apart ({error}): planned together instead. ");
+            }
+        }
+    }
+    let simulator = Simulator::new(world, settings.clone(), TimeModel::default());
+    let start = if pasted.iter().any(Option::is_some) {
+        simulator.restore_group(pasted).state
+    } else {
+        simulator.start()
+    };
+    let levels: Vec<String> = start
+        .members
+        .iter()
+        .map(|character| character.level.to_string())
+        .collect();
     let planned = planner::plan_with_progress(&simulator, start, &options, progress);
-    let mut name = format!(
-        "{} {} 1-{}",
-        race_name(settings.race),
-        class_name(settings.class),
-        form.target_level
-    );
-    if let Some(snapshot) = character {
-        name.push_str(&format!(" (from level {})", snapshot.level));
+    let mut name = format!("{} 1-{}", who.join(" and "), form.target_level);
+    if pasted.iter().any(Option::is_some) {
+        match levels.as_slice() {
+            [level] => name.push_str(&format!(" (from level {level})")),
+            _ => name.push_str(&format!(" (from levels {})", levels.join(" and "))),
+        }
     }
     let guide = export::Guide {
         dataset: data,
@@ -246,35 +341,126 @@ pub fn plan(
         version: 1,
         // The page's version, rather than v1 each time.
         label: Some(BUILD),
+        member: 0,
     };
     Output {
         number,
-        summary: guide.summary_line(),
+        summary: format!("{note}{}", guide.summary_line()),
         rows: guide.rows(),
+        sections: Vec::new(),
+        meetings: Vec::new(),
         markdown: guide.markdown(),
         lua: guide.restedxp(),
         toc: export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),
-        game: guide
-            .parts()
-            .iter()
-            .map(|part| GamePart {
-                label: if part.of == 1 {
-                    String::new()
-                } else {
-                    format!(
-                        "Part {} of {}: levels {}–{}",
-                        part.number, part.of, part.levels.0, part.levels.1
-                    )
-                },
-                string: export::encode_game_string(
-                    export::GUIDE_PREFIX,
-                    stamped(&part.text).as_bytes(),
-                ),
-            })
-            .collect(),
+        game: game_parts(&guide),
         map: guide.map(),
         name,
     }
+}
+
+/// A group that started apart: each alone, then together, in one list and one map.
+fn journey_output(
+    data: &Dataset,
+    journey: &planner::journey::Journey,
+    name: String,
+    number: u32,
+) -> Output {
+    let guide = |settings, reports| export::Guide {
+        dataset: data,
+        name: &name,
+        settings,
+        reports,
+        version: 1,
+        label: Some(BUILD),
+        member: 0,
+    };
+    let alone: Vec<export::Guide<'_>> = journey
+        .alone
+        .iter()
+        .map(|(settings, planned)| guide(settings, planned.reports.as_slice()))
+        .collect();
+    let (settings, together) = &journey.together;
+    let guides = export::Journey {
+        alone: &alone,
+        together: guide(settings, &together.reports),
+        meeting: &journey.meeting,
+        tried: &journey.tried,
+    };
+    let (rows, sections) = guides.rows();
+    let game = (0..guides.group_size())
+        .flat_map(|member| {
+            let character = guides.member_label(member);
+            let alone = guides.alone_part_count(member);
+            guides
+                .parts(member)
+                .into_iter()
+                .map(move |part| {
+                    let (number, of, (from, to)) = (part.number, part.of, part.levels);
+                    let how = if number <= alone { "alone" } else { "together" };
+                    GamePart {
+                        character: character.clone(),
+                        label: if of == 1 {
+                            String::new()
+                        } else {
+                            format!("Part {number} of {of}: {how}, levels {from}–{to}")
+                        },
+                        string: export::encode_game_string(
+                            export::GUIDE_PREFIX,
+                            stamped(&part.text).as_bytes(),
+                        ),
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    Output {
+        number,
+        summary: guides.summary(),
+        rows,
+        sections,
+        meetings: guides.meeting_rows(),
+        markdown: guides.markdown(),
+        lua: guides.restedxp(),
+        toc: export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),
+        game,
+        map: guides.map(),
+        name,
+    }
+}
+
+/// Every character's guide strings, part by part: by character in a group, and by part for a
+/// long guide.
+fn game_parts(guide: &export::Guide<'_>) -> Vec<GamePart> {
+    let size = guide.group_size();
+    (0..size)
+        .flat_map(|member| {
+            let character = if size > 1 {
+                guide.member_label(member)
+            } else {
+                String::new()
+            };
+            guide
+                .for_member(member)
+                .parts()
+                .into_iter()
+                .map(move |part| {
+                    let (number, of, (from, to)) = (part.number, part.of, part.levels);
+                    GamePart {
+                        character: character.clone(),
+                        label: if of == 1 {
+                            String::new()
+                        } else {
+                            format!("Part {number} of {of}: levels {from}–{to}")
+                        },
+                        string: export::encode_game_string(
+                            export::GUIDE_PREFIX,
+                            stamped(&part.text).as_bytes(),
+                        ),
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// The guide text with the page's build after its `#version` line, so the addon (and anyone
@@ -294,16 +480,11 @@ fn stamped(text: &str) -> String {
 }
 
 pub fn race_name(race: Race) -> String {
-    match race {
-        Race::NightElf => "Night Elf".to_owned(),
-        Race::SkyborneAlliance => "Skyborne (Alliance)".to_owned(),
-        Race::SkyborneHorde => "Skyborne (Horde)".to_owned(),
-        other => format!("{other:?}"),
-    }
+    race.name().to_owned()
 }
 
 pub fn class_name(class: Class) -> String {
-    format!("{class:?}")
+    class.name().to_owned()
 }
 
 /// A plan to make, sent to the worker.
@@ -311,7 +492,10 @@ pub fn class_name(class: Class) -> String {
 pub struct Request {
     pub number: u32,
     pub form: Form,
+    /// The main's pasted character, if any.
     pub character: Option<Snapshot>,
+    /// The others' pasted characters, in the form's order.
+    pub others: Vec<Option<Snapshot>>,
     /// Where the dataset is, as an absolute URL: the worker loads it on the first request.
     pub dataset: String,
 }
@@ -380,13 +564,12 @@ impl PlanWorker {
             Loading::Ready(world) => {
                 // Each report is posted to the page at once, while planning goes on.
                 let number = request.number;
-                let planned = plan(
-                    world,
-                    &request.form,
-                    number,
-                    request.character.as_ref(),
-                    &mut |progress| scope.respond(id, Response::Progress { number, progress }),
-                );
+                let pasted: Vec<Option<&Snapshot>> = std::iter::once(request.character.as_ref())
+                    .chain(request.others.iter().map(Option::as_ref))
+                    .collect();
+                let planned = plan(world, &request.form, number, &pasted, &mut |progress| {
+                    scope.respond(id, Response::Progress { number, progress })
+                });
                 scope.respond(id, Response::Planned(Box::new(planned)));
             }
             Loading::Failed(error) => scope.respond(id, Response::Failed(error.clone())),

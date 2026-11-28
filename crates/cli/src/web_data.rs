@@ -37,10 +37,17 @@ pub struct WebDataArgs {
     /// committed: the art is Blizzard's.
     #[arg(long)]
     maps: Option<PathBuf>,
+    /// Keep the dataset's navigation graphs. Left out by default: Kalimdor's alone is 27 MB,
+    /// and fitting them to the web is pathfinding step 6 (docs/pathfinding.md).
+    #[arg(long)]
+    navigation: bool,
 }
 
 pub fn run(args: WebDataArgs) -> Result<(), Box<dyn Error>> {
-    let dataset = simulate::load_dataset(&args.dataset)?;
+    let mut dataset = simulate::load_dataset(&args.dataset)?;
+    if !args.navigation {
+        dataset.navigation.clear();
+    }
     let mut bytes = Vec::new();
     ciborium::into_writer(&dataset, &mut bytes)?;
     let folder = args.out.parent().unwrap_or(Path::new("."));
@@ -64,7 +71,7 @@ pub fn run(args: WebDataArgs) -> Result<(), Box<dyn Error>> {
 
 /// A zone name as file names and the dataset both can spell it: "Un'Goro Crater" and
 /// "UnGoro_Crater" are both `ungorocrater`.
-fn key(name: &str) -> String {
+pub(crate) fn key(name: &str) -> String {
     name.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
@@ -72,7 +79,7 @@ fn key(name: &str) -> String {
 }
 
 /// The zone name in `Zone_<area id>_<Zone_Name>_<InternalName>.png`.
-fn zone_name(file: &str) -> Option<String> {
+pub(crate) fn zone_name(file: &str) -> Option<String> {
     let stem = file.strip_suffix(".png")?.strip_prefix("Zone_")?;
     let parts: Vec<&str> = stem.split('_').collect();
     (parts.len() >= 3).then(|| parts[1..parts.len() - 1].join(" "))

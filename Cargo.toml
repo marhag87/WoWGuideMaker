@@ -15,6 +15,7 @@ importer = { path = "crates/importer" }
 model = { path = "crates/model" }
 planner = { path = "crates/planner" }
 sim = { path = "crates/sim" }
+terrain = { path = "crates/terrain" }
 travel = { path = "crates/travel" }
 
 base64 = "0.23.1"
@@ -27,7 +28,7 @@ headless_chrome = "1.0.22"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 js-sys = "0.3.107"
 ron = "0.12.3"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 testresult = "0.4.2"
 thiserror = "2.0.21"

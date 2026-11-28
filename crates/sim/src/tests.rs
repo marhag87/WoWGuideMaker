@@ -10,6 +10,8 @@ use model::Race;
 use testresult::TestResult;
 use travel::FlightAccess;
 
+use crate::Member;
+use crate::Members;
 use crate::Settings;
 use crate::Simulator;
 use crate::State;
@@ -21,18 +23,21 @@ use crate::World;
 const ABBEY: Position = Position::new(MapId(0), 400.0, 400.0);
 const BROOKMERE: Position = Position::new(MapId(0), 1400.0, 300.0);
 
-fn settings(start: Position, level: u8) -> Settings {
-    Settings {
+/// A Human Warrior at this level, who knows every flight point.
+fn member(level: u8) -> Member {
+    Member {
         race: Race::Human,
         class: Class::Warrior,
-        group_size: 1,
         flights: FlightAccess::All,
-        start,
         start_level: level,
         rested: 0,
         professions: Default::default(),
         materials_on_hand: Default::default(),
     }
+}
+
+fn settings(start: Position, level: u8) -> Settings {
+    Settings::solo(member(level), start)
 }
 
 fn simulator<'w>(world: &'w World<'w>, settings: Settings) -> Simulator<'w> {
@@ -67,9 +72,9 @@ fn first_quests_level_up() -> TestResult {
         "8 wolf kills: {}",
         reports[3].xp_gained
     );
-    assert_eq!(state.level, 2);
-    assert!(state.completed.contains(&q(90002)));
-    assert!(state.log.is_empty());
+    assert_eq!(state.main().level, 2);
+    assert!(state.main().completed.contains(&q(90002)));
+    assert!(state.main().log.is_empty());
     // A couple of minutes of walking and 8 kills: a few minutes, not seconds or hours.
     assert!(state.time > 120.0 && state.time < 900.0, "{}", state.time);
     Ok(())
@@ -88,7 +93,7 @@ fn prerequisites_and_levels_are_checked() {
             needed: 2
         })
     );
-    state.level = 3;
+    state.main_mut().level = 3;
     assert_eq!(
         sim.step(&mut state, &Step::Accept(q(90004))),
         Err(StepError::MissingPrerequisite {
@@ -116,7 +121,7 @@ fn class_and_exclusive_quests() {
     );
     assert!(sim.step(&mut state, &Step::Accept(q(90009))).is_ok());
 
-    state.completed.insert(q(90007));
+    state.main_mut().completed.insert(q(90007));
     assert_eq!(
         sim.step(&mut state, &Step::Accept(q(90015))),
         Err(StepError::Excluded {
@@ -139,7 +144,7 @@ fn kills_count_for_overlapping_objectives() -> TestResult {
     // already drop about 2 scales, so far fewer than 6 + 14 kills are needed.
     assert!(report.kills < 20, "{} kills", report.kills);
     assert!(report.kills >= 14, "{} kills", report.kills);
-    let progress = &state.log[0].progress;
+    let progress = &state.main().log[0].progress;
     assert!(
         progress[0] >= 6.0 && progress[1] >= 5.0 - 1e-3,
         "{progress:?}"
@@ -172,8 +177,8 @@ fn groups_kill_faster_but_need_more_drops() -> TestResult {
         let sim = simulator(
             &world,
             Settings {
-                group_size,
-                ..settings(ABBEY, 2)
+                members: Members::copies(member(2), group_size),
+                start: ABBEY,
             },
         );
         let mut state = sim.start();
@@ -199,11 +204,9 @@ fn hearthstone_has_a_cooldown() -> TestResult {
     let world = World::new(&data);
     let sim = simulator(&world, settings(BROOKMERE, 5));
     // A new character's hearthstone is set to where it starts.
-    assert_eq!(sim.start().bind, Some(BROOKMERE));
-    let mut unset = State {
-        bind: None,
-        ..sim.start()
-    };
+    assert_eq!(sim.start().main().bind, Some(BROOKMERE));
+    let mut unset = sim.start();
+    unset.main_mut().bind = None;
     assert_eq!(
         sim.step(&mut unset, &Step::Hearth),
         Err(StepError::NoBindPoint)
@@ -248,10 +251,13 @@ fn long_turn_ins_fly() -> TestResult {
     let flying = simulator(&world, settings(BROOKMERE, 5));
     let grounded = simulator(
         &world,
-        Settings {
-            flights: FlightAccess::None,
-            ..settings(BROOKMERE, 5)
-        },
+        Settings::solo(
+            Member {
+                flights: FlightAccess::None,
+                ..member(5)
+            },
+            BROOKMERE,
+        ),
     );
     let route = [Step::Accept(q(90014)), Step::TurnIn(q(90014))];
     let (fast, flown) = flying
@@ -269,6 +275,17 @@ fn long_turn_ins_fly() -> TestResult {
             to: model::TaxiNodeId(902),
         }]
     );
+    // And the map the way run: to the flight master before the flight, on from the other
+    // end after it.
+    let trail = &flown[1].trail;
+    let master = |id| {
+        data.taxi_node(model::TaxiNodeId(id))
+            .map(|node| node.position)
+    };
+    let before: Vec<_> = trail.iter().filter(|(rides, _)| *rides == 0).collect();
+    assert_eq!(before.last().map(|(_, at)| *at), master(901), "{trail:?}");
+    assert!(trail.iter().all(|(rides, _)| *rides <= 1), "{trail:?}");
+    assert_eq!(trail.last().map(|(_, at)| *at), Some(flown[1].position));
     assert!(
         matches!(sailed[1].rides.as_slice(), [crate::Ride::Transport { route, .. }] if route == "Brookmere - Highport"),
         "{:?}",
@@ -307,7 +324,7 @@ fn talk_objectives_walk_to_the_npc() -> TestResult {
         ])
         .map_err(|(i, e)| format!("step {i}: {e}"))?;
     assert_eq!(reports[1].kills, 0);
-    assert!(state.completed.contains(&q(90009)));
+    assert!(state.main().completed.contains(&q(90009)));
     Ok(())
 }
 
@@ -315,9 +332,11 @@ fn talk_objectives_walk_to_the_npc() -> TestResult {
 fn taming_uses_the_rod_without_killing() -> TestResult {
     let data = thornvale();
     let world = World::new(&data);
-    let mut hunter = settings(ABBEY, 5);
-    hunter.class = Class::Hunter;
-    let sim = simulator(&world, hunter);
+    let hunter = Member {
+        class: Class::Hunter,
+        ..member(5)
+    };
+    let sim = simulator(&world, Settings::solo(hunter, ABBEY));
     let (state, reports) = sim
         .run(&[
             Step::Accept(q(90001)),
@@ -338,7 +357,7 @@ fn taming_uses_the_rod_without_killing() -> TestResult {
         "{}",
         taming.seconds
     );
-    assert!(state.completed.contains(&q(90025)));
+    assert!(state.main().completed.contains(&q(90025)));
     Ok(())
 }
 
@@ -385,7 +404,7 @@ fn quest_mobs_on_the_way_are_killed_en_route() -> TestResult {
         .ok_or("wolves killed on the way")?;
     assert!(wolves.kills >= 3, "{wolves:?}");
     assert_eq!(wolves.objectives, vec![(q(90002), 0)]);
-    let progress = state.log[0].progress[0];
+    let progress = state.main().log[0].progress[0];
     assert!((progress - wolves.kills as f32).abs() < 1e-3, "{progress}");
     assert!(through.xp_gained > 0);
 
@@ -435,7 +454,7 @@ fn training_needs_a_trainer_for_the_class() -> TestResult {
     );
     let report = sim.step(&mut state, &Step::Train(NpcId(90105)))?;
     assert!(report.seconds >= 10.0, "{}", report.seconds);
-    assert_eq!(state.trained_level, 4);
+    assert_eq!(state.main().trained_level, 4);
     assert_eq!(sim.trainers(), vec![NpcId(90105)]);
     Ok(())
 }
@@ -477,7 +496,10 @@ fn timed_quests_fail_when_time_runs_out() -> TestResult {
     let mut state = sim.start();
     sim.step(&mut state, &Step::Accept(q(90023)))?;
     sim.step(&mut state, &Step::TurnIn(q(90023)))?;
-    assert!(state.completed.contains(&q(90023)), "delivered in time");
+    assert!(
+        state.main().completed.contains(&q(90023)),
+        "delivered in time"
+    );
 
     let mut state = sim.start();
     sim.step(&mut state, &Step::Accept(q(90023)))?;
@@ -561,10 +583,13 @@ fn profession_quests_need_the_profession_learned() -> TestResult {
     let world = World::new(&data);
     let sim = Simulator::new(
         &world,
-        Settings {
-            professions: [model::Profession::Mining, model::Profession::Skinning].into(),
-            ..settings(ABBEY, 1)
-        },
+        Settings::solo(
+            Member {
+                professions: [model::Profession::Mining, model::Profession::Skinning].into(),
+                ..member(1)
+            },
+            ABBEY,
+        ),
         TimeModel::default(),
     );
     let mut state = sim.start();
@@ -577,7 +602,12 @@ fn profession_quests_need_the_profession_learned() -> TestResult {
         vec![NpcId(90105)]
     );
     sim.step(&mut state, &Step::Learn(NpcId(90105)))?;
-    assert!(state.professions.contains(&model::Profession::Mining));
+    assert!(
+        state
+            .main()
+            .professions
+            .contains(&model::Profession::Mining)
+    );
     assert_eq!(
         sim.step(&mut state, &Step::Learn(NpcId(90105))),
         Err(StepError::NothingToLearn(NpcId(90105)))
@@ -585,7 +615,10 @@ fn profession_quests_need_the_profession_learned() -> TestResult {
     sim.step(&mut state, &Step::Accept(q(90001)))?;
     sim.step(&mut state, &Step::TurnIn(q(90001)))?;
     assert!(
-        state.professions.contains(&model::Profession::Skinning),
+        state
+            .main()
+            .professions
+            .contains(&model::Profession::Skinning),
         "learned from the reward book"
     );
     Ok(())
@@ -649,17 +682,22 @@ fn a_snapshot_restores_progress_and_reports_differences() -> TestResult {
     };
     let restored = sim.restore(&snapshot);
     let state = &restored.state;
-    assert_eq!((state.level, state.xp), (3, 100));
-    assert_eq!(state.log.len(), 3);
-    assert_eq!(state.log[2].accepted_at, -300.0);
-    assert!((state.log[0].progress[0] - 3.0).abs() < 1e-3);
+    assert_eq!((state.main().level, state.main().xp), (3, 100));
+    assert_eq!(state.main().log.len(), 3);
+    assert_eq!(state.main().log[2].accepted_at, -300.0);
+    assert!((state.main().log[0].progress[0] - 3.0).abs() < 1e-3);
     assert!(
-        (state.log[1].progress[0] - 2.0).abs() < 1e-3,
+        (state.main().log[1].progress[0] - 2.0).abs() < 1e-3,
         "{:?}",
-        state.log[1]
+        state.main().log[1]
     );
-    assert!(state.completed.contains(&q(90001)));
-    assert!(state.professions.contains(&model::Profession::Mining));
+    assert!(state.main().completed.contains(&q(90001)));
+    assert!(
+        state
+            .main()
+            .professions
+            .contains(&model::Profession::Mining)
+    );
     assert_eq!(restored.counts.len(), 1);
     assert_eq!(
         (restored.counts[0].dataset, restored.counts[0].game),
@@ -671,7 +709,7 @@ fn a_snapshot_restores_progress_and_reports_differences() -> TestResult {
     // Re-planning continues from there: the wolves need 5 more (without the bread, whose
     // 100 s would run out first).
     let mut state = restored.state;
-    state.log.retain(|active| active.id != q(90023));
+    state.main_mut().log.retain(|active| active.id != q(90023));
     let rest = sim.step(&mut state, &Step::Complete(q(90002)))?;
     assert_eq!(rest.kills, 5);
     Ok(())
@@ -754,24 +792,27 @@ fn skill_objectives_take_time_and_materials_can_be_on_hand() -> TestResult {
     let run = |on_hand: bool| -> Result<(f32, u32), String> {
         let sim = Simulator::new(
             &world,
-            Settings {
-                materials_on_hand: if on_hand {
-                    [Profession::FirstAid].into()
-                } else {
-                    Default::default()
+            Settings::solo(
+                Member {
+                    materials_on_hand: if on_hand {
+                        [Profession::FirstAid].into()
+                    } else {
+                        Default::default()
+                    },
+                    ..member(1)
                 },
-                ..settings(ABBEY, 1)
-            },
+                ABBEY,
+            ),
             TimeModel::default(),
         );
         let mut state = sim.start();
-        state.professions.insert(Profession::FirstAid);
+        state.main_mut().professions.insert(Profession::FirstAid);
         sim.step(&mut state, &Step::Accept(q(90001)))
             .map_err(|e| e.to_string())?;
         let report = sim
             .step(&mut state, &Step::Complete(q(90001)))
             .map_err(|e| e.to_string())?;
-        assert_eq!(state.skills.get(&Profession::FirstAid), Some(&20));
+        assert_eq!(state.main().skills.get(&Profession::FirstAid), Some(&20));
         Ok((report.seconds, report.kills))
     };
     let (farmed, kills) = run(false)?;
@@ -842,9 +883,11 @@ fn spread_out_objects_are_used_camp_by_camp() -> TestResult {
         count.value = 6;
     }
     let world = World::new(&data);
-    let mut mage = settings(ABBEY, 4);
-    mage.class = Class::Mage;
-    let sim = simulator(&world, mage);
+    let mage = Member {
+        class: Class::Mage,
+        ..member(4)
+    };
+    let sim = simulator(&world, Settings::solo(mage, ABBEY));
     let mut state = sim.start();
     sim.step(&mut state, &Step::Accept(q(90010)))?;
     let report = sim.step(&mut state, &Step::Complete(q(90010)))?;
@@ -877,15 +920,93 @@ fn reports_say_where_the_work_was_done() -> TestResult {
 }
 
 #[test]
+fn people_to_talk_to_are_visited_nearest_first() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let dwarf = Member {
+        race: Race::Dwarf,
+        ..member(1)
+    };
+    let sim = simulator(&world, Settings::solo(dwarf, ABBEY));
+    // Abbey Rounds lists Magistrate Corwin in Brookmere first, then two at the abbey: the
+    // abbey's two first, then Brookmere, where the step ends.
+    let rounds = QuestId(90028);
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::Accept(rounds))?;
+    let report = sim.step(&mut state, &Step::Complete(rounds))?;
+    assert_eq!(report.position, Position::new(MapId(0), 1400.0, 300.0));
+    let order = crate::talk_order(
+        &data,
+        data.quest(rounds).ok_or("Abbey Rounds")?,
+        ABBEY,
+        &[0, 1, 2],
+    )
+    .ok_or("all talks")?;
+    assert_eq!(
+        order.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+        [2, 1, 0]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_escort_goes_at_the_npcs_pace_after_a_wait() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let gnome = Member {
+        race: Race::Gnome,
+        ..member(1)
+    };
+    let model = TimeModel::default();
+    let walk = Simulator::new(&world, Settings::solo(gnome.clone(), ABBEY), model.clone());
+    let fizzwick = Position::new(MapId(0), 420.0, 420.0);
+    let farm = Position::new(MapId(0), 900.0, 420.0);
+    let escort = QuestId(90027);
+    // Accepted from Fizzwick, then walked away from him: the escort starts back at him.
+    let mut state = walk.start();
+    walk.step(&mut state, &Step::Accept(escort))?;
+    walk.step(
+        &mut state,
+        &Step::GoTo(Position::new(MapId(0), 420.0, 200.0)),
+    )?;
+    let report = walk.step(&mut state, &Step::Complete(escort))?;
+    assert_eq!(report.position, farm);
+    let back = walk
+        .travel_time(&state, &Position::new(MapId(0), 420.0, 200.0), &fizzwick)
+        .ok_or("a way back")?;
+    let (length, _) = walk
+        .network(&state)
+        .run_way(&fizzwick, &farm)
+        .ok_or("a way to the farm")?;
+    let expected = back
+        + model.escort_wait_seconds
+        + length / model.escort_speed
+        + model.escort_script_seconds;
+    assert!(
+        (report.seconds - expected).abs() < 1.0,
+        "{} s, expected {expected} s",
+        report.seconds
+    );
+    // Far slower than running there.
+    let run = walk.travel_time(&state, &fizzwick, &farm).ok_or("a run")?;
+    assert!(report.seconds > back + 2.0 * run);
+    walk.step(&mut state, &Step::TurnIn(escort))?;
+    Ok(())
+}
+
+#[test]
 fn spells_are_cast_right_where_you_are() -> TestResult {
     let data = thornvale();
     let world = World::new(&data);
     let sim = simulator(
         &world,
-        Settings {
-            race: Race::NightElf,
-            ..settings(ABBEY, 1)
-        },
+        Settings::solo(
+            Member {
+                race: Race::NightElf,
+                ..member(1)
+            },
+            ABBEY,
+        ),
     );
     let rite = QuestId(90026);
     let mut state = sim.start();
@@ -896,7 +1017,7 @@ fn spells_are_cast_right_where_you_are() -> TestResult {
     assert_eq!(report.seconds, 2.0 * TimeModel::default().cast_seconds);
     assert_eq!(report.position, state.position);
     sim.step(&mut state, &Step::TurnIn(rite))?;
-    assert!(state.completed.contains(&rite));
+    assert!(state.main().completed.contains(&rite));
     Ok(())
 }
 
@@ -918,14 +1039,19 @@ fn a_new_character_knows_its_home_city_flight_point() {
     let known = |race, flights| {
         simulator(
             &world,
-            Settings {
-                race,
-                flights,
-                ..settings(BROOKMERE, 1)
-            },
+            Settings::solo(
+                Member {
+                    race,
+                    flights,
+                    ..member(1)
+                },
+                BROOKMERE,
+            ),
         )
         .start()
+        .main()
         .flights
+        .clone()
     };
     let brookmere = model::TaxiNodeId(901);
     assert_eq!(
@@ -947,14 +1073,17 @@ fn flights_need_their_flight_paths_learned() -> TestResult {
     let world = World::new(&data);
     let sim = simulator(
         &world,
-        Settings {
-            flights: FlightAccess::Known(Default::default()),
-            ..settings(BROOKMERE, 5)
-        },
+        Settings::solo(
+            Member {
+                flights: FlightAccess::Known(Default::default()),
+                ..member(5)
+            },
+            BROOKMERE,
+        ),
     );
     let highport = Position::new(MapId(0), 5980.0, 2020.0);
     let state = sim.start();
-    assert!(state.flights.is_empty());
+    assert!(state.main().flights.is_empty());
     assert!(
         !sim.route(&state, &highport)
             .ok_or("route")?
@@ -966,7 +1095,7 @@ fn flights_need_their_flight_paths_learned() -> TestResult {
     // Brookmere's flight master, then Highport's: now the flight between them is open.
     let mut state = sim.start();
     sim.step(&mut state, &Step::FlightPath(NpcId(90109)))?;
-    assert!(state.flights.contains(&model::TaxiNodeId(901)));
+    assert!(state.main().flights.contains(&model::TaxiNodeId(901)));
     assert_eq!(
         sim.step(&mut state, &Step::FlightPath(NpcId(90109))),
         Err(StepError::FlightPathKnown(NpcId(90109)))
@@ -991,5 +1120,416 @@ fn flights_need_their_flight_paths_learned() -> TestResult {
     // Knowing them all needs no flight paths.
     let all = simulator(&world, settings(BROOKMERE, 5));
     assert!(all.flight_masters(&all.start()).is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_mixed_pair_takes_its_own_class_quests_and_shares_kills_by_level() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let mage = Member {
+        class: Class::Mage,
+        ..member(4)
+    };
+    let sim = simulator(
+        &world,
+        Settings {
+            members: Members::new(vec![member(5), mage])?,
+            start: ABBEY,
+        },
+    );
+    let mut state = sim.start();
+    // Class quests: each takes its own, and the other comes along.
+    let report = sim.step(&mut state, &Step::Accept(q(90009)))?;
+    let took_part: Vec<bool> = report.members.iter().map(|m| m.took_part).collect();
+    assert_eq!(took_part, [true, false]);
+    sim.step(&mut state, &Step::Accept(q(90010)))?;
+    assert!(state.members[0].has(q(90009)) && !state.members[1].has(q(90009)));
+    assert!(state.members[1].has(q(90010)) && !state.members[0].has(q(90010)));
+    // The mage trainer trains only the mage.
+    for character in &mut state.members {
+        character.trained_level = 1;
+    }
+    sim.step(&mut state, &Step::Train(NpcId(90106)))?;
+    let trained: Vec<u8> = state.members.iter().map(|c| c.trained_level).collect();
+    assert_eq!(trained, [1, 4]);
+    // Kills: shared credit, and XP worked out at level 5, shared 5 to 4.
+    sim.step(&mut state, &Step::Accept(q(90020)))?;
+    let before: Vec<u32> = state.members.iter().map(|c| c.xp).collect();
+    let report = sim.step(&mut state, &Step::Complete(q(90020)))?;
+    assert!(sim.is_complete(&state, q(90020)));
+    let gained: Vec<u32> = state
+        .members
+        .iter()
+        .zip(&before)
+        .map(|(c, before)| c.xp - before)
+        .collect();
+    let reported: Vec<u32> = report.members.iter().map(|m| m.xp_gained).collect();
+    assert_eq!(reported, gained);
+    assert_eq!(report.xp_gained, gained[0], "the main's");
+    let ratio = gained[0] as f32 / gained[1] as f32;
+    assert!((ratio - 1.25).abs() < 0.15, "{gained:?}");
+    // One hearthstone home for both, or none.
+    state.members[1].bind = Some(BROOKMERE);
+    assert_eq!(
+        sim.step(&mut state, &Step::Hearth),
+        Err(StepError::BindsDiffer)
+    );
+    Ok(())
+}
+
+/// Two copies of a level-`level` Human Warrior.
+fn pair(start: Position, level: u8) -> Settings {
+    Settings {
+        members: Members::copies(member(level), 2),
+        start,
+    }
+}
+
+#[test]
+fn each_character_talks_to_the_npc_itself() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let model = TimeModel::default();
+    let accept = |settings: Settings| -> Result<f32, StepError> {
+        let sim = simulator(&world, settings);
+        let mut state = sim.start();
+        Ok(sim.step(&mut state, &Step::Accept(q(90001)))?.seconds)
+    };
+    let solo = accept(settings(ABBEY, 1))?;
+    let duo = accept(pair(ABBEY, 1))?;
+    // The same walk, then a second accept after switching windows.
+    let extra = model.accept_seconds + model.switch_seconds;
+    assert!((duo - solo - extra).abs() < 1e-3, "{solo} then {duo}");
+    Ok(())
+}
+
+#[test]
+fn drops_are_only_killed_for_who_still_needs_them() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let kills = |settings: Settings, done_by_second: bool| -> Result<(u32, Vec<bool>), StepError> {
+        let sim = simulator(&world, settings);
+        let mut state = sim.start();
+        if done_by_second && let Some(second) = state.members.get_mut(1) {
+            second.completed.insert(q(90020));
+        }
+        let accepted = sim.step(&mut state, &Step::Accept(q(90020)))?;
+        let report = sim.step(&mut state, &Step::Complete(q(90020)))?;
+        assert!(sim.is_complete(&state, q(90020)));
+        Ok((
+            report.kills,
+            accepted.members.iter().map(|m| m.took_part).collect(),
+        ))
+    };
+    let (solo, _) = kills(settings(ABBEY, 2), false)?;
+    let (both, took_part) = kills(pair(ABBEY, 2), false)?;
+    assert_eq!(took_part, [true, true]);
+    // Wolf Pelts: the second has done it, so only the main's six pelts drop.
+    let (one, took_part) = kills(pair(ABBEY, 2), true)?;
+    assert_eq!(took_part, [true, false]);
+    assert!(one.abs_diff(solo) <= 1, "{one} kills, {solo} alone");
+    assert!(both >= 2 * solo - 1, "{both} kills for two, {solo} alone");
+    Ok(())
+}
+
+#[test]
+fn each_character_uses_its_own_quest_object() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let mage = Member {
+        class: Class::Mage,
+        ..member(4)
+    };
+    // Arcane Study, for mages: the warrior has no part in it, a second mage does.
+    let study = |second: Member| -> Result<(f32, State), Box<dyn std::error::Error>> {
+        let sim = simulator(
+            &world,
+            Settings {
+                members: Members::new(vec![mage.clone(), second])?,
+                start: ABBEY,
+            },
+        );
+        let mut state = sim.start();
+        sim.step(&mut state, &Step::Accept(q(90010)))?;
+        let report = sim.step(&mut state, &Step::Complete(q(90010)))?;
+        assert!(sim.is_complete(&state, q(90010)));
+        Ok((report.seconds, state))
+    };
+    let (with_warrior, state) = study(member(4))?;
+    assert!(!state.members[1].has(q(90010)));
+    let (with_mage, state) = study(mage.clone())?;
+    assert!(state.members.iter().all(|c| c.has(q(90010))));
+    // One more use, at least.
+    let interact = TimeModel::default().interact_seconds;
+    assert!(
+        with_mage >= with_warrior + interact - 1e-3,
+        "{with_mage} s for two mages, {with_warrior} s with a warrior"
+    );
+    Ok(())
+}
+
+#[test]
+fn each_character_casts_its_own_spells() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let elf = Member {
+        race: Race::NightElf,
+        ..member(1)
+    };
+    let sim = simulator(
+        &world,
+        Settings {
+            members: Members::copies(elf, 2),
+            start: ABBEY,
+        },
+    );
+    let rite = QuestId(90026);
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::Accept(rite))?;
+    let report = sim.step(&mut state, &Step::Complete(rite))?;
+    // Two casts each, one after the other.
+    let model = TimeModel::default();
+    let expected = 2.0 * (2.0 * model.cast_seconds + model.switch_seconds);
+    assert!(
+        (report.seconds - expected).abs() < 1e-3,
+        "{}",
+        report.seconds
+    );
+    assert!(sim.is_complete(&state, rite));
+    Ok(())
+}
+
+#[test]
+fn a_group_restores_from_a_snapshot_each() -> TestResult {
+    use model::Snapshot;
+
+    let data = thornvale();
+    let world = World::new(&data);
+    let plan = Settings {
+        members: Members::new(vec![
+            member(1),
+            Member {
+                class: Class::Mage,
+                ..member(1)
+            },
+        ])?,
+        start: ABBEY,
+    };
+    let warrior = Snapshot {
+        character: "Brannoc".to_owned(),
+        race: Some(Race::Human),
+        class: Some(Class::Warrior),
+        level: 5,
+        xp_max: 2800,
+        position: Some(BROOKMERE),
+        completed: [q(90001)].into(),
+        hearth_cooldown: 600.0,
+        ..Snapshot::default()
+    };
+    let mage = Snapshot {
+        character: "Ilsa".to_owned(),
+        race: Some(Race::Dwarf),
+        class: Some(Class::Mage),
+        level: 3,
+        xp_max: 1400,
+        // Across the valley: the plan starts with her beside the main anyway.
+        position: Some(ABBEY),
+        completed: [q(90002)].into(),
+        ..Snapshot::default()
+    };
+    let settings = crate::group_settings_from(&[Some(&warrior), Some(&mage)], &plan)?;
+    // What each snapshot knows better, and the main's place.
+    assert_eq!(settings.members[1].race, Race::Dwarf);
+    assert_eq!(settings.start, BROOKMERE);
+    let sim = simulator(&world, settings);
+    let restored = sim.restore_group(&[Some(&warrior), Some(&mage)]);
+    let state = &restored.state;
+    assert_eq!(state.position, BROOKMERE);
+    let levels: Vec<u8> = state.members.iter().map(|c| c.level).collect();
+    assert_eq!(levels, [5, 3]);
+    assert!(state.members[0].completed.contains(&q(90001)));
+    assert!(state.members[1].completed.contains(&q(90002)));
+    assert_eq!(state.members[0].hearth_ready_at, 600.0);
+    assert_eq!(state.members[1].hearth_ready_at, 0.0);
+    // Notes say whose they are, and that the mage is elsewhere.
+    assert!(
+        restored
+            .notes
+            .iter()
+            .any(|note| note.starts_with("Ilsa is ") && note.contains("yards from Brannoc")),
+        "{:?}",
+        restored.notes
+    );
+    // A snapshot of the other faction can't join the group.
+    let orc = Snapshot {
+        race: Some(Race::Orc),
+        ..mage.clone()
+    };
+    assert!(crate::group_settings_from(&[Some(&warrior), Some(&orc)], &plan).is_err());
+    Ok(())
+}
+
+#[test]
+fn predictions_are_each_characters_own() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(
+        &world,
+        Settings {
+            members: Members::new(vec![
+                member(4),
+                Member {
+                    class: Class::Mage,
+                    ..member(4)
+                },
+            ])?,
+            start: ABBEY,
+        },
+    );
+    let (_, reports) = sim
+        .run(&[
+            Step::Accept(q(90009)),
+            Step::Accept(q(90010)),
+            Step::Accept(q(90001)),
+            Step::TurnIn(q(90001)),
+        ])
+        .map_err(|(index, error)| format!("step {index}: {error}"))?;
+    let mage = crate::Predictions::for_member("pair", 1, None, &reports, 1);
+    let accepted: Vec<QuestId> = mage.accepts.iter().map(|(id, ..)| *id).collect();
+    assert_eq!(
+        accepted,
+        [q(90010), q(90001)],
+        "not the warrior's class quest"
+    );
+    assert_eq!(mage.turn_ins.len(), 1);
+    assert!(mage.rewards[&q(90001)] > 0);
+    // The main's are what they always were.
+    assert_eq!(
+        crate::Predictions::from_reports("pair", 1, None, &reports),
+        crate::Predictions::for_member("pair", 1, None, &reports, 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn mages_teleport_and_open_portals_for_the_group() -> TestResult {
+    use crate::Ride;
+
+    let data = thornvale();
+    let world = World::new(&data);
+    let mage = |level| Member {
+        class: Class::Mage,
+        flights: FlightAccess::None,
+        ..member(level)
+    };
+    let warrior = |level| Member {
+        flights: FlightAccess::None,
+        ..member(level)
+    };
+    let highport = Position::new(MapId(0), 6000.0, 2000.0);
+    // The rides of a trip from Brookmere to Highport.
+    let rides = |members: Vec<Member>| -> Result<Vec<Ride>, Box<dyn std::error::Error>> {
+        let sim = simulator(
+            &world,
+            Settings {
+                members: Members::new(members)?,
+                start: BROOKMERE,
+            },
+        );
+        let mut state = sim.start();
+        Ok(sim.step(&mut state, &Step::GoTo(highport))?.rides)
+    };
+    let teleported = |rides: &[Ride], spell: &str| {
+        rides
+            .iter()
+            .any(|ride| matches!(ride, Ride::Teleport { spell: name, .. } if name == spell))
+    };
+    // A mage from level 4 teleports; before that it takes the boat.
+    assert!(teleported(&rides(vec![mage(4)])?, "Teleport: Highport"));
+    assert!(!teleported(&rides(vec![mage(3)])?, "Teleport: Highport"));
+    // A teleport takes only its caster: with a warrior along, the group sails.
+    let pair = rides(vec![mage(5), warrior(5)])?;
+    assert!(
+        !pair
+            .iter()
+            .any(|ride| matches!(ride, Ride::Teleport { .. })),
+        "{pair:?}"
+    );
+    // Two mages both teleport.
+    assert!(teleported(
+        &rides(vec![mage(5), mage(5)])?,
+        "Teleport: Highport"
+    ));
+    // From level 6 the mage opens a portal for everyone.
+    assert!(teleported(
+        &rides(vec![warrior(6), mage(6)])?,
+        "Portal: Highport"
+    ));
+    Ok(())
+}
+
+#[test]
+fn one_goes_off_alone_until_everyone_hearths() -> TestResult {
+    use crate::Ride;
+
+    let data = thornvale();
+    let world = World::new(&data);
+    let mage = Member {
+        class: Class::Mage,
+        flights: FlightAccess::None,
+        ..member(5)
+    };
+    let warrior = Member {
+        flights: FlightAccess::None,
+        ..member(5)
+    };
+    let sim = simulator(
+        &world,
+        Settings {
+            members: Members::new(vec![warrior, mage.clone()])?,
+            start: BROOKMERE,
+        },
+    );
+    let highport = Position::new(MapId(0), 6000.0, 2000.0);
+    let mut state = sim.start();
+    // The mage teleports off alone; the warrior stays in Brookmere.
+    let report = sim.step(&mut state, &Step::Alone(1, Box::new(Step::GoTo(highport))))?;
+    assert!(
+        report
+            .rides
+            .iter()
+            .any(|ride| matches!(ride, Ride::Teleport { .. })),
+        "{:?}",
+        report.rides
+    );
+    assert!(report.seconds < 60.0, "{}", report.seconds);
+    assert_eq!(state.position, BROOKMERE);
+    assert_eq!(state.away.map(|away| away.member), Some(1));
+    let took_part: Vec<bool> = report.members.iter().map(|m| m.took_part).collect();
+    assert_eq!(took_part, [false, true]);
+    // Nothing else until they're together again, the warrior alone included.
+    assert_eq!(
+        sim.step(&mut state.clone(), &Step::Accept(q(90008))),
+        Err(StepError::Apart(1))
+    );
+    assert_eq!(
+        sim.step(
+            &mut state.clone(),
+            &Step::Alone(0, Box::new(Step::GoTo(ABBEY)))
+        ),
+        Err(StepError::Apart(1))
+    );
+    // The hearth brings everyone home.
+    sim.step(&mut state, &Step::Hearth)?;
+    assert_eq!(state.away, None);
+    assert_eq!(state.position, BROOKMERE);
+
+    // Alone, a step alone is just the step.
+    let solo = simulator(&world, Settings::solo(mage, BROOKMERE));
+    let mut state = solo.start();
+    solo.step(&mut state, &Step::Alone(0, Box::new(Step::GoTo(highport))))?;
+    assert_eq!(state.position, highport);
+    assert_eq!(state.away, None);
     Ok(())
 }

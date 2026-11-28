@@ -74,7 +74,9 @@ Stonetalon and Ashenvale on the way to 20.
 - Quests 10 or more levels below the character are left out: they give half XP on Forever,
   in a zone the character has left behind.
 - No dungeon or raid quests yet (see [Planned: dungeons](#planned-dungeons)).
-- Elite quests are planned only for groups of 2 or more, unless `solo_elites` is set.
+- Group quests (elite ones) are planned for groups of 2 or more; `group_quests` turns them
+  on alone too (`Some(true)`) or off for a group (`Some(false)`). The web page's "Group
+  quests" box follows the group's size until it's clicked.
 - `skip` lists quests never to plan, for re-planning adjustments.
 
 ### Timed quests
@@ -117,20 +119,39 @@ wants:
   it.
 - **No skill-up needed** (Cooking): an ordinary quest.
 
+### Class quests
+
+`class_quests` (on by default) makes class quests, those for one class only, always worth
+doing, for the abilities they teach rather than their XP: a druid's bear form chain gives 715
+XP for a trip to Moonglade. RestedXP's guides do them too. It costs the Night Elf Priest 1-10
+eleven minutes (two more quests), and starts the bear form chain in the Tauren Druid and Orc
+Rogue's 6-12. Off, class quests are judged on XP like any other.
+
 ### Class training
 
-The simulator doesn't model what skills do, so training can't win on XP per second. It is a
-rule instead (`PlanOptions`), and it never sends the route out of its way:
+Training gives no XP, so it can't win on XP per second; the simulator models what it is for
+instead, and the planner trains by rule:
 
-- New ranks unlock at `first_train_level` (4) and every `train_every` (2) levels after, as in
-  Classic **(verify for Forever)**.
+- New ranks unlock at the time model's `first_rank_level` (4) and every `rank_every` (2)
+  levels after, as in Classic **(verify for Forever)**.
+- **Untrained is slower** (`TimeModel::untrained_per_rank`): a character's kill time grows by
+  5% for each rank it has reached but not trained, counting at most 4 **(verify)**. So a route
+  that trains late pays for it.
 - **On the way:** before every trip, if ranks are due and the run passes a class trainer for
-  the character's class and faction (at most `on_the_way_yards`, 40, off the path), the
+  that character's class and faction (at most `on_the_way_yards`, 40, off the path), the
   planner trains there on the way.
 - **Right here:** after every step, if ranks are due and such a trainer is within
-  `here_seconds` (20 s), it trains there.
-- There is no special trip, however many ranks are due: the route trains when it next passes
-  a trainer (towns, where quest hubs are, usually have one).
+  `here_seconds` (20 s), it trains there; in a group, each class at its own trainer when that
+  is right here too. Until 2026-11-28 only the nearest trainer counted: an Undead Mage trained
+  with Cain Firesong in Brill while the Paladin, due too, left Shari Stilwell 40 yards away
+  and trained 12 minutes later at the Bulwark.
+- **A trip when overdue** (`train_trip_ranks`, 2): once someone has two ranks due, the route
+  hasn't passed a trainer of their class for a whole rank. Once local work is done, it goes
+  to the nearest one, hearthing first when that's quicker. 0 turns trips off. Until
+  2026-11-28 training was never a trip; a Tauren Druid levelling in Durotar with an Orc Rogue
+  never trained.
+- **Effect:** the 1-10 plans move by a minute or two and train at the rank levels (4, 6, 8);
+  the Night Elf Hunter 1-60: 113:23 becomes 114:38 (+1%), training 20 times instead of 14, at least every 4 levels (the longest trip 10½ minutes).
 - `train: false` turns it off.
 
 ### Flight paths
@@ -194,8 +215,22 @@ move" operator from the design below):
   level at least a second sooner. Routes that fail a step, train before a new rank, put
   anything between a timed quest's accept and turn-in (other than abandoning it), or do a
   quest's objectives above the level window at a lower level than the planner accepted it at
-  are rejected. Accepting early is allowed: the quest is only carried (the quest log's 20
-  slots still apply).
+  are rejected. Accepting early is allowed: the quest is only carried (the quest log's 40
+  slots on Forever still apply).
+- **Hand in and pick up when passing, last** (`hand_in_early`, then `pick_up_early`), as the
+  player does: "If I will be doing the quest in the future and can pick it up, I should", as
+  long as the log has room, and "You should not go far out of your way to do this". Each
+  hand-in of a finished quest goes back to the first of the route's earlier stays within 60
+  yards of its ender (the three earliest) where everyone handing it in has it done. Then each
+  accept goes back to the first earlier stay within 60 yards of its giver where everyone who
+  takes it could already accept it, with room in their logs (40 on Forever) at every step to
+  where it was. A move stays when the route is still valid and reaches the target at most
+  10 s later: these seldom save time, they save a trip back or a chance missed. Hand-ins go
+  first, so a follow-up they put on offer is picked up right there. The Undead pair's guide
+  took The Decrepit Ferry at 16 from High Executor Hadrec, though it was on offer at 14 when
+  they handed The Dead Fields in to him, and held Dalar's Analysis 23 minutes though Dalar
+  stood a few yards from its giver. A replay back on the route (its quests in any order) is
+  done there: the rest plays out the same.
 - **Errands stay before the target.** Training, learning and abandoning give no XP, so the
   time to the target alone would always push them past it, where they are cut. Moves that
   leave one behind the target, or reach the target having trained or learned less than the
@@ -251,7 +286,24 @@ Expect more of these. Check any quest that looks too good.
 
 ### Plan files and commands
 
-A plan file (`plans/*.ron`) gives the name, the simulator `Settings` and `PlanOptions`:
+A plan file (`plans/*.ron`) gives the name, the simulator `Settings` (the characters, the main
+first, and where they start) and `PlanOptions`:
+
+```ron
+settings: (
+    members: [
+        (race: Tauren, class: Hunter, flights: Known([]), start_level: 1),
+    ],
+    start: (map: 1, x: -2917.58, y: -257.98),
+),
+```
+
+Every plan and route file is read by a test (`crates/planner/tests/plan_files.rs`), so they
+can't fall behind the format. A group's plan can start each character where its own solo plan
+ends (`after: ["tauren-druid-1-6.ron", "orc-rogue-1-6.ron"]`, next to it), meeting at the
+settings' start; see [groups.md](groups.md#starting-conditions). Or each can start in its own
+starting area and the planner picks where and when they meet (`split: Some((starts: [...],
+levels: [...]))`); see [groups.md](groups.md#starting-apart).
 
 ```
 cargo run --release -p cli -- plan --dataset out/dataset.ron --plan plans/human-warrior-1-10.ron --out out/route.ron --guide out/guide.md --restedxp out/WoWGuideMaker_Guide
@@ -324,10 +376,25 @@ snapshot.
   it also simulates hearthing first, and does so when the hearthstone is ready and that gets
   the step done at least `hearth_min_saving_seconds` (180) sooner. Smaller savings aren't
   worth it: a hearth used now may not be ready for a bigger one later.
+- **Hearthing out of a camp or a cave** (`Planner::on_hostile_ground`): "It's good for getting
+  out of caves and elite areas", said of a second visit to Pyrewood Village. Among 8 or more
+  spawns of hostile mobs (friendly to no faction, no services) within 60 yards, no more than 2
+  levels below the group's lowest character, or near a hostile elite, the group hearths
+  whenever that is no slower than running: running times don't count fighting through what
+  respawned **(verify the numbers)**. Caves count when they hold such a camp; the terrain
+  doesn't say yet which places are underground.
+- **Errands before hearthing:** right before it hearths, a character with a teleport of its
+  own (a druid's Moonglade, a mage's cities) does what it has there first, alone, and hearths
+  with the others; with such errands waiting, the group hearths even when that costs the next
+  step up to a minute. See [groups.md](groups.md#going-alone-before-a-hearth).
 - **Setting it** (`Planner::hub_innkeepers`): at an inn where at least `bind_hub_quests` (2)
   unfinished quests in the log are turned in (within 150 yards), when it isn't set within 300
-  yards already: a hub the route will come back to. Like flight paths: on the way, or right
-  here (`here_seconds`), never as a trip of its own.
+  yards already and more of them are turned in there than where it's set: a hub the route
+  will come back to. Brill's two took the Undead pair's bind from the Sepulcher, where more
+  were headed, and they ran back down from Bandarion Keep. Like flight paths: on the way, or right
+  here (`here_seconds`), never as a trip of its own. Once the route is done, a bind it never
+  hearths to before the next bind or the end is dropped (`drop_unused_binds`): "Hearthstone
+  should only be set if we plan to use it to that place in the future".
 - **Guides:** "Hearth to Innkeeper Boorand Plainswind (The Barrens). On cooldown? Run there
   instead (about 4 min)": where to, and what getting there without it takes
   (`StepReport::run_instead_seconds`, the simulator's route time). RestedXP gets it as
@@ -461,7 +528,9 @@ guide without the game.
   guide crashed the game when RestedXP loaded it, and pasting its 88 KB guide string froze
   the game for 10 to 20 seconds; RestedXP's own guides are a few hundred steps each. Each
   part has its own guide string (`Guide::game_strings`); `wgm plan` writes
-  `guide-string-1.txt`, ... for them (or `guide-string.txt` for a guide in one part);
+  `guide-string-1.txt`, ... for them (or `guide-string.txt` for a guide in one part). A
+  group's characters each get their own guide and strings (`guide-string-rogue.txt`); see
+  [groups.md](groups.md#guides);
 - headers `#classic`, `#forever`, `<< Alliance` or `<< Horde`, `#group WoWGuideMaker`,
   `#name`, `#next` (parts), `#version`;
 - one `step` per route step, with `.goto Zone,x,y` and then `.accept id`, `.complete id,index`
@@ -476,12 +545,25 @@ guide without the game.
   one) become steps before it: `.goto` the flight master and `.fly Thunder Bluff >>Fly from
   Crossroads to Thunder Bluff`, or `.goto` the dock and `.zone Durotar >>Take the zeppelin
   …`. Markdown and the web page show "Getting there: …" under the step;
+- a walk that winds (at least 120 yards and 1.4 times the straight line) or takes an elevator
+  gets steps of its own before the step or ride it leads to: `.goto …,8 >>Take the elevator`
+  where one is boarded (`StepReport::elevators`, from `travel::Network::ride`), and
+  `.goto …,20 >>This way` at the way's main turns (the trail simplified to 25 yards, at most
+  6; "This way to Tirisfal Glades" when the walk leaves the zone it starts in), each done on
+  arrival. For a step at a camp, only the way there.
+  The arrow alone points straight at the step, through walls: "I landed in undercity and was
+  supposed to run to Brill, but since I just get an arrow … I didn't understand I should
+  leave undercity";
 - kills on the way become a step before it, as in RestedXP's own guides:
   `#sticky`, `#completewith wgmN` (the step's `#label`), `>>Kill Plainstrider (x7) en route`
-  and the `.complete` lines they count for. When those kills finish a kill objective of the
-  quest the step is for (counted from its accept), the step leaves that objective out, and
-  the sticky has no `#completewith`: it stays until the objective is done, not just until the
-  step is. Markdown says "Finish **…** on the way" when nothing is left for the step itself;
+  and the `.complete` lines they count for. When those kills finish a kill objective by the end
+  of the step (counted from its quest's accept), every later step leaves that objective out,
+  so its sticky has no `#completewith` and says "on the way: no later step comes back for
+  these": it stays until the objective is done, not just until the step is. A sticky with
+  both kinds is two, one each: The Tarnished's drudges and zealots, finished on the way,
+  lost their reminder with Rudolph Gelhardt's head, which a later step fetched, and the
+  player had no step left for them. Markdown says "Finish **…** on the way" when nothing is
+  left for the step itself;
 - a `-- predicted: level, time` comment on each step;
 - `.xp N >>Reach level N first` on an accept the route reaches only just in time (the quest's
   minimum level equals the predicted level). Predicted levels drift from real ones, so the

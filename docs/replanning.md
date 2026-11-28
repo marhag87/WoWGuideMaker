@@ -38,13 +38,17 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
   know, a race token it doesn't know, a hearthstone set before the addon saw it, and an
   XP-per-level mismatch with our table.
 - **Settings:** `sim::settings_from` takes race, class, position, level, rested XP and known
-  flight points from the snapshot, the rest from the plan file. Forever's Skyborne race is
+  flight points from the snapshot, the rest from the plan file. The snapshot is the main
+  character's: in a group, the others start as the plan has them, until each gets a snapshot
+  of its own ([groups.md](groups.md)). Forever's Skyborne race is
   read from any race token naming Skyborne, with the faction (`UnitFactionGroup`) picking
   the Alliance or Horde side; the exact token is still **(verify)**.
 - **Adjustments** (`planner::Adjustments`, RON): `skip` (quests never to plan) and `slower`
   (kill-time multipliers per NPC, e.g. a crowded camp).
 - **`wgm replan`**: dataset, plan file, snapshot, optional adjustments; writes the Markdown and
-  RestedXP guides, named "… (from level N)".
+  RestedXP guides, named "… (from level N)". For a group, `--snapshot` once per character, the
+  main first, and the guides are "… (from levels 8 and 7)"; see
+  [groups.md](groups.md#starting-conditions).
 - **Real objective counts:** `--save-counts data/forever/objective_counts.ron` adds the counts
   the game reported where they differ from the dataset's guess. `wgm import` applies that file
   (`Source::Log`), so every re-plan makes the data a little more correct.

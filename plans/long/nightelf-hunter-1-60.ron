@@ -10,13 +10,17 @@
 (
     name: "Night Elf Hunter 1-60",
     settings: (
-        race: NightElf,
-        class: Hunter,
-        group_size: 1,
-        flights: Known([]),
+        // The characters, the main first: one for solo.
+        members: [
+            (
+                race: NightElf,
+                class: Hunter,
+                flights: Known([]),
+                start_level: 1,
+                professions: [],
+            ),
+        ],
         start: (map: 1, x: 10311.3, y: 832.46),
-        start_level: 1,
-        professions: [],
     ),
     options: (
         target_level: 60,

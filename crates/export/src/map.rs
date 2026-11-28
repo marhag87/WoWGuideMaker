@@ -68,6 +68,7 @@ pub enum LegKind {
     Fly,
     /// A boat, zeppelin or airship.
     Sail,
+    /// The hearthstone, or a teleport or portal: a jump.
     Hearth,
 }
 
@@ -98,7 +99,13 @@ impl Guide<'_> {
                 }
                 *from = to;
             };
-            for ride in &report.rides {
+            // The runs as they went, where the report has them; otherwise straight to each ride
+            // and on to the camps.
+            let mut trail = report.trail.iter().peekable();
+            for (index, ride) in report.rides.iter().enumerate() {
+                while let Some((_, at)) = trail.next_if(|(before, _)| *before as usize <= index) {
+                    leg(*at, LegKind::Run, &mut from);
+                }
                 match ride {
                     Ride::Fly { from: start, to } => {
                         let node = |id| self.dataset.taxi_node(id).map(|node| node.position);
@@ -113,26 +120,39 @@ impl Guide<'_> {
                         leg(*start, LegKind::Run, &mut from);
                         leg(*to, LegKind::Sail, &mut from);
                     }
+                    // A teleport jumps, like the hearthstone, from wherever the group is.
+                    Ride::Teleport { to, .. } => leg(*to, LegKind::Hearth, &mut from),
                 }
             }
-            if report.step == Step::Hearth {
+            if *report.step.inner() == Step::Hearth {
                 leg(report.position, LegKind::Hearth, &mut from);
             } else {
-                for waypoint in &report.waypoints {
+                let camps = if report.trail.is_empty() {
+                    &report.waypoints[..]
+                } else {
+                    &[]
+                };
+                for (_, at) in trail {
+                    leg(*at, LegKind::Run, &mut from);
+                }
+                for waypoint in camps {
                     leg(*waypoint, LegKind::Run, &mut from);
                 }
                 leg(report.position, LegKind::Run, &mut from);
             }
             steps.push(MapStep {
                 number: index + 1,
-                kind: match report.step {
+                kind: match *report.step.inner() {
                     Step::Accept(_) => MarkKind::Accept,
                     Step::Complete(_) => MarkKind::Complete,
                     Step::TurnIn(_) => MarkKind::TurnIn,
                     Step::Train(_) | Step::Learn(_) | Step::FlightPath(_) | Step::SetHearth(_) => {
                         MarkKind::Service
                     }
-                    Step::Hearth | Step::GoTo(_) | Step::Abandon(_) => MarkKind::Other,
+                    // (`inner` has unwrapped steps done alone.)
+                    Step::Hearth | Step::GoTo(_) | Step::Abandon(_) | Step::Alone(..) => {
+                        MarkKind::Other
+                    }
                 },
                 label: self.describe(index).replace("**", ""),
                 at: report.position,
@@ -151,7 +171,7 @@ impl Guide<'_> {
         }
     }
 
-    fn zones_passed(&self, steps: &[MapStep]) -> Vec<MapZone> {
+    pub(crate) fn zones_passed(&self, steps: &[MapStep]) -> Vec<MapZone> {
         let mut zones: Vec<MapZone> = Vec::new();
         let zone_of = |zone: &model::Zone, has_steps: bool| {
             let at = |[x, y]: [f32; 2]| Position::new(zone.map, x, y);
@@ -208,6 +228,7 @@ mod tests {
     use model::MapId;
     use model::QuestId;
     use model::Race;
+    use sim::Member;
     use sim::Settings;
     use sim::Simulator;
     use sim::TimeModel;
@@ -219,18 +240,18 @@ mod tests {
     #[test]
     fn steps_become_lines_areas_and_marks() {
         let data = model::fixture::thornvale();
-        let settings = Settings {
-            race: Race::Human,
-            class: Class::Warrior,
-            group_size: 1,
-            flights: FlightAccess::All,
-            start: Position::new(MapId(0), 400.0, 400.0),
-            // Level 5 for the long turn-in.
-            start_level: 5,
-            rested: 0,
-            professions: Default::default(),
-            materials_on_hand: Default::default(),
-        };
+        let settings = Settings::solo(
+            Member {
+                race: Race::Human,
+                class: Class::Warrior,
+                flights: FlightAccess::All, // Level 5 for the long turn-in.
+                start_level: 5,
+                rested: 0,
+                professions: Default::default(),
+                materials_on_hand: Default::default(),
+            },
+            Position::new(MapId(0), 400.0, 400.0),
+        );
         let world = World::new(&data);
         let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
         let (_, reports) = simulator
@@ -252,6 +273,7 @@ mod tests {
             reports: &reports,
             version: 1,
             label: None,
+            member: 0,
         };
         let map = guide.map();
         assert_eq!(map.steps.len(), reports.len());

@@ -478,6 +478,151 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         text.contains(", part 1/") && text.contains("\n#next Tauren Hunter 1-25 "),
         "{text:.300}"
     );
+
+    // A group: the others are added under Group, of the main's faction, and each character
+    // gets a guide string of its own (quick: to level 3).
+    let group_quests = || -> Result<bool, Error> {
+        Ok(page
+            .eval("document.querySelector('.form > label.group-quests input').checked")?
+            .as_bool()
+            .unwrap_or(false))
+    };
+    assert!(!group_quests()?, "alone: no group quests by default");
+    page.fill("Target level", "3")?;
+    page.click(".group button.add")?;
+    page.wait_for("() => document.querySelector('.companion') !== null")?;
+    page.wait_for("() => document.querySelector('.form > label.group-quests input').checked")?;
+    let races = page.eval(
+        "[...document.querySelector('.companion select').options].map(option => option.value)",
+    )?;
+    let races: Vec<&str> = races
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|race| race.as_str())
+        .collect();
+    assert!(
+        races.contains(&"Orc") && !races.contains(&"Human"),
+        "the main's faction only: {races:?}"
+    );
+    page.plan()?;
+    let copy_buttons = || -> Result<Vec<String>, Error> {
+        let buttons = page.eval(
+            "[...document.querySelectorAll('.game-parts li button')].map(button => button.textContent)",
+        )?;
+        Ok(buttons
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|button| button.as_str().map(str::to_owned))
+            .collect())
+    };
+    assert_eq!(
+        copy_buttons()?,
+        ["Copy Hunter 1's guide", "Copy Hunter 2's guide"],
+        "a guide each for two of a kind"
+    );
+    let second = page.eval("document.getElementById('game-string-2').value")?;
+    let text =
+        export::decode_game_string(export::GUIDE_PREFIX, second.as_str().unwrap_or_default())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .ok_or("the second character's string decodes")?;
+    // Named short for RestedXP's header, the character first.
+    assert!(
+        text.contains("\n#name Hunter 2 & Hunter 1 1-"),
+        "{text:.300}"
+    );
+    // The other one a Warrior instead: named for its class, in the guide's name too.
+    page.eval(
+        "(() => {
+            const select = document.querySelectorAll('.companion select')[1];
+            select.value = 'Warrior';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        })()",
+    )?;
+    let pair = page.plan()?;
+    assert!(
+        pair.title.contains("Tauren Hunter and Tauren Warrior 1-3"),
+        "{}",
+        pair.title
+    );
+    assert!(pair.summary.contains("Hunter level") && pair.summary.contains("Warrior level"));
+    assert_eq!(
+        copy_buttons()?,
+        ["Copy Hunter's guide", "Copy Warrior's guide"]
+    );
+    // Starting apart: an Orc Warrior from the Valley of Trials and the Tauren Hunter from Camp
+    // Narache, each alone first, meeting where the planner finds best (tried at levels 1 and 2,
+    // below the target, either one the host).
+    page.eval(
+        "(() => {
+            const select = document.querySelectorAll('.companion select')[0];
+            select.value = 'Orc';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        })()",
+    )?;
+    page.wait_for("() => document.querySelector('.group label.apart input') !== null")?;
+    page.eval("document.querySelector('.group label.apart input').click()")?;
+    let apart = page.plan()?;
+    assert!(
+        apart.title.contains("Tauren Hunter and Orc Warrior 1-3"),
+        "{}",
+        apart.title
+    );
+    assert!(
+        apart.summary.contains(" alone ") && apart.summary.contains("then together"),
+        "{}",
+        apart.summary
+    );
+    assert_eq!(page.count(".meetings tbody tr")?, 4, "2 levels, 2 hosts");
+    assert_eq!(page.count(".meetings tr.chosen")?, 1);
+    let sections =
+        page.eval("[...document.querySelectorAll('li.section')].map(s => s.textContent)")?;
+    let sections: Vec<&str> = sections
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|section| section.as_str())
+        .collect();
+    assert!(
+        sections
+            .last()
+            .is_some_and(|last| last.starts_with("Together, from"))
+            && sections[..sections.len() - 1]
+                .iter()
+                .all(|section| section.contains(" alone, from ")),
+        "{sections:?}"
+    );
+    // One list, numbered on: the map follows it.
+    let numbers =
+        page.eval("[...document.querySelectorAll('li.step')].map(s => Number(s.dataset.step))")?;
+    let numbers: Vec<u64> = numbers
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_u64)
+        .collect();
+    assert_eq!(numbers, (1..=numbers.len() as u64).collect::<Vec<_>>());
+    let buttons = copy_buttons()?;
+    assert!(
+        buttons
+            .iter()
+            .any(|button| button.starts_with("Copy Hunter's"))
+            && buttons
+                .iter()
+                .any(|button| button.starts_with("Copy Warrior's")),
+        "{buttons:?}"
+    );
+    page.eval("document.querySelector('.group label.apart input').click()")?;
+    // Group quests turned off stay off, with others or alone.
+    page.eval("document.querySelector('.form > label.group-quests input').click()")?;
+    page.wait_for("() => !document.querySelector('.form > label.group-quests input').checked")?;
+    // Removed again: alone, one string.
+    page.click(".companion button.remove")?;
+    page.wait_for("() => document.querySelector('.companion') === null")?;
+    assert!(!group_quests()?, "the choice is kept");
+    page.plan()?;
+    assert!(page.exists("#game-string")?, "one guide again");
     Ok(())
 }
 

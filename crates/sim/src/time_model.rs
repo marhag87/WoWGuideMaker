@@ -32,7 +32,8 @@ pub struct TimeModel {
     pub downtime: f32,
     /// Per-class kill speed: < 1 is faster. Missing classes count as 1.
     pub class_kill_factor: BTreeMap<Class, f32>,
-    /// How well a group's damage adds up: kill time divides by `size × efficiency`.
+    /// How well a group's damage adds up: copies of one character divide kill time by
+    /// `size × efficiency`.
     pub group_efficiency: f32,
     /// Looting and using a quest object.
     pub interact_seconds: f32,
@@ -66,6 +67,68 @@ pub struct TimeModel {
     /// Using an item on a creature, such as a Taming Rod's channel, once there.
     #[serde(default = "default_use_on_seconds")]
     pub use_on_seconds: f32,
+    /// New class spell ranks unlock at this level and every `rank_every` levels after
+    /// (Classic: 4, 6, 8, ...) **(verify for Forever)**.
+    #[serde(default = "default_first_rank_level")]
+    pub first_rank_level: u8,
+    #[serde(default = "default_rank_every")]
+    pub rank_every: u8,
+    /// Kill time grows by this fraction for each rank a character has reached but not trained
+    /// (it fights with older spells), counting at most `MAX_UNTRAINED_RANKS`.
+    #[serde(default = "default_untrained_per_rank")]
+    pub untrained_per_rank: f32,
+    /// Multiboxing: switching to the next character's window to do the same there, when each
+    /// character talks to an NPC, casts or buys for itself.
+    #[serde(default = "default_switch_seconds")]
+    pub switch_seconds: f32,
+    /// Escorts ([`model::Objective::Escort`]): the escorted NPC's pace, yards per second.
+    #[serde(default = "default_escort_speed")]
+    pub escort_speed: f32,
+    /// Escorts: the NPC's script on top of the walk, talking at the start and the end and
+    /// the ambushes on the way, or a defended spot's waves.
+    #[serde(default = "default_escort_script_seconds")]
+    pub escort_script_seconds: f32,
+    /// Escorts: waiting for the NPC, who on a busy server is often out with someone else.
+    #[serde(default = "default_escort_wait_seconds")]
+    pub escort_wait_seconds: f32,
+}
+
+/// (verify): escorted NPCs mostly walk (2.5 yards a second), well below running speed.
+fn default_escort_speed() -> f32 {
+    2.5
+}
+
+/// (verify): a word at the start and the end and two or three ambushes.
+fn default_escort_script_seconds() -> f32 {
+    60.0
+}
+
+/// (verify): the user, playing Escorting Erland: "You usually have to wait as the server is
+/// populated and someone has taken it". About half an escort and the NPC coming back.
+fn default_escort_wait_seconds() -> f32 {
+    120.0
+}
+
+fn default_first_rank_level() -> u8 {
+    4
+}
+
+fn default_rank_every() -> u8 {
+    2
+}
+
+/// (verify): a rank of a character's main spells is worth about a tenth more damage or healing,
+/// and not every spell gets one each time.
+fn default_untrained_per_rank() -> f32 {
+    0.05
+}
+
+/// Untrained ranks beyond this many count no more: the character still has its spells.
+pub const MAX_UNTRAINED_RANKS: u8 = 4;
+
+/// (verify): a key press or a click on the other window, then finding the NPC again.
+fn default_switch_seconds() -> f32 {
+    2.0
 }
 
 /// (verify): a Taming Rod channels for a while with the beast hitting you.
@@ -123,20 +186,20 @@ impl Default for TimeModel {
             skill_point_seconds: default_skill_point_seconds_by_profession(),
             default_skill_point_seconds: default_skill_point_seconds(),
             use_on_seconds: default_use_on_seconds(),
+            switch_seconds: default_switch_seconds(),
+            first_rank_level: default_first_rank_level(),
+            rank_every: default_rank_every(),
+            untrained_per_rank: default_untrained_per_rank(),
+            escort_speed: default_escort_speed(),
+            escort_script_seconds: default_escort_script_seconds(),
+            escort_wait_seconds: default_escort_wait_seconds(),
         }
     }
 }
 
 impl TimeModel {
-    /// Seconds for one kill including downtime, for this class and group size.
-    pub fn kill_time(
-        &self,
-        class: Class,
-        group_size: u8,
-        player_level: u8,
-        mob_level: f32,
-        elite: bool,
-    ) -> f32 {
+    /// Seconds for one kill including downtime, for a character of this class alone.
+    pub fn kill_time(&self, class: Class, player_level: u8, mob_level: f32, elite: bool) -> f32 {
         let difference = mob_level - f32::from(player_level);
         let scale = if difference >= 0.0 {
             1.0 + self.harder_per_level * difference
@@ -145,8 +208,42 @@ impl TimeModel {
         };
         let elite = if elite { self.elite_factor } else { 1.0 };
         let class = self.class_kill_factor.get(&class).copied().unwrap_or(1.0);
-        let group = (f32::from(group_size.max(1)) * self.group_efficiency).max(1.0);
-        self.kill_seconds * scale * elite * class * (1.0 + self.downtime) * self.pace / group
+        self.kill_seconds * scale * elite * class * (1.0 + self.downtime) * self.pace
+    }
+
+    /// Class spell ranks unlocked at `level` but not at `trained_level`, the level a character
+    /// last trained at.
+    pub fn ranks_due(&self, level: u8, trained_level: u8) -> u8 {
+        if self.rank_every == 0 {
+            return 0;
+        }
+        let ranks = |level: u8| {
+            if level < self.first_rank_level {
+                0
+            } else {
+                (level - self.first_rank_level) / self.rank_every + 1
+            }
+        };
+        ranks(level).saturating_sub(ranks(trained_level))
+    }
+
+    /// How much slower a character kills with this many ranks untrained: exactly 1 with none.
+    pub fn untrained_factor(&self, ranks_due: u8) -> f32 {
+        1.0 + self.untrained_per_rank * f32::from(ranks_due.min(MAX_UNTRAINED_RANKS))
+    }
+
+    /// Seconds for one kill by a group whose characters would take `alone` seconds each on
+    /// their own. Their damage adds up at `group_efficiency`, and a group is never slower than
+    /// its fastest character alone.
+    pub fn group_kill_time<I>(&self, alone: I) -> f32
+    where
+        I: Iterator<Item = f32> + Clone,
+    {
+        let fastest = alone.clone().fold(f32::INFINITY, f32::min);
+        // Each character's damage as a share of the fastest one's: exactly 1 for each copy, so
+        // copies of one character divide by exactly `size × efficiency`.
+        let together: f32 = alone.map(|seconds| fastest / seconds).sum();
+        fastest / (together * self.group_efficiency).max(1.0)
     }
 }
 
@@ -157,12 +254,46 @@ mod tests {
     #[test]
     fn kill_time_scales() {
         let model = TimeModel::default();
-        let even = model.kill_time(Class::Warrior, 1, 10, 10.0, false);
+        let even = model.kill_time(Class::Warrior, 10, 10.0, false);
         assert!((even - 14.0 * 1.35).abs() < 1e-4);
-        assert!(model.kill_time(Class::Warrior, 1, 10, 12.0, false) > even);
-        assert!(model.kill_time(Class::Warrior, 1, 10, 5.0, false) < even);
-        assert!(model.kill_time(Class::Warrior, 1, 10, 10.0, true) > 2.0 * even);
-        let duo = model.kill_time(Class::Warrior, 2, 10, 10.0, false);
-        assert!((duo - even / 1.7).abs() < 1e-4);
+        assert!(model.kill_time(Class::Warrior, 10, 12.0, false) > even);
+        assert!(model.kill_time(Class::Warrior, 10, 5.0, false) < even);
+        assert!(model.kill_time(Class::Warrior, 10, 10.0, true) > 2.0 * even);
+    }
+
+    #[test]
+    fn untrained_ranks_slow_kills_down() {
+        let model = TimeModel::default();
+        // Ranks at 4, 6, 8: trained at 4, at level 8 two are due.
+        assert_eq!(model.ranks_due(8, 4), 2);
+        assert_eq!(model.ranks_due(3, 1), 0);
+        assert_eq!(model.ranks_due(9, 1), 3);
+        assert_eq!(model.untrained_factor(0), 1.0);
+        assert!((model.untrained_factor(2) - 1.1).abs() < 1e-6);
+        assert_eq!(
+            model.untrained_factor(9),
+            model.untrained_factor(MAX_UNTRAINED_RANKS)
+        );
+    }
+
+    #[test]
+    fn group_damage_adds_up() {
+        let model = TimeModel::default();
+        let even = model.kill_time(Class::Warrior, 10, 10.0, false);
+        assert_eq!(model.group_kill_time([even].into_iter()), even);
+        let duo = model.group_kill_time([even, even].into_iter());
+        assert_eq!(duo, even / 1.7);
+        // A character three levels down adds less, but the pair still beats either alone.
+        let lower = model.kill_time(Class::Warrior, 7, 10.0, false);
+        let mixed = model.group_kill_time([even, lower].into_iter());
+        assert!(
+            mixed < even && mixed > duo,
+            "{mixed} between {duo} and {even}"
+        );
+        // A much weaker partner never slows the group down.
+        assert_eq!(
+            model.group_kill_time([even, 100.0 * even].into_iter()),
+            even
+        );
     }
 }

@@ -17,8 +17,8 @@ sync with the code: when a design decision changes, update the doc in the same c
   (guide output and the logging addon). That is Lua, kept minimal, under `addon/`.
 - **Core crates are pure.** `sim`, `planner`, `travel`, `export`, `exchange` and the data
   model do no I/O, no threads they spawn themselves, no system time. They must build for
-  `wasm32-unknown-unknown`. I/O lives in the `importer`, `cli` and `web` crates (and
-  `terrain`, planned: it reads the client's map data, see
+  `wasm32-unknown-unknown`. I/O lives in the `importer`, `cli`, `web` and `terrain`
+  crates (`terrain` reads the client's map data, see
   [docs/pathfinding.md](docs/pathfinding.md)).
 - **Keep the web app light.** Yew with client-side rendering, built with Trunk, hand-written
   CSS. Don't add UI component libraries or heavy dependencies without discussing it first.
@@ -91,14 +91,20 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
 
   The dump comes from the in-game addon; see `addon/WoWGuideMakerDump/README.md`. The
   OpenMap addon is at `Interface/AddOns/OpenMap`. Both OpenMap flags are optional. Hand-made
-  enclosures (mesas) come from `data/forever/enclosures.ron` by default; run from the repo
-  root.
+  enclosures (mesas), travel spells (teleports, portals) and which faction may take each
+  boat, zeppelin and airship come from `data/forever/enclosures.ron`, `travel_spells.ron` and
+  `transport_factions.ron` by default; run from the repo root.
   SavedVariables are in `D:\Games\World of Warcraft\_forever_\WTF\Account\<ACCOUNT>\SavedVariables`.
 - **Simulate a route:** `cargo run --release -p cli -- simulate --dataset out/dataset.ron
   --route routes/northshire-human-warrior.ron` prints the predicted timeline.
 - **Real-route test:** `WGM_DATASET=out/dataset.ron cargo test -p sim -- --ignored` replays
   the routes in `routes/` (`crates/sim/tests/real_route.rs`) and checks the predictions are
   plausible.
+- **Quest givers reachable:** `WGM_DATASET=out/dataset-nav.ron cargo test --release -p travel
+  --test real_reach -- --ignored --nocapture` checks that every quest giver and ender outside
+  instances can be walked to from a race's start (with boats, zeppelins and flights) and back,
+  over the dataset's navigation graphs, and lists the ones that can't by zone. Run it after
+  rebuilding the graphs.
 - **Plan quality baseline:** `WGM_DATASET=out/dataset.ron cargo test --release -p planner --
   --ignored` plans every `plans/*.ron` and compares time, level, quests and training levels
   with `plans/baseline.ron` (`crates/planner/tests/real_plans.rs`). Run it after planner or
@@ -107,10 +113,24 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
 - **Re-plan from the character's snapshot** (addon `addon/WoWGuideMaker`, `/reload` in game):
   `cargo run --release -p cli -- replan --dataset out/dataset.ron --plan
   plans/tauren-hunter-1-10.ron --snapshot <SavedVariables/WoWGuideMaker.lua> --guide
-  out/replan.md --restedxp out/WoWGuideMaker_Guide`.
+  out/replan.md --restedxp out/WoWGuideMaker_Guide`. A group plan takes `--snapshot` once per
+  character (each account's SavedVariables), the main first.
+- **Navigation graphs** (the client's terrain, local only; see docs/pathfinding.md): build one
+  per continent, about half an hour each for Kalimdor and the Eastern Kingdoms:
+  `cargo run --release -p cli -- terrain graph --client "D:/Games/World of Warcraft" --map
+  Kalimdor --out out/kalimdor.nav` (`--map Azeroth --map-id 0`, `--map Zephras --map-id
+  2991`; run from the repo root, as it links the elevators in `data/forever/elevators.ron`),
+  then `terrain docks --client ... --navigation out/kalimdor.nav --dataset
+  out/dataset.ron` (same `--map`/`--wdt`; a few seconds) to put the zeppelins' and airships'
+  boarding floors on it, then `terrain attach --dataset out/dataset.ron --navigation
+  out/kalimdor.nav` for each. `terrain way --navigation <graph> --from x,y --to x,y` shows one
+  route; `terrain recode` rewrites an old graph in the current format (`--prune` also prunes
+  it). The three continents build fastest as three processes at once. `terrain survey
+  --client .. --tiles X0_Y0 X1_Y1 [--builder]` maps how open the ground is.
 - **Web app:** `cargo run --release -p cli -- web-data --dataset out/dataset.ron --maps zones`
   writes `crates/web/data/dataset.cbor` and the zone map art in `crates/web/data/maps/` (both
-  ignored by git; leave out `--maps` to keep the art already there); then `trunk serve --release --port 8080`
+  ignored by git; leave out `--maps` to keep the art already there; add `--navigation` to
+  keep the dataset's navigation graphs); then `trunk serve --release --port 8080`
   from `crates/web` (Trunk must run from that folder). Check it with
   `cargo clippy -p web --target wasm32-unknown-unknown -- -D warnings`.
 - **Browser tests:** `crates/e2e` drives the built site in headless Chrome (DevTools protocol,
@@ -119,10 +139,33 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   change to the web app, and extend `crates/e2e/tests/web.rs` with each new feature.
 - **Addon Lua:** can't run here; `crates/importer/tests/addon_syntax.rs` parses every file
   under `addon/` with full_moon, so syntax errors fail `cargo test`.
+- **Read the client's terrain** (`crates/terrain`, see
+  [docs/pathfinding.md](docs/pathfinding.md)): `cargo run --release -p cli -- terrain tiles
+  --client "D:\Games\World of Warcraft"` lists Kalimdor's tiles (`--decode` decodes them
+  all; `--map Azeroth` for the Eastern Kingdoms); `terrain tile --client ... --tile 39_33
+  --point=-950,-3950 --text --png out/tile.png` decodes one tile (or `--at x,y`) and prints
+  ground, water and depth at points (`--chunk ROW,COLUMN` dumps a chunk). The real-data test:
+  `WGM_CLIENT="D:\Games\World of Warcraft" cargo test --release -p terrain -- --ignored`.
+- **Walk a route over the terrain:** `cargo run --release -p cli -- terrain path --client ...
+  --from=-902.2,-3759.1 --to=-825.5,-4920.9` (world x,y; `--png`, or `--maps zones --dataset
+  out/dataset.ron --overlay out/paths/name` for zone maps). `terrain addon --client ...` plans
+  `data/forever/path-checks.ron` into `addon/WoWGuideMakerPath/Paths.lua` for walking in game.
+  `terrain track --client ... --saved <SavedVariables/WoWGuideMakerPath.lua>` checks the
+  recorded runs against the grid (`--run 0` lists them; `--maps zones --dataset ...
+  --overlay ...` draws them); `terrain cells --client ... --at x,y` prints the grid's
+  surfaces around a point.
+- **Navigation graph** (pathfinding step 3): `cargo run --release -p cli -- terrain graph
+  --client ... --out out/kalimdor.nav` (about 25 minutes for Kalimdor), then `terrain attach
+  --dataset out/dataset.ron --navigation out/kalimdor.nav --out out/dataset-nav.ron`; plans
+  with that dataset run over the real terrain. `terrain compare --client ... --navigation
+  out/kalimdor.nav [--pairs 60 --dataset out/dataset.ron]` measures the graph against the
+  walk grid.
 - **Compare with a reference run** (`data/reference/`, real runs' level times):
   `cargo run --release -p cli -- plan --dataset out/dataset.ron --plan
   plans/long/nightelf-hunter-1-60.ron --quiet --compare
   data/reference/classic-era-ssf-nightelf-hunter.ron` (1-60 in 10-level segments; about 3 minutes).
 - **Plan a route:** `cargo run --release -p cli -- plan --dataset out/dataset.ron --plan
   plans/human-warrior-1-10.ron --out out/route.ron --guide out/guide.md --restedxp
-  out/WoWGuideMaker_Guide`.
+  out/WoWGuideMaker_Guide`. A split group's plan (`plans/tauren-druid-orc-rogue-1-12.ron`,
+  each starting in its own zone) prints the meetings tried and takes `--guide` and
+  `--restedxp`, not `--out`.

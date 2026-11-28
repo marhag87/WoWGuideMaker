@@ -1,0 +1,20 @@
+// Plan request: a solo Tauren Druid through Camp Narache to level 6, before meeting an Orc
+// Rogue (plans/tauren-druid-orc-rogue-6-12.ron).
+(
+    name: "Tauren Druid 1-6",
+    settings: (
+        // The characters, the main first: one for solo.
+        members: [
+            (
+                race: Tauren,
+                class: Druid,
+                flights: Known([]),
+                start_level: 1,
+            ),
+        ],
+        start: (map: 1, x: -2917.58, y: -257.98),
+    ),
+    options: (
+        target_level: 6,
+    ),
+)

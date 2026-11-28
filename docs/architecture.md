@@ -30,6 +30,8 @@ crates/
               addon's snapshot tables (CBOR values of Lua tables). Pure, for the web app.
   importer/   Data pipeline: QuestieDB (TOC store + support files), the in-game dump,
               later the Wowhead cache and logs → dataset. See data-sources.md.
+  terrain/    Reads the game client's map data (local CASC storage): terrain heights,
+              holes and water per tile. Native only. See pathfinding.md.
   (calibrate) Fitting time-model parameters from the addon's logs lives in `sim::calibrate`
               for now (a player's pace); pooled calibration may become its own crate.
   cli/        clap front end (`wgm`) over importer / planner / export.

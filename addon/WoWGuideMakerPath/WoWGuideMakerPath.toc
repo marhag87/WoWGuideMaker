@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: WoWGuideMaker Path
+## Notes: Shows the way along test paths from WoWGuideMaker's walk grid and records where you went. Type /wgmpath.
+## Author: WoWGuideMaker
+## Version: 1
+## SavedVariables: WoWGuideMakerPathDB
+
+Paths.lua
+WoWGuideMakerPath.lua

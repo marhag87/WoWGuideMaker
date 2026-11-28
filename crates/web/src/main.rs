@@ -28,7 +28,9 @@ use planner::Stage;
 use wasm_bindgen::JsCast;
 use web::planning::BUILD;
 use web::planning::Cbor;
+use web::planning::Companion;
 use web::planning::Form;
+use web::planning::GamePart;
 use web::planning::Output;
 use web::planning::PlanWorker;
 use web::planning::Request;
@@ -118,6 +120,35 @@ enum Character {
     Invalid(String),
 }
 
+impl Character {
+    /// Read a pasted character string; empty text is no character.
+    fn read(text: &str) -> Self {
+        if text.trim().is_empty() {
+            Character::None
+        } else {
+            match exchange::snapshot::from_string(text) {
+                Ok(snapshot) => Character::Ready(Rc::new(snapshot)),
+                Err(error) => Character::Invalid(error.to_string()),
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Option<Snapshot> {
+        match self {
+            Character::Ready(snapshot) => Some(Snapshot::clone(snapshot)),
+            _ => None,
+        }
+    }
+
+    /// Its level, or 1 for a new character.
+    fn level(&self) -> u8 {
+        match self {
+            Character::Ready(snapshot) => snapshot.level.max(1),
+            _ => 1,
+        }
+    }
+}
+
 /// Text with `**names**` in bold.
 fn rich(text: &str) -> Html {
     text.split("**")
@@ -166,6 +197,9 @@ fn view_progress(progress: Option<&Progress>) -> Html {
             format!("improving the route, pass {pass} of {passes}")
         }
         Stage::LongMoves => "taking quests along from earlier visits".to_owned(),
+        Stage::Meetings { tried, of } => {
+            format!("finding where to meet, {tried} of {of} tried")
+        }
     };
     let percent = (progress.done * 100.0).round().clamp(0.0, 100.0);
     html! {
@@ -188,6 +222,8 @@ fn app() -> Html {
     // How far the worker has got with the newest request.
     let progress = use_state(|| None::<Progress>);
     let character = use_state(|| Character::None);
+    // The other characters' pasted strings, one per `Form::others`.
+    let companions = use_state(Vec::<Character>::new);
     // Zone maps with art, for the guide map's background.
     let art = use_state(|| Rc::new(BTreeSet::<u32>::new()));
     {
@@ -262,12 +298,12 @@ fn app() -> Html {
         })
     };
 
-    // The target follows the character: 20, or 10 levels above a pasted one when that's
-    // higher, until the player sets it themselves.
-    let start_level = match &*character {
-        Character::Ready(snapshot) => snapshot.level.max(1),
-        _ => 1,
-    };
+    // The target follows the characters: 20, or 10 levels above the lowest pasted one when
+    // that's higher, until the player sets it themselves.
+    let start_level = companions
+        .iter()
+        .map(Character::level)
+        .fold(character.level(), u8::min);
     let target_edited = use_mut_ref(|| false);
     {
         let form = form.clone();
@@ -341,6 +377,7 @@ fn app() -> Html {
         let planning = planning.clone();
         let progress = progress.clone();
         let character = character.clone();
+        let companions = companions.clone();
         let worker = worker.clone();
         let requested = requested.clone();
         Callback::from(move |form: Form| {
@@ -349,10 +386,8 @@ fn app() -> Html {
             }
             planning.set(true);
             progress.set(None);
-            let pasted = match &*character {
-                Character::Ready(snapshot) => Some(Snapshot::clone(snapshot)),
-                _ => None,
-            };
+            let pasted = character.snapshot();
+            let others = companions.iter().map(Character::snapshot).collect();
             let shown = output.as_ref().map_or(0, |previous| previous.number);
             let number = (*requested.borrow()).max(shown) + 1;
             *requested.borrow_mut() = number;
@@ -361,6 +396,7 @@ fn app() -> Html {
                 number,
                 form,
                 character: pasted,
+                others,
                 dataset: dataset_address(),
             });
         })
@@ -426,6 +462,12 @@ fn app() -> Html {
                     <select onchange={update(|form, value| {
                         if let Some((race, ..)) = starts::STARTS.iter().find(|(race, ..)| format!("{race:?}") == value) {
                             form.race = *race;
+                            // A group is of one faction.
+                            for other in &mut form.others {
+                                if other.race.faction() != race.faction() {
+                                    other.race = *race;
+                                }
+                            }
                         }
                     })}>
                         { for starts::STARTS.iter().map(|(race, place, _)| html! {
@@ -448,15 +490,7 @@ fn app() -> Html {
                         }) }
                     </select>
                 </label>
-                <label>{ "Group size" }
-                    <select onchange={update(|form, value| form.group_size = value.parse().unwrap_or(1))}>
-                        { for (1..=5u8).map(|size| html! {
-                            <option value={size.to_string()} selected={size == current.group_size}>
-                                { if size == 1 { "Solo".to_owned() } else { format!("{size} players") } }
-                            </option>
-                        }) }
-                    </select>
-                </label>
+                { view_group(&form, &companions) }
                 <label>{ "Target level" }
                     <input type="number" min="2" max="60" value={current.target_level.to_string()}
                         onchange={on_target} />
@@ -487,6 +521,22 @@ fn app() -> Html {
                             </option>
                         }) }
                     </select>
+                </label>
+                <label class="check group-quests"
+                    title="Elite quests, meant for a group. On when there's more than one character, until you change it.">
+                    <input type="checkbox" checked={current.group_quests()}
+                        onchange={{
+                            let form = form.clone();
+                            Callback::from(move |event: Event| {
+                                let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                                    return;
+                                };
+                                let mut next = (*form).clone();
+                                next.group_quests = Some(input.checked());
+                                form.set(next);
+                            })
+                        }} />
+                    { "Group quests (elites)" }
                 </label>
                 <fieldset>
                     <legend>{ "Professions" }</legend>
@@ -555,15 +605,7 @@ fn view_character(character: &UseStateHandle<Character>) -> Html {
             let Some(area) = event.target_dyn_into::<HtmlTextAreaElement>() else {
                 return;
             };
-            let text = area.value();
-            character.set(if text.trim().is_empty() {
-                Character::None
-            } else {
-                match exchange::snapshot::from_string(&text) {
-                    Ok(snapshot) => Character::Ready(Rc::new(snapshot)),
-                    Err(error) => Character::Invalid(error.to_string()),
-                }
-            });
+            character.set(Character::read(&area.value()));
         })
     };
     let summary = match &**character {
@@ -572,17 +614,7 @@ fn view_character(character: &UseStateHandle<Character>) -> Html {
         },
         Character::Invalid(error) => html! { <p class="hint error">{ error }</p> },
         Character::Ready(snapshot) => html! {
-            <p class="character-summary">{ format!(
-                "{}: {} {} level {} ({} / {} XP), {} quests done, {} in the log",
-                if snapshot.character.is_empty() { "Your character" } else { snapshot.character.as_str() },
-                snapshot.race.map_or("?".to_owned(), race_name),
-                snapshot.class.map_or("?".to_owned(), class_name),
-                snapshot.level,
-                snapshot.xp,
-                snapshot.xp_max,
-                snapshot.completed.len(),
-                snapshot.log.len(),
-            ) }</p>
+            <p class="character-summary">{ summary_of(snapshot) }</p>
         },
     };
     html! {
@@ -591,6 +623,210 @@ fn view_character(character: &UseStateHandle<Character>) -> Html {
             <textarea id="character" rows="3" placeholder="WGM1S:…" oninput={on_paste} />
             { summary }
         </section>
+    }
+}
+
+/// "Dalrin: Night Elf Priest level 5 (179 / 2800 XP), 11 quests done, 2 in the log".
+fn summary_of(snapshot: &Snapshot) -> String {
+    format!(
+        "{}: {} {} level {} ({} / {} XP), {} quests done, {} in the log",
+        if snapshot.character.is_empty() {
+            "Your character"
+        } else {
+            snapshot.character.as_str()
+        },
+        snapshot.race.map_or("?".to_owned(), race_name),
+        snapshot.class.map_or("?".to_owned(), class_name),
+        snapshot.level,
+        snapshot.xp,
+        snapshot.xp_max,
+        snapshot.completed.len(),
+        snapshot.log.len(),
+    )
+}
+
+/// The rest of the group, for multiboxing or a static group: each character's race and class
+/// (the main's faction), and optionally its pasted string, with Add and Remove.
+fn view_group(form: &UseStateHandle<Form>, companions: &UseStateHandle<Vec<Character>>) -> Html {
+    let faction = form.race.faction();
+    let add = {
+        let form = form.clone();
+        let companions = companions.clone();
+        Callback::from(move |_: MouseEvent| {
+            let mut next = (*form).clone();
+            next.others.push(Companion {
+                race: next.race,
+                class: next.class,
+            });
+            form.set(next);
+            let mut pasted = (*companions).clone();
+            pasted.push(Character::None);
+            companions.set(pasted);
+        })
+    };
+    let remove = |index: usize| {
+        let form = form.clone();
+        let companions = companions.clone();
+        Callback::from(move |_: MouseEvent| {
+            let mut next = (*form).clone();
+            if index < next.others.len() {
+                next.others.remove(index);
+            }
+            form.set(next);
+            let mut pasted = (*companions).clone();
+            if index < pasted.len() {
+                pasted.remove(index);
+            }
+            companions.set(pasted);
+        })
+    };
+    let change = |index: usize, change: fn(&mut Companion, &str)| {
+        let form = form.clone();
+        Callback::from(move |event: Event| {
+            let Some(select) = event.target_dyn_into::<HtmlSelectElement>() else {
+                return;
+            };
+            let mut next = (*form).clone();
+            if let Some(other) = next.others.get_mut(index) {
+                change(other, &select.value());
+            }
+            form.set(next);
+        })
+    };
+    let apart = {
+        let form = form.clone();
+        Callback::from(move |event: Event| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            let mut next = (*form).clone();
+            next.apart = input.checked();
+            form.set(next);
+        })
+    };
+    let paste = |index: usize| {
+        let companions = companions.clone();
+        Callback::from(move |event: InputEvent| {
+            let Some(area) = event.target_dyn_into::<HtmlTextAreaElement>() else {
+                return;
+            };
+            let mut pasted = (*companions).clone();
+            if let Some(slot) = pasted.get_mut(index) {
+                *slot = Character::read(&area.value());
+            }
+            companions.set(pasted);
+        })
+    };
+    html! {
+        <fieldset class="group">
+            <legend>{ "Group" }</legend>
+            <p class="hint">{ "Multiboxing or a static group: add the others. Each character gets its own guide, and they start where the first one is. Paste a character string to plan one from where it is." }</p>
+            { for form.others.iter().enumerate().map(|(index, other)| {
+                let pasted = companions.get(index).cloned().unwrap_or(Character::None);
+                html! {
+                    <div class="companion">
+                        <label>{ "Race" }
+                            <select onchange={change(index, |other, value| {
+                                if let Some((race, ..)) = starts::STARTS.iter().find(|(race, ..)| format!("{race:?}") == value) {
+                                    other.race = *race;
+                                }
+                            })}>
+                                { for starts::STARTS.iter().filter(|(race, ..)| race.faction() == faction).map(|(race, ..)| html! {
+                                    <option value={format!("{race:?}")} selected={*race == other.race}>
+                                        { race_name(*race) }
+                                    </option>
+                                }) }
+                            </select>
+                        </label>
+                        <label>{ "Class" }
+                            <select onchange={change(index, |other, value| {
+                                if let Some(class) = Class::ALL.into_iter().find(|class| format!("{class:?}") == value) {
+                                    other.class = class;
+                                }
+                            })}>
+                                { for Class::ALL.into_iter().map(|class| html! {
+                                    <option value={format!("{class:?}")} selected={class == other.class}>
+                                        { class_name(class) }
+                                    </option>
+                                }) }
+                            </select>
+                        </label>
+                        <textarea rows="1" placeholder="WGM1S:… (optional)" oninput={paste(index)} />
+                        { match &pasted {
+                            Character::None => html! {},
+                            Character::Invalid(error) => html! { <p class="hint error">{ error }</p> },
+                            Character::Ready(snapshot) => html! {
+                                <p class="companion-summary">{ summary_of(snapshot) }</p>
+                            },
+                        } }
+                        <button class="remove" onclick={remove(index)}>{ "Remove" }</button>
+                    </div>
+                }
+            }) }
+            <button class="add" onclick={add}>{ "Add a character" }</button>
+            if !form.others.is_empty() {
+                <label class="apart">
+                    <input type="checkbox" checked={form.apart} onchange={apart} />
+                    { "Start in their own zones" }
+                </label>
+                <p class="hint">{ "Each levels alone from its own race's start first, one after the other; then the others run to one of them. The planner picks the level and place they meet: the quickest, without running past mobs far above them. Not with pasted characters, who start where they are." }</p>
+            }
+        </fieldset>
+    }
+}
+
+/// The meetings a group starting apart could have, each with its times, the chosen one marked.
+fn view_meetings(meetings: &[export::MeetingRow]) -> Html {
+    if meetings.is_empty() {
+        return html! {};
+    }
+    html! {
+        <details class="meetings" open=true>
+            <summary>{ "Where to meet" }</summary>
+            <p class="hint">{ "Tried at each level with each character as the host, alone one after the other, then together planned quickly to compare. The guide is the chosen one, planned in full." }</p>
+            <table>
+                <thead>
+                    <tr>
+                        <th>{ "Level" }</th>
+                        <th>{ "Meet the" }</th>
+                        <th>{ "Where" }</th>
+                        <th>{ "Alone" }</th>
+                        <th>{ "Run" }</th>
+                        <th>{ "Together" }</th>
+                        <th>{ "In all" }</th>
+                        <th />
+                    </tr>
+                </thead>
+                <tbody>
+                    { for meetings.iter().map(|row| html! {
+                        <tr class={classes!(row.chosen.then_some("chosen"))}>
+                            <td>{ row.level }</td>
+                            <td>{ &row.host }</td>
+                            <td>{ &row.place }</td>
+                            <td>{ &row.alone }</td>
+                            <td>{ &row.run }</td>
+                            <td>{ &row.together }</td>
+                            <td>{ &row.total }</td>
+                            <td class="note">{ match (row.chosen, row.note.is_empty()) {
+                                (true, true) => "Chosen".to_owned(),
+                                (true, false) => format!("Chosen. {}", row.note),
+                                (false, _) => row.note.clone(),
+                            } }</td>
+                        </tr>
+                    }) }
+                </tbody>
+            </table>
+        </details>
+    }
+}
+
+/// A guide string's copy button: "Copy part 2 of 9: levels 14–19", "Copy Rogue's guide",
+/// "Copy Rogue's part 2 of 9: levels 14–19".
+fn copy_label(part: &GamePart) -> String {
+    match (part.character.as_str(), part.label.as_str()) {
+        ("", label) => format!("Copy {}", label.to_lowercase()),
+        (character, "") => format!("Copy {character}'s guide"),
+        (character, label) => format!("Copy {character}'s {}", label.to_lowercase()),
     }
 }
 
@@ -693,13 +929,21 @@ fn step_row(props: &StepRowProps) -> Html {
     let rows = &props.guide.rows;
     let row = &rows[props.index];
     let number = row.number;
-    let header = (props.index == 0 || rows[props.index - 1].level != row.level)
-        .then(|| html! { <li class="level">{ format!("Level {}", row.level) }</li> });
+    let section = props
+        .guide
+        .sections
+        .iter()
+        .find(|(first, _)| *first == number)
+        .map(|(_, title)| html! { <li class="section">{ title }</li> });
+    let header =
+        (props.index == 0 || section.is_some() || rows[props.index - 1].level != row.level)
+            .then(|| html! { <li class="level">{ format!("Level {}", row.level) }</li> });
     let select = props.pick.reform(move |_: MouseEvent| number);
     let enter = props.hover.reform(move |_: MouseEvent| Some(number));
     let leave = props.hover.reform(|_: MouseEvent| None);
     html! {
         <>
+            { section.unwrap_or_default() }
             { header.unwrap_or_default() }
             <li class={classes!("step", props.selected.then_some("selected"))}
                 data-step={number.to_string()}
@@ -962,20 +1206,25 @@ fn guide_view(props: &GuideProps) -> Html {
         <section class="guide" data-plan={guide.number.to_string()}>
             <h2>{ &guide.name }</h2>
             <p>{ &guide.summary }</p>
+            { view_meetings(&guide.meetings) }
             <div class="game">
                 if let [only] = guide.game.as_slice() {
                     <button onclick={copy_part(0)}>{ "Copy guide for the game" }</button>
                     <p class="hint">{ "In game: right-click the WoWGuideMaker minimap button and press Ctrl+V. It appears in RestedXP under WoWGuideMaker." }</p>
                     <textarea id="game-string" rows="2" readonly=true value={only.string.clone()} />
                 } else {
-                    <p class="hint">{ format!(
-                        "This guide goes to RestedXP in {} parts, each leading to the next: one long guide crashes it. Import the parts in game one at a time (right-click the WoWGuideMaker minimap button, Ctrl+V); you can import later parts when you get to them.",
-                        guide.game.len()
-                    ) }</p>
+                    if guide.game.iter().any(|part| !part.character.is_empty()) {
+                        <p class="hint">{ "A guide for each character: import each in that character's game (right-click the WoWGuideMaker minimap button, Ctrl+V). A long guide comes in parts, each leading to the next: import them one at a time." }</p>
+                    } else {
+                        <p class="hint">{ format!(
+                            "This guide goes to RestedXP in {} parts, each leading to the next: one long guide crashes it. Import the parts in game one at a time (right-click the WoWGuideMaker minimap button, Ctrl+V); you can import later parts when you get to them.",
+                            guide.game.len()
+                        ) }</p>
+                    }
                     <ol class="game-parts">
                         { for guide.game.iter().enumerate().map(|(index, part)| html! {
                             <li>
-                                <button onclick={copy_part(index)}>{ format!("Copy {}", part.label.to_lowercase()) }</button>
+                                <button onclick={copy_part(index)}>{ copy_label(part) }</button>
                                 <textarea id={format!("game-string-{}", index + 1)} rows="1" readonly=true
                                     value={part.string.clone()} />
                             </li>

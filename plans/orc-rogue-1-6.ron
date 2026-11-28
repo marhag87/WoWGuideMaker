@@ -1,0 +1,20 @@
+// Plan request: a solo Orc Rogue through the Valley of Trials to level 6, before meeting a
+// Tauren Druid (plans/tauren-druid-orc-rogue-6-12.ron).
+(
+    name: "Orc Rogue 1-6",
+    settings: (
+        // The characters, the main first: one for solo.
+        members: [
+            (
+                race: Orc,
+                class: Rogue,
+                flights: Known([]),
+                start_level: 1,
+            ),
+        ],
+        start: (map: 1, x: -618.52, y: -4251.67),
+    ),
+    options: (
+        target_level: 6,
+    ),
+)

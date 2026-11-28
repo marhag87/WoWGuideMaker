@@ -1,0 +1,37 @@
+// Plan request: a static group whose characters start apart (docs/groups.md, starting apart).
+// A Tauren Druid at Camp Narache and an Orc Rogue in the Valley of Trials each level alone, then
+// one runs to the other and they level together to 12. The planner picks the level they meet
+// at and whose place: tried at each of `levels`, either character the host. The druid is the
+// main.
+(
+    name: "Tauren Druid and Orc Rogue 1-12",
+    split: Some((
+        // Each character's own start, in the order of the members below.
+        starts: [
+            (map: 1, x: -2917.58, y: -257.98),
+            (map: 1, x: -618.52, y: -4251.67),
+        ],
+        levels: [1, 2, 4, 6, 8, 10],
+    )),
+    settings: (
+        members: [
+            (
+                race: Tauren,
+                class: Druid,
+                flights: Known([]),
+                start_level: 1,
+            ),
+            (
+                race: Orc,
+                class: Rogue,
+                flights: Known([]),
+                start_level: 1,
+            ),
+        ],
+        // Unused for a split group: each starts at its own start above.
+        start: (map: 1, x: -2917.58, y: -257.98),
+    ),
+    options: (
+        target_level: 12,
+    ),
+)

@@ -3,6 +3,11 @@ mod plan;
 mod questie;
 mod replan;
 mod simulate;
+mod terrain;
+mod terrain_graph;
+mod terrain_path;
+mod terrain_survey;
+mod terrain_track;
 mod web_data;
 
 use std::error::Error;
@@ -35,6 +40,11 @@ enum Command {
         #[command(subcommand)]
         command: questie::QuestieCommand,
     },
+    /// Read terrain and water from the game client (see docs/pathfinding.md).
+    Terrain {
+        #[command(subcommand)]
+        command: terrain::TerrainCommand,
+    },
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -48,5 +58,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         Command::Replan(args) => replan::run(args),
         Command::WebData(args) => web_data::run(args),
         Command::Questie { command } => questie::run(command),
+        Command::Terrain { command } => terrain::run(command),
     }
 }

@@ -812,3 +812,112 @@ li.step.selected .number {
   color: var(--accent);
   font-weight: 800;
 }
+
+/* The rest of the group: a row per character (race, class, its pasted string, Remove). */
+.group .hint {
+  width: 100%;
+  margin: 0;
+}
+
+.companion {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 6px 12px;
+  align-items: end;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+
+.companion label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-weight: 600;
+}
+
+.companion textarea,
+.companion-summary {
+  grid-column: 1 / -1;
+}
+
+.companion-summary {
+  margin: 0;
+  font-weight: 600;
+}
+
+/* Add and Remove: quiet, like the skip buttons, so Plan stays the one that stands out. */
+.group button.add,
+.companion button.remove {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--text);
+  font-weight: 400;
+  padding: 4px 10px;
+  justify-self: start;
+}
+
+.group button.add:hover,
+.companion button.remove:hover {
+  border-color: var(--muted);
+}
+
+/* A group starting apart: the choice to, and the meetings tried. */
+.group label.apart {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  width: 100%;
+}
+
+.meetings {
+  margin: 12px 0;
+}
+
+.meetings summary {
+  font-weight: 700;
+  cursor: pointer;
+}
+
+/* Wide on a phone: the table scrolls, not the page. */
+.meetings table {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 0.9em;
+  margin-top: 6px;
+}
+
+.meetings th,
+.meetings td {
+  text-align: left;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.meetings td.note {
+  white-space: normal;
+  min-width: 16em;
+  color: var(--muted);
+}
+
+.meetings tr.chosen td {
+  background: var(--level);
+  font-weight: 700;
+}
+
+.meetings tr.chosen td.note {
+  color: var(--text);
+}
+
+/* Each character alone, then together: above the level headers. */
+li.section {
+  font-size: 1.1em;
+  font-weight: 700;
+  color: var(--accent);
+  margin-top: 20px;
+  padding: 4px 0;
+  border-bottom: 2px solid var(--level);
+}

@@ -75,50 +75,68 @@ impl KillXp {
 }
 
 impl Predictions {
+    /// What a route predicts for the main character (alone: the character).
     pub fn from_reports(
         name: &str,
         version: u32,
         start_time: Option<i64>,
         reports: &[StepReport],
     ) -> Self {
-        Self {
+        Self::for_member(name, version, start_time, reports, 0)
+    }
+
+    /// What a group's route predicts for the character at `member`: the accepts and turn-ins
+    /// it takes part in, at its own level and XP.
+    pub fn for_member(
+        name: &str,
+        version: u32,
+        start_time: Option<i64>,
+        reports: &[StepReport],
+        member: usize,
+    ) -> Self {
+        // The character's part of each step; reports without one are the main's alone.
+        let own = |report: &StepReport| match report.members.get(member) {
+            Some(own) => {
+                own.took_part
+                    .then_some((own.level, own.xp, own.xp_gained, own.en_route_xp))
+            }
+            None => Some((
+                report.level,
+                report.xp,
+                report.xp_gained,
+                report.en_route_xp,
+            )),
+        };
+        let mut predictions = Self {
             name: name.to_owned(),
             version,
             start_time,
-            turn_ins: reports
-                .iter()
-                .filter_map(|report| match report.step {
-                    Step::TurnIn(id) => Some((id, report.time, report.level)),
-                    _ => None,
-                })
-                .collect(),
-            accepts: reports
-                .iter()
-                .filter_map(|report| match report.step {
-                    Step::Accept(id) => Some((id, report.time, report.level)),
-                    _ => None,
-                })
-                .collect(),
-            accept_xp: reports
-                .iter()
-                .filter_map(|report| match report.step {
-                    Step::Accept(id) => Some((
-                        id,
-                        crate::xp::total_to_reach(report.level) + u64::from(report.xp),
-                    )),
-                    _ => None,
-                })
-                .collect(),
-            rewards: reports
-                .iter()
-                .filter_map(|report| match report.step {
-                    Step::TurnIn(id) => {
-                        Some((id, report.xp_gained.saturating_sub(report.en_route_xp)))
-                    }
-                    _ => None,
-                })
-                .collect(),
+            turn_ins: Vec::new(),
+            accepts: Vec::new(),
+            accept_xp: BTreeMap::new(),
+            rewards: BTreeMap::new(),
+        };
+        for report in reports {
+            let Some((level, xp, gained, en_route)) = own(report) else {
+                continue;
+            };
+            match report.step {
+                Step::TurnIn(id) => {
+                    predictions.turn_ins.push((id, report.time, level));
+                    predictions
+                        .rewards
+                        .insert(id, gained.saturating_sub(en_route));
+                }
+                Step::Accept(id) => {
+                    predictions.accepts.push((id, report.time, level));
+                    predictions
+                        .accept_xp
+                        .insert(id, crate::xp::total_to_reach(level) + u64::from(xp));
+                }
+                _ => {}
+            }
         }
+        predictions
     }
 }
 
@@ -269,9 +287,12 @@ mod tests {
             en_route_xp: 0,
             travel_seconds: 0.0,
             waypoints: Vec::new(),
+            trail: Vec::new(),
+            elevators: Vec::new(),
             rides: Vec::new(),
             areas: Vec::new(),
             run_instead_seconds: None,
+            members: Vec::new(),
         }
     }
 

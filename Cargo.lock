@@ -286,8 +286,11 @@ dependencies = [
  "ron",
  "serde",
  "sim",
+ "terrain",
+ "testresult",
  "tracing",
  "tracing-subscriber",
+ "travel",
 ]
 
 [[package]]
@@ -518,8 +521,10 @@ dependencies = [
  "exchange",
  "full_moon",
  "model",
+ "planner",
  "serde",
  "sim",
+ "testresult",
  "travel",
 ]
 
@@ -1141,6 +1146,7 @@ dependencies = [
  "flate2",
  "full_moon",
  "model",
+ "ron",
  "testresult",
  "thiserror 2.0.21",
  "tracing",
@@ -1363,6 +1369,7 @@ dependencies = [
  "serde",
  "sim",
  "testresult",
+ "thiserror 2.0.21",
  "travel",
 ]
 
@@ -1847,6 +1854,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrain"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "model",
+ "testresult",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "testresult"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2039,7 +2057,9 @@ name = "travel"
 version = "0.1.0"
 dependencies = [
  "model",
+ "ron",
  "serde",
+ "testresult",
 ]
 
 [[package]]

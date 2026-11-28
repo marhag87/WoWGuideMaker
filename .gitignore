@@ -15,3 +15,6 @@
 # The web app's dataset, derived from QuestieDB (wgm web-data), and its build
 /crates/web/data
 /crates/web/dist
+
+# Paths for the WoWGuideMakerPath addon, built from the client's map data (wgm terrain addon)
+/addon/WoWGuideMakerPath/Paths.lua

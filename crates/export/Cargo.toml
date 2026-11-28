@@ -9,12 +9,14 @@ publish.workspace = true
 [dependencies]
 exchange.workspace = true
 model.workspace = true
+planner.workspace = true
 serde.workspace = true
 sim.workspace = true
 
 [dev-dependencies]
 full_moon.workspace = true
 model = { workspace = true, features = ["fixture"] }
+testresult.workspace = true
 travel.workspace = true
 
 [lints]

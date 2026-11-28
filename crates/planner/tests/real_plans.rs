@@ -36,8 +36,12 @@ struct Quality {
     steps: usize,
     /// The levels class training happened at.
     trained: Vec<u8>,
-    /// Seconds the improvement pass saved; `None` when its route didn't replay.
+    /// Seconds the improvement pass saved; `None` when its route didn't replay. A split
+    /// group's: together.
     improved_by: Option<f32>,
+    /// A split group's meeting: the level, and whose place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meeting: Option<(u8, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,24 +62,94 @@ fn dataset() -> TestResult<Dataset> {
     Ok(ron::from_str(&read_to_string(root().join(path))?)?)
 }
 
-fn quality(world: &World<'_>, name: &str, request: &PlanFile) -> Quality {
+/// Plan a plan file, starting fresh or where the plans it names in `after` end (next to it in
+/// `plans/`). For a group: the lowest level, the main's quests, everyone's training.
+fn quality(world: &World<'_>, name: &str, request: &PlanFile) -> TestResult<Quality> {
+    if let Some(split) = &request.split {
+        return journey_quality(world, name, request, split);
+    }
     let simulator = Simulator::new(world, request.settings.clone(), TimeModel::default());
-    let start = simulator.start();
+    let start = planner::start_state(world, &TimeModel::default(), request, &mut |file| {
+        let text = read_to_string(root().join("plans").join(file)).map_err(|e| e.to_string())?;
+        ron::from_str(&text).map_err(|e| e.to_string())
+    })?;
     let plan = planner::plan(&simulator, start.clone(), &request.options);
-    Quality {
+    Ok(Quality {
         plan: name.to_owned(),
         seconds: plan.state.time,
-        level: plan.state.level,
-        quests: plan.state.completed.len() - start.completed.len(),
-        steps: plan.steps.len(),
-        trained: plan
-            .reports
+        level: plan
+            .state
+            .members
             .iter()
-            .filter(|report| matches!(report.step, Step::Train(_)))
-            .map(|report| report.level)
-            .collect(),
+            .map(|character| character.level)
+            .min()
+            .unwrap_or(1),
+        quests: plan.state.main().completed.len() - start.main().completed.len(),
+        steps: plan.steps.len(),
+        trained: trained(&plan.reports),
         improved_by: plan.improved_by,
-    }
+        meeting: None,
+    })
+}
+
+/// The levels class training happened at, for whoever took part.
+fn trained(reports: &[sim::StepReport]) -> Vec<u8> {
+    reports
+        .iter()
+        .filter(|report| matches!(report.step, Step::Train(_)))
+        .flat_map(|report| {
+            report
+                .members
+                .iter()
+                .filter(|member| member.took_part)
+                .map(|member| member.level)
+        })
+        .collect()
+}
+
+/// A split group's journey: everyone alone, one after the other, then together. Quests are the
+/// main's, alone and together; training everyone's, alone first.
+fn journey_quality(
+    world: &World<'_>,
+    name: &str,
+    request: &PlanFile,
+    split: &planner::journey::Split,
+) -> TestResult<Quality> {
+    let journey = planner::journey::plan_journey(
+        world,
+        &TimeModel::default(),
+        &request.settings,
+        split,
+        &request.options,
+        &mut |_| {},
+    )?;
+    let (_, together) = &journey.together;
+    Ok(Quality {
+        plan: name.to_owned(),
+        seconds: journey.seconds(),
+        level: together
+            .state
+            .members
+            .iter()
+            .map(|character| character.level)
+            .min()
+            .unwrap_or(1),
+        quests: together.state.main().completed.len(),
+        steps: journey
+            .alone
+            .iter()
+            .map(|(_, planned)| planned.steps.len())
+            .sum::<usize>()
+            + together.steps.len(),
+        trained: journey
+            .alone
+            .iter()
+            .flat_map(|(_, planned)| trained(&planned.reports))
+            .chain(trained(&together.reports))
+            .collect(),
+        improved_by: together.improved_by,
+        meeting: Some((journey.meeting.level, journey.meeting.host)),
+    })
 }
 
 #[test]
@@ -92,7 +166,7 @@ fn plans_match_the_baseline() -> TestResult {
     let mut measured = Vec::new();
     for name in &names {
         let request: PlanFile = ron::from_str(&read_to_string(root().join("plans").join(name))?)?;
-        let result = quality(&world, name, &request);
+        let result = quality(&world, name, &request)?;
         eprintln!("{result:?}");
         // Every plan's improved route replays, and trains every rank it reaches.
         assert!(
@@ -144,6 +218,12 @@ fn plans_match_the_baseline() -> TestResult {
             differences.push(format!(
                 "{}: level {} trained at {:?}, baseline level {} trained at {:?}",
                 now.plan, now.level, now.trained, then.level, then.trained
+            ));
+        }
+        if now.meeting != then.meeting {
+            differences.push(format!(
+                "{}: meets at {:?} (level, host), baseline {:?}",
+                now.plan, now.meeting, then.meeting
             ));
         }
         if now.quests.abs_diff(then.quests) > 1 {

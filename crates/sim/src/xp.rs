@@ -114,15 +114,18 @@ pub fn group_bonus(size: u8) -> f32 {
     }
 }
 
-/// Each member's share of one kill's XP.
-pub fn group_share(xp: u32, size: u8) -> u32 {
-    group_share_expected(xp as f32, size).round() as u32
+/// A character's share of one kill's XP: `xp` (worked out at the group's highest level) times
+/// the group bonus, shared in proportion to level. `level_sum` is the sum of the group's levels.
+pub fn group_share(xp: u32, size: u8, level: u8, level_sum: u32) -> u32 {
+    group_share_expected(xp as f32, size, level, level_sum).round() as u32
 }
 
-/// Each member's share of an expected (fractional) kill XP, unrounded.
-pub fn group_share_expected(xp: f32, size: u8) -> f32 {
-    let size = size.max(1);
-    xp * group_bonus(size) / f32::from(size)
+/// A character's share of an expected (fractional) kill XP, unrounded; see [`group_share`].
+/// The level split is warcraft.wiki.gg's rule for two characters (Mob experience, "Group
+/// Experience"), from limited testing (verify for Forever).
+pub fn group_share_expected(xp: f32, size: u8, level: u8, level_sum: u32) -> f32 {
+    // `level / level_sum` first: alone it is exactly 1, so solo XP is exactly `xp`.
+    xp * group_bonus(size.max(1)) * (f32::from(level) / level_sum.max(1) as f32)
 }
 
 #[cfg(test)]
@@ -201,8 +204,11 @@ mod tests {
 
     #[test]
     fn group_split() {
-        assert_eq!(group_share(100, 1), 100);
-        assert_eq!(group_share(100, 2), 50);
-        assert_eq!(group_share(100, 5), 28);
+        assert_eq!(group_share(100, 1, 10, 10), 100);
+        assert_eq!(group_share(100, 2, 10, 20), 50);
+        assert_eq!(group_share(100, 5, 10, 50), 28);
+        // The wiki's example: levels 35 and 34 share 128 XP as 65 and 63.
+        assert_eq!(group_share(128, 2, 35, 69), 65);
+        assert_eq!(group_share(128, 2, 34, 69), 63);
     }
 }

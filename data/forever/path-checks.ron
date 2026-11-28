@@ -1,0 +1,31 @@
+// Routes to walk in game, checking the walk grid (docs/pathfinding.md). `wgm terrain addon`
+// plans each one and writes them for the WoWGuideMakerPath addon, which shows the way and
+// records where you actually went.
+//
+// World coordinates on Kalimdor, in yards (x north, y west), from the NPCs named.
+[
+    (
+        name: "Ratchet to Sen'jin",
+        from: (-902.2, -3759.1), // Sputtervalve, Ratchet
+        to: (-825.5, -4920.9), // Master Gadrin, Sen'jin Village
+        check: "Walked 2026-11-27 (terrain only): works, with some jumping up out of the river onto Durotar. With models it now swims the river a little above its mouth.",
+    ),
+    (
+        name: "Sen'jin to Ratchet",
+        from: (-825.5, -4920.9),
+        to: (-902.2, -3759.1),
+        check: "In game the way back is the Hidden Path (Durotar 41.4, 73.5) and a jump into the water. This one crosses the dip below the river's end (the waterfall has no collision). Does that work?",
+    ),
+    (
+        name: "Camp Narache to Bloodhoof",
+        from: (-2878.0, -221.9), // Chief Hawkwind
+        to: (-2494.0, -362.8), // Kaga Wildhoof
+        check: "Confirmed 2026-11-27: the ramp is the only way out, a large fence runs along the north edge. With models the grid goes west down the ramp (Antur Fallow) and along the road, like the measured run (2:40 with Plainsrunning); terrain alone went down the north face.",
+    ),
+    (
+        name: "Bloodhoof to Camp Narache",
+        from: (-2494.0, -362.8),
+        to: (-2878.0, -221.9),
+        check: "Confirmed 2026-11-27 (the fence blocks the north face): up the road and the ramp. Terrain alone climbed the north face.",
+    ),
+]

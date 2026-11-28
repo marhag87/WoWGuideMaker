@@ -6,7 +6,7 @@
 //   Brookmere town ~(1400, 300), with a flight master. Murloc lake and bandit camp nearby.
 //   Highport city ~(6000, 2000), far away, reached by flight. Used for long-distance turn-ins.
 //
-// What it covers: kill, collect (drop and object), interact and explore objectives; chains;
+// What it covers: kill, collect (drop and object), interact, explore and escort objectives; chains;
 // a breadcrumb pair (exclusive_with); an item-started quest; provided items; class quests;
 // an elite group quest; low- and high-sample drop rates; flight paths.
 (
@@ -305,6 +305,38 @@
             ],
             requirements: (races: [NightElf]),
         ),
+        (
+            // An escort: Fizzwick sets off from the Abbey once asked and walks to the farm at his
+            // own pace. Gnomes only, so the Human tests never see it.
+            id: 90027,
+            name: "Fizzwick's Walk",
+            level: 3,
+            min_level: 1,
+            xp: (value: 250, source: Fixture),
+            starts: [Npc(90127)],
+            ends: [Npc(90101)],
+            objectives: [
+                Escort(
+                    to: (map: 0, x: 900.0, y: 420.0),
+                    radius: 20.0,
+                    text: Some("Fizzwick must reach the farm"),
+                ),
+            ],
+            requirements: (races: [Gnome]),
+        ),
+        (
+            // People to talk to, listed far first: Magistrate Corwin in Brookmere, then Brother
+            // Tomas and Deputy Orin at the abbey. Dwarves only, so the Human tests never see it.
+            id: 90028,
+            name: "Abbey Rounds",
+            level: 2,
+            min_level: 1,
+            xp: (value: 120, source: Fixture),
+            starts: [Npc(90101)],
+            ends: [Npc(90101)],
+            objectives: [Talk(npc: 90107), Talk(npc: 90105), Talk(npc: 90102)],
+            requirements: (races: [Dwarf]),
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -473,6 +505,12 @@
             spawns: [(map: 0, x: 100.0, y: 150.0)],
             respawn: Some((value: 600.0, source: Fixture)),
         ),
+        (
+            id: 90127,
+            name: "Tinker Fizzwick",
+            level: (min: 5, max: 5),
+            spawns: [(map: 0, x: 420.0, y: 420.0)],
+        ),
     ],
     objects: [
         (
@@ -624,6 +662,27 @@
             origin: (5000.0, 1000.0),
             right: (7000.0, 1000.0),
             down: (5000.0, 3000.0),
+        ),
+    ],
+    // A mage's teleport, and later portal, to Highport, far east of the valley: travel from
+    // anywhere, the caster alone or the whole group.
+    travel_spells: [
+        (
+            name: "Teleport: Highport",
+            class: Mage,
+            min_level: 4,
+            zone: 9002,
+            at: (49.0, 51.0),
+            source: Fixture,
+        ),
+        (
+            name: "Portal: Highport",
+            class: Mage,
+            min_level: 6,
+            portal: true,
+            zone: 9002,
+            at: (49.0, 51.0),
+            source: Fixture,
         ),
     ],
     transports: [

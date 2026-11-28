@@ -1,0 +1,29 @@
+// Plan request: a static group, as a multiboxer plays it (docs/groups.md). A Tauren Druid and
+// an Orc Rogue each level alone through their starting zone to 6, then the druid runs to Razor
+// Hill and they level together to 12. The druid is the main.
+(
+    name: "Tauren Druid and Orc Rogue 6-12",
+    // Each character starts where its own plan ends (plans next to this one), the main first.
+    after: ["tauren-druid-1-6.ron", "orc-rogue-1-6.ron"],
+    settings: (
+        members: [
+            (
+                race: Tauren,
+                class: Druid,
+                flights: Known([]),
+                start_level: 1,
+            ),
+            (
+                race: Orc,
+                class: Rogue,
+                flights: Known([]),
+                start_level: 1,
+            ),
+        ],
+        // Where they meet: the inn at Razor Hill.
+        start: (map: 1, x: 340.52, y: -4686.09),
+    ),
+    options: (
+        target_level: 12,
+    ),
+)

@@ -10,6 +10,7 @@ publish.workspace = true
 model.workspace = true
 serde.workspace = true
 sim.workspace = true
+thiserror.workspace = true
 travel.workspace = true
 
 [dev-dependencies]

@@ -2,12 +2,16 @@
 (
     name: "Human Warrior 1-10",
     settings: (
-        race: Human,
-        class: Warrior,
-        group_size: 1,
-        flights: Known([]),
+        // The characters, the main first: one for solo.
+        members: [
+            (
+                race: Human,
+                class: Warrior,
+                flights: Known([]),
+                start_level: 1,
+            ),
+        ],
         start: (map: 0, x: -8949.95, y: -132.49),
-        start_level: 1,
     ),
     options: (
         target_level: 10,

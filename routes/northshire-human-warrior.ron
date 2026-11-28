@@ -4,13 +4,17 @@
 (
     name: "Northshire, Human Warrior",
     settings: (
-        race: Human,
-        class: Warrior,
-        group_size: 1,
-        flights: All,
+        // The characters, the main first: one for solo.
+        members: [
+            (
+                race: Human,
+                class: Warrior,
+                flights: All,
+                start_level: 1,
+            ),
+        ],
         // The Human starting point in front of Northshire Abbey.
         start: (map: 0, x: -8949.95, y: -132.49),
-        start_level: 1,
     ),
     steps: [
         Accept(783),   // A Threat Within (Deputy Willem)

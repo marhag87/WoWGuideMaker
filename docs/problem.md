@@ -41,7 +41,7 @@ NP-hard, so we use heuristics plus a fast simulator, not an exact solver.
 
 | Setting | Effect on the model |
 |---|---|
-| Group size | Kill speed, XP split and group bonus, cost of drop quests, whether elite quests are allowed |
+| Group | Kill speed, XP split and group bonus, cost of drop quests, whether elite quests are allowed. Today copies of one character; a static group of different characters is planned ([groups.md](groups.md)) |
 | Faction, race, starting zone | Starting state and which quests are available |
 | Class | Kill-speed profile, and which class quests are available |
 | Class quests | Optional. Valued by their effect: gear changes the kill-time model, skills get a user weight or deadline |
@@ -53,6 +53,8 @@ NP-hard, so we use heuristics plus a fast simulator, not an exact solver.
 | Rested XP | Starting rested pool, and whether to plan for logging out in inns |
 
 ### Group rules
+
+For groups of different characters (classes, levels, progress), see [groups.md](groups.md).
 
 - **Elite quests:** nearly all of them can be done by a duo. Allow them when the group has 2 or more
   players. Optionally let the user allow them solo for specific classes.

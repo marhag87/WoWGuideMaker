@@ -1,0 +1,148 @@
+// Class spells that go somewhere fixed: a mage's city teleports (the mage alone) and portals
+// (everyone in the group), and the druid's Teleport: Moonglade. `wgm import` reads this file
+// into the dataset; the simulator offers them as travel (see docs/groups.md, class travel).
+//
+// Levels are Classic's, (verify) for Forever. Landing spots are zone map percentages, as shown
+// in game (x, y): until measured, each is the spot of a landmark NPC next to it (verify in game:
+// stand where the spell lands and note the map coordinates).
+[
+    (
+        name: "Teleport: Moonglade",
+        class: Druid,
+        min_level: 10,
+        zone: 1450, // Moonglade
+        at: (52.5, 40.6),
+        source: Manual,
+        note: "Classic level. Spot: Loganaar, the druid trainer in Nighthaven (verify).",
+    ),
+
+    // Horde mages.
+    (
+        name: "Teleport: Orgrimmar",
+        class: Mage,
+        min_level: 20,
+        faction: Some(Horde),
+        zone: 1454, // Orgrimmar
+        at: (54.1, 68.4),
+        source: Manual,
+        note: "Classic level. Spot: Innkeeper Gryshka, Valley of Strength (verify).",
+    ),
+    (
+        name: "Teleport: Undercity",
+        class: Mage,
+        min_level: 20,
+        faction: Some(Horde),
+        zone: 1458, // Undercity
+        at: (67.7, 37.9),
+        source: Manual,
+        note: "Classic level. Spot: Innkeeper Norman, Trade Quarter (verify).",
+    ),
+    (
+        name: "Teleport: Thunder Bluff",
+        class: Mage,
+        min_level: 30,
+        faction: Some(Horde),
+        zone: 1456, // Thunder Bluff
+        at: (45.8, 64.7),
+        source: Manual,
+        note: "Classic level. Spot: Innkeeper Pala, the central rise (verify).",
+    ),
+    (
+        name: "Portal: Orgrimmar",
+        class: Mage,
+        min_level: 40,
+        portal: true,
+        faction: Some(Horde),
+        zone: 1454,
+        at: (54.1, 68.4),
+        source: Manual,
+        note: "Classic level. Lands where the teleport does (verify).",
+    ),
+    (
+        name: "Portal: Undercity",
+        class: Mage,
+        min_level: 40,
+        portal: true,
+        faction: Some(Horde),
+        zone: 1458,
+        at: (67.7, 37.9),
+        source: Manual,
+        note: "Classic level. Lands where the teleport does (verify).",
+    ),
+    (
+        name: "Portal: Thunder Bluff",
+        class: Mage,
+        min_level: 50,
+        portal: true,
+        faction: Some(Horde),
+        zone: 1456,
+        at: (45.8, 64.7),
+        source: Manual,
+        note: "Classic level. Lands where the teleport does (verify).",
+    ),
+
+    // Alliance mages.
+    (
+        name: "Teleport: Stormwind",
+        class: Mage,
+        min_level: 20,
+        faction: Some(Alliance),
+        zone: 1453, // Stormwind City
+        at: (60.4, 75.3),
+        source: Manual,
+        note: "Classic level. Spot: Innkeeper Allison, Trade District (verify).",
+    ),
+    (
+        name: "Teleport: Ironforge",
+        class: Mage,
+        min_level: 20,
+        faction: Some(Alliance),
+        zone: 1455, // Ironforge
+        at: (18.2, 51.5),
+        source: Manual,
+        note: "Classic level. Spot: Innkeeper Firebrew, the Commons (verify).",
+    ),
+    (
+        name: "Teleport: Darnassus",
+        class: Mage,
+        min_level: 30,
+        faction: Some(Alliance),
+        zone: 1457, // Darnassus
+        at: (67.4, 15.6),
+        source: Manual,
+        note: "Classic level. Spot: Innkeeper Saelienne, Craftsmen's Terrace (verify).",
+    ),
+    (
+        name: "Portal: Stormwind",
+        class: Mage,
+        min_level: 40,
+        portal: true,
+        faction: Some(Alliance),
+        zone: 1453,
+        at: (60.4, 75.3),
+        source: Manual,
+        note: "Classic level. Lands where the teleport does (verify).",
+    ),
+    (
+        name: "Portal: Ironforge",
+        class: Mage,
+        min_level: 40,
+        portal: true,
+        faction: Some(Alliance),
+        zone: 1455,
+        at: (18.2, 51.5),
+        source: Manual,
+        note: "Classic level. Lands where the teleport does (verify).",
+    ),
+    (
+        name: "Portal: Darnassus",
+        class: Mage,
+        min_level: 50,
+        portal: true,
+        faction: Some(Alliance),
+        zone: 1457,
+        at: (67.4, 15.6),
+        source: Manual,
+        note: "Classic level. Lands where the teleport does (verify).",
+    ),
+]

@@ -80,10 +80,15 @@ Built once from the dataset:
 ```rust
 struct State {
     time: f32,                  // seconds since start
+    position: Position,         // the group stays together
+    cleared: Vec<Cleared>,      // spawns killed (on the way or at a camp), until they respawn
+    members: Vec<MemberState>,  // one per character, the main first
+}
+
+struct MemberState {
     level: u8,
     xp: u32,                    // into the current level
     rested: u32,
-    position: Position,
     bind: Option<Position>,     // hearthstone
     hearth_ready_at: f32,
     log: Vec<ActiveQuest>,      // ≤ 40, with progress per objective
@@ -91,12 +96,14 @@ struct State {
     trained_level: u8,          // level class spells were last trained at
     professions: BTreeSet<Profession>,      // learned
     skills: BTreeMap<Profession, u16>,      // skill levels the route has raised
-    cleared: Vec<Cleared>,      // spawns killed (on the way or at a camp), until they respawn
+    flights: BTreeSet<TaxiNodeId>,          // flight points known
 }
 ```
 
-`Settings` give race, class, group size, flight access, start position, start level and
-starting rested XP.
+`Settings` give the characters (`members`, the main first; solo is a group of one) and where
+the group starts. Each `Member` has a race, class, flight access, start level, starting rested
+XP, professions and materials on hand. Each step applies to every character it can; see
+[groups.md](groups.md).
 
 ## Steps
 
@@ -114,6 +121,7 @@ see `routes/`.
 | `Abandon(q)` | Drops the quest from the log; it can be accepted again |
 | `Train(npc)` | Travels to a class trainer for the character's class and faction, trains (`train_seconds`) |
 | `Learn(npc)` | Travels to a profession trainer and learns the chosen professions it teaches (`train_seconds`) |
+| `Alone(character, step)` | That character does the step by itself, the others waiting; it stays away (`State::away`) until everyone hearths, and nothing else goes on meanwhile |
 
 `Accept` checks, in this order:
 
@@ -127,13 +135,13 @@ see `routes/`.
 
 A failing step returns a `StepError` and leaves the state unchanged.
 
-**Professions:** `Settings::professions` lists the professions the character will learn;
-`State::professions` the ones learned. A quest with a skill requirement (every Camping 101
+**Professions:** `Member::professions` lists the professions the character will learn;
+`MemberState::professions` the ones learned. A quest with a skill requirement (every Camping 101
 except Cooking) needs its profession learned. Skill levels aren't modelled, so quests asking
 for more than skill 1 are never available. Turning in a quest with profession books among its
 rewards (A Humble Task) picks the book for a chosen profession still to learn and uses it.
 
-**Materials on hand:** `Settings::materials_on_hand` lists professions whose skill-up
+**Materials on hand:** `Member::materials_on_hand` lists professions whose skill-up
 materials the player already has (an alt, the bank). Their material objectives are done on
 accept.
 
@@ -152,7 +160,8 @@ kills), then is accepted there.
 | `Collect` | Each source is costed separately, and the cheapest is used. A drop needs `remaining × group ÷ chance` expected kills; an object needs the same number of uses; a vendor is a trip plus `buy_seconds` |
 | `Interact` | Uses at the object's best hotspot |
 | `Explore` | Travel to the point |
-| `Talk` | Travel to the NPC and talk (`accept_seconds`) |
+| `Escort` | Travel to the quest giver's spot nearest the end (the escorted NPC sets off from there once asked), wait for them (`escort_wait_seconds`, 120 s: on a busy server someone else often has them), walk their way at their pace (`escort_speed`, 2.5 yards a second, over the same way a run takes), and their script (`escort_script_seconds`, 60 s: talk and ambushes, or a defended spot's waves). All verify; the group escorts together |
+| `Talk` | Travel to the NPC and talk (`accept_seconds`). When all that is left of a quest is talking to two or more people (Touring the Grounds: four around the Bulwark), they are visited nearest first, each from the last (`sim::talk_order`, straight lines), not in the quest's order; guides write a step for each, with its own arrow and `.target`, in that order |
 | `UseOn` | Use the item on creatures at their best hotspot (`use_on_seconds`, 15 s, verify), without killing: no kill XP, and kills elsewhere don't count |
 | `Skill` | Raise the profession from its current skill: points × `skill_point_seconds` (Fishing 19 s, measured: 6 minutes for 1 to 20; others 30 s, verify). Buying a fishing pole isn't modelled |
 | `Cast` | Cast the spell right where the character is: `cast_seconds` (3 s, verify), no travel. A spell that must be cast in a particular place isn't modelled (only Skyborne's Falling With Style asks for one) |
@@ -195,6 +204,8 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
   for. `en_route_seconds` and `en_route_xp` keep their time and XP apart, so the planner can
   judge a step without the work it did for other quests. `StepReport::areas` lists where the
   step's own work was done (each camp's center and radius, explore spots), for guide maps.
+  `StepReport::members` says, for each character of a group, whether the step was theirs, the
+  XP they gained and their level after it; the report's own level and XP are the main's.
 
 ## Time model (`sim::TimeModel`)
 
@@ -206,6 +217,7 @@ measured flights.
 |---|---|
 | Run speed, mount bonus, winding | 7 yd/s, +60% at level 40, ×1.3 |
 | Flight speed, overhead | 29.7 yd/s (measured), 15 s |
+| Teleport, portal | 25 s, 30 s, from anywhere (travel spells the group can use; see groups.md) |
 | Transport wait, crossing, speed | 150 s, 90 s between maps, 20 yd/s |
 | Accept, turn-in, buy, interact | 4 s, 4 s, 8 s, 3 s |
 | Kill (same level, normal, solo) | 14 s |
@@ -213,11 +225,13 @@ measured flights.
 | Elite | ×3 |
 | Downtime (rest, eat, drink) | +35% |
 | Class kill factor | 1.0 for every class until calibrated |
-| Group | kill time ÷ (size × 0.85) |
+| Group | damage adds up: 0.85 × the sum of each character's own kill rate, never slower than the fastest alone (copies: kill time ÷ (size × 0.85)) |
 | Default respawn | 300 s |
 | Hearthstone | 25 s, 3600 s cooldown |
 | Kill on the way | mobs within 40 yd of a running leg |
 | Training | 10 s at the trainer |
+| Untrained ranks | kill time +5% per class spell rank reached but not trained (at most 4); ranks at 4, 6, 8, ... |
+| Switching characters | 2 s: in a group, each character after the first that talks, casts, buys or trains |
 | Pace | 1.0; a player's own factor on kill times, from calibration (`wgm replan --use-pace`) |
 | NPC factor | none; per-NPC kill time multipliers, from re-planning adjustments (`slower`) |
 
@@ -247,8 +261,8 @@ Classic Era values, all **(verify)** for Forever, except the quest XP falloff an
   - an NPC with a level range (3 to 4) gives the average XP over its levels, each equally
     likely. Rounding the mean level would always count the higher level, which nearly doubles
     XP close to gray.
-- **Group:** kill XP × group bonus (1.0, 1.0, 1.166, 1.3, 1.4 for 1 to 5 players), then split
-  between members.
+- **Group:** kill XP worked out at the group's highest level, × group bonus (1.0, 1.0, 1.166,
+  1.3, 1.4 for 1 to 5 players), then shared in proportion to level.
 - **Rested XP:** doubles kill XP until the pool runs out.
 
 ## Reference route and calibration

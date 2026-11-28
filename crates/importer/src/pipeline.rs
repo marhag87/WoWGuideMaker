@@ -56,8 +56,14 @@ pub struct Sources {
     pub dump: String,
     /// Hand-made enclosures (mesas and similar), from `data/forever/enclosures.ron`.
     pub enclosures: Vec<model::Enclosure>,
+    /// Hand-made class travel spells (teleports, portals), from
+    /// `data/forever/travel_spells.ron`.
+    pub travel_spells: Vec<model::TravelSpell>,
     /// Hand-made quest data QuestieDB lacks, from `data/forever/quest_corrections.ron`.
     pub corrections: Vec<model::QuestCorrection>,
+    /// Which faction may take each transport route, from
+    /// `data/forever/transport_factions.ron`.
+    pub transport_factions: Vec<model::TransportFaction>,
     /// Objective counts the game reported, from `data/forever/objective_counts.ron`.
     pub counts: Vec<model::ObservedCount>,
 }
@@ -81,6 +87,31 @@ pub struct Imported {
     pub dataset: Dataset,
     pub report: ImportReport,
     pub issues: Vec<Issue>,
+}
+
+/// Sets each transport's faction from the hand-made routes, in order: both directions, or
+/// the one arriving on a map. Returns the routes no transport matches (misspelt, or gone
+/// from the data).
+pub fn set_transport_factions(
+    dataset: &mut model::Dataset,
+    routes: &[model::TransportFaction],
+) -> Vec<String> {
+    let mut unknown = Vec::new();
+    for route in routes {
+        let mut found = false;
+        let matches = |t: &model::Transport| {
+            t.route == route.route && route.arriving.is_none_or(|map| t.to.map == map)
+        };
+        for transport in dataset.transports.iter_mut().filter(|t| matches(t)) {
+            transport.faction = route.faction;
+            transport.faction_source = Some(route.source);
+            found = true;
+        }
+        if !found {
+            unknown.push(route.route.clone());
+        }
+    }
+    unknown
 }
 
 pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
@@ -122,6 +153,9 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
     let mut dataset = dataset;
     let mut report = report;
     dataset.enclosures.clone_from(&sources.enclosures);
+    dataset.travel_spells.clone_from(&sources.travel_spells);
+    report.unknown_transport_routes =
+        set_transport_factions(&mut dataset, &sources.transport_factions);
     for observed in &sources.counts {
         let applied = dataset
             .quests

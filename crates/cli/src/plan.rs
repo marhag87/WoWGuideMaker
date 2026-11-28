@@ -6,15 +6,19 @@ use std::fs::read_dir;
 use std::fs::read_to_string;
 use std::fs::remove_file;
 use std::fs::write;
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Args;
 pub use planner::PlanFile;
+use planner::journey::Split;
 use planner::reference::Compared;
 use planner::reference::Reference;
 use planner::reference::compare;
 use planner::reference::level_times;
+use sim::Member;
+use sim::Members;
 use sim::RouteFile;
 use sim::Settings;
 use sim::Simulator;
@@ -52,11 +56,70 @@ pub struct PlanArgs {
 pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
     let dataset = simulate::load_dataset(&args.dataset)?;
     let request: PlanFile = ron::from_str(&read_to_string(&args.plan)?)?;
+    if let Some(split) = &request.split {
+        if !request.after.is_empty() {
+            return Err(
+                "a plan file starts either `after` other plans or `split`, not both".into(),
+            );
+        }
+        if args.out.is_some() || args.compare.is_some() {
+            return Err(concat!(
+                "--out and --compare need one route from a fresh start; ",
+                "a split group's plan has a route alone for each character, then one together"
+            )
+            .into());
+        }
+        let outputs = Outputs {
+            guide: args.guide.clone(),
+            restedxp: args.restedxp.clone(),
+            quiet: args.quiet,
+        };
+        return journey(&dataset, &request, split, &outputs);
+    }
+    if !request.after.is_empty() && args.out.is_some() {
+        return Err(concat!(
+            "--out writes a route `wgm simulate` replays from a fresh start; ",
+            "a plan starting `after` other plans can't be replayed that way yet"
+        )
+        .into());
+    }
     let world = World::new(&dataset);
     let simulator = Simulator::new(&world, request.settings.clone(), TimeModel::default());
+    // Plans named in `after` are next to this one.
+    let folder = args
+        .plan
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let start = planner::start_state(&world, &TimeModel::default(), &request, &mut |file| {
+        let text = read_to_string(folder.join(file)).map_err(|error| error.to_string())?;
+        ron::from_str(&text).map_err(|error| error.to_string())
+    })?;
+    let start_level = start.main().level;
+    // A group starting after other plans: its guides count each character's levels from where
+    // it starts, not from the plan file's start levels.
+    let settings = if request.after.is_empty() {
+        request.settings.clone()
+    } else {
+        Settings {
+            members: Members::new(
+                request
+                    .settings
+                    .members
+                    .iter()
+                    .zip(&start.members)
+                    .map(|(member, character)| Member {
+                        start_level: character.level,
+                        ..member.clone()
+                    })
+                    .collect(),
+            )?,
+            start: request.settings.start,
+        }
+    };
 
     let started = Instant::now();
-    let plan = planner::plan(&simulator, simulator.start(), &request.options);
+    let plan = planner::plan(&simulator, start, &request.options);
     let elapsed = started.elapsed();
 
     let outputs = Outputs {
@@ -67,7 +130,7 @@ pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
     write_outputs(
         &dataset,
         &request.name,
-        &request.settings,
+        &settings,
         &plan,
         elapsed,
         &outputs,
@@ -75,7 +138,6 @@ pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
     )?;
     if let Some(path) = &args.compare {
         let reference: Reference = ron::from_str(&read_to_string(path)?)?;
-        let start_level = request.settings.start_level.max(1);
         print_comparison(
             &reference,
             "planned",
@@ -140,8 +202,8 @@ pub fn write_outputs(
     }
     simulate::print_summary(
         plan.state.time,
-        plan.state.level,
-        plan.state.completed.len(),
+        plan.state.main().level,
+        plan.state.main().completed.len(),
     );
     println!(
         "stopped: {:?}; {} steps, planned in {:.1} s",
@@ -169,6 +231,7 @@ pub fn write_outputs(
             .and_then(export::version_of)
             .unwrap_or(1),
         label: None,
+        member: 0,
     };
     if previous
         .as_deref()
@@ -188,46 +251,244 @@ pub fn write_outputs(
             .ok_or("--restedxp needs a folder name")?;
         create_dir_all(folder)?;
         write(folder.join("Guide.lua"), guide.restedxp())?;
-        // The same guide as strings for the addon's Import guide box (/wgm): one, or one per
-        // part of a long guide (guide-string-1.txt, ...). Strings from an earlier guide go.
-        for entry in read_dir(folder)? {
-            let path = entry?.path();
-            let stale = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("guide-string") && name.ends_with(".txt"));
-            if stale {
-                remove_file(&path)?;
-            }
-        }
-        let strings = guide.game_strings();
-        if let [only] = strings.as_slice() {
-            write(folder.join("guide-string.txt"), only)?;
-        } else {
-            for (index, string) in strings.iter().enumerate() {
-                write(
-                    folder.join(format!("guide-string-{}.txt", index + 1)),
-                    string,
-                )?;
-            }
-            println!(
-                "the guide is in {} parts for RestedXP: import each guide-string-N.txt",
-                strings.len()
-            );
-        }
+        write_guide_strings(folder, settings, &|member| {
+            guide.for_member(member).game_strings()
+        })?;
         write(
             folder.join(format!("{addon}.toc")),
             export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),
         )?;
-        // What this guide predicts, for comparing with play on the next re-plan.
-        let predictions =
-            sim::Predictions::from_reports(name, guide.version, start_time, &plan.reports);
-        let pretty = ron::ser::PrettyConfig::default().new_line("\n".to_owned());
-        write(
-            folder.join("predictions.ron"),
-            ron::ser::to_string_pretty(&predictions, pretty)?,
-        )?;
+        // What this guide predicts for each character, for comparing with play on the next
+        // re-plan: predictions.ron alone, predictions-rogue.ron and so on in a group.
+        for member in 0..settings.members.len() {
+            let predictions = sim::Predictions::for_member(
+                name,
+                guide.version,
+                start_time,
+                &plan.reports,
+                member,
+            );
+            let file = export::member_file(settings, member, "predictions");
+            write_predictions(&folder.join(format!("{file}.ron")), &predictions)?;
+        }
         println!("wrote RestedXP guide addon {}", folder.display());
     }
     Ok(())
+}
+
+fn write_predictions(path: &Path, predictions: &sim::Predictions) -> Result<(), Box<dyn Error>> {
+    let pretty = ron::ser::PrettyConfig::default().new_line("\n".to_owned());
+    write(path, ron::ser::to_string_pretty(predictions, pretty)?)?;
+    Ok(())
+}
+
+/// Each character's guide strings for the addon's Import guide box (/wgm): one, or one per
+/// part of a long guide (guide-string-1.txt, ...), a group's characters each their own
+/// (guide-string-rogue.txt). Strings from an earlier guide go.
+fn write_guide_strings(
+    folder: &Path,
+    settings: &Settings,
+    strings: &dyn Fn(usize) -> Vec<String>,
+) -> Result<(), Box<dyn Error>> {
+    for entry in read_dir(folder)? {
+        let path = entry?.path();
+        let stale = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("guide-string") && name.ends_with(".txt"));
+        if stale {
+            remove_file(&path)?;
+        }
+    }
+    let size = settings.members.len();
+    for member in 0..size {
+        let label = export::member_label(settings, member);
+        let prefix = export::member_file(settings, member, "guide-string");
+        let strings = strings(member);
+        if let [only] = strings.as_slice() {
+            write(folder.join(format!("{prefix}.txt")), only)?;
+            if size > 1 {
+                println!("{label}: import {prefix}.txt in that character's game");
+            }
+        } else {
+            for (index, string) in strings.iter().enumerate() {
+                write(folder.join(format!("{prefix}-{}.txt", index + 1)), string)?;
+            }
+            if size == 1 {
+                println!(
+                    "the guide is in {} parts for RestedXP: import each guide-string-N.txt",
+                    strings.len()
+                );
+            } else {
+                println!(
+                    "{label}: the guide is in {} parts for RestedXP: import each \
+                     {prefix}-N.txt in that character's game, in order",
+                    strings.len()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Plan a split group (`split` in the plan file): each character alone from its own start,
+/// the meeting the planner finds best, then together. Prints the meetings tried and the
+/// routes, and writes the guides.
+fn journey(
+    dataset: &model::Dataset,
+    request: &PlanFile,
+    split: &Split,
+    outputs: &Outputs,
+) -> Result<(), Box<dyn Error>> {
+    let world = World::new(dataset);
+    let started = Instant::now();
+    let journey = planner::journey::plan_journey(
+        &world,
+        &TimeModel::default(),
+        &request.settings,
+        split,
+        &request.options,
+        &mut |_| {},
+    )?;
+    let elapsed = started.elapsed();
+    let name = request.name.as_str();
+    let previous = outputs
+        .restedxp
+        .as_ref()
+        .and_then(|folder| read_to_string(folder.join("Guide.lua")).ok());
+    let mut version = previous
+        .as_deref()
+        .and_then(export::version_of)
+        .unwrap_or(1);
+    let guide = |settings, reports, version| export::Guide {
+        dataset,
+        name,
+        settings,
+        reports,
+        version,
+        label: None,
+        member: 0,
+    };
+    let (together_settings, together) = &journey.together;
+    let build = |version: u32| {
+        let alone: Vec<export::Guide<'_>> = journey
+            .alone
+            .iter()
+            .map(|(settings, planned)| guide(settings, planned.reports.as_slice(), version))
+            .collect();
+        (alone, guide(together_settings, &together.reports, version))
+    };
+    let (alone, together_guide) = build(version);
+    let guides = export::Journey {
+        alone: &alone,
+        together: together_guide,
+        meeting: &journey.meeting,
+        tried: &journey.tried,
+    };
+    if previous
+        .as_deref()
+        .is_some_and(|previous| previous != guides.restedxp())
+    {
+        version += 1;
+    }
+    let (alone, together_guide) = build(version);
+    let guides = export::Journey {
+        alone: &alone,
+        together: together_guide,
+        ..guides
+    };
+
+    println!("{name}");
+    println!("where to meet (alone one after the other, then together planned quickly):");
+    println!(
+        "{:>5}  {:<10} {:<28} {:>8} {:>8} {:>8} {:>8}  note",
+        "level", "meet the", "where", "alone", "run", "together", "in all"
+    );
+    for row in guides.meeting_rows() {
+        let note = match (row.chosen, row.note.is_empty()) {
+            (true, true) => "chosen".to_owned(),
+            (true, false) => format!("chosen; {}", row.note),
+            (false, _) => row.note.clone(),
+        };
+        println!(
+            "{:>5}  {:<10} {:<28} {:>8} {:>8} {:>8} {:>8}  {note}",
+            row.level, row.host, row.place, row.alone, row.run, row.together, row.total
+        );
+    }
+    for (member, (_, planned)) in journey.alone.iter().enumerate() {
+        println!("\n{}", guides.alone_title(member));
+        if !outputs.quiet && !planned.reports.is_empty() {
+            simulate::print_header();
+            for report in &planned.reports {
+                simulate::print_report(dataset, report);
+            }
+        }
+        simulate::print_summary(
+            planned.state.time,
+            planned.state.main().level,
+            planned.state.main().completed.len(),
+        );
+    }
+    println!("\n{}", guides.together_title());
+    if !outputs.quiet {
+        simulate::print_header();
+        for report in &together.reports {
+            simulate::print_report(dataset, report);
+        }
+    }
+    simulate::print_summary(
+        together.state.time,
+        planner_level(&together.state),
+        together.state.main().completed.len(),
+    );
+    println!("\n{}", guides.summary());
+    println!(
+        "stopped: {:?}; planned in {:.1} s",
+        together.stop,
+        elapsed.as_secs_f32()
+    );
+    println!("guide version {version}");
+    if let Some(path) = &outputs.guide {
+        write(path, guides.markdown())?;
+        println!("wrote {}", path.display());
+    }
+    if let Some(folder) = &outputs.restedxp {
+        let addon = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("--restedxp needs a folder name")?;
+        create_dir_all(folder)?;
+        write(folder.join("Guide.lua"), guides.restedxp())?;
+        write_guide_strings(folder, together_settings, &|member| {
+            guides.game_strings(member)
+        })?;
+        write(
+            folder.join(format!("{addon}.toc")),
+            export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),
+        )?;
+        // Predictions per character, alone and together: predictions-druid-alone.ron, then
+        // predictions-druid.ron for the group's route.
+        for member in 0..together_settings.members.len() {
+            let file = export::member_file(together_settings, member, "predictions");
+            let (_, planned) = &journey.alone[member];
+            let predictions =
+                sim::Predictions::for_member(name, version, None, &planned.reports, 0);
+            write_predictions(&folder.join(format!("{file}-alone.ron")), &predictions)?;
+            let predictions =
+                sim::Predictions::for_member(name, version, None, &together.reports, member);
+            write_predictions(&folder.join(format!("{file}.ron")), &predictions)?;
+        }
+        println!("wrote RestedXP guide addon {}", folder.display());
+    }
+    Ok(())
+}
+
+/// The group's level: its lowest character's.
+fn planner_level(state: &sim::State) -> u8 {
+    state
+        .members
+        .iter()
+        .map(|character| character.level)
+        .min()
+        .unwrap_or(1)
 }

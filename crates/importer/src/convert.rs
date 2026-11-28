@@ -64,6 +64,12 @@ use crate::questie::support::QuestXp;
 
 /// Radius for exploration objectives; Questie only has the point.
 const EXPLORE_RADIUS: f32 = 20.0;
+/// Words in an end trigger's text that make it an escort, or an NPC's event to stand by
+/// through: "Escort Miran to the excavation site", "Protect Kaya", "Defend Shakes O'Breen",
+/// "Help Volcor escape the cave", "Melizza Brimbuzzle escorted to safety", "Kernobee Rescue".
+const ESCORT_WORDS: [&str; 7] = [
+    "escort", "protect", "defend", "escape", "safety", "safely", "rescue",
+];
 /// Drop chance assumed when Questie lists a drop without a rate.
 const GUESSED_DROP_CHANCE: f32 = 0.25;
 /// Quests added by Forever use ids from here up (Classic ids stay below).
@@ -164,6 +170,8 @@ pub struct ImportReport {
     /// Hops our dump recorded that OpenMap's network lacks. Non-zero means OpenMap is stale.
     pub dump_hops_missing_from_openmap: usize,
     pub transports: usize,
+    /// Hand-made transport factions whose route no transport has.
+    pub unknown_transport_routes: Vec<String>,
     /// NPCs that teach a profession.
     pub profession_trainers: usize,
     /// Placed spawns whose QuestieDB zone has a zone map, and how many of them
@@ -173,6 +181,10 @@ pub struct ImportReport {
     pub zone_hint_cells: usize,
     /// Quests whose text gives a time limit: id, name, seconds.
     pub timed_quests: Vec<(u32, String, f32)>,
+    /// Quests whose end trigger is an escort (see `is_escort`): id, name.
+    pub escorts: Vec<(u32, String)>,
+    /// Breadcrumbs made unavailable by the quest they lead to (`exclusive_with`).
+    pub breadcrumbs: usize,
 }
 
 impl fmt::Display for ImportReport {
@@ -225,6 +237,11 @@ impl fmt::Display for ImportReport {
         )?;
         writeln!(
             f,
+            "breadcrumbs closed once their quest is taken: {}",
+            self.breadcrumbs
+        )?;
+        writeln!(
+            f,
             "references to skipped quests removed: {}",
             self.dangling_references_removed
         )?;
@@ -247,6 +264,20 @@ impl fmt::Display for ImportReport {
                 format!(" ({})", self.observed_counts_unused.join("; "))
             }
         )?;
+        if !self.escorts.is_empty() {
+            let names: Vec<String> = self
+                .escorts
+                .iter()
+                .take(10)
+                .map(|(id, name)| format!("{name} ({id})"))
+                .collect();
+            writeln!(
+                f,
+                "escorts (from the end trigger's text): {}, e.g. {}",
+                self.escorts.len(),
+                names.join(", ")
+            )?;
+        }
         if !self.timed_quests.is_empty() {
             let names: Vec<String> = self
                 .timed_quests
@@ -309,7 +340,15 @@ impl fmt::Display for ImportReport {
                 self.flight_nodes_only_in_dump,
                 self.dump_hops_missing_from_openmap,
                 self.transports
-            )
+            )?;
+            if !self.unknown_transport_routes.is_empty() {
+                writeln!(
+                    f,
+                    "transport factions for routes no transport has: {}",
+                    self.unknown_transport_routes.join(", ")
+                )?;
+            }
+            Ok(())
         } else {
             writeln!(
                 f,
@@ -333,6 +372,9 @@ struct Converter<'a> {
     dungeon_areas: BTreeMap<u16, &'a Dungeon>,
     /// Each placed spawn with the zone map QuestieDB says it is in, to check `zone_at`.
     zone_samples: Vec<(UiMapId, Position)>,
+    /// The quests each breadcrumb leads to, from both sides of QuestieDB's breadcrumb fields:
+    /// the breadcrumb's `breadcrumbForQuestId` and the target's `breadcrumbs`.
+    breadcrumb_targets: BTreeMap<u32, BTreeSet<u32>>,
     report: ImportReport,
 }
 
@@ -345,10 +387,26 @@ impl<'a> Converter<'a> {
                 dungeon_areas.insert(area, dungeon);
             }
         }
+        let mut breadcrumb_targets: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for quest in inputs.questie.quests.values() {
+            if let Some(target) = quest.breadcrumb_for {
+                breadcrumb_targets
+                    .entry(quest.id)
+                    .or_default()
+                    .insert(target);
+            }
+            for &breadcrumb in &quest.breadcrumbs {
+                breadcrumb_targets
+                    .entry(breadcrumb)
+                    .or_default()
+                    .insert(quest.id);
+            }
+        }
         Self {
             inputs,
             dungeon_areas,
             zone_samples: Vec::new(),
+            breadcrumb_targets,
             report: ImportReport::default(),
         }
     }
@@ -566,6 +624,9 @@ impl<'a> Converter<'a> {
             }
         };
         let min_level = quest.required_level.max(1);
+        if self.breadcrumb_targets.contains_key(&quest.id) {
+            self.report.breadcrumbs += 1;
+        }
         let mut level = xp_entry
             .map(|entry| entry.level)
             .or_else(|| {
@@ -671,7 +732,16 @@ impl<'a> Converter<'a> {
                     .iter()
                     .map(|&id| QuestId(id))
                     .collect(),
-                exclusive_with: quest.exclusive_to.iter().map(|&id| QuestId(id)).collect(),
+                // A breadcrumb (Lost Deathstalkers, to Rane Yorick) is no longer offered once
+                // you have the quest it leads to (his Wild Hearts), or have done it.
+                exclusive_with: quest
+                    .exclusive_to
+                    .iter()
+                    .chain(self.breadcrumb_targets.get(&quest.id).into_iter().flatten())
+                    .map(|&id| QuestId(id))
+                    .collect::<BTreeSet<QuestId>>()
+                    .into_iter()
+                    .collect(),
             },
             provided_items: quest.source_item.map(ItemId).into_iter().collect(),
             rewards: Rewards::default(),
@@ -851,10 +921,19 @@ impl<'a> Converter<'a> {
         if let Some(trigger) = &quest.trigger_end
             && let Some(&position) = self.place(&trigger.spawns).first()
         {
-            converted.push(Objective::Explore {
-                position,
-                radius: EXPLORE_RADIUS,
-            });
+            if is_escort(trigger.text.as_deref(), text) {
+                self.report.escorts.push((quest.id, quest.name.clone()));
+                converted.push(Objective::Escort {
+                    to: position,
+                    radius: EXPLORE_RADIUS,
+                    text: trigger.text.clone(),
+                });
+            } else {
+                converted.push(Objective::Explore {
+                    position,
+                    radius: EXPLORE_RADIUS,
+                });
+            }
         }
         // Spells to cast. QuestieDB names none of them, but the quest's objective text does.
         let spell_text = (!text.is_empty()).then(|| text.join(" "));
@@ -1153,6 +1232,10 @@ impl<'a> Converter<'a> {
                 from: position(transport.from),
                 to: position(transport.to),
                 faction: transport.faction.and_then(faction),
+                faction_source: transport
+                    .faction
+                    .and_then(faction)
+                    .map(|_| model::Source::OpenMap),
             });
         }
         self.report.transports = dataset.transports.len();
@@ -1336,12 +1419,32 @@ fn referenced(dataset: &Dataset) -> (BTreeSet<u32>, BTreeSet<u32>, BTreeSet<Item
                     npcs.insert(npc.0);
                     items.extend(*item);
                 }
-                Objective::Explore { .. } | Objective::Skill { .. } | Objective::Cast { .. } => {}
+                Objective::Explore { .. }
+                | Objective::Escort { .. }
+                | Objective::Skill { .. }
+                | Objective::Cast { .. } => {}
             }
         }
         items.extend(quest.provided_items.iter().copied());
     }
     (npcs, objects, items)
+}
+
+/// Whether a quest's end trigger is an escort: its text says so ([`ESCORT_WORDS`]), or the
+/// quest's objective text asks to escort, protect or defend someone ("Escort Erland through
+/// the wolves, to Rane Yorick." for the trigger "Erland must reach Rane Yorick"; "Protect
+/// Volcor until you reach the road" for "Help Volcor to the road"). QuestieDB has no escort
+/// flag: the party-accept event flag that escorts carry also marks quick scripted events,
+/// such as cleansing Mulgore's wells.
+fn is_escort(trigger: Option<&str>, objectives: &[String]) -> bool {
+    let trigger = trigger.unwrap_or_default().to_lowercase();
+    ESCORT_WORDS.iter().any(|word| trigger.contains(word))
+        || objectives.iter().any(|line| {
+            let line = line.to_lowercase();
+            ["escort", "protect", "defend"]
+                .iter()
+                .any(|word| line.contains(word))
+        })
 }
 
 fn is_service_npc(npc: &QuestieNpc) -> bool {
@@ -1483,6 +1586,33 @@ mod tests {
     use crate::questie::records::QuestieItem;
     use crate::questie::records::SpawnPoint;
     use crate::questie::support::DropRate;
+
+    #[test]
+    fn escorts_are_told_by_their_text() {
+        let lines = |text: &str| vec![text.to_owned()];
+        // The trigger says so, or the objective text does.
+        assert!(is_escort(Some("Escort Miran to the excavation site"), &[]));
+        assert!(is_escort(Some("Defend Shakes O'Breen"), &[]));
+        assert!(is_escort(
+            Some("Melizza Brimbuzzle escorted to safety"),
+            &[]
+        ));
+        assert!(is_escort(
+            Some("Erland must reach Rane Yorick"),
+            &lines("Escort Erland through the wolves, to Rane Yorick.")
+        ));
+        assert!(is_escort(
+            Some("Help Volcor to the road"),
+            &lines("Protect Volcor until you reach the road, then speak to Terenthis.")
+        ));
+        // Places to reach, and quick scripted events, are not.
+        assert!(!is_escort(
+            Some("Cleanse the Wildmane Well"),
+            &lines("Use the Wildmane Cleansing Totem at the Wildmane Water Well.")
+        ));
+        assert!(!is_escort(Some("Enter the Dead Fields"), &[]));
+        assert!(!is_escort(None, &[]));
+    }
 
     fn spawns(zone: u16, points: &[(f32, f32)]) -> ZoneSpawns {
         BTreeMap::from([(
@@ -1676,6 +1806,56 @@ mod tests {
         assert_eq!(report.guessed_drop_rates_from_other_npcs, 1);
         assert_eq!(report.guessed_drop_rates_default, 0);
         Ok(())
+    }
+
+    #[test]
+    fn a_breadcrumb_closes_once_its_quest_is_taken() {
+        let (mut questie, dump) = inputs_fixture();
+        let quest = questie.quests[&7].clone();
+        // Lost Deathstalkers (428) leads to Wild Hearts (429). QuestieDB says so on either side,
+        // or both: 430 names its breadcrumb only from the target's side.
+        let breadcrumb = |id, target| QuestieQuest {
+            id,
+            pre_quest_group: Vec::new(),
+            breadcrumb_for: target,
+            ..quest.clone()
+        };
+        questie.quests.insert(428, breadcrumb(428, Some(429)));
+        questie.quests.insert(431, breadcrumb(431, None));
+        questie.quests.insert(
+            429,
+            QuestieQuest {
+                id: 429,
+                pre_quest_group: Vec::new(),
+                breadcrumbs: vec![428, 431],
+                ..quest.clone()
+            },
+        );
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &BTreeMap::new(),
+            corrections: &[],
+            dump: &dump,
+            openmap: None,
+        });
+        for id in [428, 431] {
+            assert_eq!(
+                dataset.quests[&QuestId(id)].prerequisites.exclusive_with,
+                vec![QuestId(429)],
+                "{id}"
+            );
+        }
+        assert!(
+            dataset.quests[&QuestId(429)]
+                .prerequisites
+                .exclusive_with
+                .is_empty()
+        );
+        assert_eq!(report.breadcrumbs, 2);
     }
 
     #[test]

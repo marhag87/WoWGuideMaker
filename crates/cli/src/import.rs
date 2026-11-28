@@ -36,9 +36,15 @@ pub struct ImportArgs {
     /// Hand-made enclosures: areas left only through their exits, such as mesas.
     #[arg(long, default_value = "data/forever/enclosures.ron")]
     enclosures: PathBuf,
+    /// Hand-made class travel spells: mage teleports and portals, Teleport: Moonglade.
+    #[arg(long, default_value = "data/forever/travel_spells.ron")]
+    travel_spells: PathBuf,
     /// Hand-made quest data QuestieDB lacks: profession books, skill objectives.
     #[arg(long, default_value = "data/forever/quest_corrections.ron")]
     corrections: PathBuf,
+    /// Which faction may take each boat, zeppelin and airship route.
+    #[arg(long, default_value = "data/forever/transport_factions.ron")]
+    transport_factions: PathBuf,
     /// Objective counts the game reported (`wgm replan --save-counts` adds to it).
     #[arg(long, default_value = "data/forever/objective_counts.ron")]
     counts: PathBuf,
@@ -65,7 +71,9 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         dungeons: read(files::DUNGEONS)?,
         dump: read_file(&args.dump)?,
         enclosures: ron::from_str(&read_file(&args.enclosures)?)?,
+        travel_spells: ron::from_str(&read_file(&args.travel_spells)?)?,
         corrections: ron::from_str(&read_file(&args.corrections)?)?,
+        transport_factions: ron::from_str(&read_file(&args.transport_factions)?)?,
         counts: ron::from_str(&read_file(&args.counts)?)?,
     };
     let imported = pipeline::import(&sources)?;
@@ -83,6 +91,7 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
     );
     print!("{}", imported.report);
     println!("enclosures: {}", dataset.enclosures.len());
+    println!("travel spells: {}", dataset.travel_spells.len());
     print!("{}", IssueSummary(&imported.issues));
     if let Some(out) = args.out {
         write(&out, ron::ser::to_string(dataset)?)?;

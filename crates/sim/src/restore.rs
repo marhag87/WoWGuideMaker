@@ -10,7 +10,11 @@ use model::Snapshot;
 use model::SnapshotObjective;
 use travel::FlightAccess;
 
+use crate::group::Member;
+use crate::group::Members;
+use crate::group::MembersError;
 use crate::simulator::ActiveQuest;
+use crate::simulator::MemberState;
 use crate::simulator::Settings;
 use crate::simulator::Simulator;
 use crate::simulator::State;
@@ -35,30 +39,153 @@ pub struct CountDifference {
     pub game: u32,
 }
 
-/// Settings for re-planning: the plan's, with what the snapshot knows better (race, class,
-/// position, level, rested XP, known flight points).
+/// Settings for re-planning: the plan's, with what the snapshot knows better about the main
+/// character (race, class, level, rested XP, known flight points) and where it is. The other
+/// characters stay as the plan has them, unless the snapshot's race is of another faction: then
+/// the main levels alone.
 pub fn settings_from(snapshot: &Snapshot, plan: &Settings) -> Settings {
+    let main = member_from(snapshot, plan.main());
+    let members = std::iter::once(main.clone())
+        .chain(plan.members.iter().skip(1).cloned())
+        .collect();
     Settings {
-        race: snapshot.race.unwrap_or(plan.race),
-        class: snapshot.class.unwrap_or(plan.class),
+        members: Members::new(members).unwrap_or_else(|_| Members::solo(main)),
         start: snapshot.position.unwrap_or(plan.start),
+    }
+}
+
+/// Settings for re-planning a group: the plan's, with what each character's snapshot knows
+/// better (`snapshots` in the settings' order, the main first), and where the main is.
+/// Characters without a snapshot stay as the plan has them.
+pub fn group_settings_from(
+    snapshots: &[Option<&Snapshot>],
+    plan: &Settings,
+) -> Result<Settings, MembersError> {
+    let members = plan
+        .members
+        .iter()
+        .enumerate()
+        .map(
+            |(index, planned)| match snapshots.get(index).copied().flatten() {
+                Some(snapshot) => member_from(snapshot, planned),
+                None => planned.clone(),
+            },
+        )
+        .collect();
+    Ok(Settings {
+        members: Members::new(members)?,
+        start: snapshots
+            .first()
+            .copied()
+            .flatten()
+            .and_then(|main| main.position)
+            .unwrap_or(plan.start),
+    })
+}
+
+/// A character as its snapshot has it: race, class, level, rested XP and known flight points,
+/// the rest as planned.
+fn member_from(snapshot: &Snapshot, planned: &Member) -> Member {
+    Member {
+        race: snapshot.race.unwrap_or(planned.race),
+        class: snapshot.class.unwrap_or(planned.class),
         start_level: snapshot.level.max(1),
         rested: snapshot.rested,
         flights: if snapshot.flights.is_empty() {
-            plan.flights.clone()
+            planned.flights.clone()
         } else {
             FlightAccess::Known(snapshot.flights.clone())
         },
-        ..plan.clone()
+        ..planned.clone()
     }
 }
+
+/// Farther apart than this, a group's characters can't be planned as one: the guide tells the
+/// player to bring the others to the main.
+const APART_YARDS: f32 = 100.0;
 
 impl Simulator<'_> {
     /// The state a snapshot describes. Time starts at 0, now.
     pub fn restore(&self, snapshot: &Snapshot) -> Restored {
-        let data = self.world().data;
+        self.restore_group(&[Some(snapshot)])
+    }
+
+    /// The state a group's snapshots describe, one per character in the settings' order (the
+    /// main first; characters without one start as the plan has them). The group is where the
+    /// main is. Time starts at 0, now.
+    pub fn restore_group(&self, snapshots: &[Option<&Snapshot>]) -> Restored {
         let mut notes = Vec::new();
         let mut counts = Vec::new();
+        let mut state = self.start();
+        let group = self.settings().members.len() > 1;
+        for (index, snapshot) in snapshots.iter().enumerate() {
+            let Some(snapshot) = snapshot else {
+                continue;
+            };
+            let Some(character) = state.members.get_mut(index) else {
+                notes.push(format!(
+                    "{}'s snapshot is one more than the plan's characters; left out",
+                    snapshot.character
+                ));
+                continue;
+            };
+            let mut own = Vec::new();
+            *character = self.restore_member(character.clone(), snapshot, &mut own, &mut counts);
+            // In a group, say whose note it is.
+            notes.extend(own.into_iter().map(|note| {
+                if group {
+                    format!("{}: {note}", snapshot.character)
+                } else {
+                    note
+                }
+            }));
+        }
+        let main = snapshots.first().copied().flatten();
+        if main.is_some_and(|main| main.position.is_none()) {
+            notes.push("no position in the snapshot; using the plan's start".to_owned());
+        }
+        if let Some(main) = main.and_then(|main| main.position.map(|at| (main, at))) {
+            for other in snapshots.iter().skip(1).flatten() {
+                let apart = other.position.and_then(|there| there.distance(&main.1));
+                if apart.is_some_and(|yards| yards > APART_YARDS) {
+                    notes.push(format!(
+                        "{} is {:.0} yards from {}: the plan starts with everyone there",
+                        other.character,
+                        apart.unwrap_or_default(),
+                        main.0.character
+                    ));
+                }
+            }
+        }
+        let given = snapshots.iter().flatten().count();
+        if main.is_some() && given < state.members.len() {
+            notes.push(if given == 1 {
+                "the snapshot is the main character's: the others start as the plan has them"
+                    .to_owned()
+            } else {
+                format!(
+                    "{given} snapshots for {} characters: the others start as the plan has them",
+                    state.members.len()
+                )
+            });
+        }
+        Restored {
+            state,
+            notes,
+            counts,
+        }
+    }
+
+    /// One character's state from its snapshot, on top of its fresh one (`base`), with notes on
+    /// what didn't map cleanly.
+    fn restore_member(
+        &self,
+        base: MemberState,
+        snapshot: &Snapshot,
+        notes: &mut Vec<String>,
+        counts: &mut Vec<CountDifference>,
+    ) -> MemberState {
+        let data = self.world().data;
         if let Some(needed) = xp::to_next_level(snapshot.level)
             && snapshot.xp_max > 0
             && needed != snapshot.xp_max
@@ -77,7 +204,7 @@ impl Simulator<'_> {
                 ));
                 continue;
             };
-            let progress = progress(self, known, quest, &mut counts);
+            let progress = progress(self, known, quest, counts);
             // Time runs from 0 now: a timed quest started `limit − left` seconds ago.
             let accepted_at = match (known.time_limit, quest.time_left) {
                 (Some(limit), Some(left)) => left.min(limit.value) - limit.value,
@@ -114,26 +241,19 @@ impl Simulator<'_> {
             notes
                 .push("the game's race isn't known here; planning with the plan's race".to_owned());
         }
-        if snapshot.position.is_none() {
-            notes.push("no position in the snapshot; using the plan's start".to_owned());
-        }
-        let mut state = self.start();
-        state.level = snapshot.level.max(1);
-        state.xp = snapshot.xp;
-        state.rested = snapshot.rested;
-        state.bind = bind;
-        state.hearth_ready_at = snapshot.hearth_cooldown;
-        state.log = log;
-        state.completed = snapshot.completed.clone();
+        let mut character = base;
+        character.level = snapshot.level.max(1);
+        character.xp = snapshot.xp;
+        character.rested = snapshot.rested;
+        character.bind = bind;
+        character.hearth_ready_at = snapshot.hearth_cooldown;
+        character.log = log;
+        character.completed = snapshot.completed.clone();
         // Class spells: assume trained up to the current level.
-        state.trained_level = state.level;
-        state.professions = snapshot.professions.keys().copied().collect();
-        state.skills = snapshot.professions.clone();
-        Restored {
-            state,
-            notes,
-            counts,
-        }
+        character.trained_level = character.level;
+        character.professions = snapshot.professions.keys().copied().collect();
+        character.skills = snapshot.professions.clone();
+        character
     }
 }
 
@@ -251,6 +371,8 @@ fn target_names(simulator: &Simulator<'_>, objective: &Objective) -> Vec<String>
             .map(|object| object.name.clone())
             .into_iter()
             .collect(),
+        // The event's own line, as the quest log shows it ("Erland must reach Rane Yorick").
+        Objective::Escort { text, .. } => text.iter().cloned().collect(),
         Objective::Explore { .. } | Objective::Skill { .. } | Objective::Cast { .. } => Vec::new(),
     }
 }

@@ -95,6 +95,18 @@ pub enum Objective {
     },
     /// Reach a location.
     Explore { position: Position, radius: f32 },
+    /// Take someone somewhere, or stand by them through their event (Escorting Erland,
+    /// Defend Shakes O'Breen): they set off from the quest giver once the quest is accepted,
+    /// at their own pace and with their own script, and on a busy server someone else may
+    /// have them first.
+    Escort {
+        /// Where it ends (QuestieDB's end trigger).
+        to: Position,
+        radius: f32,
+        /// The quest log's line for it ("Erland must reach Rane Yorick").
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     /// Speak with a friendly NPC.
     Talk { npc: NpcId },
     /// Use an item on a creature without killing it: tame a Swoop with the Taming Rod, and
@@ -129,6 +141,7 @@ impl Objective {
             | Objective::Interact { count, .. }
             | Objective::UseOn { count, .. } => count.value,
             Objective::Explore { .. }
+            | Objective::Escort { .. }
             | Objective::Talk { .. }
             | Objective::Skill { .. }
             | Objective::Cast { .. } => 1,
@@ -147,6 +160,7 @@ impl Objective {
                 true
             }
             Objective::Explore { .. }
+            | Objective::Escort { .. }
             | Objective::Talk { .. }
             | Objective::Skill { .. }
             | Objective::Cast { .. } => false,
