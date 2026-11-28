@@ -48,6 +48,13 @@ A turn-in is judged as a trip: it, then the other finished quests a short walk
 (`turn_in_seconds`) from there, nearest first, as the next cycle hands them in. Four quests
 waiting in Thunder Bluff are worth the flight together, though none is alone.
 
+**A new area:** when nothing is worth doing, even with the level window widened as far as it
+goes (see Filters), the planner takes the best quest within the normal window wherever it
+is, its trip there counted, rather than stop. A zone's flight point isn't known before the
+first visit, so the first trip into a new zone is a long run that no quest is worth on its
+own; the quests after it are close. This is what takes a Tauren from The Barrens into
+Stonetalon and Ashenvale on the way to 20.
+
 ### Filters
 
 - A quest's **difficulty** is its level, or the top level of the mobs its objectives are
@@ -64,8 +71,9 @@ waiting in Thunder Bluff are worth the flight together, though none is alone.
   efficiency is multiplied by `above_level_factor` (0.8) per level above, when picking them
   up and when doing them. So the planner prefers same-level and lower quests and leaves
   higher ones until it has caught up.
-- Quests 10 or more levels below the character are left out: they give 10% XP.
-- No dungeon or raid quests yet.
+- Quests 10 or more levels below the character are left out: they give half XP on Forever,
+  in a zone the character has left behind.
+- No dungeon or raid quests yet (see [Planned: dungeons](#planned-dungeons)).
 - Elite quests are planned only for groups of 2 or more, unless `solo_elites` is set.
 - `skip` lists quests never to plan, for re-planning adjustments.
 
@@ -74,6 +82,10 @@ waiting in Thunder Bluff are worth the flight together, though none is alone.
 A timed quest is accepted only when a trial of accept, objectives and turn-in, with nothing in
 between, fits its limit. After accepting, the planner does exactly that: no other quests, no
 training. Guides mark the accept step "(timed: 10 min, go straight there)".
+
+Re-planning from a snapshot can start with a timed quest already in the log. The planner
+deals with it first: it finishes the quest if the time left allows, and abandons it
+otherwise, so a clock that runs out can't block the rest of the plan.
 
 ### Professions
 
@@ -88,7 +100,8 @@ Learning isn't eager, so quests that need the trainer come first: Camping 101: C
 skill needed) is accepted at Kaga Wildhoof, then Cooking is learned and the quest handed in at
 Pyall Silentstride in one visit. Professions a quest in the log, or one that can be accepted now,
 gives as a book are left out: A Humble Task's Mining for Dummies saves the trip to a trainer.
-Guides say which book to choose and `.use` it.
+That doesn't count a book quest the planner won't do (skipped, or unusable): then the
+profession is learned at a trainer. Guides say which book to choose and `.use` it.
 
 ### Camping 101 recipes
 
@@ -107,14 +120,32 @@ wants:
 ### Class training
 
 The simulator doesn't model what skills do, so training can't win on XP per second. It is a
-rule instead (`PlanOptions`):
+rule instead (`PlanOptions`), and it never sends the route out of its way:
 
 - New ranks unlock at `first_train_level` (4) and every `train_every` (2) levels after, as in
   Classic **(verify for Forever)**.
-- After every step, if ranks are due and a class trainer for the character's class and faction
-  is within `train_detour_seconds` (120 s), the planner trains there.
-- Once two rank levels have passed untrained, it goes to the nearest trainer however far.
+- **On the way:** before every trip, if ranks are due and the run passes a class trainer for
+  the character's class and faction (at most `on_the_way_yards`, 40, off the path), the
+  planner trains there on the way.
+- **Right here:** after every step, if ranks are due and such a trainer is within
+  `here_seconds` (20 s), it trains there.
+- There is no special trip, however many ranks are due: the route trains when it next passes
+  a trainer (towns, where quest hubs are, usually have one).
 - `train: false` turns it off.
+
+### Flight paths
+
+When the character learns flight points as it goes (`flights: Known([...])` in the settings,
+the default for plans and the web app; a new character knows its home city's), the planner gets a flight path (`Step::FlightPath`)
+the way it trains, and as an errand too, since a flight path pays off later:
+
+- **On the way:** a flight master at most `on_the_way_yards` off the path about to be run.
+- **Right here:** after every step, a flight master within `here_seconds`.
+- **Errand:** once local work is done, a flight master within `flight_detour_seconds` (60 s).
+
+Errands on the way (training and flight paths) are done in the order the path passes them.
+The improvement pass keeps the flight paths got before the target, as it keeps training.
+`flights: All` (every flight point known from the start) and `None` are still there.
 
 Trainers are filtered by faction using QuestieDB's `friendlyToFaction`, stored on each NPC as
 `friendly_to`.
@@ -123,10 +154,19 @@ Trainers are filtered by faction using QuestieDB's `friendlyToFaction`, stored o
 
 - **Starts from any `State`:** re-planning from a snapshot is the same call.
 - **Valid routes:** every planned route replays exactly in the simulator.
-- **Speed:** a 1–10 route plans in about 3 s, nearly all of it the improvement pass.
-  - Human Warrior: 2:01:25 with 41 quests, Northshire through Elwynn Forest.
-  - Tauren Hunter: 2:19:20 with 31 quests, through Mulgore and Thunder Bluff, training at 4,
-    6, 8 and 10.
+- **Speed:** a 1–10 route plans in 2 to 4 s natively, most of it the improvement pass; 1-60
+  in about 3 minutes.
+- **Quality** is recorded in `plans/baseline.ron` and checked by
+  `crates/planner/tests/real_plans.rs` (see CLAUDE.md). Today:
+  - Human Warrior: 2:22:54 with 41 quests, Northshire through Elwynn Forest (a few steps in
+    Stormwind and Westfall), training at 4, 7 and 8.
+  - Tauren Hunter: 2:51:05 with 30 quests, through Mulgore and Thunder Bluff, training at 5
+    and 6: after that its route passes no Hunter trainer before level 10, and training never
+    makes a trip of its own.
+  - Night Elf Priest: 2:17:10 with 34 quests, Shadowglen through Dolanaar, training at 5, 6
+    and 9.
+  - All are slower than players manage (the Northshire reference route is too); the time
+    model's defaults are still **(verify)**.
 
 ### Improvement pass
 
@@ -136,24 +176,61 @@ move" operator from the design below):
 
 - Move each step, or block of up to 3 steps, up to `improve_window` (12) places earlier or
   later.
+- **Long moves:** an accept whose step takes 30 s or more is tried at the route's earlier
+  visits to its giver (within `here_seconds` of running), the three earliest beyond the short
+  moves' window. The quest is then carried until the route does its objectives where it did.
+  Failing that, it is tried later, beyond the window: at the first twelve steps that start near
+  the giver or whose run passes it (around a town, many runs pass the same giver before the one
+  the accept belongs on) (at most `on_the_way_yards` off), along the route the
+  simulator takes: out of a mesa by its ramp, which a straight line between the two ends can
+  miss by hundreds of yards. A giver further off than the route could reach (its travel time at
+  the fastest running speed) is ruled out without asking for the route; not twice the straight
+  line, which ruled out Antur Fallow: down Camp Narache's ramp to Bloodhoof is 2.6 times as
+  long. Without that, an accept
+  that an earlier move pulled back onto a detour stayed there once later moves made the
+  original spot better again (found on real terrain: A Task Unfinished pulled off the run from
+  Camp Narache to Bloodhoof, 21 s worse).
 - Replay the changed route in the simulator. Keep the move if the route reaches the target
   level at least a second sooner. Routes that fail a step, train before a new rank, put
-  anything between a timed quest's accept and turn-in, or accept a quest above the level
-  window at a lower level than the planner took it are rejected.
-- A candidate is dropped as soon as it is 30 s behind the current route at the same step, so
-  most candidates cost a few simulated steps.
-- Repeat for up to `improve_passes` (3) passes; steps after the target level are dropped.
+  anything between a timed quest's accept and turn-in (other than abandoning it), or do a
+  quest's objectives above the level window at a lower level than the planner accepted it at
+  are rejected. Accepting early is allowed: the quest is only carried (the quest log's 20
+  slots still apply).
+- **Errands stay before the target.** Training, learning and abandoning give no XP, so the
+  time to the target alone would always push them past it, where they are cut. Moves that
+  leave one behind the target, or reach the target having trained or learned less than the
+  current route, are rejected. Training done right at the level-up that reaches the target
+  stays with the route.
+- After the moved steps, a candidate is dropped as soon as it is 30 s behind the current
+  route at the same step, or as soon as it is back on the current route without being ahead:
+  the same place, level, XP, quests and progress, training, professions and flight points,
+  whatever the time. The rest would play out the same, shifted. Killed spawns aren't compared,
+  so this is an estimate, and it only ever rejects: a move that looks better replays to the
+  end. Candidates replay about 15 steps on average. Inside the moved steps only the route's
+  total time is checked.
+- After each kept move the steps past the target are cut, so the route always replays to the
+  end. `Plan::improved_by` says how much the pass saved; `None` means it was off, or (a bug)
+  its route didn't replay and the greedy route was kept. `wgm plan` prints it.
+- Repeat for up to `improve_passes` (3) passes.
 
 It fixes things like walking to the next village and back for turn-ins that could have been
-done before leaving. It cut 1–10 from 2:30 to 2:19 (Tauren) and 2:18 to 2:01 (Human).
-For 1–60 it will need to get faster: time grows with route length.
+done before leaving. It saves 12 to 18 minutes on the 1–10 routes, and 10¾ hours on the
+Night Elf Hunter 1-60. Kept moves replay only from the moved step on.
+
+**Late pickups, measured (Night Elf Hunter 1-60):** of the accepts the route could have taken
+at an earlier visit to the giver, 54 cost a trip of over a minute. Only 4 of those (10
+minutes) are real detours out to the giver and back; 17 are on the way to what comes next,
+and 33 are the first stop in a new zone, where the route goes for the objectives anyway. So
+picking quests up earlier has little left to gain on this route.
 
 ### Known limits
 
-- No hearthstone use, no grinding steps.
-- Flight points are all-or-nothing (see [simulation.md](simulation.md)).
-- Only moves are tried in the improvement pass. Removing or swapping quests, segments, beam
-  search and ALNS (milestone 5) come later.
+- No grinding steps. The hearthstone is used for trips back to a hub (see
+  [The hearthstone](#the-hearthstone)).
+- Flight paths are only got when the route passes or nears a flight master, never as a
+  long trip of their own, even when one would pay off later.
+- Only moves are tried in the improvement pass. Removing or swapping quests, beam search and
+  ALNS (milestone 5) come later.
 
 ### Loopholes the planner found
 
@@ -161,7 +238,9 @@ The planner is good at finding data errors that make quests look free. Two came 
 first real run, and both are fixed:
 
 - **"Speak with" objectives:** Questie stores them as creature targets, so the simulator was
-  killing quest givers. They are now `Talk` objectives (357 in the current build).
+  killing quest givers. They are now `Talk` objectives. That went too far at first: Questie
+  marks some hostile mobs friendly, so Cutting Teeth's ten Mottled Boars became a chat. Now
+  the text decides (see [data-sources.md](data-sources.md#what-questie-lacks-and-how-we-fill-it)).
 - **"Use an item on" objectives:** Taming the Beast was a kill, so the guide said "Kill Swoop"
   and counted kill XP. Creature targets Questie marks as interactions are now `UseOn`
   objectives (24: the taming quests, Lazy Peons, Curing the Sick and a few more).
@@ -181,6 +260,113 @@ cargo run --release -p cli -- plan --dataset out/dataset.ron --plan plans/human-
 - `--out` writes a route that `wgm simulate` replays.
 - `--guide` writes a Markdown guide.
 - `--restedxp` writes a RestedXP guide addon; see [Output](#output).
+- `--compare data/reference/<run>.ron` prints, for every level, when a reference run reached
+  it and when the plan does, and the ratio (see [Reference runs](#reference-runs)).
+
+### Long routes: segments
+
+`segment_levels` in the plan options plans in segments (10 by default: 1-10, 10-20, ...;
+0 plans at once). Each segment is planned and improved on its own, starting from the state
+the last one ended in, so quests done stay done and quests in the log carry over. Then long
+moves run over the whole route, so an accept can go back to a giver passed in an earlier
+segment. The result is one route.
+
+Segments plan better routes, not just faster ones: each segment's greedy planning starts from
+the improved route before it, so later choices build on better earlier ones. Night Elf Hunter
+1-60, measured while event quests were still in the dataset (without them, segments reach
+60 in 115:21, and 113:24 with the hearthstone):
+
+| | Planning | To 60 |
+|---|---|---|
+| Greedy only, at once | 25 s | 132:04 |
+| Improved at once | 8½ min | 119:49 |
+| 10-level segments, then long moves | 3 min | 112:45 |
+
+`plans/long/` holds such plans, out of the baseline test's way.
+
+**Progress:** `plan_with_progress` tells a callback how far it has got (`Progress`): the
+levels being planned (the segment's), the level the route has reached, the stage (planning,
+improving pass N of `improve_passes`, long moves over the whole route) and an estimate of the
+whole, 0 to 1. The estimate weights segments by levels, gives greedy planning 10% of a
+segment and long moves 5% of the whole; the improvement pass reports each 1% of the route it
+has scanned. The web app shows it; `plan` is the same without reports. Reports don't change
+the plan.
+
+### Reference runs
+
+`data/reference/` holds real runs' level times (`planner::reference::Reference`: seconds of
+/played when each level was reached, with the source and how it was played). They show
+whether planned times are plausible, not what they should be:
+
+- `classic-era-ssf-nightelf-hunter.ron`: a Classic Era solo self-found 1-60 speedrun by a good,
+  not top, speedrunner (85:21:35), transcribed from the run's split overlay. A floor: a normal
+  player is slower. Normal players' times, and our own from Forever, are still wanted.
+- `kungen-nightelf-warrior.ron`: KungenTV's Night Elf Warrior, 111 hours to 60 with RestedXP
+  and dungeons. Only the total so far: a sane time to aim for.
+
+The planned Night Elf Hunter 1-60 (`plans/long/nightelf-hunter-1-60.ron`) reaches 60 in
+113:24, 1.33 times the speedrun: 1.5 to 1.8 times it through the 10s and 20s, about 1.4 in
+the 50s. The first levels in Shadowglen are 3 to 4 times slower (level 4 at about 30
+minutes, the speedrun at 9), though a real Night Elf Priest test run, at a normal pace, was
+about as fast as predicted there. It plans in 3 to 5 minutes, with 2,490 steps and 925
+quests. (Before event quests were left out it reached 60 in 112:45: the Lunar Festival
+elders and Midsummer's fires were cheap XP the real game only has during the events.)
+
+### The hearthstone
+
+Leveling guides set the hearth at the hub they'll come back to, quest out, and hearth back to
+hand everything in. The simulator has it (`Step::Hearth`: 25 s, then 60 minutes of cooldown;
+`Step::SetHearth` at an innkeeper). A new character's hearthstone is set to where it starts;
+a re-plan takes the cooldown, and where it's set (once set with the addon running), from the
+snapshot.
+
+- **Hearthing back** (`Planner::hearth_first`): when the planner moves on to a step elsewhere,
+  it also simulates hearthing first, and does so when the hearthstone is ready and that gets
+  the step done at least `hearth_min_saving_seconds` (180) sooner. Smaller savings aren't
+  worth it: a hearth used now may not be ready for a bigger one later.
+- **Setting it** (`Planner::hub_innkeepers`): at an inn where at least `bind_hub_quests` (2)
+  unfinished quests in the log are turned in (within 150 yards), when it isn't set within 300
+  yards already: a hub the route will come back to. Like flight paths: on the way, or right
+  here (`here_seconds`), never as a trip of its own.
+- **Guides:** "Hearth to Innkeeper Boorand Plainswind (The Barrens). On cooldown? Run there
+  instead (about 4 min)": where to, and what getting there without it takes
+  (`StepReport::run_instead_seconds`, the simulator's route time). RestedXP gets it as
+  `.hs >>...`. RestedXP has a `.cooldown item,6948,...` condition that could show the second
+  way only when it's needed, but none of its guides was found using it with `.hs`: verify
+  before relying on it.
+- **Effect:** none on the 1-10 routes (no trip in a starting area saves 3 minutes). Tauren
+  Hunter 1-20: 11:44:25 instead of 11:52:05, setting it at Bloodhoof, the Crossroads, Razor Hill
+  and the Crossroads again, and hearthing to the Crossroads three times. Night Elf Hunter
+  1-60: 113:24 instead of 115:21, with 31 hearths and the hearthstone set 21 times.
+
+Not yet: improvement moves that add or drop a hearth (it moves like any step), choosing among
+the next trips with hearthing counted (only the chosen trip is tried with it), and grinding
+while it comes off cooldown (some guides say so), which needs grinding steps.
+
+## Planned: dungeons
+
+Dungeons are chosen one at a time, in one of two ways:
+
+- **"At some point":** pick up the dungeon's quests, and the chains leading to them, while
+  doing other things, carrying them until the dungeon is run (at a level the planner picks, or
+  the player sets).
+- **"Now":** go straight to it: do every pre-quest chain first, ignoring everything else, then
+  run the dungeon and hand everything in.
+
+For each dungeon the player picks which quests to do, from a list showing each chain's total
+XP and, with a dungeon's run time, its expected XP per hour. Needed:
+
+- **Data:** which quests belong to a dungeon (`QuestTag::Dungeon`, from QuestieDB's zone or
+  sort) and their chains (prerequisites); where the entrance is (spawns placed at dungeon
+  entrances already); how long a run takes, by dungeon and group: not in any data we have. To
+  start with, a hand-made estimate per dungeon, then times from the addon's logs.
+- **Simulator:** a step for running a dungeon (its time, its kills crediting the quests, the
+  trip to the entrance).
+- **Planner:** "now" as a block of steps of its own (the chains, the trip, the run, the
+  turn-ins) placed where the player chose; "at some point" as wanted quests picked up on the
+  way, with the run scheduled when the carried quests and the level make it worth it.
+- **Web app:** a list of dungeons with their quests, chain XP and XP per hour, each with
+  "at some point" or "now".
 
 ## Approach: level segments, not zones (milestone 5)
 
@@ -253,6 +439,11 @@ XP and position after the step). `crates/export` turns that into guides. Positio
 percentages using the dataset's zone maps, e.g. Deputy Willem at Elwynn Forest 48.17, 42.94,
 the same spot RestedXP's own guides use.
 
+**Map** (`Guide::map`, `export::GuideMap`): every step's way there as legs (run, fly, sail,
+hearth), the areas it worked, and where it ends, plus the rectangles of the zone maps on the
+continents the route visits (those with steps marked `has_steps`), all in world yards. The web app draws it beside the steps, for checking a
+guide without the game.
+
 **Markdown guide** (`Guide::markdown`):
 
 - numbered steps in sections per level;
@@ -263,18 +454,34 @@ the same spot RestedXP's own guides use.
 (`## Dependencies: RXPGuides`) and `Guide.lua`. The syntax follows RestedXP's own guide files
 (github.com/RestedXP/RXPGuides):
 
-- one `RXPGuides.RegisterGuide([=[ ... ]=])` call, after a faction check;
+- one `RXPGuides.RegisterGuide([=[ ... ]=])` call per part, after a faction check;
+- **parts** (`Guide::parts`): a guide of more than `PART_STEPS` (250) steps goes to RestedXP as
+  a chain of guides, each ending at a level-up once it has 150 steps (at 250 at the most),
+  named "<guide>, part 3/11 (14-17)" and pointing to the next with `#next`. A 2,328-step
+  guide crashed the game when RestedXP loaded it, and pasting its 88 KB guide string froze
+  the game for 10 to 20 seconds; RestedXP's own guides are a few hundred steps each. Each
+  part has its own guide string (`Guide::game_strings`); `wgm plan` writes
+  `guide-string-1.txt`, ... for them (or `guide-string.txt` for a guide in one part);
 - headers `#classic`, `#forever`, `<< Alliance` or `<< Horde`, `#group WoWGuideMaker`,
-  `#name`, `#version`;
+  `#name`, `#next` (parts), `#version`;
 - one `step` per route step, with `.goto Zone,x,y` and then `.accept id`, `.complete id,index`
-  (one per objective), `.turnin id`, `.home`, `.hs`, `.trainer` or `.abandon id`;
+  (one per objective), `.turnin id`, `.home`, `.hs`, `.trainer`, `.fp Crossroads` (a flight
+  path, named without its zone) or `.abandon id`;
+- objectives the importer adds, which the game's quest log doesn't have, get their own checks:
+  `.skill fishing,20` for a skill-up and `.collect item,count` for its materials;
+- an item-started quest (a dropped map, a letter) says where the item comes from: `.collect
+  item,1,quest >>Get Dirt-stained Map (from …)`, `.use item`, then `.accept`. The Markdown
+  guide says "Get **Dirt-stained Map** (from …) and use it to accept …";
 - flights and boat or zeppelin rides on the way (`StepReport::rides`; connecting flights are
   one) become steps before it: `.goto` the flight master and `.fly Thunder Bluff >>Fly from
   Crossroads to Thunder Bluff`, or `.goto` the dock and `.zone Durotar >>Take the zeppelin
   …`. Markdown and the web page show "Getting there: …" under the step;
 - kills on the way become a step before it, as in RestedXP's own guides:
   `#sticky`, `#completewith wgmN` (the step's `#label`), `>>Kill Plainstrider (x7) en route`
-  and the `.complete` lines they count for;
+  and the `.complete` lines they count for. When those kills finish a kill objective of the
+  quest the step is for (counted from its accept), the step leaves that objective out, and
+  the sticky has no `#completewith`: it stays until the objective is done, not just until the
+  step is. Markdown says "Finish **…** on the way" when nothing is left for the step itself;
 - a `-- predicted: level, time` comment on each step;
 - `.xp N >>Reach level N first` on an accept the route reaches only just in time (the quest's
   minimum level equals the predicted level). Predicted levels drift from real ones, so the
@@ -286,7 +493,6 @@ its objectives are done either way, so only the text shown next to each objectiv
 
 Still to come:
 
-- `.fly` legs for flights;
 - splitting long routes into several guides with `#next`;
 - notes like "you should be level 23 here", so the player can see whether they're ahead of
   or behind the plan.

@@ -2,8 +2,9 @@
 //! and a page wrapper over `headless_chrome` (Chrome driven over the DevTools protocol, like
 //! Selenium but without a separate driver).
 //!
-//! The tests in `tests/` run only when `WGM_E2E` is set; they need the built site
-//! (`trunk build --release` in `crates/web`, with `dataset.cbor` from `wgm web-data`).
+//! The tests in `tests/` are ignored by default (`cargo test -p e2e -- --ignored` runs them);
+//! they need the built site (`trunk build --release` in `crates/web`, with `dataset.cbor` from
+//! `wgm web-data`).
 
 use std::fs;
 use std::io::BufRead;
@@ -14,6 +15,8 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
@@ -29,18 +32,15 @@ pub fn dist() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/dist")
 }
 
-/// Whether the end-to-end tests should run (`WGM_E2E` set). Says why when they don't.
-pub fn enabled() -> bool {
-    if std::env::var_os("WGM_E2E").is_none() {
-        eprintln!("skipped: set WGM_E2E=1 to run the browser tests");
-        return false;
-    }
-    true
-}
-
 /// Serve `root` on a free local port; returns the base URL. The server lives as long as the
 /// test process.
 pub fn serve(root: PathBuf) -> Result<String, Error> {
+    serve_failing_once(root, None)
+}
+
+/// Like [`serve`], but the first request for `fail` (a path such as `dataset.cbor`) gets a
+/// 503, to test how the page handles a failed load.
+pub fn serve_failing_once(root: PathBuf, fail: Option<&'static str>) -> Result<String, Error> {
     if !root.join("index.html").exists() {
         return Err(format!(
             "{} has no index.html: run `trunk build --release` in crates/web first",
@@ -51,18 +51,25 @@ pub fn serve(root: PathBuf) -> Result<String, Error> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}/", listener.local_addr()?);
     let root = Arc::new(root);
+    let failed = Arc::new(AtomicBool::new(fail.is_none()));
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let root = Arc::clone(&root);
+            let failed = Arc::clone(&failed);
             thread::spawn(move || {
-                let _ = respond(&root, stream);
+                let _ = respond(&root, stream, fail, &failed);
             });
         }
     });
     Ok(url)
 }
 
-fn respond(root: &Path, mut stream: TcpStream) -> Result<(), Error> {
+fn respond(
+    root: &Path,
+    mut stream: TcpStream,
+    fail: Option<&str>,
+    failed: &AtomicBool,
+) -> Result<(), Error> {
     let mut request = String::new();
     BufReader::new(&stream).read_line(&mut request)?;
     let path = request.split_whitespace().nth(1).unwrap_or("/");
@@ -76,6 +83,10 @@ fn respond(root: &Path, mut stream: TcpStream) -> Result<(), Error> {
         stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")?;
         return Ok(());
     }
+    if fail == Some(path) && !failed.swap(true, Ordering::SeqCst) {
+        stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")?;
+        return Ok(());
+    }
     match fs::read(root.join(path)) {
         Ok(body) => {
             let kind = match Path::new(path).extension().and_then(|e| e.to_str()) {
@@ -83,6 +94,7 @@ fn respond(root: &Path, mut stream: TcpStream) -> Result<(), Error> {
                 Some("js") => "application/javascript",
                 Some("wasm") => "application/wasm",
                 Some("css") => "text/css",
+                Some("txt") => "text/plain; charset=utf-8",
                 _ => "application/octet-stream",
             };
             write!(
@@ -109,6 +121,15 @@ pub struct Page {
 impl Page {
     /// Open the app in headless Chrome and wait for the quest data to load.
     pub fn open(url: &str) -> Result<Self, Error> {
+        let page = Self::open_loading(url)?;
+        page.wait_for(
+            "() => document.querySelector('.status')?.textContent.startsWith('Quest data:')",
+        )?;
+        Ok(page)
+    }
+
+    /// Open the app without waiting for the quest data.
+    pub fn open_loading(url: &str) -> Result<Self, Error> {
         let browser = Browser::new(
             LaunchOptions::default_builder()
                 .headless(true)
@@ -119,14 +140,10 @@ impl Page {
         let tab = browser.new_tab()?;
         tab.set_default_timeout(Duration::from_secs(120));
         tab.navigate_to(url)?.wait_until_navigated()?;
-        let page = Self {
+        Ok(Self {
             _browser: browser,
             tab,
-        };
-        page.wait_for(
-            "() => document.querySelector('.status')?.textContent.startsWith('Quest data:')",
-        )?;
-        Ok(page)
+        })
     }
 
     /// Evaluate JavaScript (an expression, may be a promise); returns its value as JSON.
@@ -229,7 +246,11 @@ impl Page {
         let value = self.eval(&format!(
             "(() => {{
                 const element = document.querySelector({selector:?});
-                return element ? (element.value ?? element.textContent) : null;
+                if (!element) return null;
+                // Inputs show their value; buttons have an empty one, so their text.
+                return element instanceof HTMLButtonElement
+                    ? element.textContent
+                    : (element.value ?? element.textContent);
             }})()"
         ))?;
         Ok(value.as_str().unwrap_or_default().to_owned())
@@ -242,6 +263,54 @@ impl Page {
                 const box = [...document.querySelectorAll('.form > label.check input')][0];
                 if (box.checked !== {on}) box.click();
             }})()"
+        ))?;
+        Ok(())
+    }
+
+    /// Type a value into the input labelled `label` and let the page see the change.
+    pub fn fill(&self, label: &str, value: &str) -> Result<(), Error> {
+        self.eval(&format!(
+            "(() => {{
+                const label = [...document.querySelectorAll('.form > label')]
+                    .find(label => label.firstChild.textContent.trim() === {label:?});
+                const input = label.querySelector('input');
+                input.value = {value:?};
+                input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            }})()"
+        ))?;
+        Ok(())
+    }
+
+    /// The value of the input labelled `label`.
+    pub fn value(&self, label: &str) -> Result<String, Error> {
+        let value = self.eval(&format!(
+            "[...document.querySelectorAll('.form > label')]
+                .find(label => label.firstChild.textContent.trim() === {label:?})
+                .querySelector('input').value"
+        ))?;
+        Ok(value.as_str().unwrap_or_default().to_owned())
+    }
+
+    /// Whether `selector` matches anything in the page.
+    pub fn exists(&self, selector: &str) -> Result<bool, Error> {
+        Ok(self
+            .eval(&format!("document.querySelector({selector:?}) !== null"))?
+            .as_bool()
+            .unwrap_or(false))
+    }
+
+    /// How many elements match `selector`.
+    pub fn count(&self, selector: &str) -> Result<usize, Error> {
+        Ok(self
+            .eval(&format!("document.querySelectorAll({selector:?}).length"))?
+            .as_u64()
+            .map_or(0, |count| count as usize))
+    }
+
+    /// Click the first element matching `selector`.
+    pub fn click(&self, selector: &str) -> Result<(), Error> {
+        self.eval(&format!(
+            "document.querySelector({selector:?}).dispatchEvent(new MouseEvent('click', {{ bubbles: true }}))"
         ))?;
         Ok(())
     }

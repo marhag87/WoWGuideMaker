@@ -8,6 +8,9 @@ use std::time::Instant;
 
 use clap::Args;
 use planner::Adjustments;
+use planner::reference::Reference;
+use planner::reference::compare;
+use planner::reference::played_levels;
 use sim::Simulator;
 use sim::TimeModel;
 use sim::World;
@@ -54,6 +57,10 @@ pub struct ReplanArgs {
     /// Plan with your own pace from that comparison (kill times scaled).
     #[arg(long)]
     use_pace: bool,
+    /// Compare your /played at each level-up the addon logged with a reference run (RON, see
+    /// `data/reference/`).
+    #[arg(long)]
+    compare: Option<PathBuf>,
     /// Add the objective counts the game reported to this file (RON), for `wgm import`:
     /// usually `data/forever/objective_counts.ron`.
     #[arg(long)]
@@ -115,7 +122,7 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
         match sim::calibrate::pace(&snapshot.events, &route) {
             Some(pace) => {
                 println!(
-                    "compared {} logged turn-ins with {}: {} of play against {} predicted, pace {:.2} ({})",
+                    "compared {} logged accepts and turn-ins with {}: {} of play against {} predicted, pace {:.2} ({})",
                     pace.matched,
                     route_name,
                     simulate::clock(pace.real),
@@ -128,7 +135,7 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
                     }
                 );
                 println!(
-                    "  at your last matched turn-in the plan expected level {}, you were {}",
+                    "  at the last of them the plan expected level {}, you were {}",
                     pace.predicted_level, pace.real_level
                 );
                 if args.use_pace {
@@ -136,7 +143,36 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
                     println!("  planning with pace {:.2}", pace.factor);
                 }
             }
-            None => println!("not enough logged turn-ins matching {route_name} to compare yet"),
+            None => println!(
+                "not enough logged accepts and turn-ins matching {route_name} to compare yet"
+            ),
+        }
+        // Fewer kills than planned (other players taking the mobs, say) means less XP and
+        // later levels.
+        if let Some(kills) = sim::calibrate::kill_xp(&snapshot.events, &route) {
+            println!(
+                "  XP from kills between accepting {} and {}: yours {}, the plan's {} ({:.0}%)",
+                quest_name(&dataset, kills.from),
+                quest_name(&dataset, kills.to),
+                kills.real,
+                kills.predicted,
+                kills.ratio() * 100.0
+            );
+        }
+    }
+    if let Some(played) = snapshot.played {
+        println!(
+            "  /played at the snapshot: {}",
+            simulate::clock(played as f32)
+        );
+    }
+    if let Some(path) = &args.compare {
+        let reference: Reference = ron::from_str(&read_to_string(path)?)?;
+        let played = played_levels(&snapshot.events);
+        if played.is_empty() {
+            println!("no level-ups logged with /played yet (addons from 2026-11-27 on log it)");
+        } else {
+            crate::plan::print_comparison(&reference, "yours", &compare(&reference, 1, &played));
         }
     }
     let world = World::new(&dataset);
@@ -221,4 +257,11 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
 
 fn keys(snapshots: &std::collections::BTreeMap<String, model::Snapshot>) -> Vec<&str> {
     snapshots.keys().map(String::as_str).collect()
+}
+
+/// A quest's name, or its id when the dataset doesn't have it.
+fn quest_name(dataset: &model::Dataset, id: model::QuestId) -> String {
+    dataset
+        .quest(id)
+        .map_or_else(|| id.to_string(), |quest| quest.name.clone())
 }

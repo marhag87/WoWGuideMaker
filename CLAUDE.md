@@ -15,10 +15,11 @@ sync with the code: when a design decision changes, update the doc in the same c
 
 - **Rust for everything.** The only exception is code that must run inside the WoW client
   (guide output and the logging addon). That is Lua, kept minimal, under `addon/`.
-- **Core crates are pure.** `sim`, `planner`, `travel` and the data model do no I/O, no
-  threads they spawn themselves, no system time. They must build for `wasm32-unknown-unknown`.
-  I/O lives in the `importer`, `calibrate`, `cli` and `web` crates (and `terrain`, planned:
-  it reads the client's map data, see [docs/pathfinding.md](docs/pathfinding.md)).
+- **Core crates are pure.** `sim`, `planner`, `travel`, `export`, `exchange` and the data
+  model do no I/O, no threads they spawn themselves, no system time. They must build for
+  `wasm32-unknown-unknown`. I/O lives in the `importer`, `cli` and `web` crates (and
+  `terrain`, planned: it reads the client's map data, see
+  [docs/pathfinding.md](docs/pathfinding.md)).
 - **Keep the web app light.** Yew with client-side rendering, built with Trunk, hand-written
   CSS. Don't add UI component libraries or heavy dependencies without discussing it first.
 - **Deterministic output.** The same dataset, settings and seed must give the same guide:
@@ -30,7 +31,10 @@ sync with the code: when a design decision changes, update the doc in the same c
   check or the saved-page workflow, and always read from the local cache.
 - **No third-party raw data in git.** Saved pages and QuestieDB checkouts go in ignored cache
   folders. Only commit small test fixtures. The client's map data is read locally and never
-  committed or hosted; navigation data built from it ships only inside the dataset.
+  committed; navigation data built from it ships only inside the dataset. Zone map images
+  (Blizzard's art, in the ignored `zones/` folder) are never committed either; the web app
+  hosts JPEG copies made by `wgm web-data --maps`, credited "Map art © Blizzard
+  Entertainment" (see docs/data-sources.md#zone-map-art).
 
 ## Conventions
 
@@ -66,15 +70,17 @@ cargo fmt
 Check that the core crates still build for the web:
 
 ```
-cargo build -p model -p travel -p sim -p planner -p export --features model/fixture --target wasm32-unknown-unknown
+cargo build -p model -p travel -p sim -p planner -p export -p exchange --features model/fixture --target wasm32-unknown-unknown
 ```
 
 ### Real data (local only, never committed)
 
 The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns\QuestieDB`.
 
-- **Real-data tests:** set `QUESTIEDB_TOC` to its `QuestieDB_Forever.toc` to run the tests
-  in `crates/importer/tests/questie_real.rs`. They are skipped otherwise.
+- **Real-data tests** are `#[ignore]`d, so `cargo test` lists them as ignored; run them with
+  `-- --ignored` and their input set. `QUESTIEDB_TOC` (the `QuestieDB_Forever.toc`) for
+  `crates/importer/tests/questie_real.rs`:
+  `cargo test -p importer -- --ignored`.
 - **Inspect QuestieDB:** `cargo run --release -p cli -- questie stats --toc <toc>`, or
   `questie inspect` / `questie key` for raw rows.
 - **Full import:**
@@ -90,23 +96,33 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   SavedVariables are in `D:\Games\World of Warcraft\_forever_\WTF\Account\<ACCOUNT>\SavedVariables`.
 - **Simulate a route:** `cargo run --release -p cli -- simulate --dataset out/dataset.ron
   --route routes/northshire-human-warrior.ron` prints the predicted timeline.
-- **Real-route test:** set `WGM_DATASET=out/dataset.ron` to run
-  `crates/sim/tests/real_route.rs`, which replays the routes in `routes/` and checks the
-  predictions are plausible.
+- **Real-route test:** `WGM_DATASET=out/dataset.ron cargo test -p sim -- --ignored` replays
+  the routes in `routes/` (`crates/sim/tests/real_route.rs`) and checks the predictions are
+  plausible.
+- **Plan quality baseline:** `WGM_DATASET=out/dataset.ron cargo test --release -p planner --
+  --ignored` plans every `plans/*.ron` and compares time, level, quests and training levels
+  with `plans/baseline.ron` (`crates/planner/tests/real_plans.rs`). Run it after planner or
+  simulator changes. When a change is meant to move the numbers, rerun with
+  `WGM_UPDATE_BASELINE=1` and say why in the commit.
 - **Re-plan from the character's snapshot** (addon `addon/WoWGuideMaker`, `/reload` in game):
   `cargo run --release -p cli -- replan --dataset out/dataset.ron --plan
   plans/tauren-hunter-1-10.ron --snapshot <SavedVariables/WoWGuideMaker.lua> --guide
   out/replan.md --restedxp out/WoWGuideMaker_Guide`.
-- **Web app:** `cargo run --release -p cli -- web-data --dataset out/dataset.ron` writes
-  `crates/web/data/dataset.cbor` (ignored by git); then `trunk serve --release --port 8080`
+- **Web app:** `cargo run --release -p cli -- web-data --dataset out/dataset.ron --maps zones`
+  writes `crates/web/data/dataset.cbor` and the zone map art in `crates/web/data/maps/` (both
+  ignored by git; leave out `--maps` to keep the art already there); then `trunk serve --release --port 8080`
   from `crates/web` (Trunk must run from that folder). Check it with
   `cargo clippy -p web --target wasm32-unknown-unknown -- -D warnings`.
 - **Browser tests:** `crates/e2e` drives the built site in headless Chrome (DevTools protocol,
   no driver to install). After `trunk build --release` (or with `trunk serve` running, which
-  keeps `crates/web/dist` current), run `WGM_E2E=1 cargo test -p e2e`. Run them after every
+  keeps `crates/web/dist` current), run `cargo test -p e2e -- --ignored`. Run them after every
   change to the web app, and extend `crates/e2e/tests/web.rs` with each new feature.
 - **Addon Lua:** can't run here; `crates/importer/tests/addon_syntax.rs` parses every file
   under `addon/` with full_moon, so syntax errors fail `cargo test`.
+- **Compare with a reference run** (`data/reference/`, real runs' level times):
+  `cargo run --release -p cli -- plan --dataset out/dataset.ron --plan
+  plans/long/nightelf-hunter-1-60.ron --quiet --compare
+  data/reference/classic-era-ssf-nightelf-hunter.ron` (1-60 in 10-level segments; about 3 minutes).
 - **Plan a route:** `cargo run --release -p cli -- plan --dataset out/dataset.ron --plan
   plans/human-warrior-1-10.ron --out out/route.ron --guide out/guide.md --restedxp
   out/WoWGuideMaker_Guide`.

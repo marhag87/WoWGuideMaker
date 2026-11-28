@@ -3,8 +3,10 @@
 //! Values are expectations, not random rolls: a 25% drop needs 4 kills per item. The same
 //! inputs always give the same result.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use model::Class;
 use model::Endpoint;
@@ -29,6 +31,7 @@ use travel::Network;
 use travel::Traveller;
 
 use crate::time_model::TimeModel;
+use crate::world::CLUSTER_RADIUS;
 use crate::world::Hotspot;
 use crate::world::World;
 use crate::xp;
@@ -92,6 +95,9 @@ pub struct State {
     pub skills: BTreeMap<Profession, u16>,
     /// Spawns killed on the way, not yet respawned.
     pub cleared: Vec<Cleared>,
+    /// Flight points known: flights only connect these. Learned from flight masters
+    /// (`Step::FlightPath`), unless the settings know them all (`FlightAccess::All`).
+    pub flights: BTreeSet<TaxiNodeId>,
 }
 
 /// A spawn killed on the way: `spawn` indexes the NPC's spawn list; `at` is the kill time.
@@ -121,6 +127,8 @@ pub enum Step {
     Train(NpcId),
     /// Go to this profession trainer and learn the professions from the settings it teaches.
     Learn(NpcId),
+    /// Go to this flight master and get its flight path, so flights can use it from now on.
+    FlightPath(NpcId),
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -155,6 +163,10 @@ pub enum StepError {
     TimeExpired(QuestId),
     #[error("{0} teaches no profession still to learn")]
     NothingToLearn(NpcId),
+    #[error("{0} is not a flight master this character can use")]
+    NotFlightMaster(NpcId),
+    #[error("{0}'s flight path is already known")]
+    FlightPathKnown(NpcId),
     #[error("{quest} needs the {skill} profession")]
     MissingProfession {
         quest: QuestId,
@@ -196,6 +208,22 @@ pub struct StepReport {
     /// Flights and boat or zeppelin rides taken during the step, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rides: Vec<Ride>,
+    /// Where the step's work was done: the camps and spots its kills, uses and explores
+    /// covered, for guide maps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub areas: Vec<WorkArea>,
+    /// For a hearth: how long getting there without it (running, flying) would take, for
+    /// guides to say what to do when it's on cooldown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_instead_seconds: Option<f32>,
+}
+
+/// A round area worked during a step: a camp, or a spot to explore.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WorkArea {
+    pub center: Position,
+    /// Yards.
+    pub radius: f32,
 }
 
 /// A flight, or a boat or zeppelin ride, on the way somewhere.
@@ -221,12 +249,17 @@ pub struct EnRouteKills {
     pub objectives: Vec<(QuestId, usize)>,
 }
 
+/// A travel network walking and one riding (index `usize::from(mounted)`), each built when
+/// first needed.
+type Networks = [Option<Rc<Network>>; 2];
+
 pub struct Simulator<'w> {
     world: &'w World<'w>,
     settings: Settings,
     model: TimeModel,
-    walking: Network,
-    riding: Network,
+    /// Travel networks by the flight points they may use, walking and riding, built when
+    /// first needed: a route learns flight points as it goes.
+    networks: RefCell<BTreeMap<BTreeSet<TaxiNodeId>, Networks>>,
 }
 
 /// Running totals within a step.
@@ -246,9 +279,22 @@ struct Tally {
     /// Camps visited in order when kills roamed between several.
     waypoints: Vec<Position>,
     rides: Vec<Ride>,
+    areas: Vec<WorkArea>,
+    run_instead_seconds: Option<f32>,
 }
 
 /// Split an expected amount into whole units plus a fraction: 2.4 → [1, 1, 0.4].
+/// Camps to work for a number of kills or uses, from [`Simulator::camp_plan`].
+#[derive(Debug, Clone)]
+struct CampPlan {
+    /// Camps in the order visited, with the kills or uses done at each.
+    visits: Vec<(Hotspot, f32)>,
+    /// The camp waited at for respawns, the kills or uses done there, and the wait per one.
+    wait: Option<(Hotspot, f32, f32)>,
+    /// Seconds of travel: to the first camp, between camps, and back to the one waited at.
+    travel: f32,
+}
+
 fn weights(amount: f32) -> impl Iterator<Item = f32> {
     let whole = amount.max(0.0).floor();
     let fraction = amount - whole;
@@ -257,22 +303,43 @@ fn weights(amount: f32) -> impl Iterator<Item = f32> {
 
 impl<'w> Simulator<'w> {
     pub fn new(world: &'w World<'w>, settings: Settings, model: TimeModel) -> Self {
-        let traveller = |mounted| Traveller {
-            faction: settings.race.faction(),
-            mounted,
-            flights: settings.flights.clone(),
-            // Plainsrunning, Forever's Tauren racial. Assumed not to work mounted (verify).
-            speed_ramp: settings.race == Race::Tauren && !mounted,
-        };
-        let walking = Network::new(world.data, model.travel, &traveller(false));
-        let riding = Network::new(world.data, model.travel, &traveller(true));
         Self {
             world,
             settings,
             model,
-            walking,
-            riding,
+            networks: RefCell::new(BTreeMap::new()),
         }
+    }
+
+    /// The flight points a fresh character knows: all usable ones, none, or the given ones
+    /// and its race's home city's ([`model::Race::home_flight_point`]).
+    fn starting_flights(&self) -> BTreeSet<TaxiNodeId> {
+        match &self.settings.flights {
+            FlightAccess::All => self
+                .world
+                .data
+                .taxi_nodes
+                .values()
+                .filter(|node| node.faction.is_none_or(|faction| faction == self.faction()))
+                .map(|node| node.id)
+                .collect(),
+            FlightAccess::None => BTreeSet::new(),
+            FlightAccess::Known(known) => {
+                let mut known = known.clone();
+                if let Some(home) = self.settings.race.home_flight_point()
+                    && let Some(node) = self.world.data.taxi_node(home)
+                    && node.faction.is_none_or(|faction| faction == self.faction())
+                {
+                    known.insert(node.id);
+                }
+                known
+            }
+        }
+    }
+
+    /// Whether this character learns flight points as it goes (`FlightAccess::Known`).
+    pub fn discovers_flights(&self) -> bool {
+        matches!(self.settings.flights, FlightAccess::Known(_))
     }
 
     pub fn start(&self) -> State {
@@ -282,7 +349,8 @@ impl<'w> Simulator<'w> {
             xp: 0,
             rested: self.settings.rested,
             position: self.settings.start,
-            bind: None,
+            // A new character's hearthstone is set to its starting area.
+            bind: Some(self.settings.start),
             hearth_ready_at: 0.0,
             log: Vec::new(),
             completed: BTreeSet::new(),
@@ -290,6 +358,7 @@ impl<'w> Simulator<'w> {
             professions: BTreeSet::new(),
             skills: BTreeMap::new(),
             cleared: Vec::new(),
+            flights: self.starting_flights(),
         }
     }
 
@@ -324,10 +393,11 @@ impl<'w> Simulator<'w> {
             Step::Complete(id) => self.complete(&mut next, *id, &mut tally)?,
             Step::TurnIn(id) => self.turn_in(&mut next, *id, &mut tally)?,
             Step::SetHearth(npc) => self.set_hearth(&mut next, *npc, &mut tally)?,
-            Step::Hearth => self.hearth(&mut next)?,
+            Step::Hearth => self.hearth(&mut next, &mut tally)?,
             Step::GoTo(position) => self.go(&mut next, *position, &mut tally)?,
             Step::Train(npc) => self.train(&mut next, *npc, &mut tally)?,
             Step::Learn(npc) => self.learn(&mut next, *npc, &mut tally)?,
+            Step::FlightPath(npc) => self.flight_path(&mut next, *npc, &mut tally)?,
             Step::Abandon(id) => {
                 let index = next
                     .log
@@ -366,6 +436,8 @@ impl<'w> Simulator<'w> {
             travel_seconds: tally.travel_seconds,
             waypoints: tally.waypoints,
             rides: tally.rides,
+            areas: tally.areas,
+            run_instead_seconds: tally.run_instead_seconds,
         })
     }
 
@@ -387,12 +459,32 @@ impl<'w> Simulator<'w> {
         })
     }
 
-    fn network(&self, state: &State) -> &Network {
-        if state.level >= self.model.mount_level {
-            &self.riding
+    /// The travel network for this state: walking or riding, with its known flight points.
+    fn network(&self, state: &State) -> Rc<Network> {
+        let mounted = state.level >= self.model.mount_level;
+        let none = BTreeSet::new();
+        let flights = if self.settings.flights == FlightAccess::None {
+            &none
         } else {
-            &self.walking
+            &state.flights
+        };
+        let mut networks = self.networks.borrow_mut();
+        if let Some(network) = networks
+            .get(flights)
+            .and_then(|pair| pair[usize::from(mounted)].clone())
+        {
+            return network;
         }
+        let traveller = Traveller {
+            faction: self.faction(),
+            mounted,
+            flights: FlightAccess::Known(flights.clone()),
+            // Plainsrunning, Forever's Tauren racial. Assumed not to work mounted (verify).
+            speed_ramp: self.settings.race == Race::Tauren && !mounted,
+        };
+        let network = Rc::new(Network::new(self.world.data, self.model.travel, &traveller));
+        networks.entry(flights.clone()).or_default()[usize::from(mounted)] = Some(network.clone());
+        network
     }
 
     /// Travel there, killing mobs that quests in the log need along the running legs.
@@ -403,9 +495,41 @@ impl<'w> Simulator<'w> {
             .ok_or_else(|| StepError::Unreachable(format!("{to:?}")))?;
         let mut from = state.position;
         let mut flying = false;
+        // Travel time is added as the trip goes, so kills on the way are stamped about when
+        // they happen: each run leg's time before its kills, and all the rides' time at the
+        // first ride. What is left at the end makes the total exactly `route.seconds`.
+        let network = self.network(state);
+        let mut travelled = 0.0;
+        let mut advance = |state: &mut State, seconds: f32| {
+            let seconds = seconds.clamp(0.0, (route.seconds - travelled).max(0.0));
+            state.time += seconds;
+            travelled += seconds;
+        };
+        let mut run_total = 0.0;
+        let mut start = state.position;
         for leg in &route.legs {
             match leg {
                 Leg::Run { to: end } => {
+                    run_total += network.run_time(&start, end).unwrap_or(0.0);
+                    start = *end;
+                }
+                Leg::Fly { to: node, .. } => {
+                    if let Some(node) = self.world.data.taxi_node(*node) {
+                        start = node.position;
+                    }
+                }
+                Leg::Transport { to: end, .. } => start = *end,
+            }
+        }
+        let mut rides_counted = false;
+        for leg in &route.legs {
+            if !matches!(leg, Leg::Run { .. }) && !rides_counted {
+                advance(state, route.seconds - run_total);
+                rides_counted = true;
+            }
+            match leg {
+                Leg::Run { to: end } => {
+                    advance(state, network.run_time(&from, end).unwrap_or(0.0));
                     self.kill_along(state, from, *end, tally);
                     from = *end;
                     flying = false;
@@ -437,7 +561,7 @@ impl<'w> Simulator<'w> {
                 }
             }
         }
-        state.time += route.seconds;
+        state.time += (route.seconds - travelled).max(0.0);
         tally.travel_seconds += route.seconds;
         state.position = to;
         Ok(())
@@ -555,14 +679,16 @@ impl<'w> Simulator<'w> {
     }
 
     /// Trainers that teach a profession still to learn, leaving out professions a quest in the
-    /// log or one that can be accepted now gives as a book.
-    pub fn profession_trainers(&self, state: &State) -> Vec<NpcId> {
+    /// log or one that can be accepted now gives as a book, unless the planner won't do that
+    /// quest (`wont_do`: skipped, or failed to simulate).
+    pub fn profession_trainers(&self, state: &State, wont_do: &BTreeSet<QuestId>) -> Vec<NpcId> {
         let from_books: BTreeSet<Profession> = self
             .world
             .data
             .quests
             .values()
             .filter(|quest| !quest.rewards.profession_books.is_empty())
+            .filter(|quest| !wont_do.contains(&quest.id))
             .filter(|quest| {
                 state.log.iter().any(|active| active.id == quest.id)
                     || self.can_accept(state, quest.id).is_ok()
@@ -602,6 +728,64 @@ impl<'w> Simulator<'w> {
             state.professions.insert(profession);
             state.skills.entry(profession).or_insert(1);
         }
+        Ok(())
+    }
+
+    /// The flight point an NPC is the flight master of, when this character may use it.
+    pub fn flight_point_of(&self, npc: &Npc) -> Option<TaxiNodeId> {
+        if !npc.serves(self.faction()) || npc.spawns.is_empty() {
+            return None;
+        }
+        npc.services.iter().find_map(|service| match service {
+            Service::FlightMaster(node) => self
+                .world
+                .data
+                .taxi_node(*node)
+                .filter(|node| node.faction.is_none_or(|faction| faction == self.faction()))
+                .map(|node| node.id),
+            _ => None,
+        })
+    }
+
+    /// Flight masters whose flight path this character could learn and doesn't know yet,
+    /// with their flight point. Empty unless it learns flight points as it goes.
+    pub fn flight_masters(&self, state: &State) -> Vec<(NpcId, TaxiNodeId)> {
+        if !self.discovers_flights() {
+            return Vec::new();
+        }
+        self.world
+            .data
+            .npcs
+            .values()
+            .filter_map(|npc| Some((npc.id, self.flight_point_of(npc)?)))
+            .filter(|(_, node)| !state.flights.contains(node))
+            .collect()
+    }
+
+    fn flight_path(
+        &self,
+        state: &mut State,
+        npc: NpcId,
+        tally: &mut Tally,
+    ) -> Result<(), StepError> {
+        let master = self
+            .world
+            .data
+            .npc(npc)
+            .ok_or(StepError::NotFlightMaster(npc))?;
+        let node = self
+            .flight_point_of(master)
+            .ok_or(StepError::NotFlightMaster(npc))?;
+        if state.flights.contains(&node) {
+            return Err(StepError::FlightPathKnown(npc));
+        }
+        let (position, _) = self
+            .nearest(state, &master.spawns)
+            .ok_or_else(|| StepError::Unreachable(master.name.clone()))?;
+        self.go(state, position, tally)?;
+        // Talking to the flight master learns the path.
+        state.time += self.model.accept_seconds;
+        state.flights.insert(node);
         Ok(())
     }
 
@@ -931,10 +1115,9 @@ impl<'w> Simulator<'w> {
                 let npc = npcs
                     .iter()
                     .copied()
-                    .min_by(|a, b| {
-                        self.spot_cost(state, *a)
-                            .total_cmp(&self.spot_cost(state, *b))
-                    })
+                    .map(|npc| (npc, self.kill_estimate(state, npc, remaining)))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(npc, _)| npc)
                     .ok_or_else(|| StepError::Unreachable(format!("objective {index} of {id}")))?;
                 self.kill(state, npc, remaining, tally)
             }
@@ -952,8 +1135,12 @@ impl<'w> Simulator<'w> {
                 self.add_progress(state, id, index, remaining);
                 Ok(())
             }
-            Objective::Explore { position, .. } => {
+            Objective::Explore { position, radius } => {
                 self.go(state, *position, tally)?;
+                tally.areas.push(WorkArea {
+                    center: *position,
+                    radius: *radius,
+                });
                 self.add_progress(state, id, index, remaining);
                 Ok(())
             }
@@ -987,6 +1174,12 @@ impl<'w> Simulator<'w> {
                 self.add_progress(state, id, index, remaining);
                 Ok(())
             }
+            Objective::Cast { .. } => {
+                // Right where the character is: a cast and the global cooldown.
+                state.time += self.model.cast_seconds;
+                self.add_progress(state, id, index, remaining);
+                Ok(())
+            }
         }
     }
 
@@ -1007,11 +1200,11 @@ impl<'w> Simulator<'w> {
             let cost = match source {
                 ItemSource::Drop { npc, chance } => {
                     let kills = amount * group / crate::world::expected_chance(&chance.value);
-                    self.spot_cost(state, *npc) + kills * self.kill_cost(state, *npc)
+                    self.kill_estimate(state, *npc, kills)
                 }
                 ItemSource::Object { object, chance } => {
                     let uses = amount * group / crate::world::expected_chance(&chance.value);
-                    self.object_spot_cost(state, *object) + uses * self.model.interact_seconds
+                    self.use_estimate(state, *object, uses)
                 }
                 ItemSource::Vendor { npc } => self
                     .world
@@ -1056,44 +1249,117 @@ impl<'w> Simulator<'w> {
         }
     }
 
-    /// Travel time to an NPC's best hotspot; infinite when there is none.
-    fn spot_cost(&self, state: &State, npc: NpcId) -> f32 {
-        self.best_hotspot(state, self.world.npc_hotspots(npc))
-            .map_or(f32::INFINITY, |(_, seconds)| seconds)
-    }
-
-    fn object_spot_cost(&self, state: &State, object: ObjectId) -> f32 {
-        self.best_hotspot(state, self.world.object_hotspots(object))
-            .map_or(f32::INFINITY, |(_, seconds)| seconds)
-    }
-
     /// Prefers big hotspots: travel time minus a minute per spawn beyond the first, so a
-    /// nearby single spawn doesn't win over a camp a little further away.
-    fn best_hotspot(&self, state: &State, hotspots: &[Hotspot]) -> Option<(Hotspot, f32)> {
+    /// nearby single spawn doesn't win over a camp a little further away. Only spawns there
+    /// is work for count (and at most 10): one kill doesn't send you to a far camp.
+    fn best_hotspot(
+        &self,
+        state: &State,
+        hotspots: &[Hotspot],
+        needed: f32,
+    ) -> Option<(Hotspot, f32)> {
         let network = self.network(state);
+        let useful = (needed.max(1.0).ceil() as u16).saturating_sub(1).min(10);
         hotspots
             .iter()
             .filter_map(|spot| Some((*spot, network.time(&state.position, &spot.center)?)))
             .min_by(|a, b| {
                 let score = |(spot, seconds): &(Hotspot, f32)| {
-                    seconds - 60.0 * f32::from(spot.count.saturating_sub(1).min(10))
+                    seconds - 60.0 * f32::from(spot.count.saturating_sub(1).min(useful))
                 };
                 score(a).total_cmp(&score(b))
             })
     }
 
-    /// Expected seconds per kill of this NPC at the current level, including the walk between
-    /// mobs.
-    fn kill_cost(&self, state: &State, npc: NpcId) -> f32 {
-        let Some(npc) = self.world.data.npc(npc) else {
-            return f32::INFINITY;
+    /// Where to do `amount` kills or uses at these hotspots, starting at the best one. Clear a
+    /// camp, then walk to the nearest camp not visited yet when that costs less per unit than
+    /// waiting for respawns at the biggest camp visited so far; otherwise wait there. Spread-out
+    /// mobs and objects mean roaming, not waiting. `alive` gives a camp's spawns that are up.
+    fn camp_plan(
+        &self,
+        state: &State,
+        spots: &[Hotspot],
+        amount: f32,
+        respawn: f32,
+        alive: impl Fn(&Hotspot) -> u16,
+    ) -> Option<CampPlan> {
+        let (first, to_first) = self.best_hotspot(state, spots, amount)?;
+        let network = self.network(state);
+        let size = |spot: &Hotspot| f32::from(alive(spot).max(1));
+        let mut plan = CampPlan {
+            visits: Vec::new(),
+            wait: None,
+            travel: to_first,
         };
+        let mut current = first;
+        let mut biggest = first;
+        let mut remaining = amount;
+        loop {
+            let here = remaining.min(size(&current));
+            plan.visits.push((current, here));
+            remaining -= here;
+            if remaining <= DONE_EPSILON {
+                return Some(plan);
+            }
+            if size(&current) > size(&biggest) {
+                biggest = current;
+            }
+            let waiting = respawn / size(&biggest);
+            let next = spots
+                .iter()
+                .filter(|other| {
+                    !plan
+                        .visits
+                        .iter()
+                        .any(|(seen, _)| seen.center == other.center)
+                })
+                .filter_map(|other| Some((*other, network.time(&current.center, &other.center)?)))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            match next {
+                Some((next, travel)) if travel / size(&next).min(remaining) < waiting => {
+                    plan.travel += travel;
+                    current = next;
+                }
+                _ => {
+                    // Kills beyond the camps are limited by respawns: wait at the biggest.
+                    let back = if biggest.center == current.center {
+                        Some(0.0)
+                    } else {
+                        network.time(&current.center, &biggest.center)
+                    };
+                    let (spot, back) = match back {
+                        Some(back) => (biggest, back),
+                        None => (current, 0.0),
+                    };
+                    plan.travel += back;
+                    plan.wait = Some((spot, remaining, respawn / size(&spot)));
+                    return Some(plan);
+                }
+            }
+        }
+    }
+
+    /// Expected seconds for a camp plan, with `per_unit` seconds per kill or use at a spot.
+    fn plan_seconds(plan: &CampPlan, per_unit: impl Fn(&Hotspot) -> f32) -> f32 {
+        let working: f32 = plan
+            .visits
+            .iter()
+            .map(|(spot, units)| units * per_unit(spot))
+            .sum();
+        let waiting = plan.wait.map_or(0.0, |(spot, units, wait)| {
+            (units * per_unit(&spot)).max(units * wait)
+        });
+        plan.travel + working + waiting
+    }
+
+    /// Seconds to walk from one spawn to the next inside a hotspot.
+    fn walk(&self, spot: &Hotspot) -> f32 {
+        spot.spacing * self.model.travel.winding / self.model.travel.run_speed
+    }
+
+    /// Expected fighting seconds per kill of this NPC at the current level, without walking.
+    fn fight_seconds(&self, state: &State, npc: &Npc) -> f32 {
         let mob_level = (f32::from(npc.level.min) + f32::from(npc.level.max)) / 2.0;
-        let spacing = self
-            .world
-            .npc_hotspots(npc.id)
-            .first()
-            .map_or(0.0, |spot| spot.spacing);
         self.model.kill_time(
             self.settings.class,
             self.settings.group_size,
@@ -1101,7 +1367,69 @@ impl<'w> Simulator<'w> {
             mob_level,
             npc.rank.is_elite(),
         ) * self.npc_factor(npc.id)
-            + spacing * self.model.travel.winding / self.model.travel.run_speed
+    }
+
+    /// Expected seconds for `kills` kills of an NPC, travel included; infinite when it can't be
+    /// reached.
+    fn kill_estimate(&self, state: &State, npc: NpcId, kills: f32) -> f32 {
+        let Some(data) = self.world.data.npc(npc) else {
+            return f32::INFINITY;
+        };
+        let fight = self.fight_seconds(state, data);
+        self.camp_plan(
+            state,
+            self.world.npc_hotspots(npc),
+            kills,
+            self.respawn(npc),
+            |spot| self.alive_at(state, data, spot),
+        )
+        .map_or(f32::INFINITY, |plan| {
+            Self::plan_seconds(&plan, |spot| fight + self.walk(spot))
+        })
+    }
+
+    /// Expected seconds for `uses` uses of an object, travel included.
+    fn use_estimate(&self, state: &State, object: ObjectId, uses: f32) -> f32 {
+        self.camp_plan(
+            state,
+            self.world.object_hotspots(object),
+            uses,
+            self.object_respawn(object),
+            |spot| spot.count,
+        )
+        .map_or(f32::INFINITY, |plan| {
+            Self::plan_seconds(&plan, |spot| self.model.interact_seconds + self.walk(spot))
+        })
+    }
+
+    fn object_respawn(&self, object: ObjectId) -> f32 {
+        self.world
+            .data
+            .object(object)
+            .and_then(|object| object.respawn)
+            .map_or(self.model.default_respawn, |r| r.value)
+    }
+
+    /// Spawns of a camp that are up: its count less the ones killed recently within reach of
+    /// its center (at least 1).
+    fn alive_at(&self, state: &State, npc: &Npc, spot: &Hotspot) -> u16 {
+        let respawn = self.respawn(npc.id);
+        let dead = state
+            .cleared
+            .iter()
+            .filter(|cleared| {
+                cleared.npc == npc.id
+                    && cleared.at + respawn > state.time
+                    && npc.spawns.get(cleared.spawn).is_some_and(|spawn| {
+                        spawn
+                            .distance(&spot.center)
+                            .is_some_and(|d| d <= CLUSTER_RADIUS)
+                    })
+            })
+            .count();
+        spot.count
+            .saturating_sub(u16::try_from(dead).unwrap_or(u16::MAX))
+            .max(1)
     }
 
     /// The adjustment for kills of this NPC (1 without one).
@@ -1122,55 +1450,97 @@ impl<'w> Simulator<'w> {
             .data
             .npc(npc)
             .ok_or_else(|| StepError::Unreachable(npc.to_string()))?;
-        let spots = self.world.npc_hotspots(npc);
-        let (first, _) = self
-            .best_hotspot(state, spots)
+        let plan = self
+            .camp_plan(
+                state,
+                self.world.npc_hotspots(npc),
+                kills,
+                self.respawn(npc),
+                |spot| self.alive_at(state, data, spot),
+            )
             .ok_or_else(|| StepError::Unreachable(data.name.clone()))?;
-        self.go(state, first.center, tally)?;
-        let respawn = data.respawn.map_or(self.model.default_respawn, |r| r.value);
-
-        // Clear a camp, then either walk to the nearest camp not visited yet or wait for
-        // respawns, whichever costs less per kill: spread-out mobs mean roaming, not waiting.
-        let mut visited = vec![first];
-        let mut remaining = kills;
-        loop {
-            let spot = visited[visited.len() - 1];
-            let count = f32::from(spot.count.max(1));
-            let walk = spot.spacing * self.model.travel.winding / self.model.travel.run_speed;
-            let here = remaining.min(count);
-            state.time += self.fight_many(state, data, here, walk, tally);
-            remaining -= here;
-            if remaining <= DONE_EPSILON {
-                break;
-            }
-            let waiting = respawn / count;
-            let network = self.network(state);
-            let next = spots
-                .iter()
-                .filter(|other| !visited.iter().any(|seen| seen.center == other.center))
-                .filter_map(|other| Some((*other, network.time(&spot.center, &other.center)?)))
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            match next {
-                Some((next, travel))
-                    if travel / f32::from(next.count.max(1)).min(remaining) < waiting =>
-                {
-                    self.go(state, next.center, tally)?;
-                    visited.push(next);
-                }
-                _ => {
-                    // Stay: kills beyond the camp are limited by respawns.
-                    let fighting = self.fight_many(state, data, remaining, walk, tally);
-                    state.time += fighting.max(remaining * waiting);
-                    break;
-                }
-            }
+        for (spot, units) in &plan.visits {
+            self.go_unless_here(state, spot.center, tally)?;
+            state.time += self.fight_many(state, data, *units, self.walk(spot), tally);
+            self.clear_camp(state, data, spot);
         }
-        if visited.len() > 1 {
-            tally
-                .waypoints
-                .extend(visited.iter().map(|spot| spot.center));
+        if let Some((spot, units, wait)) = plan.wait {
+            self.go_unless_here(state, spot.center, tally)?;
+            let fighting = self.fight_many(state, data, units, self.walk(&spot), tally);
+            state.time += fighting.max(units * wait);
+            self.clear_camp(state, data, &spot);
         }
+        self.camp_waypoints(&plan, tally);
         Ok(())
+    }
+
+    /// Travel there, unless already there: a trip of no length would still look for mobs to
+    /// kill on the way.
+    fn go_unless_here(
+        &self,
+        state: &mut State,
+        to: Position,
+        tally: &mut Tally,
+    ) -> Result<(), StepError> {
+        if state.position == to {
+            Ok(())
+        } else {
+            self.go(state, to, tally)
+        }
+    }
+
+    /// Marks a camp's spawns as killed now, so kills on the way don't count them again until
+    /// they respawn.
+    fn clear_camp(&self, state: &mut State, npc: &Npc, spot: &Hotspot) {
+        let now = state.time;
+        for (index, spawn) in npc.spawns.iter().enumerate() {
+            let in_camp = spawn
+                .distance(&spot.center)
+                .is_some_and(|d| d <= CLUSTER_RADIUS);
+            if !in_camp {
+                continue;
+            }
+            match state
+                .cleared
+                .iter_mut()
+                .find(|cleared| cleared.npc == npc.id && cleared.spawn == index)
+            {
+                Some(cleared) => cleared.at = now,
+                None => state.cleared.push(Cleared {
+                    npc: npc.id,
+                    spawn: index,
+                    at: now,
+                }),
+            }
+        }
+    }
+
+    /// The camps visited, for guides: as areas always, and as waypoints when there was more
+    /// than one.
+    fn camp_waypoints(&self, plan: &CampPlan, tally: &mut Tally) {
+        for spot in plan
+            .visits
+            .iter()
+            .map(|(spot, _)| spot)
+            .chain(plan.wait.as_ref().map(|(spot, _, _)| spot))
+        {
+            let area = WorkArea {
+                center: spot.center,
+                radius: spot.radius,
+            };
+            if !tally.areas.contains(&area) {
+                tally.areas.push(area);
+            }
+        }
+        let mut centers: Vec<Position> = plan.visits.iter().map(|(spot, _)| spot.center).collect();
+        if let Some((spot, _, _)) = plan.wait
+            && centers.last() != Some(&spot.center)
+        {
+            centers.push(spot.center);
+        }
+        if centers.len() > 1 {
+            tally.waypoints.extend(centers);
+        }
     }
 
     /// `kills` expected kills of one NPC, with `walk` seconds between mobs: the time taken.
@@ -1190,22 +1560,11 @@ impl<'w> Simulator<'w> {
     /// One kill (or `weight` of an expected one): XP, rested XP and quest credit. Returns the
     /// fighting time, without walking.
     fn fight(&self, state: &mut State, npc: &Npc, weight: f32, tally: &mut Tally) -> f32 {
-        let mob_level = (f32::from(npc.level.min) + f32::from(npc.level.max)) / 2.0;
+        let seconds = weight * self.fight_seconds(state, npc);
         let elite = npc.rank.is_elite();
-        let seconds = weight
-            * self.npc_factor(npc.id)
-            * self.model.kill_time(
-                self.settings.class,
-                self.settings.group_size,
-                state.level,
-                mob_level,
-                elite,
-            );
-        let base = xp::group_share(
-            xp::mob_xp(state.level, mob_level.round() as u8, elite),
-            self.settings.group_size,
-        );
-        let base = (base as f32 * weight).round() as u32;
+        let expected = xp::mob_xp_expected(state.level, npc.level.min, npc.level.max, elite);
+        let base =
+            (xp::group_share_expected(expected, self.settings.group_size) * weight).round() as u32;
         let rested = base.min(state.rested);
         state.rested -= rested;
         self.gain_xp(state, base + rested, tally);
@@ -1214,7 +1573,8 @@ impl<'w> Simulator<'w> {
         seconds
     }
 
-    /// `uses` is an expected number and can be fractional.
+    /// `uses` is an expected number and can be fractional. Objects spread over several camps
+    /// are worked camp by camp, like kills.
     fn use_object(
         &self,
         state: &mut State,
@@ -1222,28 +1582,31 @@ impl<'w> Simulator<'w> {
         uses: f32,
         tally: &mut Tally,
     ) -> Result<(), StepError> {
-        let (spot, _) = self
-            .best_hotspot(state, self.world.object_hotspots(object))
+        let plan = self
+            .camp_plan(
+                state,
+                self.world.object_hotspots(object),
+                uses,
+                self.object_respawn(object),
+                |spot| spot.count,
+            )
             .ok_or_else(|| StepError::Unreachable(object.to_string()))?;
-        self.go(state, spot.center, tally)?;
-        let walk = spot.spacing * self.model.travel.winding / self.model.travel.run_speed;
-        let mut seconds = uses * (self.model.interact_seconds + walk);
-        let count = f32::from(spot.count.max(1));
-        if uses > count {
-            let respawn = self
-                .world
-                .data
-                .object(object)
-                .and_then(|object| object.respawn)
-                .map_or(self.model.default_respawn, |r| r.value);
-            let extra = uses - count;
-            let limited = extra * respawn / count;
-            seconds += (limited - extra * (self.model.interact_seconds + walk)).max(0.0);
+        let per_use = |spot: &Hotspot| self.model.interact_seconds + self.walk(spot);
+        for (spot, units) in &plan.visits {
+            self.go_unless_here(state, spot.center, tally)?;
+            state.time += units * per_use(spot);
+            for weight in weights(*units) {
+                self.credit_object(state, object, weight);
+            }
         }
-        state.time += seconds;
-        for weight in weights(uses) {
-            self.credit_object(state, object, weight);
+        if let Some((spot, units, wait)) = plan.wait {
+            self.go_unless_here(state, spot.center, tally)?;
+            state.time += (units * per_use(&spot)).max(units * wait);
+            for weight in weights(units) {
+                self.credit_object(state, object, weight);
+            }
         }
+        self.camp_waypoints(&plan, tally);
         Ok(())
     }
 
@@ -1256,11 +1619,14 @@ impl<'w> Simulator<'w> {
         tally: &mut Tally,
     ) -> Result<(), StepError> {
         let (spot, _) = self
-            .best_hotspot(state, self.world.npc_hotspots(npc))
+            .best_hotspot(state, self.world.npc_hotspots(npc), uses)
             .ok_or_else(|| StepError::Unreachable(npc.to_string()))?;
         self.go(state, spot.center, tally)?;
-        let walk = spot.spacing * self.model.travel.winding / self.model.travel.run_speed;
-        state.time += uses * (self.model.use_on_seconds + walk);
+        state.time += uses * (self.model.use_on_seconds + self.walk(&spot));
+        tally.areas.push(WorkArea {
+            center: spot.center,
+            radius: spot.radius,
+        });
         Ok(())
     }
 
@@ -1397,13 +1763,14 @@ impl<'w> Simulator<'w> {
         Ok(())
     }
 
-    fn hearth(&self, state: &mut State) -> Result<(), StepError> {
+    fn hearth(&self, state: &mut State, tally: &mut Tally) -> Result<(), StepError> {
         let bind = state.bind.ok_or(StepError::NoBindPoint)?;
         if state.time < state.hearth_ready_at {
             return Err(StepError::HearthOnCooldown(
                 state.hearth_ready_at - state.time,
             ));
         }
+        tally.run_instead_seconds = self.route(state, &bind).map(|route| route.seconds);
         state.time += self.model.hearth_seconds;
         state.position = bind;
         state.hearth_ready_at = state.time + self.model.hearth_cooldown;

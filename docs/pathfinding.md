@@ -32,7 +32,9 @@ comes before other planner work.
 
 **Licensing.** The client's map data is Blizzard's and stays on the machine that reads it: it
 is never committed or hosted. The navigation data we build from it (which cells can be walked,
-what water costs, where entrances are) is ours. It ships inside the dataset like the rest of
+what water costs, where entrances are) is our own derived work **(verify)**: check that
+shipping data derived from the client's terrain is acceptable before the first public release,
+as for Wowhead's numbers. It ships inside the dataset like the rest of
 the imported data (`out/dataset.ron`, the web app's `dataset.cbor`), neither of which is in
 git. Small test fixtures are hand-made.
 

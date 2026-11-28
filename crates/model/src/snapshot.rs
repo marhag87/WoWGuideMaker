@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::character::Class;
+use crate::character::Faction;
 use crate::character::Race;
 use crate::ids::QuestId;
 use crate::ids::TaxiNodeId;
@@ -24,6 +25,9 @@ pub struct Snapshot {
     /// `None` when the game's race or class token isn't known here.
     pub race: Option<Race>,
     pub class: Option<Class>,
+    /// From `UnitFactionGroup`: tells the two Skyborne races apart.
+    #[serde(default)]
+    pub faction: Option<Faction>,
     pub level: u8,
     /// XP into the current level, and the XP the level needs.
     pub xp: u32,
@@ -43,6 +47,9 @@ pub struct Snapshot {
     pub professions: BTreeMap<Profession, u16>,
     /// Flight points known, as far as the addon has seen (flight maps opened).
     pub flights: BTreeSet<TaxiNodeId>,
+    /// Seconds of /played when the snapshot was taken, when the addon knew it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub played: Option<u32>,
     /// What the addon logged while playing, oldest first.
     #[serde(default)]
     pub events: Vec<GameEvent>,
@@ -57,6 +64,15 @@ pub struct GameEvent {
     pub kind: EventKind,
     /// Character level at the time.
     pub level: u8,
+    /// XP into the level at the time (before a turn-in's reward or a level-up is counted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xp: Option<u32>,
+    /// A turn-in's XP reward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gained: Option<u32>,
+    /// Seconds of /played at the time, when the addon knew it (addons from 2026-11-27 on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub played: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +92,9 @@ pub struct SnapshotQuest {
     pub complete: bool,
     /// In the game's order, which may differ from the dataset's.
     pub objectives: Vec<SnapshotObjective>,
+    /// Seconds left for a timed quest, when the game reported a timer.
+    #[serde(default)]
+    pub time_left: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

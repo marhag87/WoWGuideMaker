@@ -120,14 +120,23 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
         corrections: &sources.corrections,
     });
     let mut dataset = dataset;
+    let mut report = report;
     dataset.enclosures.clone_from(&sources.enclosures);
     for observed in &sources.counts {
-        if let Some(objective) = dataset
+        let applied = dataset
             .quests
             .get_mut(&observed.quest)
             .and_then(|quest| quest.objectives.get_mut(observed.objective))
-        {
-            objective.set_count(model::Sourced::new(observed.count, model::Source::Log));
+            .is_some_and(|objective| {
+                objective.set_count(model::Sourced::new(observed.count, model::Source::Log))
+            });
+        if applied {
+            report.observed_counts_applied += 1;
+        } else {
+            report.observed_counts_unused.push(format!(
+                "{} objective {}",
+                observed.quest, observed.objective
+            ));
         }
     }
     let issues = dataset.validate();

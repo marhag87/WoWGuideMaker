@@ -6,6 +6,8 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::ids::TaxiNodeId;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Faction {
     Alliance,
@@ -48,6 +50,21 @@ impl Race {
             Race::Orc | Race::Undead | Race::Tauren | Race::Troll | Race::SkyborneHorde => {
                 Faction::Horde
             }
+        }
+    }
+
+    /// The flight point a new character of this race knows from the start: its home city's
+    /// (the client's TaxiNodes ids). Night elves know Rut'theran Village, below Darnassus
+    /// **(verify)**. `None` for Skyborne, whose home isn't known yet.
+    pub const fn home_flight_point(self) -> Option<TaxiNodeId> {
+        match self {
+            Race::Human => Some(TaxiNodeId(2)),
+            Race::Dwarf | Race::Gnome => Some(TaxiNodeId(6)),
+            Race::NightElf => Some(TaxiNodeId(27)),
+            Race::Undead => Some(TaxiNodeId(11)),
+            Race::Tauren => Some(TaxiNodeId(22)),
+            Race::Orc | Race::Troll => Some(TaxiNodeId(23)),
+            Race::SkyborneAlliance | Race::SkyborneHorde => None,
         }
     }
 }

@@ -139,8 +139,37 @@ local function questLogSize()
   return GetNumQuestLogEntries()
 end
 
+-- Seconds left on timed quests, by quest log index: the classic quest timer API.
+local function questTimers()
+  local timers = {}
+  if GetQuestTimers and GetQuestIndexForTimer then
+    local ok, list = pcall(function() return { GetQuestTimers() } end)
+    if ok then
+      for timer, seconds in ipairs(list) do
+        local index = GetQuestIndexForTimer(timer)
+        if index and tonumber(seconds) then
+          timers[index] = tonumber(seconds)
+        end
+      end
+    end
+  end
+  return timers
+end
+
+-- Seconds left on a timed quest: the newer API by quest id, else the classic timers.
+local function timeLeft(questID, index, timers)
+  if C_QuestLog and C_QuestLog.GetTimeAllowed then
+    local ok, total, elapsed = pcall(C_QuestLog.GetTimeAllowed, questID)
+    if ok and tonumber(total) and tonumber(elapsed) and total > 0 then
+      return math.max(0, total - elapsed)
+    end
+  end
+  return timers[index]
+end
+
 local function questLog()
   local log = {}
+  local timers = questTimers()
   for index = 1, questLogSize() do
     local title, isHeader, isComplete, questID = logEntry(index)
     if not isHeader and questID and questID > 0 then
@@ -149,6 +178,7 @@ local function questLog()
         title = title,
         complete = isComplete == 1 or isComplete == true,
         objectives = objectives(questID, index),
+        timeLeft = timeLeft(questID, index, timers),
       }
     end
   end
@@ -229,6 +259,7 @@ local function snapshot()
     bind = safe("bind", GetBindLocation),
     bindPosition = entry.bindPosition,
     hearthCooldown = safe("hearthCooldown", hearthCooldown),
+    played = playedNow(),
     completed = safe("completed", completedQuests),
     log = safe("log", questLog),
     skillNames = {},
@@ -254,6 +285,36 @@ local function refresh()
   pcall(snapshot)
 end
 
+-- /played: asked once a session, quietly, then counted on from there, so every event and
+-- snapshot can carry it without asking the server again.
+local playedTotal, playedAt
+local askingPlayed = false
+
+local function playedNow()
+  if playedTotal and playedAt then
+    return math.floor(playedTotal + GetTime() - playedAt)
+  end
+end
+
+local function askPlayed()
+  if askingPlayed or not RequestTimePlayed then
+    return
+  end
+  askingPlayed = true
+  RequestTimePlayed()
+end
+
+-- The chat frame prints the answer; not when the addon asked.
+if ChatFrame_DisplayTimePlayed then
+  local display = ChatFrame_DisplayTimePlayed
+  ChatFrame_DisplayTimePlayed = function(...)
+    if askingPlayed then
+      return
+    end
+    return display(...)
+  end
+end
+
 local function logEvent(kind, fields)
   local events = character().events
   local event = fields or {}
@@ -261,6 +322,7 @@ local function logEvent(kind, fields)
   event.e = kind
   event.level = UnitLevel("player")
   event.xp = UnitXP("player")
+  event.played = playedNow()
   events[#events + 1] = event
   while #events > MAX_EVENTS do
     table.remove(events, 1)
@@ -293,6 +355,7 @@ frame:RegisterEvent("QUEST_ACCEPTED")
 frame:RegisterEvent("QUEST_TURNED_IN")
 frame:RegisterEvent("PLAYER_LEVEL_UP")
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
+frame:RegisterEvent("TIME_PLAYED_MSG")
 frame:SetScript("OnEvent", function(_, event, ...)
   -- Never let a client API difference break the game's own handling of these events.
   local ok, err = pcall(function(...)
@@ -301,10 +364,22 @@ frame:SetScript("OnEvent", function(_, event, ...)
     elseif event == "PLAYER_ENTERING_WORLD" then
       -- Keep the snapshot fresh while playing, not only at /reload: a minute at most old.
       if C_Timer then
+        C_Timer.After(2, askPlayed)
         C_Timer.After(5, refresh)
         if not WoWGuideMakerTicker and C_Timer.NewTicker then
           WoWGuideMakerTicker = C_Timer.NewTicker(60, refresh)
         end
+      end
+    elseif event == "TIME_PLAYED_MSG" then
+      local total = ...
+      playedTotal, playedAt = total, GetTime()
+      -- The chat frame handles the same event: stay quiet until it has.
+      if askingPlayed and C_Timer then
+        C_Timer.After(0, function()
+          askingPlayed = false
+        end)
+      else
+        askingPlayed = false
       end
     elseif event == "TAXIMAP_OPENED" then
       recordFlights()
@@ -404,6 +479,40 @@ local function guideName(guide)
   return name
 end
 
+-- A long guide comes in parts, each a RestedXP guide of its own named "<guide>, part 3/11
+-- (14-17)". The parts of one guide share the name before ", part".
+local function partOf(guide)
+  local name = guide:match("#name ([^\n]+)") or ""
+  local base, number, count = name:match("^(.-), part (%d+)/(%d+) %(")
+  if base then
+    return base, tonumber(number), tonumber(count)
+  end
+  return name, 1, 1
+end
+
+-- The imported guides, by name: the parts of the current guide (one, for a short guide).
+-- Older saved variables kept a single guide.
+local function storedGuides()
+  if WoWGuideMakerDB.guide and not WoWGuideMakerDB.guides then
+    local base = partOf(WoWGuideMakerDB.guide)
+    WoWGuideMakerDB.guides = { [base] = WoWGuideMakerDB.guide }
+    WoWGuideMakerDB.guideSet = base
+  end
+  WoWGuideMakerDB.guide = nil
+  WoWGuideMakerDB.guides = WoWGuideMakerDB.guides or {}
+  return WoWGuideMakerDB.guides
+end
+
+-- "5 of 11 parts": how many of the current guide's parts are imported.
+local function partsImported()
+  local count, total = 0, 1
+  for _, guide in pairs(storedGuides()) do
+    local _, _, of = partOf(guide)
+    count, total = count + 1, of
+  end
+  return count, total
+end
+
 local window
 
 -- Addons can't touch the clipboard on Forever (CopyToClipboard is blocked, and reading it was
@@ -428,18 +537,35 @@ local function importGuide(text)
     window.status:SetText(problem)
     return
   end
-  WoWGuideMakerDB.guide = guide
+  -- Edits to the box after a paste (a stray space) bring the same guide again: once is enough.
+  if guide == window.imported then
+    return
+  end
+  window.imported = guide
+  -- The parts of one guide are kept together; a different guide replaces them.
+  local base = partOf(guide)
+  local guides = storedGuides()
+  if WoWGuideMakerDB.guideSet ~= base then
+    wipe(guides)
+    WoWGuideMakerDB.guideSet = base
+  end
+  guides[guide:match("#name ([^\n]+)") or base] = guide
+  -- A long text in the box is slow to show: clear it now that it's read.
+  window.box:SetText("")
+  local count, total = partsImported()
+  local parts = total > 1 and (" (" .. count .. " of " .. total .. " parts imported)") or ""
   local ok, err = registerGuide(guide)
   if ok then
-    window.status:SetText("Imported " .. guideName(guide)
+    window.status:SetText("Imported " .. guideName(guide) .. parts
       .. ": pick it in RestedXP (WoWGuideMaker group). /reload if it isn't listed yet.")
   else
-    window.status:SetText("Saved " .. guideName(guide) .. ", but RestedXP said: " .. err
+    window.status:SetText("Saved " .. guideName(guide) .. parts .. ", but RestedXP said: " .. err
       .. ". It loads again on /reload.")
   end
 end
 
 local function readyToPaste()
+  window.imported = nil
   window.box:SetText("")
   window.box:SetFocus()
   window.copying = false
@@ -543,7 +669,10 @@ local function showWindow(mode)
   elseif mode == "paste" then
     readyToPaste()
   else
-    window.status:SetText(WoWGuideMakerDB.guide and ("Current guide: " .. guideName(WoWGuideMakerDB.guide)) or "")
+    local base = WoWGuideMakerDB.guideSet
+    local count, total = partsImported()
+    local parts = total > 1 and (" (" .. count .. " of " .. total .. " parts imported)") or ""
+    window.status:SetText(base and count > 0 and ("Current guide: " .. base .. parts) or "")
   end
 end
 
@@ -659,10 +788,10 @@ end
 local loader = CreateFrame("Frame")
 loader:RegisterEvent("PLAYER_LOGIN")
 loader:SetScript("OnEvent", function()
-  if WoWGuideMakerDB.guide then
-    local ok, err = registerGuide(WoWGuideMakerDB.guide)
+  for name, guide in pairs(storedGuides()) do
+    local ok, err = registerGuide(guide)
     if not ok then
-      print("WoWGuideMaker: couldn't load the imported guide: " .. tostring(err))
+      print("WoWGuideMaker: couldn't load " .. name .. ": " .. tostring(err))
     end
   end
   WoWGuideMakerDB.minimap = WoWGuideMakerDB.minimap or {}

@@ -1,0 +1,16 @@
+// Plan request: a solo Night Elf Priest from Shadowglen to level 10.
+(
+    name: "Night Elf Priest 1-10",
+    settings: (
+        race: NightElf,
+        class: Priest,
+        group_size: 1,
+        flights: Known([]),
+        start: (map: 1, x: 10311.3, y: 832.46),
+        start_level: 1,
+        professions: [],
+    ),
+    options: (
+        target_level: 10,
+    ),
+)

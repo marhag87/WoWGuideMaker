@@ -8,9 +8,9 @@ publish.workspace = true
 
 [dependencies]
 ciborium.workspace = true
+exchange.workspace = true
 export.workspace = true
 headless_chrome.workspace = true
-importer.workspace = true
 serde_json.workspace = true
 
 [lints]

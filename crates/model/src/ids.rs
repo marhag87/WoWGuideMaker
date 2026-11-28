@@ -51,6 +51,11 @@ id_type!(
     "taxi node"
 );
 id_type!(
+    /// Spell id, as used by the game client.
+    SpellId(u32),
+    "spell"
+);
+id_type!(
     /// Skill id (professions, weapon skills).
     SkillId(u16),
     "skill"

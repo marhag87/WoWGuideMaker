@@ -5,7 +5,7 @@
         race: Human,
         class: Warrior,
         group_size: 1,
-        flights: All,
+        flights: Known([]),
         start: (map: 0, x: -8949.95, y: -132.49),
         start_level: 1,
     ),

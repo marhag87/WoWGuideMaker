@@ -2,15 +2,19 @@
 
 use std::error::Error;
 use std::fs::create_dir_all;
+use std::fs::read_dir;
 use std::fs::read_to_string;
+use std::fs::remove_file;
 use std::fs::write;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Args;
-use planner::PlanOptions;
-use serde::Deserialize;
-use serde::Serialize;
+pub use planner::PlanFile;
+use planner::reference::Compared;
+use planner::reference::Reference;
+use planner::reference::compare;
+use planner::reference::level_times;
 use sim::RouteFile;
 use sim::Settings;
 use sim::Simulator;
@@ -18,15 +22,6 @@ use sim::TimeModel;
 use sim::World;
 
 use crate::simulate;
-
-/// A plan request: who is leveling and how to plan. Stored as RON; see `plans/`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlanFile {
-    pub name: String,
-    pub settings: Settings,
-    #[serde(default)]
-    pub options: PlanOptions,
-}
 
 #[derive(Debug, Args)]
 pub struct PlanArgs {
@@ -49,6 +44,9 @@ pub struct PlanArgs {
     /// Print only the summary, not every step.
     #[arg(long)]
     quiet: bool,
+    /// Compare the time to each level with a reference run (RON, see `data/reference/`).
+    #[arg(long)]
+    compare: Option<PathBuf>,
 }
 
 pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
@@ -75,6 +73,19 @@ pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
         &outputs,
         None,
     )?;
+    if let Some(path) = &args.compare {
+        let reference: Reference = ron::from_str(&read_to_string(path)?)?;
+        let start_level = request.settings.start_level.max(1);
+        print_comparison(
+            &reference,
+            "planned",
+            &compare(
+                &reference,
+                start_level,
+                &level_times(start_level, &plan.reports),
+            ),
+        );
+    }
     if let Some(out) = args.out {
         let route = RouteFile {
             name: request.name,
@@ -86,6 +97,21 @@ pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
         println!("wrote {}", out.display());
     }
     Ok(())
+}
+
+/// Print reference times to each level beside the `what` times (planned, or yours).
+pub fn print_comparison(reference: &Reference, what: &str, rows: &[Compared]) {
+    println!("compared with {} ({})", reference.name, reference.source);
+    println!("level  reference  {what:>9}  ratio");
+    for row in rows {
+        println!(
+            "{:>5}  {:>9}  {:>9}  {:>5.2}",
+            row.level,
+            simulate::clock(row.reference),
+            simulate::clock(row.planned),
+            row.ratio()
+        );
+    }
 }
 
 /// Where to write a plan's guides.
@@ -123,6 +149,10 @@ pub fn write_outputs(
         plan.steps.len(),
         elapsed.as_secs_f32()
     );
+    match plan.improved_by {
+        Some(saved) => println!("improvement pass saved {}", simulate::clock(saved)),
+        None => println!("greedy route (improvement pass off, or its route didn't replay)"),
+    }
     // Number guide versions: one more than the guide already in the addon folder, unless
     // nothing changed.
     let previous = outputs
@@ -158,8 +188,33 @@ pub fn write_outputs(
             .ok_or("--restedxp needs a folder name")?;
         create_dir_all(folder)?;
         write(folder.join("Guide.lua"), guide.restedxp())?;
-        // The same guide as a string for the addon's Import guide box (/wgm).
-        write(folder.join("guide-string.txt"), guide.game_string())?;
+        // The same guide as strings for the addon's Import guide box (/wgm): one, or one per
+        // part of a long guide (guide-string-1.txt, ...). Strings from an earlier guide go.
+        for entry in read_dir(folder)? {
+            let path = entry?.path();
+            let stale = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("guide-string") && name.ends_with(".txt"));
+            if stale {
+                remove_file(&path)?;
+            }
+        }
+        let strings = guide.game_strings();
+        if let [only] = strings.as_slice() {
+            write(folder.join("guide-string.txt"), only)?;
+        } else {
+            for (index, string) in strings.iter().enumerate() {
+                write(
+                    folder.join(format!("guide-string-{}.txt", index + 1)),
+                    string,
+                )?;
+            }
+            println!(
+                "the guide is in {} parts for RestedXP: import each guide-string-N.txt",
+                strings.len()
+            );
+        }
         write(
             folder.join(format!("{addon}.toc")),
             export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),

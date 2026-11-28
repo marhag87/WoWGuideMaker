@@ -135,6 +135,29 @@ impl QuestieQuest {
         self.special_flags & Self::SPECIAL_REPEATABLE != 0
             || self.quest_flags & (Self::FLAG_DAILY | Self::FLAG_WEEKLY) != 0
     }
+
+    /// QuestieDB's quest categories for holidays and recurring events
+    /// (`constants.sortKeys` in `src/corrections/enum/quests.lua`): Winter Veil, Harvest
+    /// Festival, Children's Week, Love is in the Air, Pilgrim's Bounty, Noblegarden, Brewfest,
+    /// Midsummer, Lunar Festival, Darkmoon Faire, Day of the Dead, Seasonal and Hallow's End.
+    pub const HOLIDAY_SORTS: [i32; 13] = [
+        -404, -402, -378, -376, -375, -374, -370, -369, -366, -364, -41, -22, -21,
+    ];
+    /// The "Special" category, where Classic files Children's Week.
+    pub const SPECIAL_SORT: i32 = -284;
+    /// One-off world events that aren't running on Forever: the Ahn'Qiraj war effort and the
+    /// Scourge Invasion.
+    pub const WORLD_EVENT_SORTS: [i32; 2] = [-365, -368];
+
+    /// A quest from an event: a holiday, only there while it runs, or a world event that isn't
+    /// running. Children's Week is filed under Special with other quests; its chain starts
+    /// with the orphan matrons' "Children's Week", and the importer drops the rest of a chain
+    /// with it.
+    pub fn is_event(&self) -> bool {
+        Self::HOLIDAY_SORTS.contains(&self.zone_or_sort)
+            || Self::WORLD_EVENT_SORTS.contains(&self.zone_or_sort)
+            || (self.zone_or_sort == Self::SPECIAL_SORT && self.name == "Children's Week")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

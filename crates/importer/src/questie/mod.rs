@@ -1,7 +1,6 @@
 //! QuestieDB (Forever) import. See `docs/data-sources.md`.
 
 pub mod counts;
-pub mod lua;
 pub mod records;
 pub mod store;
 pub mod support;
@@ -10,6 +9,7 @@ pub mod toc;
 
 use std::collections::BTreeMap;
 
+pub use exchange::lua;
 pub use records::QuestieDb;
 pub use store::EntityKind;
 pub use store::RawRow;

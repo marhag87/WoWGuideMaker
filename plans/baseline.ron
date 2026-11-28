@@ -1,0 +1,45 @@
+// Plan quality on the real dataset, checked by crates/planner/tests/real_plans.rs.
+// Numbers only. Written with WGM_UPDATE_BASELINE=1; see that test.
+(
+    dataset: "QuestieDB 1.1.6, client 1.60.1.71139",
+    plans: [
+        (
+            plan: "human-warrior-1-10.ron",
+            seconds: 8573.757,
+            level: 10,
+            quests: 41,
+            steps: 107,
+            trained: [
+                4,
+                7,
+                8,
+            ],
+            improved_by: Some(2380.6436),
+        ),
+        (
+            plan: "nightelf-priest-1-10.ron",
+            seconds: 8229.656,
+            level: 10,
+            quests: 34,
+            steps: 96,
+            trained: [
+                5,
+                6,
+                9,
+            ],
+            improved_by: Some(847.25586),
+        ),
+        (
+            plan: "tauren-hunter-1-10.ron",
+            seconds: 10264.936,
+            level: 10,
+            quests: 30,
+            steps: 87,
+            trained: [
+                5,
+                6,
+            ],
+            improved_by: Some(721.6787),
+        ),
+    ],
+)

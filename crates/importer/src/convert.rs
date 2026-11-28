@@ -38,6 +38,7 @@ use model::SkillId;
 use model::SkillRequirement;
 use model::Source;
 use model::Sourced;
+use model::SpellId;
 use model::TaxiNode;
 use model::TaxiNodeId;
 use model::TaxiPath;
@@ -86,18 +87,38 @@ pub struct Inputs<'a> {
     pub corrections: &'a [model::QuestCorrection],
 }
 
+/// OpenMap's MIT licence, which must travel with any dataset that includes its flight
+/// network, transports or flight times.
+pub const OPENMAP_LICENSE: &str = include_str!("../../../licenses/OpenMap-MIT.txt");
+
+/// What an objective asks of a creature QuestieDB marks friendly to the quest's faction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Kill,
+    Talk,
+    UseOn,
+}
+
 /// What the converter skipped or guessed.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ImportReport {
     pub quests_imported: usize,
     pub skipped_repeatable: usize,
     pub skipped_unplayable: usize,
+    /// Event quests (holidays, world events that aren't running), and quests that need one
+    /// first.
+    pub skipped_events: usize,
     /// Ids of imported quests with no XP data.
     pub quests_without_xp: Vec<u32>,
     pub levels_raised_to_min: usize,
     pub objectives_skipped: usize,
     /// Creature objectives whose target is friendly: speak with, not kill.
     pub talk_objectives: usize,
+    /// Targets marked friendly that the text asks to kill: kills.
+    pub friendly_kills: usize,
+    /// Targets marked friendly the text asks for several of without killing (heal 5, free
+    /// 15): used on, not talked to.
+    pub friendly_uses: usize,
     /// Creature objectives marked as interactions: use an item on it (tame it), not kill.
     pub use_on_objectives: usize,
     /// Quests not marked elite that need elite kills (every target, or every dropper of a
@@ -108,8 +129,14 @@ pub struct ImportReport {
     pub counts_defaulted: usize,
     pub dangling_references_removed: usize,
     pub spawns_placed: usize,
+    /// Spawns listed twice at exactly the same spot, kept once.
+    pub spawns_duplicate: usize,
     pub spawns_at_dungeon_entrance: usize,
     pub spawns_unplaced: usize,
+    /// Observed objective counts (`data/forever/objective_counts.ron`) applied.
+    pub observed_counts_applied: usize,
+    /// Observed counts that matched no objective that has a count: stale entries.
+    pub observed_counts_unused: Vec<String>,
     /// Questie zones whose spawns couldn't be placed, with spawn counts.
     pub unplaced_zones: BTreeMap<u16, usize>,
     /// Droppers without a rate, given the item's lowest known rate.
@@ -152,11 +179,12 @@ impl fmt::Display for ImportReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "quests: {} imported, {} repeatable skipped, {} unplayable skipped, {} levels raised \
-             to their min level",
+            "quests: {} imported, {} repeatable skipped, {} unplayable skipped, {} event \
+             skipped, {} levels raised to their min level",
             self.quests_imported,
             self.skipped_repeatable,
             self.skipped_unplayable,
+            self.skipped_events,
             self.levels_raised_to_min
         )?;
         let forever_new = self
@@ -178,9 +206,12 @@ impl fmt::Display for ImportReport {
         )?;
         writeln!(
             f,
-            "objectives: {} talk to a friendly NPC, {} use an item on a creature; counts (all heuristic): {} from name, {} from \
-             the only number, {} defaulted to 1; {} reputation/spell objectives skipped",
+            "objectives: {} talk to a friendly NPC ({} friendly but to kill, {} friendly to use \
+             on several), {} use an item on a creature; counts (all heuristic): {} from name, {} \
+             from the only number, {} defaulted to 1; {} reputation/spell objectives skipped",
             self.talk_objectives,
+            self.friendly_kills,
+            self.friendly_uses,
             self.use_on_objectives,
             self.counts_from_name,
             self.counts_from_single_number,
@@ -199,8 +230,22 @@ impl fmt::Display for ImportReport {
         )?;
         writeln!(
             f,
-            "spawns: {} placed, {} placed at dungeon entrances, {} unplaced",
-            self.spawns_placed, self.spawns_at_dungeon_entrance, self.spawns_unplaced
+            "spawns: {} placed ({} duplicates dropped), {} placed at dungeon entrances, {} unplaced",
+            self.spawns_placed,
+            self.spawns_duplicate,
+            self.spawns_at_dungeon_entrance,
+            self.spawns_unplaced
+        )?;
+        writeln!(
+            f,
+            "observed objective counts: {} applied, {} unused{}",
+            self.observed_counts_applied,
+            self.observed_counts_unused.len(),
+            if self.observed_counts_unused.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", self.observed_counts_unused.join("; "))
+            }
         )?;
         if !self.timed_quests.is_empty() {
             let names: Vec<String> = self
@@ -318,16 +363,35 @@ impl<'a> Converter<'a> {
                     self.inputs.questie_version.unwrap_or("unknown"),
                     self.inputs.dump.build.as_deref().unwrap_or("unknown")
                 ),
-                description: "Imported from QuestieDB and an in-game WoWGuideMakerDump.".to_owned(),
+                description: if self.inputs.openmap.is_some() {
+                    "Imported from QuestieDB, an in-game WoWGuideMakerDump and OpenMap \
+                     (https://github.com/openmap-world/openmap)."
+                        .to_owned()
+                } else {
+                    "Imported from QuestieDB and an in-game WoWGuideMakerDump.".to_owned()
+                },
+                notices: self
+                    .inputs
+                    .openmap
+                    .map(|_| format!("OpenMap flight data:\n\n{OPENMAP_LICENSE}"))
+                    .into_iter()
+                    .collect(),
             },
             ..Dataset::default()
         };
 
+        let mut events = BTreeSet::new();
         for quest in questie.quests.values() {
+            if quest.is_event() {
+                events.insert(QuestId(quest.id));
+                continue;
+            }
             if let Some(converted) = self.quest(quest) {
                 dataset.quests.insert(converted.id, converted);
             }
         }
+        self.drop_follow_ups(&mut dataset, &mut events);
+        self.report.skipped_events = events.len();
         self.report.quests_imported = dataset.quests.len();
         self.remove_dangling_references(&mut dataset);
 
@@ -469,7 +533,7 @@ impl<'a> Converter<'a> {
                 for &(item, count) in &correction.materials {
                     quest.objectives.push(Objective::Collect {
                         item,
-                        count: Sourced::new(count, Source::Manual),
+                        count: Sourced::new(count, correction.source),
                         materials_for: Some(profession),
                     });
                 }
@@ -626,8 +690,46 @@ impl<'a> Converter<'a> {
             + objectives.objects.len()
             + objectives.kill_credit.len();
         let single = targets == 1;
+        // Every target's name, so a name inside a longer one isn't taken for it.
+        let names: Vec<&str> = objectives
+            .creatures
+            .iter()
+            .map(|target| target.id)
+            .chain(objectives.kill_credit.iter().map(|credit| credit.base_npc))
+            .filter_map(|id| questie.npcs.get(&id).map(|npc| npc.name.as_str()))
+            .chain(
+                objectives
+                    .items
+                    .iter()
+                    .filter_map(|target| questie.items.get(&target.id))
+                    .map(|item| item.name.as_str()),
+            )
+            .chain(
+                objectives
+                    .objects
+                    .iter()
+                    .filter_map(|target| questie.objects.get(&target.id))
+                    .map(|object| object.name.as_str()),
+            )
+            .collect();
+        // A "friendly" target the text asks for several of is a kill: nobody talks to 10
+        // people for a quest. QuestieDB marks some hostile mobs friendly (Young Night Web
+        // Spider), which would otherwise make them visits.
+        let several = |name: &str| counts::count_for(text, name, &names).is_some_and(|n| n > 1);
+        // What to do with a target marked friendly: kill it when the text asks to, use the
+        // quest's item on (or interact with) several of them when it asks for several without
+        // killing ("Heal 5 Injured Deathguard", "Free 15 Darrowshire Spirits"), else talk.
+        let friendly_role = |name: &str| {
+            if counts::asks_to_kill(text, name, &names) {
+                Role::Kill
+            } else if several(name) {
+                Role::UseOn
+            } else {
+                Role::Talk
+            }
+        };
         let mut count = |name: &str| {
-            let value = if let Some(count) = counts::count_for(text, name) {
+            let value = if let Some(count) = counts::count_for(text, name, &names) {
                 self.report.counts_from_name += 1;
                 count
             } else if let Some(count) = single.then(|| counts::only_number(text)).flatten() {
@@ -674,11 +776,25 @@ impl<'a> Converter<'a> {
                 continue;
             }
             if friendly(target.id) {
-                self.report.talk_objectives += 1;
-                converted.push(Objective::Talk {
-                    npc: NpcId(target.id),
-                });
-                continue;
+                match friendly_role(npc_name(target.id)) {
+                    Role::Talk => {
+                        self.report.talk_objectives += 1;
+                        converted.push(Objective::Talk {
+                            npc: NpcId(target.id),
+                        });
+                        continue;
+                    }
+                    Role::UseOn => {
+                        self.report.friendly_uses += 1;
+                        converted.push(Objective::UseOn {
+                            npc: NpcId(target.id),
+                            item: quest.source_item.map(ItemId),
+                            count: count(npc_name(target.id)),
+                        });
+                        continue;
+                    }
+                    Role::Kill => self.report.friendly_kills += 1,
+                }
             }
             converted.push(Objective::Kill {
                 npc: NpcId(target.id),
@@ -686,7 +802,7 @@ impl<'a> Converter<'a> {
             });
         }
         for credit in &objectives.kill_credit {
-            if friendly(credit.base_npc) {
+            if friendly(credit.base_npc) && friendly_role(npc_name(credit.base_npc)) != Role::Kill {
                 self.report.talk_objectives += 1;
                 converted.push(Objective::Talk {
                     npc: NpcId(credit.base_npc),
@@ -740,7 +856,15 @@ impl<'a> Converter<'a> {
                 radius: EXPLORE_RADIUS,
             });
         }
-        self.report.objectives_skipped += objectives.reputation.len() + objectives.spells.len();
+        // Spells to cast. QuestieDB names none of them, but the quest's objective text does.
+        let spell_text = (!text.is_empty()).then(|| text.join(" "));
+        for target in &objectives.spells {
+            converted.push(Objective::Cast {
+                spell: SpellId(target.id),
+                text: target.text.clone().or_else(|| spell_text.clone()),
+            });
+        }
+        self.report.objectives_skipped += objectives.reputation.len();
         converted
     }
 
@@ -753,6 +877,32 @@ impl<'a> Converter<'a> {
     }
 
     /// Drop prerequisites and exclusions pointing at quests that weren't imported.
+    /// Drop the quests that need a `dropped` one first (all of their `all_of`, or every one of
+    /// their `any_of`), and so on down the chain, adding them to `dropped`. Otherwise the
+    /// dangling prerequisites would be removed and the follow-ups look free to take.
+    fn drop_follow_ups(&mut self, dataset: &mut Dataset, dropped: &mut BTreeSet<QuestId>) {
+        loop {
+            let follow_ups: Vec<QuestId> = dataset
+                .quests
+                .values()
+                .filter(|quest| {
+                    let needs = &quest.prerequisites;
+                    needs.all_of.iter().any(|id| dropped.contains(id))
+                        || (!needs.any_of.is_empty()
+                            && needs.any_of.iter().all(|id| dropped.contains(id)))
+                })
+                .map(|quest| quest.id)
+                .collect();
+            if follow_ups.is_empty() {
+                return;
+            }
+            for id in follow_ups {
+                dataset.quests.remove(&id);
+                dropped.insert(id);
+            }
+        }
+    }
+
     fn remove_dangling_references(&mut self, dataset: &mut Dataset) {
         let ids: BTreeSet<QuestId> = dataset.quests.keys().copied().collect();
         for quest in dataset.quests.values_mut() {
@@ -1065,6 +1215,10 @@ impl<'a> Converter<'a> {
                     .then(|| self.zone_position(zone, point.x, point.y))
                     .flatten()
                 {
+                    // QuestieDB lists some spawns twice (the same spot under two zones).
+                    Some(position) if placed.contains(&position) => {
+                        self.report.spawns_duplicate += 1;
+                    }
                     Some(position) => {
                         self.report.spawns_placed += 1;
                         if let Some(&ui_map) = self.inputs.area_to_ui_map.get(&zone) {
@@ -1182,7 +1336,7 @@ fn referenced(dataset: &Dataset) -> (BTreeSet<u32>, BTreeSet<u32>, BTreeSet<Item
                     npcs.insert(npc.0);
                     items.extend(*item);
                 }
-                Objective::Explore { .. } | Objective::Skill { .. } => {}
+                Objective::Explore { .. } | Objective::Skill { .. } | Objective::Cast { .. } => {}
             }
         }
         items.extend(quest.provided_items.iter().copied());
@@ -1642,6 +1796,32 @@ mod tests {
     }
 
     #[test]
+    fn friendly_targets_the_text_asks_to_kill_stay_kills() {
+        let (mut questie, dump) = inputs_fixture();
+        questie.quests.get_mut(&7).expect("quest").required_races = 1;
+        // QuestieDB marks some hostile mobs friendly; "Kill 10 Kobold Vermin" says otherwise.
+        questie.npcs.get_mut(&6).expect("npc").friendly_to = Some("A".to_owned());
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &BTreeMap::new(),
+            corrections: &[],
+            dump: &dump,
+            openmap: None,
+        });
+        let objectives = &dataset.quests[&QuestId(7)].objectives;
+        assert!(
+            matches!(objectives[0], Objective::Kill { npc: NpcId(6), .. }),
+            "{objectives:?}"
+        );
+        assert_eq!(report.friendly_kills, 1);
+        assert_eq!(report.talk_objectives, 0);
+    }
+
+    #[test]
     fn friendly_targets_are_talk_objectives() {
         let (mut questie, dump) = inputs_fixture();
         let quest = questie.quests.get_mut(&7).expect("quest");
@@ -1690,6 +1870,95 @@ mod tests {
         assert_eq!(report.use_on_objectives, 1);
         assert!(!is_friendly(Some("A"), None), "both-faction quest needs AH");
         assert!(is_friendly(Some("AH"), Some(Faction::Horde)));
+    }
+
+    #[test]
+    fn event_quests_and_their_follow_ups_are_left_out() {
+        let (mut questie, dump) = inputs_fixture();
+        let base = questie.quests[&7].clone();
+        // Winter Veil (Seasonal), a follow-up of it, Children's Week (filed under Special),
+        // the Scourge Invasion, and a quest of its own.
+        let quest = |id: u32, name: &str, sort: i32, after: Vec<u32>| QuestieQuest {
+            id,
+            name: name.to_owned(),
+            zone_or_sort: sort,
+            pre_quest_group: after,
+            ..base.clone()
+        };
+        for quest in [
+            quest(6961, "Great-father Winter is Here!", -22, Vec::new()),
+            quest(6962, "Treats for Great-father Winter", 12, vec![6961]),
+            quest(172, "Children's Week", -284, Vec::new()),
+            quest(
+                9260,
+                "Investigate the Scourge of Stormwind",
+                -368,
+                Vec::new(),
+            ),
+            quest(7, "Kobold Camp Cleanup", 12, Vec::new()),
+        ] {
+            questie.quests.insert(quest.id, quest);
+        }
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &BTreeMap::new(),
+            corrections: &[],
+            dump: &dump,
+            openmap: None,
+        });
+        assert_eq!(
+            dataset.quests.keys().copied().collect::<Vec<_>>(),
+            [QuestId(7)]
+        );
+        assert_eq!(report.skipped_events, 4);
+    }
+
+    #[test]
+    fn spell_objectives_are_casts_named_by_the_quest_text() {
+        let (mut questie, dump) = inputs_fixture();
+        let quest = questie.quests.get_mut(&7).expect("quest");
+        // The Goddess Provides: only spells, which QuestieDB doesn't name.
+        quest.objectives = Objectives {
+            spells: [1_259_799, 20_580]
+                .map(|id| ObjectiveTarget {
+                    id,
+                    text: None,
+                    icon: None,
+                })
+                .to_vec(),
+            ..Objectives::default()
+        };
+        quest.objectives_text = vec!["Cast Elune's Light and Shadowmeld.".to_owned()];
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &BTreeMap::new(),
+            corrections: &[],
+            dump: &dump,
+            openmap: None,
+        });
+        let text = Some("Cast Elune's Light and Shadowmeld.".to_owned());
+        assert_eq!(
+            dataset.quests[&QuestId(7)].objectives,
+            [
+                Objective::Cast {
+                    spell: SpellId(1_259_799),
+                    text: text.clone(),
+                },
+                Objective::Cast {
+                    spell: SpellId(20_580),
+                    text,
+                },
+            ]
+        );
+        assert_eq!(report.objectives_skipped, 0);
     }
 
     #[test]

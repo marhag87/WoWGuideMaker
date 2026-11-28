@@ -1,9 +1,9 @@
-//! The web app in headless Chrome. Run with the site built and `WGM_E2E=1`:
+//! The web app in headless Chrome. Ignored by default; run them with the site built:
 //!
 //! ```text
 //! cargo run --release -p cli -- web-data --dataset out/dataset.ron
 //! cd crates/web; trunk build --release; cd ../..
-//! WGM_E2E=1 cargo test -p e2e
+//! cargo test -p e2e -- --ignored
 //! ```
 //!
 //! One browser session runs the whole scenario, since loading the quest data is the slow part.
@@ -12,12 +12,92 @@ use e2e::Error;
 use e2e::Page;
 
 #[test]
+#[ignore = "needs the built site (trunk build --release in crates/web); run with --ignored"]
 fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
-    if !e2e::enabled() {
-        return Ok(());
-    }
     let url = e2e::serve(e2e::dist())?;
     let page = Page::open(&url)?;
+
+    // The dataset is fetched with its content hash, so caches can't mix versions.
+    let fetched = page.eval(
+        "performance.getEntriesByType('resource').map(entry => entry.name).filter(name => name.includes('dataset.cbor'))",
+    )?;
+    let hashed = fetched.as_array().is_some_and(|names| {
+        names
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|name| {
+                name.rsplit_once("dataset.cbor?v=")
+                    .is_some_and(|(_, hash)| {
+                        hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit())
+                    })
+            })
+    });
+    assert!(hashed, "dataset.cbor?v=<hash>: {fetched}");
+
+    // OpenMap's licence is shipped and linked from the footer.
+    let licence = page.eval("fetch('OpenMap-MIT.txt').then(response => response.text())")?;
+    assert!(
+        licence
+            .as_str()
+            .is_some_and(|text| text.starts_with("MIT License")),
+        "{licence}"
+    );
+    assert!(page.text("footer")?.contains("OpenMap"));
+
+    // A new character plans 1-20 by default. The rest plans 1-10 to stay quick: a target set
+    // by hand stays, also for a pasted character (the defaults are checked at the end).
+    assert_eq!(page.value("Target level")?, "20");
+    page.fill("Target level", "10")?;
+    page.wait_for("() => document.querySelector('.form input[type=number]').value === '10'")?;
+
+    // A plan with the improvement pass runs in the worker: the page keeps responding while it
+    // plans.
+    let busy = page.eval(
+        "(async () => {
+            document.querySelector('.form > button').click();
+            await new Promise(resolve => setTimeout(resolve, 100));
+            const planning = document.querySelector('.form > button').textContent === 'Planning…';
+            const started = performance.now();
+            await new Promise(resolve => setTimeout(resolve, 50));
+            return { planning, delay: performance.now() - started };
+        })()",
+    )?;
+    let delay = busy["delay"].as_f64().unwrap_or(f64::INFINITY);
+    assert_eq!(
+        busy["planning"].as_bool(),
+        Some(true),
+        "still planning (the improvement pass takes seconds)"
+    );
+    assert!(
+        delay < 1000.0,
+        "the page froze for {delay} ms while planning"
+    );
+    // Meanwhile the worker reports how far it has got: the levels, what it is doing, a bar.
+    let seen = page.eval(
+        "(async () => {
+            for (let i = 0; i < 1000; i++) {
+                const text = document.querySelector('.progress')?.textContent ?? '';
+                const bar = document.querySelector('.progress progress')?.value ?? 0;
+                if (text.includes('improving the route') && bar > 0) return text;
+                if (document.querySelector('.form > button').textContent !== 'Planning…') {
+                    return 'finished before improving showed: ' + text;
+                }
+                await new Promise(resolve => setTimeout(resolve, 10));
+            }
+            return 'nothing shown';
+        })()",
+    )?;
+    assert!(
+        seen.as_str()
+            .is_some_and(|text| text.starts_with("Levels 1–10: improving the route, pass ")),
+        "{seen}"
+    );
+    page.wait_for("() => document.querySelector('.guide') !== null")?;
+    page.wait_for("() => document.querySelector('.form > button').textContent !== 'Planning…'")?;
+    assert!(
+        !page.exists(".progress")?,
+        "progress goes once the guide is planned"
+    );
 
     // A Tauren Hunter from Camp Narache, quick plan (no improvement pass).
     page.select("Race", "Tauren")?;
@@ -38,6 +118,185 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         tauren.steps[0]
     );
     assert!(tauren.steps.iter().all(|step| !step.time.is_empty()));
+    // A new character knows only its home city's flight point (the others it gets at flight
+    // masters on the way): a Tauren knows Thunder Bluff's.
+    assert!(
+        tauren
+            .steps
+            .iter()
+            .all(|step| !step.text.contains("Thunder Bluff flight path")),
+        "Thunder Bluff's flight path got again"
+    );
+
+    // The map follows the list: the first step and the 10 after it.
+    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"1\"]') !== null")?;
+    assert_eq!(page.count(".map svg g.step")?, 11);
+    assert!(page.exists(".map g.step.focus[data-step=\"1\"]")?);
+    assert!(page.exists(".map g.step[data-step=\"11\"]")?);
+    assert!(!page.exists(".map g.step[data-step=\"12\"]")?);
+    // Or all of it: one group per step, with lines, worked areas and the zone it's in.
+    page.click("button.show-all")?;
+    page.wait_for(&format!(
+        "() => document.querySelectorAll('.map svg g.step').length === {}",
+        tauren.steps.len()
+    ))?;
+    assert_eq!(page.text("button.show-all")?, "Follow the list");
+    assert!(page.count(".map svg .leg")? > 10);
+    assert!(page.count(".map svg .area")? > 3);
+    // Mulgore is named: by its outline's label, or by its art.
+    assert!(
+        page.text(".map svg")?.contains("Mulgore")
+            || page.exists(".map image.zone-art[data-zone=\"1412\"]")?
+    );
+    // With zone map art, Mulgore's map lies under the route, credited; only zones with steps
+    // get art.
+    let art = page.eval("fetch('maps/maps.json').then(response => response.text())")?;
+    if art.as_str().is_some_and(|list| list.contains("1412")) {
+        page.wait_for(
+            "() => document.querySelector('.map image.zone-art[data-zone=\"1412\"]') !== null",
+        )?;
+        assert!(
+            page.text(".map .legend")?
+                .contains("Map art © Blizzard Entertainment")
+        );
+        // Zones with art have no outline (the art shows the zone), and only zones with steps
+        // get art (shown all steps, every step is drawn).
+        let stray = page.eval(
+            "(() => {
+                const stepZones = new Set([...document.querySelectorAll('.map g.step')].map(g => g.dataset.zone));
+                return [...document.querySelectorAll('.map image.zone-art')]
+                    .filter(image => !stepZones.has(image.dataset.zone)
+                        || document.querySelector(`.map g.zone[data-zone=\"${image.dataset.zone}\"]`))
+                    .map(image => image.dataset.zone);
+            })()",
+        )?;
+        assert_eq!(
+            stray,
+            serde_json::json!([]),
+            "art only for zones with steps, and without an outline"
+        );
+    }
+    // A step clicked in the list is highlighted on the map, and the other way round.
+    page.click("li.step[data-step=\"3\"]")?;
+    page.wait_for("() => document.querySelector('.map g.step.focus[data-step=\"3\"]') !== null")?;
+    assert!(page.exists("li.step.selected[data-step=\"3\"]")?);
+    page.click(".map g.step[data-step=\"6\"]")?;
+    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"6\"]') !== null")?;
+    assert!(page.exists(".map g.step.focus[data-step=\"6\"] text.callout")?);
+
+    // Back to following: scrolling a step to the scroll line selects it, and the map shows it
+    // and the next 10.
+    page.click("button.show-all")?;
+    page.wait_for("() => document.querySelectorAll('.map svg g.step').length === 11")?;
+    page.eval(
+        "(() => {
+            const row = document.querySelector('li.step[data-step=\"15\"]');
+            window.scrollBy(0, row.getBoundingClientRect().top - 96 + 2);
+        })()",
+    )?;
+    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"15\"]') !== null")?;
+    page.wait_for("() => document.querySelector('.map g.step.focus[data-step=\"15\"]') !== null")?;
+    assert!(page.exists(".map g.step[data-step=\"25\"]")?);
+    assert!(!page.exists(".map g.step[data-step=\"14\"]")?);
+    // Once the view has glided there, the current step is in the middle.
+    page.eval("new Promise(resolve => setTimeout(resolve, 800))")?;
+    let off_center = page.eval(
+        "(() => {
+            const [x, y, w, h] = document.querySelector('.map svg').getAttribute('viewBox')
+                .split(' ').map(Number);
+            const mark = document.querySelector('.map g.step.focus circle.mark');
+            const dx = (Number(mark.getAttribute('cx')) - (x + w / 2)) / w;
+            const dy = (Number(mark.getAttribute('cy')) - (y + h / 2)) / h;
+            return Math.max(Math.abs(dx), Math.abs(dy));
+        })()",
+    )?;
+    assert!(
+        off_center.as_f64().is_some_and(|off| off < 0.05),
+        "the current step is off the middle by {off_center}"
+    );
+    // The current step's zone art lies on top of its neighbours'.
+    let layering = page.eval(
+        "(() => {
+            const zone = document.querySelector('.map g.step.focus').dataset.zone;
+            const art = [...document.querySelectorAll('.map image.zone-art')].map(i => i.dataset.zone);
+            return !art.includes(zone) || art[art.length - 1] === zone;
+        })()",
+    )?;
+    assert_eq!(
+        layering,
+        serde_json::Value::Bool(true),
+        "current zone on top"
+    );
+    // At the zoom following starts with: 1800 yards across.
+    let span = page.eval(
+        "Math.min(...document.querySelector('.map svg').getAttribute('viewBox').split(' ').slice(2).map(Number))",
+    )?;
+    assert!(
+        span.as_f64()
+            .is_some_and(|span| (1799.0..=1801.0).contains(&span)),
+        "view {span}"
+    );
+    // The current step is above the map, with its callout on the map; ▶ moves on.
+    assert!(page.text(".now .now-number")? == "15");
+    assert!(page.exists(".map g.step.focus[data-step=\"15\"] text.callout")?);
+    page.click(".now .step-next")?;
+    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"16\"]') !== null")?;
+    assert_eq!(page.text(".now .now-number")?, "16");
+    // The arrow keys step too.
+    let key = |key: &str| {
+        page.eval(&format!(
+            "window.dispatchEvent(new KeyboardEvent('keydown', {{ key: '{key}', bubbles: true, cancelable: true }}))"
+        ))
+    };
+    key("ArrowRight")?;
+    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"17\"]') !== null")?;
+    key("ArrowLeft")?;
+    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"16\"]') !== null")?;
+    // Over the list, the wheel goes one step a notch, however far the notch would scroll.
+    page.eval("new Promise(resolve => setTimeout(resolve, 900))")?;
+    page.eval(
+        "document.querySelector('.guide-body > ol').dispatchEvent(
+            new WheelEvent('wheel', { deltaY: 250, bubbles: true, cancelable: true }))",
+    )?;
+    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"17\"]') !== null")?;
+    page.eval("new Promise(resolve => setTimeout(resolve, 900))")?;
+    assert!(
+        page.exists("li.step.selected[data-step=\"17\"]")?,
+        "one step, not two"
+    );
+    // Clicking a step on the map picks it and scrolls its row to the line.
+    page.click(".map g.step[data-step=\"18\"]")?;
+    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"18\"]') !== null")?;
+    page.wait_for(
+        "() => Math.abs(document.querySelector('li.step[data-step=\"18\"]').getBoundingClientRect().top - 96) < 4",
+    )?;
+    assert!(
+        page.exists("li.step.selected[data-step=\"18\"]")?,
+        "still 18 after scrolling"
+    );
+    // The last step can reach the scroll line too.
+    let last = tauren.steps.len();
+    page.click(&format!("li.step[data-step=\"{last}\"]"))?;
+    page.wait_for(&format!(
+        "() => Math.abs(document.querySelector('li.step[data-step=\"{last}\"]').getBoundingClientRect().top - 96) < 4"
+    ))?;
+    assert!(page.exists(&format!("li.step.selected[data-step=\"{last}\"]"))?);
+    page.eval("window.scrollTo(0, 0)")?;
+
+    // A step's notes (getting there, kills on the way) sit one under the other.
+    let overlapping = page.eval(
+        "[...document.querySelectorAll('li.step .notes')]
+            .filter(notes => notes.children.length > 1)
+            .filter(notes => {
+                const [first, second] = notes.children;
+                return second.getBoundingClientRect().top < first.getBoundingClientRect().bottom - 1;
+            })
+            .map(notes => notes.closest('li.step').dataset.step)",
+    )?;
+    assert_eq!(overlapping, serde_json::json!([]), "overlapping notes");
+
+    // The target set by hand stays.
+    assert_eq!(page.value("Target level")?, "10");
 
     // Quests up to 2 levels above, put off strongly.
     page.select("Highest quest level", "2")?;
@@ -112,6 +371,8 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         summary.starts_with("Tester: Tauren Hunter level 5"),
         "{summary}"
     );
+    // The target set by hand stays (a new page's defaults are checked at the end).
+    assert_eq!(page.value("Target level")?, "10");
     let replanned = page.plan()?;
     assert_eq!(replanned.title, "Tauren Hunter 1-10 (from level 5)");
     assert!(
@@ -127,6 +388,17 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         .ok_or("the re-planned guide string decodes")?;
     assert!(text.contains("#name Tauren Hunter 1-10 (from level 5) "));
     page.paste_character("")?;
+    page.wait_for("() => document.querySelector('.form input[type=number]').value === '10'")?;
+
+    // A target set by hand stays, all the way to 60, and setting it moves nothing: the Plan
+    // button stays where it was (a warning that appeared there once made you miss it).
+    let button = "document.querySelector('.form > button').getBoundingClientRect().top";
+    let before = page.eval(button)?;
+    page.fill("Target level", "60")?;
+    page.wait_for("() => document.querySelector('.form input[type=number]').value === '60'")?;
+    assert_eq!(page.eval(button)?, before, "the Plan button moved");
+    page.fill("Target level", "10")?;
+    page.wait_for("() => document.querySelector('.form input[type=number]').value === '10'")?;
 
     // Another race starts elsewhere.
     page.select("Race", "Human")?;
@@ -159,6 +431,71 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert!(page.skipped()?.is_empty());
     page.reload()?;
     assert!(page.skipped()?.is_empty(), "unskipping is kept too");
+
+    // A new page's suggested target: 20 for a new character, and for the pasted level 5 one
+    // too (10 levels on only when that's higher).
+    assert_eq!(page.value("Target level")?, "20");
+    page.paste_character(&character())?;
+    page.wait_for("() => document.querySelector('.character-summary') !== null")?;
+    assert_eq!(page.value("Target level")?, "20");
+    page.paste_character("")?;
+    page.wait_for("() => document.querySelector('.character-summary') === null")?;
+    assert_eq!(page.value("Target level")?, "20");
+
+    // A guide of over 250 steps goes to RestedXP in parts, each leading to the next: a copy
+    // button and a string per part (quick: no improvement pass).
+    page.improve(false)?;
+    page.fill("Target level", "25")?;
+    let long = page.plan()?;
+    assert!(
+        long.steps.len() > export::PART_STEPS,
+        "{} steps",
+        long.steps.len()
+    );
+    let buttons = page.eval(
+        "[...document.querySelectorAll('.game-parts li button')].map(button => button.textContent)",
+    )?;
+    let buttons: Vec<&str> = buttons
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|button| button.as_str())
+        .collect();
+    assert!(buttons.len() >= 2, "{buttons:?}");
+    assert!(
+        buttons[0].starts_with(&format!("Copy part 1 of {}: levels 1–", buttons.len())),
+        "{buttons:?}"
+    );
+    assert!(
+        !page.exists("#game-string")?,
+        "no single string for a guide in parts"
+    );
+    let first = page.eval("document.getElementById('game-string-1').value")?;
+    let text = export::decode_game_string(export::GUIDE_PREFIX, first.as_str().unwrap_or_default())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .ok_or("part 1's string decodes")?;
+    assert!(
+        text.contains(", part 1/") && text.contains("\n#next Tauren Hunter 1-25 "),
+        "{text:.300}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the built site (trunk build --release in crates/web); run with --ignored"]
+fn a_failed_load_can_be_retried() -> Result<(), Error> {
+    let url = e2e::serve_failing_once(e2e::dist(), Some("dataset.cbor"))?;
+    let page = Page::open_loading(&url)?;
+    page.wait_for("() => document.querySelector('.status.error .retry') !== null")?;
+    assert!(
+        page.text(".status")?.contains("HTTP 503"),
+        "{}",
+        page.text(".status")?
+    );
+    page.eval("document.querySelector('.status .retry').click()")?;
+    page.wait_for(
+        "() => document.querySelector('.status')?.textContent.startsWith('Quest data:')",
+    )?;
     Ok(())
 }
 
@@ -193,7 +530,7 @@ fn character() -> String {
             ),
         ),
     ]);
-    importer::snapshot::to_string(&Value::Map(vec![
+    exchange::snapshot::to_string(&Value::Map(vec![
         (key("character"), key("Tester")),
         (key("snapshot"), snapshot),
         (key("events"), Value::Array(Vec::new())),

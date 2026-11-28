@@ -78,10 +78,22 @@ impl Simulator<'_> {
                 continue;
             };
             let progress = progress(self, known, quest, &mut counts);
+            // Time runs from 0 now: a timed quest started `limit − left` seconds ago.
+            let accepted_at = match (known.time_limit, quest.time_left) {
+                (Some(limit), Some(left)) => left.min(limit.value) - limit.value,
+                (Some(_), None) => {
+                    notes.push(format!(
+                        "{} is timed, but the snapshot has no timer: assuming all its time is left",
+                        quest.title
+                    ));
+                    0.0
+                }
+                (None, _) => 0.0,
+            };
             log.push(ActiveQuest {
                 id: quest.id,
                 progress,
-                accepted_at: 0.0,
+                accepted_at,
             });
         }
         let bind = snapshot.bind_position;
@@ -97,6 +109,10 @@ impl Simulator<'_> {
                  logout? /reload in game to take a new one"
                     .to_owned(),
             );
+        }
+        if snapshot.race.is_none() {
+            notes
+                .push("the game's race isn't known here; planning with the plan's race".to_owned());
         }
         if snapshot.position.is_none() {
             notes.push("no position in the snapshot; using the plan's start".to_owned());
@@ -122,7 +138,10 @@ impl Simulator<'_> {
 }
 
 /// Progress per dataset objective, matched to the game's objectives by the target's name in
-/// their text, else by position. When the counts differ, what is left follows the game.
+/// their text, else by position. Only objectives of a fitting kind match (a kill to a
+/// "monster" objective, an item to an "item" one), and the closest name wins: "Murloc" takes
+/// "Murloc slain", not "Murloc Streamrunner slain". When the counts differ, what is left
+/// follows the game.
 fn progress(
     simulator: &Simulator<'_>,
     quest: &Quest,
@@ -142,12 +161,21 @@ fn progress(
             .objectives
             .iter()
             .enumerate()
-            .find(|(game, found)| {
-                !used.contains(game) && names.iter().any(|name| mentions(&found.text, name))
+            .filter(|(game, found)| !used.contains(game) && kind_fits(objective, &found.kind))
+            .filter_map(|(game, found)| {
+                let score = names
+                    .iter()
+                    .map(|name| closeness(&found.text, name))
+                    .max()?;
+                (score > 0).then_some((score, game, found))
             })
+            // Highest score; the first in the game's order on a tie.
+            .min_by_key(|(score, game, _)| (std::cmp::Reverse(*score), *game))
+            .map(|(_, game, found)| (game, found))
             .or_else(|| {
                 (snapshot.objectives.len() == quest.objectives.len() && !used.contains(&index))
                     .then(|| (index, &snapshot.objectives[index]))
+                    .filter(|(_, found)| kind_fits(objective, &found.kind))
             });
         let Some((game, found)) = matched else {
             progress.push(0.0);
@@ -167,6 +195,26 @@ fn progress(
         progress.push(done(found, count));
     }
     progress
+}
+
+/// Whether a game objective of this kind ("monster", "item", "object", ...) can be this
+/// dataset objective. Kinds the game reports for anything ("event", "log", none) fit all.
+fn kind_fits(objective: &Objective, kind: &str) -> bool {
+    match kind {
+        "monster" => matches!(
+            objective,
+            Objective::Kill { .. }
+                | Objective::KillAny { .. }
+                | Objective::Talk { .. }
+                | Objective::UseOn { .. }
+        ),
+        "item" => matches!(objective, Objective::Collect { .. }),
+        "object" => matches!(
+            objective,
+            Objective::Interact { .. } | Objective::Collect { .. }
+        ),
+        _ => true,
+    }
 }
 
 /// Progress in dataset units: what is left follows the game's count.
@@ -203,20 +251,114 @@ fn target_names(simulator: &Simulator<'_>, objective: &Objective) -> Vec<String>
             .map(|object| object.name.clone())
             .into_iter()
             .collect(),
-        Objective::Explore { .. } | Objective::Skill { .. } => Vec::new(),
+        Objective::Explore { .. } | Objective::Skill { .. } | Objective::Cast { .. } => Vec::new(),
     }
 }
 
-/// Whether objective text names the target, allowing plurals ("Wolves" for "Wolf").
-fn mentions(text: &str, name: &str) -> bool {
+/// How closely objective text names the target: 3 when its label ("Wolf Pelt" in "Wolf
+/// Pelt: 1/3", "Kobold Vermin" in "Kobold Vermin slain: 3/10") is the name, 2 when it is a
+/// plural of it ("Wolves" for "Wolf"), 1 when the text contains the name or a plural
+/// somewhere, 0 when it doesn't name it.
+fn closeness(text: &str, name: &str) -> u8 {
     let text = text.to_lowercase();
     let name = name.to_lowercase();
-    if text.contains(&name) {
-        return true;
+    if name.is_empty() {
+        return 0;
     }
-    let chars: Vec<(usize, char)> = name.char_indices().collect();
-    (1..=3.min(chars.len().saturating_sub(4))).any(|drop| {
-        let prefix = &name[..chars[chars.len() - drop].0];
-        text.contains(prefix)
+    let label = text
+        .rsplit_once(':')
+        .map_or(text.as_str(), |(label, _)| label);
+    let label = label.trim();
+    let label = label.strip_suffix(" slain").unwrap_or(label).trim();
+    let plurals = plurals(&name);
+    if label == name {
+        3
+    } else if plurals.iter().any(|plural| label == plural) {
+        2
+    } else if contains_word(&text, &name)
+        || plurals.iter().any(|plural| contains_word(&text, plural))
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// English plurals of a name, as quest text writes them: Wolf → Wolves, Harpy → Harpies,
+/// Frenzied Pterrordax → Frenzied Pterrordaxes, Defias Footpad → Defias Footpads.
+fn plurals(name: &str) -> Vec<String> {
+    let mut out = vec![format!("{name}s"), format!("{name}es")];
+    if let Some(stem) = name.strip_suffix('f') {
+        out.push(format!("{stem}ves"));
+    }
+    if let Some(stem) = name.strip_suffix("fe") {
+        out.push(format!("{stem}ves"));
+    }
+    if let Some(stem) = name.strip_suffix('y') {
+        out.push(format!("{stem}ies"));
+    }
+    if let Some(stem) = name.strip_suffix("man") {
+        out.push(format!("{stem}men"));
+    }
+    out
+}
+
+/// Whether `text` contains `word` as whole words: "Murloc" is in "Murloc slain" but not in
+/// "Murlocs" or "Gnoll Murlocker".
+fn contains_word(text: &str, word: &str) -> bool {
+    let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    text.match_indices(word).any(|(start, found)| {
+        boundary(text[..start].chars().next_back())
+            && boundary(text[start + found.len()..].chars().next())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_closest_name_wins() {
+        assert_eq!(closeness("Murloc slain: 3/8", "Murloc"), 3);
+        // Named, but only as part of a longer name: an exact label beats it.
+        assert_eq!(closeness("Murloc Streamrunner slain: 1/8", "Murloc"), 1);
+        assert_eq!(
+            closeness("Murloc Streamrunner slain: 1/8", "Murloc Streamrunner"),
+            3
+        );
+        assert_eq!(
+            closeness("Gnoll Murlocker: 1/8", "Murloc"),
+            0,
+            "not a whole word"
+        );
+        assert_eq!(closeness("Wolf Pelt: 1/3", "Wolf Pelt"), 3);
+        // A wolf is named in "Wolf Pelt", but the pelt is a closer match; the kind check
+        // ("item" against a kill) keeps them apart anyway.
+        assert!(closeness("Wolf Pelt: 1/3", "Wolf") < closeness("Wolf Pelt: 1/3", "Wolf Pelt"));
+        assert_eq!(closeness("Wolves slain: 2/5", "Wolf"), 2);
+        assert_eq!(closeness("Harpies slain: 0/6", "Harpy"), 2);
+        assert_eq!(
+            closeness("Kill the Kobold Vermin: 3/10", "Kobold Vermin"),
+            1
+        );
+        assert_eq!(closeness("Murlocs: 1/3", "Murloc"), 2);
+    }
+
+    #[test]
+    fn kinds_must_fit() {
+        let kill = Objective::Kill {
+            npc: model::NpcId(1),
+            count: model::Sourced::new(5, model::Source::Fixture),
+        };
+        let collect = Objective::Collect {
+            item: model::ItemId(1),
+            count: model::Sourced::new(5, model::Source::Fixture),
+            materials_for: None,
+        };
+        assert!(kind_fits(&kill, "monster"));
+        assert!(!kind_fits(&kill, "item"));
+        assert!(kind_fits(&collect, "item"));
+        assert!(!kind_fits(&collect, "monster"));
+        assert!(kind_fits(&collect, "event"), "unclear kinds fit anything");
+    }
 }

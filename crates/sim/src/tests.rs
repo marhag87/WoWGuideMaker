@@ -12,6 +12,7 @@ use travel::FlightAccess;
 
 use crate::Settings;
 use crate::Simulator;
+use crate::State;
 use crate::Step;
 use crate::StepError;
 use crate::TimeModel;
@@ -197,16 +198,25 @@ fn hearthstone_has_a_cooldown() -> TestResult {
     let data = thornvale();
     let world = World::new(&data);
     let sim = simulator(&world, settings(BROOKMERE, 5));
-    let mut state = sim.start();
+    // A new character's hearthstone is set to where it starts.
+    assert_eq!(sim.start().bind, Some(BROOKMERE));
+    let mut unset = State {
+        bind: None,
+        ..sim.start()
+    };
     assert_eq!(
-        sim.step(&mut state, &Step::Hearth),
+        sim.step(&mut unset, &Step::Hearth),
         Err(StepError::NoBindPoint)
     );
+    let mut state = sim.start();
     sim.step(&mut state, &Step::SetHearth(NpcId(90108)))?;
     let inn = state.position;
     sim.step(&mut state, &Step::GoTo(ABBEY))?;
-    sim.step(&mut state, &Step::Hearth)?;
+    let report = sim.step(&mut state, &Step::Hearth)?;
     assert_eq!(state.position, inn);
+    // What running back instead would take: Brookmere is about 1,000 yards from the abbey.
+    let run = report.run_instead_seconds.ok_or("a run-instead time")?;
+    assert!(run > 100.0 && run < 400.0, "{run}");
     assert!(matches!(
         sim.step(&mut state, &Step::Hearth),
         Err(StepError::HearthOnCooldown(_))
@@ -226,8 +236,8 @@ fn outlevelled_quests_give_less() -> TestResult {
     let (_, reports) = sim
         .run(&[Step::Accept(q(90001)), Step::TurnIn(q(90001))])
         .map_err(|(i, e)| format!("step {i}: {e}"))?;
-    // 40 XP at 10% for a level 1 quest at level 20.
-    assert_eq!(reports[1].xp_gained, 5);
+    // 40 XP at 50% (Forever's floor) for a level 1 quest at level 20.
+    assert_eq!(reports[1].xp_gained, 20);
     Ok(())
 }
 
@@ -562,7 +572,10 @@ fn profession_quests_need_the_profession_learned() -> TestResult {
         sim.step(&mut state, &Step::Accept(q(90001))),
         Err(StepError::MissingProfession { .. })
     ));
-    assert_eq!(sim.profession_trainers(&state), vec![NpcId(90105)]);
+    assert_eq!(
+        sim.profession_trainers(&state, &Default::default()),
+        vec![NpcId(90105)]
+    );
     sim.step(&mut state, &Step::Learn(NpcId(90105)))?;
     assert!(state.professions.contains(&model::Profession::Mining));
     assert_eq!(
@@ -605,6 +618,7 @@ fn a_snapshot_restores_progress_and_reports_differences() -> TestResult {
                 title: "Wolves at the Fence".to_owned(),
                 complete: false,
                 objectives: vec![objective("Young Wolves slain: 3/8", 3, 8)],
+                time_left: None,
             },
             SnapshotQuest {
                 id: q(90005),
@@ -612,12 +626,22 @@ fn a_snapshot_restores_progress_and_reports_differences() -> TestResult {
                 complete: false,
                 // The game wants 12, the dataset 10: 4 of 12 leaves 8.
                 objectives: vec![objective("Kobold Laborer slain: 4/12", 4, 12)],
+                time_left: None,
             },
             SnapshotQuest {
                 id: q(12345),
                 title: "Not in the data".to_owned(),
                 complete: false,
                 objectives: Vec::new(),
+                time_left: None,
+            },
+            SnapshotQuest {
+                id: q(90023),
+                title: "Warm Bread for Brookmere".to_owned(),
+                complete: false,
+                objectives: Vec::new(),
+                // 400 s allowed, 100 left: accepted 300 s ago.
+                time_left: Some(100.0),
             },
         ],
         professions: [(model::Profession::Mining, 1)].into(),
@@ -626,7 +650,8 @@ fn a_snapshot_restores_progress_and_reports_differences() -> TestResult {
     let restored = sim.restore(&snapshot);
     let state = &restored.state;
     assert_eq!((state.level, state.xp), (3, 100));
-    assert_eq!(state.log.len(), 2);
+    assert_eq!(state.log.len(), 3);
+    assert_eq!(state.log[2].accepted_at, -300.0);
     assert!((state.log[0].progress[0] - 3.0).abs() < 1e-3);
     assert!(
         (state.log[1].progress[0] - 2.0).abs() < 1e-3,
@@ -643,8 +668,10 @@ fn a_snapshot_restores_progress_and_reports_differences() -> TestResult {
     assert!(restored.notes.iter().any(|note| note.contains("12345")));
     assert!(restored.notes.iter().any(|note| note.contains("XP table")));
 
-    // Re-planning continues from there: the wolves need 5 more.
+    // Re-planning continues from there: the wolves need 5 more (without the bread, whose
+    // 100 s would run out first).
     let mut state = restored.state;
+    state.log.retain(|active| active.id != q(90023));
     let rest = sim.step(&mut state, &Step::Complete(q(90002)))?;
     assert_eq!(rest.kills, 5);
     Ok(())
@@ -754,5 +781,215 @@ fn skill_objectives_take_time_and_materials_can_be_on_hand() -> TestResult {
     // 19 skill points at the default 30 s each, either way.
     assert!(on_hand >= 19.0 * 30.0, "{on_hand}");
     assert!(farmed > on_hand, "{farmed} vs {on_hand}");
+    Ok(())
+}
+
+#[test]
+fn respawns_are_awaited_at_the_biggest_camp() -> TestResult {
+    let mut data = thornvale();
+    // Young Wolves: a camp of 5, and a single wolf a short walk away. They respawn slowly, so
+    // the planner walks to the single wolf, then waits for the rest at the camp of 5.
+    let wolves = data.npcs.get_mut(&NpcId(90120)).ok_or("Young Wolf")?;
+    let mut spawns: Vec<Position> = (0..5)
+        .map(|i| Position::new(MapId(0), 300.0 + 15.0 * i as f32, 600.0))
+        .collect();
+    spawns.push(Position::new(MapId(0), 650.0, 600.0));
+    wolves.spawns = spawns;
+    wolves.respawn = Some(model::Sourced::new(600.0, model::Source::Fixture));
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 1));
+    let mut state = sim.start();
+    for step in [
+        Step::Accept(q(90001)),
+        Step::TurnIn(q(90001)),
+        Step::Accept(q(90002)),
+    ] {
+        sim.step(&mut state, &step)?;
+    }
+    let report = sim.step(&mut state, &Step::Complete(q(90002)))?;
+    assert_eq!(report.kills, 8);
+    // 2 kills beyond the 6 spawns: 600 s ÷ 5 each at the big camp, not 600 s each at the
+    // single wolf.
+    assert!(report.seconds < 900.0, "{}", report.seconds);
+    let last = report.waypoints.last().ok_or("waypoints")?;
+    assert!(
+        last.x < 400.0,
+        "waits at the camp of 5: {:?}",
+        report.waypoints
+    );
+    Ok(())
+}
+
+#[test]
+fn spread_out_objects_are_used_camp_by_camp() -> TestResult {
+    let mut data = thornvale();
+    // Six uses of the Arcane Focus, found in three pairs 300 yards apart.
+    let focus = data
+        .objects
+        .get_mut(&model::ObjectId(90204))
+        .ok_or("Arcane Focus")?;
+    focus.spawns = (0..3)
+        .flat_map(|camp| {
+            let x = 400.0 + 300.0 * camp as f32;
+            [
+                Position::new(MapId(0), x, 640.0),
+                Position::new(MapId(0), x + 20.0, 650.0),
+            ]
+        })
+        .collect();
+    let quest = data.quests.get_mut(&q(90010)).ok_or("Arcane Study")?;
+    if let Some(model::Objective::Interact { count, .. }) = quest.objectives.first_mut() {
+        count.value = 6;
+    }
+    let world = World::new(&data);
+    let mut mage = settings(ABBEY, 4);
+    mage.class = Class::Mage;
+    let sim = simulator(&world, mage);
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::Accept(q(90010)))?;
+    let report = sim.step(&mut state, &Step::Complete(q(90010)))?;
+    assert_eq!(report.waypoints.len(), 3, "{:?}", report.waypoints);
+    // Waiting at one pair would take 4 uses × 300 s ÷ 2.
+    assert!(report.seconds < 300.0, "{}", report.seconds);
+    Ok(())
+}
+
+#[test]
+fn reports_say_where_the_work_was_done() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 1));
+    let (_, reports) = sim
+        .run(&[
+            Step::Accept(q(90001)),
+            Step::TurnIn(q(90001)),
+            Step::Accept(q(90002)),
+            Step::Complete(q(90002)),
+        ])
+        .map_err(|(i, e)| format!("step {i}: {e}"))?;
+    assert!(reports[0].areas.is_empty(), "accepting works nowhere");
+    let wolves = &reports[3].areas;
+    assert!(!wolves.is_empty(), "the wolf camp");
+    for area in wolves {
+        assert!(area.radius >= 15.0 && area.radius <= 400.0, "{area:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn spells_are_cast_right_where_you_are() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(
+        &world,
+        Settings {
+            race: Race::NightElf,
+            ..settings(ABBEY, 1)
+        },
+    );
+    let rite = QuestId(90026);
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::Accept(rite))?;
+    let report = sim.step(&mut state, &Step::Complete(rite))?;
+    // Two casts, no travel.
+    assert_eq!(report.travel_seconds, 0.0);
+    assert_eq!(report.seconds, 2.0 * TimeModel::default().cast_seconds);
+    assert_eq!(report.position, state.position);
+    sim.step(&mut state, &Step::TurnIn(rite))?;
+    assert!(state.completed.contains(&rite));
+    Ok(())
+}
+
+#[test]
+fn a_new_character_knows_its_home_city_flight_point() {
+    // Thornvale has no Stormwind: add it, far from everything.
+    let mut data = thornvale();
+    let stormwind = model::TaxiNodeId(2);
+    data.taxi_nodes.insert(
+        stormwind,
+        model::TaxiNode {
+            id: stormwind,
+            name: "Stormwind, Elwynn".to_owned(),
+            position: Position::new(MapId(0), -9000.0, -9000.0),
+            faction: Some(model::Faction::Alliance),
+        },
+    );
+    let world = World::new(&data);
+    let known = |race, flights| {
+        simulator(
+            &world,
+            Settings {
+                race,
+                flights,
+                ..settings(BROOKMERE, 1)
+            },
+        )
+        .start()
+        .flights
+    };
+    let brookmere = model::TaxiNodeId(901);
+    assert_eq!(
+        known(Race::Human, FlightAccess::Known(Default::default())),
+        [stormwind].into()
+    );
+    assert_eq!(
+        known(Race::Human, FlightAccess::Known([brookmere].into())),
+        [stormwind, brookmere].into()
+    );
+    assert!(known(Race::Human, FlightAccess::None).is_empty());
+    // A dwarf's home is Ironforge, which Thornvale hasn't got either.
+    assert!(known(Race::Dwarf, FlightAccess::Known(Default::default())).is_empty());
+}
+
+#[test]
+fn flights_need_their_flight_paths_learned() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(
+        &world,
+        Settings {
+            flights: FlightAccess::Known(Default::default()),
+            ..settings(BROOKMERE, 5)
+        },
+    );
+    let highport = Position::new(MapId(0), 5980.0, 2020.0);
+    let state = sim.start();
+    assert!(state.flights.is_empty());
+    assert!(
+        !sim.route(&state, &highport)
+            .ok_or("route")?
+            .legs
+            .iter()
+            .any(|leg| matches!(leg, travel::Leg::Fly { .. })),
+        "nothing known: no flying"
+    );
+    // Brookmere's flight master, then Highport's: now the flight between them is open.
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::FlightPath(NpcId(90109)))?;
+    assert!(state.flights.contains(&model::TaxiNodeId(901)));
+    assert_eq!(
+        sim.step(&mut state, &Step::FlightPath(NpcId(90109))),
+        Err(StepError::FlightPathKnown(NpcId(90109)))
+    );
+    assert_eq!(
+        sim.flight_masters(&state)
+            .into_iter()
+            .map(|(npc, _)| npc)
+            .collect::<Vec<_>>(),
+        vec![NpcId(90111)]
+    );
+    sim.step(&mut state, &Step::FlightPath(NpcId(90111)))?;
+    let back = Position::new(MapId(0), 1380.0, 280.0);
+    assert!(
+        sim.route(&state, &back)
+            .ok_or("route")?
+            .legs
+            .iter()
+            .any(|leg| matches!(leg, travel::Leg::Fly { .. })),
+        "both known: flies back"
+    );
+    // Knowing them all needs no flight paths.
+    let all = simulator(&world, settings(BROOKMERE, 5));
+    assert!(all.flight_masters(&all.start()).is_empty());
     Ok(())
 }

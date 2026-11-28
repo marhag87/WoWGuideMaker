@@ -15,12 +15,12 @@ A `Network` is built for one traveller situation:
 - which flight points can be used: `FlightAccess::All`, `None`, or a `Known` set.
 
 It collects **hubs** (usable flight nodes and transport docks) and precomputes the fastest
-time between every pair with Floyd–Warshall (about 150 hubs). Three kinds of link connect hubs:
+time between every pair with Floyd–Warshall (60 to 90 hubs with the full flight network). Three kinds of link connect hubs:
 
 | Link | Time |
 |---|---|
 | Running (same map) | distance × `winding` ÷ speed. Speed is `run_speed`, plus `mount_bonus` when mounted |
-| Flight path | measured time, or length ÷ `flight_speed`, plus `flight_overhead` |
+| Flight | the fastest chain of flight paths, connections included: measured times, or length ÷ `flight_speed`, plus `flight_overhead` once per flight (not per hop) |
 | Boat / zeppelin / airship | `transport_wait` + distance ÷ `transport_speed`, or `transport_crossing` between maps |
 
 A query from A to B takes the best of two options:
@@ -38,16 +38,26 @@ pickups along the way follow the real path. They are hand-made, in
 `data/forever/enclosures.ron`; see [data-sources.md](data-sources.md#enclosures).
 
 **Plainsrunning** (Forever's Tauren racial): running speed builds up by 2% every 5 s, up to
-+60% after 150 s. Every run leg starts from no bonus, since fights and stops reset it. Assumed
++60% after 150 s. Every run leg starts from no bonus, since stops reset it; kills on the way
+in the middle of a leg don't (a simplification). Assumed
 not to apply when mounted **(verify)**.
 
 **First measurement:** Camp Narache to Kaga Wildhoof in Bloodhoof took 2:40 on foot with
 Plainsrunning. With the mesa's exit and winding 1.3 the model predicts 2:33. A straight line
 would have predicted about 1:05.
 
-The simulator keeps two networks, walking and riding, and switches when the character reaches
-`mount_level`. **Flight point discovery is not modelled yet:** a route uses either all of the
-faction's flight points or none.
+The simulator keeps networks for walking and riding, and switches when the character reaches
+`mount_level`.
+
+**Flight points:** the state holds the flight points the character knows (`State::flights`),
+and flights only connect those. With `FlightAccess::All` that is every flight point of the
+faction from the start; with `None`, none; with `Known(set)` the set plus the race's home
+city's (`Race::home_flight_point`: Stormwind, Ironforge for dwarves and gnomes, Rut'theran
+Village **(verify)**, Undercity, Thunder Bluff, Orgrimmar for orcs and trolls; none yet for
+Skyborne), and
+`Step::FlightPath(npc)` goes to a flight master and learns its flight point (the accept time,
+4 s). Networks are built when first needed, one per set of known flight points, walking and
+riding, and kept for the simulator's lifetime.
 
 ## World (`sim::World`)
 
@@ -55,12 +65,15 @@ Built once from the dataset:
 
 - **Hotspots:** each NPC's and object's spawns are clustered greedily into groups. Spawns within
   200 yards of the densest spawn form a group, and that repeats on the rest. Each hotspot keeps
-  its center, spawn count and average spacing between spawns.
+  its center, spawn count, average spacing between spawns, and radius (to its farthest spawn,
+  at least 15 yards). Spawns listed twice at exactly
+  the same spot count once (QuestieDB has some, mostly herbs and ores). A grid makes this fast:
+  about 0.1 s for the whole dataset.
 - **Drop tables:** for each NPC and object, the items it gives and the expected chance per kill
   or use. With a known sample size, the chance is the mean of a Beta posterior under a uniform
-  prior, so small samples count for less.
+  prior, so small samples count for less. No chance counts as less than 1%.
 - **Quest XP estimates:** quests imported with no XP (`Heuristic`, value 0) get the median XP of
-  quests at the same level.
+  quests at the same level, or at the nearest level that has XP data (the higher one on a tie).
 
 ## State
 
@@ -76,7 +89,9 @@ struct State {
     log: Vec<ActiveQuest>,      // ≤ 40, with progress per objective
     completed: BTreeSet<QuestId>,
     trained_level: u8,          // level class spells were last trained at
-    cleared: Vec<Cleared>,      // spawns killed on the way, until they respawn
+    professions: BTreeSet<Profession>,      // learned
+    skills: BTreeMap<Profession, u16>,      // skill levels the route has raised
+    cleared: Vec<Cleared>,      // spawns killed (on the way or at a camp), until they respawn
 }
 ```
 
@@ -106,8 +121,9 @@ see `routes/`.
 2. log not full (40);
 3. minimum level;
 4. race and class;
-5. `all_of` and `any_of` prerequisites;
-6. `exclusive_with`.
+5. the profession it needs, learned;
+6. `all_of` and `any_of` prerequisites;
+7. `exclusive_with`.
 
 A failing step returns a `StepError` and leaves the state unchanged.
 
@@ -139,18 +155,24 @@ kills), then is accepted there.
 | `Talk` | Travel to the NPC and talk (`accept_seconds`) |
 | `UseOn` | Use the item on creatures at their best hotspot (`use_on_seconds`, 15 s, verify), without killing: no kill XP, and kills elsewhere don't count |
 | `Skill` | Raise the profession from its current skill: points × `skill_point_seconds` (Fishing 19 s, measured: 6 minutes for 1 to 20; others 30 s, verify). Buying a fishing pole isn't modelled |
+| `Cast` | Cast the spell right where the character is: `cast_seconds` (3 s, verify), no travel. A spell that must be cast in a particular place isn't modelled (only Skyborne's Falling With Style asks for one) |
 
 - **Choosing a hotspot:** the score is travel time minus a minute per spawn beyond the first
-  (counting at most 10), so a big camp a little further away beats one nearby mob.
+  (counting at most 10, and no more than the kills or uses still needed), so a big camp a little
+  further away beats one nearby mob, but a single kill doesn't send you to a far camp.
 - **Shared credit:** every kill or use credits **all** active quests that want that NPC, object
   or its drops. Drops are split across the group. This is how overlapping quests get done
   together.
-- **Roaming:** when more kills are needed than a camp has spawns, the simulator either walks to
-  the nearest camp not visited yet or waits for respawns, whichever costs less per kill
-  (waiting: respawn time ÷ camp size, `default_respawn` when the data has none). Spread-out
-  mobs like Mulgore's swoops are hunted camp by camp. The camps visited are reported as
-  waypoints, and guides show them: a `#loop` of `.goto` waypoints in RestedXP, "→" in
-  Markdown.
+- **Roaming:** when more kills or uses are needed than a camp has spawns, the simulator either
+  walks to the nearest camp not visited yet or waits for respawns, whichever costs less per
+  kill. Waiting happens at the **biggest camp visited** (respawn time ÷ its size,
+  `default_respawn` when the data has none), going back there if needed. Objects work the same
+  way as mobs. Spread-out mobs like Mulgore's swoops are hunted camp by camp. The camps visited
+  are reported as waypoints, and guides show them: a `#loop` of `.goto` waypoints in RestedXP,
+  "→" in Markdown.
+- **Choosing a source:** an item's drop, object and vendor sources are costed with the same camp
+  plan as the work itself (travel, roaming and respawn waits), and the cheapest is used. A
+  `KillAny` objective picks its NPC the same way.
 - **Expected amounts can be fractional,** e.g. 1.03 kills for a 97% drop. Time, XP and credit
   all use the fraction. Once its expected work is done, the objective counts as complete.
 
@@ -163,14 +185,16 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
   as long as killing one still advances an unfinished objective: a kill target, or a drop for a
   collect objective. Items a vendor sells don't count. Elites are skipped solo.
 - **Cost:** the fight plus the detour there and back. XP and shared credit work as usual.
-- **Respawns:** a spawn killed on the way stays dead until its respawn time has passed
-  (`State::cleared`).
+- **Respawns:** a spawn killed on the way, or at a camp, stays dead until its respawn time has
+  passed (`State::cleared`). Camps count only their living spawns. Kills on the way are stamped
+  after the travel time of their leg.
 - **On the way to a camp:** travel to a camp kills other quests' mobs as usual (quilboars for
   Rite of Strength on the way to Chief Sharptusk), but skips mobs that count for the objective
   being worked there, so those kills aren't counted twice.
 - **Reports:** `StepReport::en_route` lists the kills per NPC and the objectives they counted
   for. `en_route_seconds` and `en_route_xp` keep their time and XP apart, so the planner can
-  judge a step without the work it did for other quests.
+  judge a step without the work it did for other quests. `StepReport::areas` lists where the
+  step's own work was done (each camp's center and radius, explore spots), for guide maps.
 
 ## Time model (`sim::TimeModel`)
 
@@ -195,21 +219,34 @@ measured flights.
 | Kill on the way | mobs within 40 yd of a running leg |
 | Training | 10 s at the trainer |
 | Pace | 1.0; a player's own factor on kill times, from calibration (`wgm replan --use-pace`) |
+| NPC factor | none; per-NPC kill time multipliers, from re-planning adjustments (`slower`) |
 
 Walking between mobs inside a hotspot adds the hotspot's spacing × winding ÷ run speed per kill.
+That, and the detours for kills on the way, are on foot even when mounted: you fight
+dismounted, and the walks are short.
 
-## XP rules (`sim::xp`), Classic Era, all **(verify)** for Forever
+Distances are computed in `f64` with a plain square root, not `hypot`, so native and WASM
+builds round them the same way and give identical plans.
+
+## XP rules (`sim::xp`)
+
+Classic Era values, all **(verify)** for Forever, except the quest XP falloff and rounding.
 
 - **Level table:** Classic XP per level, 400 at level 1 up to 209,800 at 59, totalling 4,084,700
   from 1 to 60. Level cap 60.
-- **Quest XP falloff:** full while the player is at most 5 levels above the quest. Then 80, 60,
-  40 and 20% for 6 to 9 levels above, and 10% beyond. Rounded to a multiple of 5.
+- **Quest XP falloff (Forever):** full while the player is at most 5 levels above the quest.
+  Then 80% and 60% for 6 and 7 levels above, and 50% from 8 on (Classic Era goes down to 10%).
+  Rounded as the game does: to 5 up to 100 XP, to 10 up to 500, to 25 up to 1000, and to 50
+  above. Both come from Questie's `QuestieXP.lua` (`getAdjustedXP`), which has a Forever branch.
 - **Mob XP:**
   - base `level × 5 + 45`;
   - higher mobs: +5% per level, counting at most 4 levels;
   - lower mobs: `× (1 − difference ÷ zero_difference(level))`;
   - gray mobs give 0;
-  - elites ×2.
+  - elites ×2;
+  - an NPC with a level range (3 to 4) gives the average XP over its levels, each equally
+    likely. Rounding the mean level would always count the higher level, which nearly doubles
+    XP close to gray.
 - **Group:** kill XP × group bonus (1.0, 1.0, 1.166, 1.3, 1.4 for 1 to 5 players), then split
   between members.
 - **Rested XP:** doubles kill XP until the pool runs out.
@@ -222,10 +259,10 @@ Northshire to Goldshire, 13 quests long.
 - **Prerequisites:** writing it, the simulator's prerequisite checks caught three ordering rules
   from QuestieDB, e.g. that Simple Letter needs Kobold Camp Cleanup first. The route now
   follows the data.
-- **Prediction:** with the real dataset, 39:55 to Goldshire at level 5 (62%). Players typically
-  take 25 to 45 minutes, so the prediction is plausible, probably slightly slow.
-- **Test:** `crates/sim/tests/real_route.rs` replays it when `WGM_DATASET` is set, and checks
-  15 to 60 minutes and level 5 to 6.
+- **Prediction:** with the real dataset, 42:26 to Goldshire at level 5 (62%). Players typically
+  take 25 to 45 minutes, so the prediction is plausible, probably slow.
+- **Test:** `crates/sim/tests/real_route.rs` replays it (`WGM_DATASET`, `-- --ignored`), and
+  checks 15 to 60 minutes and level 5 to 6.
 
 ```
 cargo run --release -p cli -- simulate --dataset out/dataset.ron --route routes/northshire-human-warrior.ron
@@ -233,7 +270,6 @@ cargo run --release -p cli -- simulate --dataset out/dataset.ron --route routes/
 
 ## Not modelled yet
 
-- Flight point discovery: flights are all-or-nothing per route.
 - Bag space, gear effects of reward items, and the effect of trained skills. Training is a
   planner rule (see [planner.md](planner.md#class-training)); it costs time but changes
   nothing else. Its gold cost isn't modelled either.
@@ -241,8 +277,8 @@ cargo run --release -p cli -- simulate --dataset out/dataset.ron --route routes/
 - Hearthstone use by the planner (the simulator supports it).
 - Mounts: there's no gold cost; the character simply rides from `mount_level`.
 - Deaths, and competition from other players.
-- Performance: `World::new` clusters every NPC's spawns, about 2 seconds on the full dataset.
-  States clone `Vec`s and `BTreeSet`s. Both need work before the planner's search loop.
+- Performance: states clone `Vec`s and `BTreeSet`s, about 1–5% of a step's cost. Travel
+  queries are most of it (5–7 µs each), and need work before the planner's search loop.
 
 ## Valuing class quests and gear (planned)
 

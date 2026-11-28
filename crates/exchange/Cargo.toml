@@ -1,0 +1,20 @@
+[package]
+name = "exchange"
+description = "Strings and tables shared with the game: guide and character strings, the addon's snapshots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+ciborium.workspace = true
+flate2.workspace = true
+model.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+testresult.workspace = true
+
+[lints]
+workspace = true

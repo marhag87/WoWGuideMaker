@@ -289,6 +289,22 @@
             requirements: (classes: [Hunter]),
             provided_items: [90314],
         ),
+        (
+            // Cast two spells wherever you are: covers `Cast` (as Forever's The Goddess
+            // Provides). Night elves only, so the Human tests never see it.
+            id: 90026,
+            name: "Moonlit Rite",
+            level: 1,
+            min_level: 1,
+            xp: (value: 40, source: Fixture),
+            starts: [Npc(90101)],
+            ends: [Npc(90101)],
+            objectives: [
+                Cast(spell: 1259799, text: Some("Cast Elune's Light and Shadowmeld.")),
+                Cast(spell: 20580, text: Some("Cast Elune's Light and Shadowmeld.")),
+            ],
+            requirements: (races: [NightElf]),
+        ),
     ],
     npcs: [
         // Thornvale Abbey

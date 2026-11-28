@@ -1,0 +1,25 @@
+// Plan request: a solo Night Elf Hunter from Shadowglen to level 60 (in 10-level segments,
+// the default), to compare with the reference run in
+// data/reference/classic-era-ssf-nightelf-hunter.ron:
+//
+//   wgm plan --dataset out/dataset.ron --plan plans/long/nightelf-hunter-1-60.ron
+//     --compare data/reference/classic-era-ssf-nightelf-hunter.ron
+//
+// Kept out of plans/ itself: the baseline test plans every file there, and this one takes
+// about 3 minutes.
+(
+    name: "Night Elf Hunter 1-60",
+    settings: (
+        race: NightElf,
+        class: Hunter,
+        group_size: 1,
+        flights: Known([]),
+        start: (map: 1, x: 10311.3, y: 832.46),
+        start_level: 1,
+        professions: [],
+    ),
+    options: (
+        target_level: 60,
+        segment_levels: 10,
+    ),
+)

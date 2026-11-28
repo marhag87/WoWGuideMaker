@@ -1,7 +1,8 @@
-//! Calibration from play: compare when the player really turned quests in (the addon's event
-//! log) with when the route they followed predicted it.
+//! Calibration from play: compare when the player really accepted and turned in quests (the
+//! addon's event log) with when the route they followed predicted it.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use model::EventKind;
 use model::GameEvent;
@@ -21,11 +22,11 @@ pub struct Pace {
     /// Seconds of play compared, real and predicted.
     pub real: f32,
     pub predicted: f32,
-    /// Turn-ins found in both the log and the route.
+    /// Accepts and turn-ins found in both the log and the route.
     pub matched: usize,
     /// Intervals between them that were used (breaks left out).
     pub intervals: usize,
-    /// The route's predicted level at the last matched turn-in, and the real one.
+    /// The route's predicted level at the last matched accept or turn-in, and the real one.
     pub predicted_level: u8,
     pub real_level: u8,
 }
@@ -41,6 +42,36 @@ pub struct Predictions {
     pub start_time: Option<i64>,
     /// Each turn-in: the quest, predicted seconds from the guide's start, predicted level.
     pub turn_ins: Vec<(QuestId, f32, u8)>,
+    /// Each accept, the same way. Older guides have none: then only turn-ins compare, and a
+    /// guide from a fresh character loses its first stretch, up to the first turn-in.
+    #[serde(default)]
+    pub accepts: Vec<(QuestId, f32, u8)>,
+    /// The plan's total XP (from level 1) at each accept, to compare with the XP the addon
+    /// logged there. Older guides have none.
+    #[serde(default)]
+    pub accept_xp: BTreeMap<QuestId, u64>,
+    /// The plan's XP reward for each turn-in, kills on the way left out.
+    #[serde(default)]
+    pub rewards: BTreeMap<QuestId, u32>,
+}
+
+/// XP from kills between two accepts, the player's and the plan's: what the XP gained
+/// between them leaves once the quest rewards turned in between are taken off. Accepts
+/// don't change XP, so the XP logged at them is exact.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KillXp {
+    pub real: u64,
+    pub predicted: u64,
+    /// The accepts compared from and to.
+    pub from: QuestId,
+    pub to: QuestId,
+}
+
+impl KillXp {
+    /// The player's kill XP over the plan's: 0.8 means 20% less than predicted.
+    pub fn ratio(&self) -> f32 {
+        self.real as f32 / (self.predicted.max(1) as f32)
+    }
 }
 
 impl Predictions {
@@ -61,20 +92,42 @@ impl Predictions {
                     _ => None,
                 })
                 .collect(),
+            accepts: reports
+                .iter()
+                .filter_map(|report| match report.step {
+                    Step::Accept(id) => Some((id, report.time, report.level)),
+                    _ => None,
+                })
+                .collect(),
+            accept_xp: reports
+                .iter()
+                .filter_map(|report| match report.step {
+                    Step::Accept(id) => Some((
+                        id,
+                        crate::xp::total_to_reach(report.level) + u64::from(report.xp),
+                    )),
+                    _ => None,
+                })
+                .collect(),
+            rewards: reports
+                .iter()
+                .filter_map(|report| match report.step {
+                    Step::TurnIn(id) => {
+                        Some((id, report.xp_gained.saturating_sub(report.en_route_xp)))
+                    }
+                    _ => None,
+                })
+                .collect(),
         }
     }
 }
 
-/// Compare logged turn-ins with a guide's predictions. With a start time, only turn-ins after
-/// it count, and the time from the start to the first one counts too. `None` when the matched
-/// play is under a minute.
-pub fn pace(events: &[GameEvent], predictions: &Predictions) -> Option<Pace> {
-    let predicted: BTreeMap<QuestId, (f32, u8)> = predictions
-        .turn_ins
-        .iter()
-        .map(|&(id, time, level)| (id, (time, level)))
-        .collect();
-    let matched: Vec<(i64, u8, f32, u8)> = events
+/// Kill XP between the first and the last accept the log and the plan share (after the
+/// guide's start, each quest's first accept), when the addon logged the XP at both. `None`
+/// with fewer than two, or for older guides and logs without XP.
+pub fn kill_xp(events: &[GameEvent], predictions: &Predictions) -> Option<KillXp> {
+    let mut seen = BTreeSet::new();
+    let accepts: Vec<(&GameEvent, QuestId, u64)> = events
         .iter()
         .filter(|event| {
             predictions
@@ -82,11 +135,84 @@ pub fn pace(events: &[GameEvent], predictions: &Predictions) -> Option<Pace> {
                 .is_none_or(|start| event.time >= start)
         })
         .filter_map(|event| match event.kind {
-            EventKind::TurnIn(id) => {
-                let (time, level) = *predicted.get(&id)?;
-                Some((event.time, event.level, time, level))
+            EventKind::Accept(id) if seen.insert(id) => {
+                let real = crate::xp::total_to_reach(event.level) + u64::from(event.xp?);
+                predictions.accept_xp.get(&id)?;
+                Some((event, id, real))
             }
             _ => None,
+        })
+        .collect();
+    let (&(first, from, real_from), &(last, to, real_to)) = (accepts.first()?, accepts.last()?);
+    if last.time <= first.time {
+        return None;
+    }
+    // The player's quest XP: the rewards logged at turn-ins in between.
+    let real_rewards: u64 = events
+        .iter()
+        .filter(|event| event.time > first.time && event.time <= last.time)
+        .filter(|event| matches!(event.kind, EventKind::TurnIn(_)))
+        .filter_map(|event| event.gained)
+        .map(u64::from)
+        .sum();
+    // The plan's: its turn-ins between the two accepts' predicted times.
+    let predicted_at = |id: QuestId| {
+        predictions
+            .accepts
+            .iter()
+            .find(|(accepted, ..)| *accepted == id)
+            .map(|&(_, time, _)| time)
+    };
+    let (start, end) = (predicted_at(from)?, predicted_at(to)?);
+    let predicted_rewards: u64 = predictions
+        .turn_ins
+        .iter()
+        .filter(|&&(_, time, _)| time > start && time <= end)
+        .filter_map(|(id, ..)| predictions.rewards.get(id))
+        .map(|&reward| u64::from(reward))
+        .sum();
+    let predicted_gain = predictions.accept_xp[&to].saturating_sub(predictions.accept_xp[&from]);
+    Some(KillXp {
+        real: real_to
+            .saturating_sub(real_from)
+            .saturating_sub(real_rewards),
+        predicted: predicted_gain.saturating_sub(predicted_rewards),
+        from,
+        to,
+    })
+}
+
+/// Compare logged accepts and turn-ins with a guide's predictions, from the first one matched:
+/// for a guide from a fresh character, that is the first accept. With a start time (a
+/// re-planned guide), only events after it count, and the time from the start to the first
+/// one counts too. A quest's first accept and first turn-in count, not repeats. `None` when
+/// the matched play is under a minute.
+pub fn pace(events: &[GameEvent], predictions: &Predictions) -> Option<Pace> {
+    let table = |list: &[(QuestId, f32, u8)]| -> BTreeMap<QuestId, (f32, u8)> {
+        list.iter()
+            .map(|&(id, time, level)| (id, (time, level)))
+            .collect()
+    };
+    let accepts = table(&predictions.accepts);
+    let turn_ins = table(&predictions.turn_ins);
+    let mut seen = BTreeSet::new();
+    let matched: Vec<(i64, u8, f32, u8)> = events
+        .iter()
+        .filter(|event| {
+            predictions
+                .start_time
+                .is_none_or(|start| event.time >= start)
+        })
+        .filter_map(|event| {
+            // (turned in, quest): the first accept and the first turn-in of each quest.
+            let (key, predicted) = match event.kind {
+                EventKind::Accept(id) => ((false, id), accepts.get(&id)),
+                EventKind::TurnIn(id) => ((true, id), turn_ins.get(&id)),
+                _ => return None,
+            };
+            let &(time, level) = predicted?;
+            seen.insert(key)
+                .then_some((event.time, event.level, time, level))
         })
         .collect();
     // With a known start, it is the first point to compare from.
@@ -144,6 +270,8 @@ mod tests {
             travel_seconds: 0.0,
             waypoints: Vec::new(),
             rides: Vec::new(),
+            areas: Vec::new(),
+            run_instead_seconds: None,
         }
     }
 
@@ -152,7 +280,55 @@ mod tests {
             time,
             kind: EventKind::TurnIn(QuestId(id)),
             level,
+            xp: None,
+            gained: None,
+            played: None,
         }
+    }
+
+    #[test]
+    fn kill_xp_is_what_quest_rewards_leave_between_two_accepts() {
+        // The plan: accept 1 at 10 s with 100 XP, turn in 2 for 300 XP, accept 3 at 500 s with
+        // 900 XP in all: 500 from kills.
+        let step = |step: Step, time: f32, level: u8, xp: u32, gained: u32| StepReport {
+            step,
+            time,
+            level,
+            xp,
+            xp_gained: gained,
+            ..turn_in(0, 0.0, 1)
+        };
+        let route = [
+            step(Step::Accept(QuestId(1)), 10.0, 1, 100, 0),
+            step(Step::TurnIn(QuestId(2)), 300.0, 2, 0, 300),
+            step(Step::Accept(QuestId(3)), 500.0, 2, 500, 0),
+        ];
+        let predictions = Predictions::from_reports("test", 1, None, &route);
+        assert_eq!(predictions.rewards[&QuestId(2)], 300);
+        // The player: 100 XP at the first accept, the same reward, 700 in all at the second
+        // (level 2 starts at 400): 300 from kills, 60% of the plan's.
+        let logged = |kind, time, level, xp, gained| GameEvent {
+            time,
+            kind,
+            level,
+            xp: Some(xp),
+            gained,
+            played: None,
+        };
+        let log = [
+            logged(EventKind::Accept(QuestId(1)), 1000, 1, 100, None),
+            logged(EventKind::TurnIn(QuestId(2)), 1200, 1, 380, Some(300)),
+            logged(EventKind::Accept(QuestId(3)), 1500, 2, 300, None),
+        ];
+        let kills = kill_xp(&log, &predictions).expect("two accepts with XP");
+        assert_eq!((kills.real, kills.predicted), (300, 500));
+        assert!((kills.ratio() - 0.6).abs() < 1e-6);
+        // Without XP in the log (older addons): nothing to compare.
+        let old: Vec<GameEvent> = log
+            .iter()
+            .map(|event| GameEvent { xp: None, ..*event })
+            .collect();
+        assert_eq!(kill_xp(&old, &predictions), None);
     }
 
     #[test]
@@ -182,6 +358,38 @@ mod tests {
         let predictions = Predictions::from_reports("test", 1, None, &route);
         assert_eq!(pace(&[event(1, 0, 2), event(2, 40, 2)], &predictions), None);
         assert_eq!(pace(&[event(1, 0, 2)], &predictions), None);
+    }
+
+    #[test]
+    fn a_fresh_guide_counts_from_its_first_accept() {
+        // Accept at 7 s, turn in at 307 s predicted; really 240 s apart. Before, only turn-ins
+        // counted, and the stretch up to the first one was lost.
+        let mut accept = turn_in(1, 7.0, 1);
+        accept.step = Step::Accept(QuestId(1));
+        let route = [accept, turn_in(1, 307.0, 2)];
+        let predictions = Predictions::from_reports("test", 1, None, &route);
+        assert_eq!(predictions.accepts, [(QuestId(1), 7.0, 1)]);
+        let accepted = |time| GameEvent {
+            time,
+            kind: EventKind::Accept(QuestId(1)),
+            level: 1,
+            xp: None,
+            gained: None,
+            played: None,
+        };
+        // Accepted again after abandoning it: only the first accept counts.
+        let log = [accepted(1000), accepted(1100), event(1, 1240, 2)];
+        let pace = pace(&log, &predictions).expect("comparable");
+        assert_eq!((pace.matched, pace.intervals), (2, 1));
+        assert!((pace.factor - 0.8).abs() < 1e-4, "{pace:?}");
+    }
+
+    #[test]
+    fn older_predictions_without_accepts_still_load() -> testresult::TestResult {
+        let old = "(name: \"old\", version: 3, start_time: None, turn_ins: [(1, 100.0, 2)])";
+        let predictions: Predictions = ron::from_str(old)?;
+        assert!(predictions.accepts.is_empty());
+        Ok(())
     }
 
     #[test]

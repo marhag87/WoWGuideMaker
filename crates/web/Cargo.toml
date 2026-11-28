@@ -8,15 +8,17 @@ publish.workspace = true
 
 [dependencies]
 ciborium.workspace = true
+exchange.workspace = true
 export.workspace = true
 gloo.workspace = true
-importer.workspace = true
+js-sys.workspace = true
 model.workspace = true
 planner.workspace = true
+serde.workspace = true
 sim.workspace = true
 travel.workspace = true
 wasm-bindgen.workspace = true
-web-sys = { workspace = true, features = ["Clipboard", "HtmlAnchorElement", "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "Navigator"] }
+web-sys = { workspace = true, features = ["Clipboard", "DomRect", "Element", "HtmlAnchorElement", "HtmlElement", "KeyboardEvent", "WheelEvent", "NodeList", "ScrollBehavior", "ScrollToOptions", "Url", "Window", "HtmlInputElement", "HtmlSelectElement", "HtmlTextAreaElement", "Navigator"] }
 yew.workspace = true
 
 [lints]

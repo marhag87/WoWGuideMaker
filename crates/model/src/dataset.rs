@@ -60,6 +60,10 @@ pub struct DatasetMeta {
     pub version: String,
     #[serde(default)]
     pub description: String,
+    /// Copyright and licence notices for third-party data in the dataset, which must travel
+    /// with it (OpenMap's MIT licence when its flight data is included).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 impl Dataset {

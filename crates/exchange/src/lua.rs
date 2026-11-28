@@ -1,4 +1,5 @@
-//! Reading CBOR-encoded Lua values.
+//! Reading CBOR-encoded Lua values: what the client's `C_EncodingUtil.SerializeCBOR` and
+//! QuestieDB write, and what the importer turns Lua literals into.
 //!
 //! A Lua table serializes either as a CBOR array (a proper sequence) or as a CBOR map (sparse or
 //! keyed). These helpers accept both, so callers can treat values the way Lua code would.

@@ -1,8 +1,8 @@
-//! Checks against a real QuestieDB (Forever) build. Skipped unless `QUESTIEDB_TOC` points at
-//! `QuestieDB_Forever.toc`:
+//! Checks against a real QuestieDB (Forever) build. Ignored by default; run them with
+//! `QUESTIEDB_TOC` pointing at `QuestieDB_Forever.toc`:
 //!
 //! ```text
-//! QUESTIEDB_TOC=".../Interface/AddOns/QuestieDB/QuestieDB_Forever.toc" cargo test -p importer
+//! QUESTIEDB_TOC=".../Interface/AddOns/QuestieDB/QuestieDB_Forever.toc" cargo test -p importer -- --ignored
 //! ```
 
 use std::fs::read_to_string;
@@ -12,21 +12,21 @@ use importer::questie::RawQuestieDb;
 use importer::questie::support;
 use testresult::TestResult;
 
-fn load() -> TestResult<Option<QuestieDb>> {
-    let Ok(path) = std::env::var("QUESTIEDB_TOC") else {
-        eprintln!("QUESTIEDB_TOC not set, skipping");
-        return Ok(None);
-    };
-    let raw = RawQuestieDb::from_toc(&read_to_string(path)?)?;
+fn toc() -> TestResult<String> {
+    Ok(std::env::var("QUESTIEDB_TOC")
+        .map_err(|_| "set QUESTIEDB_TOC to QuestieDB_Forever.toc (see CLAUDE.md)")?)
+}
+
+fn load() -> TestResult<QuestieDb> {
+    let raw = RawQuestieDb::from_toc(&read_to_string(toc()?)?)?;
     assert_eq!(raw.flavor.as_deref(), Some("Forever"));
-    Ok(Some(QuestieDb::from_raw(&raw)))
+    Ok(QuestieDb::from_raw(&raw))
 }
 
 #[test]
+#[ignore = "needs QUESTIEDB_TOC (a local QuestieDB); run with --ignored"]
 fn decodes_real_questie_db() -> TestResult {
-    let Some(db) = load()? else {
-        return Ok(());
-    };
+    let db = load()?;
     assert!(db.quests.len() > 5_000, "{} quests", db.quests.len());
     assert!(db.npcs.len() > 10_000, "{} npcs", db.npcs.len());
 
@@ -42,10 +42,9 @@ fn decodes_real_questie_db() -> TestResult {
 }
 
 #[test]
+#[ignore = "needs QUESTIEDB_TOC (a local QuestieDB); run with --ignored"]
 fn reads_real_support_files() -> TestResult {
-    let Ok(path) = std::env::var("QUESTIEDB_TOC") else {
-        return Ok(());
-    };
+    let path = toc()?;
     let support = std::path::Path::new(&path)
         .parent()
         .ok_or("toc has a folder")?

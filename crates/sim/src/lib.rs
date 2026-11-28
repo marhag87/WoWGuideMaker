@@ -24,6 +24,7 @@ pub use simulator::State;
 pub use simulator::Step;
 pub use simulator::StepError;
 pub use simulator::StepReport;
+pub use simulator::WorkArea;
 pub use time_model::TimeModel;
 pub use world::World;
 

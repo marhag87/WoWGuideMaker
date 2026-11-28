@@ -29,11 +29,18 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
   `model::Snapshot`, one per character.
 - **Restoring:** `Simulator::restore` turns a snapshot into a `State`. Quest log objectives
   are matched to the dataset's by the target's name in the game's objective text, falling back
-  to their position. Where the game's count differs from the dataset's guess, what is left
-  follows the game, and the difference is reported. It also notes quests the dataset doesn't
-  know, a hearthstone set before the addon saw it, and an XP-per-level mismatch with our table.
+  to their position. Only kinds that fit match (a kill to a "monster" objective, an item to an
+  "item" one), and the closest name wins: the objective's label exactly ("Murloc slain"), then
+  a plural ("Wolves"), then the name as whole words anywhere. Where the game's count differs
+  from the dataset's guess, what is left follows the game, and the difference is reported.
+  Timed quests keep the time the game says is left (the addon records quest timers); without
+  a timer they get their full limit, with a note. It also notes quests the dataset doesn't
+  know, a race token it doesn't know, a hearthstone set before the addon saw it, and an
+  XP-per-level mismatch with our table.
 - **Settings:** `sim::settings_from` takes race, class, position, level, rested XP and known
-  flight points from the snapshot, the rest from the plan file.
+  flight points from the snapshot, the rest from the plan file. Forever's Skyborne race is
+  read from any race token naming Skyborne, with the faction (`UnitFactionGroup`) picking
+  the Alliance or Horde side; the exact token is still **(verify)**.
 - **Adjustments** (`planner::Adjustments`, RON): `skip` (quests never to plan) and `slower`
   (kill-time multipliers per NPC, e.g. a crowded camp).
 - **`wgm replan`**: dataset, plan file, snapshot, optional adjustments; writes the Markdown and
@@ -42,14 +49,26 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
   the game reported where they differ from the dataset's guess. `wgm import` applies that file
   (`Source::Log`), so every re-plan makes the data a little more correct.
 - **Comparison and pace** (`sim::calibrate`): every RestedXP guide is written with a
-  `predictions.ron` next to it: each turn-in's predicted time and level, and for a re-plan the
-  snapshot time it started from. `wgm replan` reads the one in its `--restedxp` folder before
-  replacing it (or `--previous <file>`), and matches the addon's logged turn-ins after that
-  start to the predictions. Real over predicted time, summed over consecutive matched turn-ins
-  (gaps over 20 minutes and three times the prediction count as breaks), is your pace. The
-  report also gives the plan's expected level at your last matched turn-in against your real
-  one. `--use-pace` re-plans with kill times scaled by it (`TimeModel::pace`); travel isn't
+  `predictions.ron` next to it: each accept's and turn-in's predicted time and level, and for a
+  re-plan the snapshot time it started from. `wgm replan` reads the one in its `--restedxp`
+  folder before replacing it (or `--previous <file>`), and matches the addon's logged accepts
+  and turn-ins after that start (each quest's first accept and first turn-in) to the
+  predictions. Real over predicted time, summed over consecutive matched events (gaps over 20
+  minutes and three times the prediction count as breaks), is your pace. A guide from a fresh
+  character counts from your first accept; older `predictions.ron` files have turn-ins only,
+  and then the stretch before the first turn-in is lost. The report also gives the plan's
+  expected level at the last matched event against your real one. `--use-pace` re-plans with kill times scaled by it (`TimeModel::pace`); travel isn't
   scaled, since measured runs matched the model.
+- **Kill XP** (`sim::calibrate::kill_xp`): accepts don't change XP, so the XP the addon logs
+  at two accepts gives the XP gained between them exactly. Taking off the rewards logged at
+  the turn-ins in between leaves the XP from kills; the plan's comes the same way from
+  `predictions.ron` (`accept_xp`, `rewards`). The report says how they compare ("yours 2644,
+  the plan's 3535 (75%)"): fewer kills than planned, from other players taking mobs in a busy
+  zone, say, means less XP and later levels. Measured only, not applied yet: it needs more
+  play to tell the model what to change. Rested XP counts in both.
+- **/played** (`planner::reference::played_levels`): with addons from 2026-11-27 on, level-ups
+  carry /played. `wgm replan --compare data/reference/<run>.ron` sets your level times beside
+  a reference run's.
 
 - **Strings instead of files:** addons can't use the clipboard on Forever, so the addon's
   window (minimap button: left click copies, right click pastes; or `/wgm`) copies the character as a string
@@ -72,6 +91,7 @@ Questie uses all of them.
 | Completed quests | `C_QuestLog.GetAllCompletedQuestIDs()`, falling back to `GetQuestsCompleted()`. `C_QuestLog.IsQuestFlaggedCompleted(id)` checks one quest |
 | Quest log | `C_QuestLog.GetNumQuestLogEntries()` and `C_QuestLog.GetInfo(index)` (quest id, headers), or `GetQuestLogTitle(index)` |
 | Objective progress | `C_QuestLog.GetQuestObjectives(questID)`: per objective `numFulfilled`, `numRequired`, `finished` |
+| Quest timers | `C_QuestLog.GetTimeAllowed(questID)` where the client has it, else `GetQuestTimers()` with `GetQuestIndexForTimer` |
 | Level, XP, rested | `UnitLevel("player")`, `UnitXP`, `UnitXPMax`, `GetXPExhaustion()` |
 | Position | `C_Map.GetBestMapForUnit("player")`, `C_Map.GetPlayerMapPosition`, then `C_Map.GetWorldPosFromMapPos` for world yards |
 | Hearthstone | `GetBindLocation()` (the inn's area name, matched to an innkeeper on import); cooldown from `GetItemCooldown(6948)` |

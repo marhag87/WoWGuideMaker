@@ -38,6 +38,7 @@ pub use ids::NpcId;
 pub use ids::ObjectId;
 pub use ids::QuestId;
 pub use ids::SkillId;
+pub use ids::SpellId;
 pub use ids::TaxiNodeId;
 pub use ids::UiMapId;
 pub use position::LevelRange;

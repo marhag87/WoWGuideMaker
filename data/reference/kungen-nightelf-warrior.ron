@@ -1,0 +1,12 @@
+// Reference run: KungenTV's Night Elf Warrior to 60. Only the total is known so far; add level
+// times here if a breakdown turns up. See classic-era-ssf-nightelf-hunter.ron for the format.
+(
+    name: "KungenTV 1-60, Night Elf Warrior",
+    source: "KungenTV's stream (total /played at 60 only)",
+    notes: "Classic, with RestedXP and dungeons. A sane time to aim for: a skilled, not speedrunning player following a guide.",
+    race: NightElf,
+    class: Warrior,
+    levels: {
+        60: 399600, // 111:00:00
+    },
+)

@@ -154,9 +154,10 @@ fn print_stats(db: &QuestieDb) {
             .objectives_text
             .iter()
             .any(|line| line.chars().any(|c| c.is_ascii_digit()));
-        for name in names {
+        let siblings: Vec<&str> = names.iter().map(String::as_str).collect();
+        for name in &names {
             targets += 1;
-            if counts::count_for(&quest.objectives_text, &name).is_some() {
+            if counts::count_for(&quest.objectives_text, name, &siblings).is_some() {
                 by_name += 1;
             } else if single && counts::only_number(&quest.objectives_text).is_some() {
                 by_only_number += 1;

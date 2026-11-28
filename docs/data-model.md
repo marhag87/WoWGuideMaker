@@ -7,7 +7,7 @@ plus validation: no I/O, and it builds for `wasm32-unknown-unknown`.
 
 ```
 Dataset
-├── meta: DatasetMeta          name, version, description
+├── meta: DatasetMeta          name, version, description, licence notices
 ├── quests: QuestId → Quest
 ├── npcs: NpcId → Npc
 ├── objects: ObjectId → GameObject
@@ -31,7 +31,7 @@ Dataset
 |---|---|
 | `Quest` | `level` (drives XP falloff), `min_level`, `xp: Sourced<u32>`, `starts` / `ends` endpoints, `objectives`, `requirements`, `prerequisites`, `provided_items`, `rewards`, `tags`, `suggested_group`, `time_limit` (timed quests: seconds from accept to turn-in) |
 | `Endpoint` | `Npc`, `Object`, or `Item`. An item is only valid as a start (item-started quests) |
-| `Objective` | `Kill` (credit shared in a group), `KillAny` (credit from any of several NPCs), `Collect` (per member), `Interact` (use an object), `Explore` (reach a point), `Talk` (speak with a friendly NPC; Questie stores these as creature targets, the importer converts them), `UseOn` (use an item on a creature without killing it, such as taming with a Taming Rod; from creature targets Questie marks as interactions, with the item the quest provides), `Skill` (raise a profession to a level, from the quest corrections). A `Collect` can be marked `materials_for` a profession's skill-up. Counts are `Sourced<u16>`, since imported counts are guessed from quest text |
+| `Objective` | `Kill` (credit shared in a group), `KillAny` (credit from any of several NPCs), `Collect` (per member), `Interact` (use an object), `Explore` (reach a point), `Talk` (speak with a friendly NPC; Questie stores these as creature targets, the importer converts them), `UseOn` (use an item on a creature without killing it, such as taming with a Taming Rod; from creature targets Questie marks as interactions, with the item the quest provides), `Skill` (raise a profession to a level, from the quest corrections), `Cast` (cast a spell wherever you are: QuestieDB's spell objectives, such as Forever's The Goddess Provides asking a Night Elf to cast Elune's Light and Shadowmeld; QuestieDB has the `SpellId` but no name, so the quest's objective text comes along to name it). A `Collect` can be marked `materials_for` a profession's skill-up. Counts are `Sourced<u16>`, since imported counts are guessed from quest text |
 | `Profession` | The 12 Classic professions, with their skill ids and names |
 | `ProfessionBook` | A reward item that teaches a profession when used (`Rewards::profession_books`, pick one) |
 | `Requirements` | `races`, `classes` (empty means anyone), and an optional `skill` minimum. Races include Forever's `SkyborneAlliance` and `SkyborneHorde` |
@@ -74,7 +74,14 @@ names the origin:
 - `Formula`;
 - `Heuristic` (guessed by the importer, the least trustworthy);
 - `QuestieTrace` (measured in game by QuestieTrace users);
+- `OpenMap` (flight lengths and times from OpenMap);
 - `Log` (measured by our own logging addon).
+
+Structural facts derived from QuestieDB fields (elite tags, trainers found by subtitle, vendor
+sources, a quest level raised to its minimum level) and the fixed 20-yard radius of explore
+objectives aren't wrapped; the import report counts each kind. No drop chance has a sample
+size yet: Questie's Wowhead rates come without one, so the Beta posterior below waits for
+Wowhead or our own logs.
 
 `DropChance { chance, samples }` keeps the sample size, so the time model can trust a 40-kill
 estimate less than a 2,100-kill one.
@@ -97,14 +104,17 @@ dataset is usable. It checks:
 - items a quest needs the player to loot that have no loot source;
 - `min_level` above the quest level, invalid NPC level ranges, objectives with count 0;
 - drop chances outside `0..=1`;
-- cycles in the `all_of` / `any_of` prerequisite graph.
+- cycles in the `all_of` / `any_of` prerequisite graph that make quests impossible: a cycle
+  through one `any_of` alternative is fine while another alternative can be done;
+- enclosures in an unknown zone (travel would ignore them, and the wall would vanish);
+- unknown items to use on creatures (`UseOn`).
 
 The importer's validation report (see [data-sources.md](data-sources.md#validation-report))
 builds on this.
 
 ## Test fixture
 
-`crates/model/fixtures/thornvale.ron` is **Thornvale**, a fictional starting area with 24 quests.
+`crates/model/fixtures/thornvale.ron` is **Thornvale**, a fictional starting area with 25 quests.
 It is hand-made, not game data, so it carries no licensing concerns. It covers:
 
 - every objective type, including `KillAny` with a heuristic count;

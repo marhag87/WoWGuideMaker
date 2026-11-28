@@ -6,6 +6,15 @@
   --accent: #8a5a12;
   --line: #e3ddd1;
   --level: #efe7d6;
+  --fly: #2f6fb0;
+  --sail: #18877a;
+  --hearth: #8a4fb5;
+  --area: rgba(138, 90, 18, 0.14);
+  --zone: rgba(107, 102, 92, 0.08);
+  --accept: #d4a017;
+  --complete: #c0392b;
+  --turnin: #2e8b57;
+  --service: #2f6fb0;
   color-scheme: light dark;
 }
 
@@ -18,6 +27,15 @@
     --accent: #e0a64a;
     --line: #34302a;
     --level: #2c2820;
+    --fly: #6aa8e8;
+    --sail: #4cc3b3;
+    --hearth: #c08ae6;
+    --area: rgba(224, 166, 74, 0.16);
+    --zone: rgba(164, 157, 142, 0.08);
+    --accept: #f0c541;
+    --complete: #ef6b5b;
+    --turnin: #5cc98a;
+    --service: #6aa8e8;
   }
 }
 
@@ -33,7 +51,7 @@ body {
 }
 
 main {
-  max-width: 960px;
+  max-width: 1320px;
   margin: 0 auto;
   padding: 24px 16px 48px;
 }
@@ -186,8 +204,14 @@ li.step {
   font-size: 0.9rem;
 }
 
-.note {
+.notes {
   grid-area: note;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.note {
   font-size: 0.9rem;
 }
 
@@ -226,6 +250,27 @@ textarea {
 .character-summary {
   margin: 0;
   font-weight: 600;
+}
+
+/* A long guide's parts: a copy button and its string per part. */
+.game-parts {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.game-parts li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.game-parts textarea {
+  flex: 1;
+  min-width: 0;
 }
 
 .game {
@@ -275,4 +320,495 @@ button.unskip:hover {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* The guide's steps beside its map; the map stays in view while the list scrolls. */
+.guide-body {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.guide-body > ol {
+  margin-top: 16px;
+}
+
+li.step {
+  cursor: pointer;
+}
+
+li.step:hover {
+  background: var(--bg);
+}
+
+li.step.selected {
+  background: var(--level);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.map {
+  position: sticky;
+  top: 12px;
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.map svg {
+  width: 100%;
+  height: calc(100vh - 140px);
+  min-height: 320px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.map svg:active {
+  cursor: grabbing;
+}
+
+.map-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.map-tools .spacer {
+  flex: 1;
+}
+
+.map-tools button {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--text);
+  font-weight: 400;
+  padding: 2px 10px;
+}
+
+.map-tools button.active {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.zone polygon {
+  fill: var(--zone);
+  stroke: var(--line);
+  vector-effect: non-scaling-stroke;
+}
+
+.zone text {
+  fill: var(--muted);
+  text-anchor: middle;
+  dominant-baseline: middle;
+  opacity: 0.7;
+  pointer-events: none;
+}
+
+.leg {
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+  stroke-linecap: round;
+  opacity: 0.75;
+}
+
+.leg.run {
+  stroke: var(--accent);
+}
+
+.leg.fly {
+  stroke: var(--fly);
+  stroke-dasharray: 8 6;
+}
+
+.leg.sail {
+  stroke: var(--sail);
+  stroke-dasharray: 2 5;
+}
+
+.leg.hearth {
+  stroke: var(--hearth);
+  stroke-dasharray: 10 4 2 4;
+}
+
+.area {
+  fill: var(--area);
+  stroke: var(--accent);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  vector-effect: non-scaling-stroke;
+}
+
+.mark {
+  stroke: var(--panel);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.mark.accept { fill: var(--accept); }
+.mark.complete { fill: var(--complete); }
+.mark.turnin { fill: var(--turnin); }
+.mark.service { fill: var(--service); }
+.mark.other { fill: var(--muted); }
+
+.start {
+  fill: var(--text);
+}
+
+.step.focus .leg {
+  stroke-width: 4;
+  opacity: 1;
+}
+
+.step.focus .area {
+  stroke-width: 2;
+  stroke-dasharray: none;
+}
+
+.step.focus .mark {
+  stroke: var(--text);
+  stroke-width: 2;
+}
+
+.step .number {
+  fill: var(--text);
+  font-weight: 700;
+  paint-order: stroke;
+  stroke: var(--panel);
+  stroke-width: 3;
+  vector-effect: non-scaling-stroke;
+}
+
+.legend {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  align-items: center;
+}
+
+.legend .key {
+  display: inline-block;
+  width: 22px;
+  border-top: 3px solid var(--accent);
+  margin-right: -6px;
+}
+
+.legend .key.fly { border-top: 3px dashed var(--fly); }
+.legend .key.sail { border-top: 3px dotted var(--sail); }
+.legend .key.hearth { border-top: 3px dashed var(--hearth); }
+
+.legend .dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-right: -6px;
+}
+
+.legend .dot.area { background: var(--area); border: 1px dashed var(--accent); }
+.legend .dot.accept { background: var(--accept); }
+.legend .dot.complete { background: var(--complete); }
+.legend .dot.turnin { background: var(--turnin); }
+.legend .dot.service { background: var(--service); }
+
+@media (max-width: 900px) {
+  .guide-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .map {
+    position: static;
+    order: -1;
+  }
+
+  .map svg {
+    height: 60vh;
+  }
+}
+
+.warning {
+  color: var(--accent);
+  font-weight: 400;
+}
+
+/* Planning progress, under the Plan button: the whole row of the form, at most 480 px. */
+.progress {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 480px;
+}
+
+.progress progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--accent);
+}
+
+/* Over Blizzard's zone art: route lines and labels need a halo to stay readable. */
+.map.with-art svg {
+  background: #1b1a16;
+}
+
+.map.with-art .zone polygon {
+  fill: none;
+  stroke: rgba(0, 0, 0, 0.5);
+}
+
+.map.with-art .zone text {
+  fill: #fff8e8;
+  opacity: 0.9;
+  paint-order: stroke;
+  stroke: rgba(0, 0, 0, 0.8);
+  stroke-width: 3;
+  vector-effect: non-scaling-stroke;
+}
+
+.map.with-art .leg {
+  stroke-width: 3;
+  opacity: 0.95;
+  filter: drop-shadow(0 0 1.5px rgba(0, 0, 0, 0.9));
+}
+
+.map.with-art .step.focus .leg {
+  stroke-width: 5;
+}
+
+.map.with-art .area {
+  fill: rgba(255, 244, 214, 0.22);
+  stroke: #2b1d05;
+}
+
+.map.with-art .mark {
+  stroke: #000;
+}
+
+.legend .credit {
+  margin-left: auto;
+}
+
+/* Following the list: room below the last step, so every step can reach the scroll line
+   (96 px from the top, see `map::SCROLL_LINE`). */
+.guide-body.following > ol {
+  padding-bottom: calc(100vh - 96px);
+}
+
+.map-column {
+  position: sticky;
+  top: 12px;
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.map-column .map {
+  position: static;
+  margin-top: 0;
+}
+
+.map-column .map svg {
+  height: calc(100vh - 170px);
+}
+
+button.show-all {
+  align-self: flex-start;
+  background: transparent;
+  border-color: var(--line);
+  color: var(--text);
+  font-weight: 400;
+}
+
+.step .number.quiet {
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .map-column {
+    position: static;
+    order: -1;
+  }
+
+  .map-column .map svg {
+    height: 60vh;
+  }
+}
+
+/* The guide uses the whole width of the window: a column of steps, and the map filling the
+   rest and the window's height. The header and settings stay centred. */
+main {
+  max-width: none;
+}
+
+main > header,
+main > .character,
+main > .form,
+main > footer {
+  max-width: 1320px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+main > .guide {
+  max-width: 2400px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.guide-body {
+  grid-template-columns: minmax(380px, 560px) minmax(0, 1fr);
+}
+
+.map-column {
+  top: 12px;
+  height: calc(100vh - 24px);
+}
+
+.map-column .map {
+  height: 100%;
+  min-height: 0;
+}
+
+.map-column .map svg {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}
+
+.map-tools button.show-all {
+  margin-left: 6px;
+}
+
+@media (max-width: 900px) {
+  .guide-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .map-column {
+    height: auto;
+  }
+
+  .map-column .map svg {
+    flex: none;
+    height: 60vh;
+  }
+}
+
+/* The current step: a bar above the map, a pulsing ring, bright lines and a callout on the
+   map, and a marked row in the list. */
+.now {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--level);
+  font-weight: 600;
+}
+
+.now-number {
+  flex: none;
+  min-width: 2.2em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.now-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.now button {
+  flex: none;
+  background: transparent;
+  border-color: var(--line);
+  color: var(--text);
+  padding: 2px 10px;
+}
+
+.pulse {
+  fill: none;
+  stroke: #ffd24a;
+  stroke-width: 3;
+  vector-effect: non-scaling-stroke;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pulse 1.6s ease-out infinite;
+}
+
+@keyframes pulse {
+  from {
+    transform: scale(0.45);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.5);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse {
+    animation: none;
+  }
+}
+
+.step.focus .leg {
+  stroke: #ffd24a;
+  stroke-width: 5;
+  opacity: 1;
+}
+
+.map.with-art .step.focus .leg {
+  stroke-width: 6;
+}
+
+.step.focus .area {
+  fill: rgba(255, 210, 74, 0.25);
+  stroke: #ffd24a;
+}
+
+.step.focus .mark {
+  stroke: #fff;
+  stroke-width: 2.5;
+}
+
+.callout {
+  fill: #fff8e8;
+  font-weight: 700;
+  paint-order: stroke;
+  stroke: rgba(0, 0, 0, 0.85);
+  stroke-width: 4;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.callout-number {
+  fill: #ffd24a;
+}
+
+li.step.selected {
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+  box-shadow: inset 5px 0 0 var(--accent);
+}
+
+li.step.selected .number {
+  color: var(--accent);
+  font-weight: 800;
 }

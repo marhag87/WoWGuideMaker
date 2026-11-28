@@ -2,9 +2,10 @@
 //! it, and download the guide (Markdown, or a RestedXP guide addon).
 //!
 //! Everything runs client-side: the dataset is a static file (`dataset.cbor`, from
-//! `wgm web-data`), and planning happens in the page. Built with Trunk; see `README.md`.
+//! `wgm web-data`), and planning happens in a Web Worker (`web::planning`), so the page stays
+//! responsive. Built with Trunk; see `README.md`.
 
-mod starts;
+mod map;
 mod zip;
 
 use std::collections::BTreeSet;
@@ -15,30 +16,64 @@ use gloo::file::ObjectUrl;
 use gloo::storage::LocalStorage;
 use gloo::storage::Storage;
 use gloo::timers::callback::Timeout;
+use gloo::worker::Spawnable;
+use gloo::worker::WorkerBridge;
 use model::Class;
 use model::Dataset;
 use model::Profession;
 use model::QuestId;
-use model::Race;
 use model::Snapshot;
-use planner::PlanOptions;
-use sim::Settings;
-use sim::Simulator;
-use sim::TimeModel;
-use sim::World;
-use travel::FlightAccess;
+use planner::Progress;
+use planner::Stage;
 use wasm_bindgen::JsCast;
+use web::planning::BUILD;
+use web::planning::Cbor;
+use web::planning::Form;
+use web::planning::Output;
+use web::planning::PlanWorker;
+use web::planning::Request;
+use web::planning::Response;
+use web::planning::class_name;
+use web::planning::default_target;
+use web::planning::load_dataset;
+use web::planning::race_name;
+use web::starts;
 use web_sys::HtmlAnchorElement;
 use web_sys::HtmlInputElement;
 use web_sys::HtmlSelectElement;
 use web_sys::HtmlTextAreaElement;
 use yew::prelude::*;
 
-/// The commit this page was built from (`build.rs`); `+` when it had uncommitted changes.
-const BUILD: &str = env!("WGM_BUILD");
-
 /// The addon folder name of downloaded RestedXP guides.
 const ADDON: &str = "WoWGuideMaker_Guide";
+
+/// The dataset's absolute address, next to the page.
+fn dataset_address() -> String {
+    let page = gloo::utils::window().location().href().unwrap_or_default();
+    web_sys::Url::new_with_base("dataset.cbor", &page)
+        .map(|url| url.href())
+        .unwrap_or_else(|_| "dataset.cbor".to_owned())
+}
+
+/// Wheel movement, in pixels, that makes one step: a mouse notch is about 100.
+const WHEEL_NOTCH: f64 = 40.0;
+
+/// The shortest time between two steps by the wheel, so a trackpad's momentum doesn't race.
+const WHEEL_PAUSE_MS: f64 = 150.0;
+
+/// Whether a key press is typing into a field, not for the page.
+fn typing(event: &web_sys::KeyboardEvent) -> bool {
+    event
+        .target()
+        .and_then(|target| target.dyn_into::<web_sys::HtmlElement>().ok())
+        .is_some_and(|element| {
+            matches!(element.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT")
+                || element.is_content_editable()
+        })
+}
+
+/// Following the list, the map shows the selected step and this many after it.
+const FOLLOW_STEPS: usize = 10;
 
 /// Browser storage key for the skipped quests, kept between visits.
 const SKIP_KEY: &str = "wgm.skip";
@@ -63,41 +98,6 @@ enum Data {
     Failed(String),
 }
 
-/// What the player chose.
-#[derive(Clone, PartialEq)]
-struct Form {
-    race: Race,
-    class: Class,
-    group_size: u8,
-    target_level: u8,
-    professions: BTreeSet<Profession>,
-    camping: BTreeSet<Profession>,
-    improve: bool,
-    /// Highest quest level, relative to the character.
-    max_above: u8,
-    /// `PlanOptions::above_level_factor`: how strongly lower quests are preferred.
-    prefer_lower: f32,
-    /// Quests never to plan: not available, not wanted, or failed.
-    skip: BTreeSet<QuestId>,
-}
-
-impl Default for Form {
-    fn default() -> Self {
-        Self {
-            race: Race::Tauren,
-            class: Class::Hunter,
-            group_size: 1,
-            target_level: 10,
-            professions: BTreeSet::new(),
-            camping: BTreeSet::new(),
-            improve: true,
-            max_above: PlanOptions::default().max_levels_above,
-            prefer_lower: PlanOptions::default().above_level_factor,
-            skip: load_skips(),
-        }
-    }
-}
-
 /// Skipped quests from earlier visits. Storage can be missing or blocked: then none.
 fn load_skips() -> BTreeSet<QuestId> {
     LocalStorage::get::<Vec<u32>>(SKIP_KEY)
@@ -110,122 +110,12 @@ fn save_skips(skip: &BTreeSet<QuestId>) {
     let _ = LocalStorage::set(SKIP_KEY, ids);
 }
 
-/// A planned guide, ready to show and download.
-#[derive(Clone, PartialEq)]
-struct Output {
-    /// Counts plans in this page, so tests can tell a new guide from the last one.
-    number: u32,
-    name: String,
-    summary: String,
-    rows: Vec<export::Row>,
-    markdown: String,
-    lua: String,
-    toc: String,
-    /// The guide as a string for the addon's Import guide box.
-    game: String,
-}
-
 /// A character pasted from the addon, or why it couldn't be read.
 #[derive(Clone, PartialEq)]
 enum Character {
     None,
     Ready(Rc<Snapshot>),
     Invalid(String),
-}
-
-fn plan(data: &Dataset, form: &Form, number: u32, character: Option<&Snapshot>) -> Output {
-    let fresh = Settings {
-        race: form.race,
-        class: form.class,
-        group_size: form.group_size,
-        flights: FlightAccess::All,
-        start: starts::start_of(form.race),
-        start_level: 1,
-        rested: 0,
-        professions: form.professions.clone(),
-        materials_on_hand: BTreeSet::new(),
-    };
-    // A pasted character: race, class, position and progress come from it.
-    let settings = match character {
-        Some(snapshot) => sim::settings_from(snapshot, &fresh),
-        None => fresh,
-    };
-    let world = World::new(data);
-    let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
-    let start = match character {
-        Some(snapshot) => simulator.restore(snapshot).state,
-        None => simulator.start(),
-    };
-    let options = PlanOptions {
-        target_level: form.target_level,
-        camping_recipes: form.camping.clone(),
-        improve_passes: if form.improve { 3 } else { 0 },
-        skip: form.skip.clone(),
-        max_levels_above: form.max_above,
-        above_level_factor: form.prefer_lower,
-        ..PlanOptions::default()
-    };
-    let planned = planner::plan(&simulator, start, &options);
-    let mut name = format!(
-        "{} {} 1-{}",
-        race_name(settings.race),
-        class_name(settings.class),
-        form.target_level
-    );
-    if let Some(snapshot) = character {
-        name.push_str(&format!(" (from level {})", snapshot.level));
-    }
-    let guide = export::Guide {
-        dataset: data,
-        name: &name,
-        settings: &settings,
-        reports: &planned.reports,
-        version: 1,
-        // The page's version, rather than v1 each time.
-        label: Some(BUILD),
-    };
-    Output {
-        number,
-        summary: guide.summary_line(),
-        rows: guide.rows(),
-        markdown: guide.markdown(),
-        lua: guide.restedxp(),
-        toc: export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),
-        game: export::encode_game_string(
-            export::GUIDE_PREFIX,
-            stamped(&guide.restedxp_text()).as_bytes(),
-        ),
-        name,
-    }
-}
-
-/// The guide text with the page's build after its `#version` line, so the addon (and anyone
-/// reading the saved guide) can tell which version made it.
-fn stamped(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 40);
-    let mut done = false;
-    for line in text.lines() {
-        out.push_str(line);
-        out.push('\n');
-        if !done && line.starts_with("#version") {
-            out.push_str(&format!("-- WoWGuideMaker web app {BUILD}\n"));
-            done = true;
-        }
-    }
-    out
-}
-
-fn race_name(race: Race) -> String {
-    match race {
-        Race::NightElf => "Night Elf".to_owned(),
-        Race::SkyborneAlliance => "Skyborne (Alliance)".to_owned(),
-        Race::SkyborneHorde => "Skyborne (Horde)".to_owned(),
-        other => format!("{other:?}"),
-    }
-}
-
-fn class_name(class: Class) -> String {
-    format!("{class:?}")
 }
 
 /// Text with `**names**` in bold.
@@ -260,38 +150,156 @@ fn download(name: &str, mime: &str, bytes: &[u8]) {
     Timeout::new(60_000, move || drop(url)).forget();
 }
 
+/// How far planning has got: a bar, the levels being planned and what the planner is doing.
+fn view_progress(progress: Option<&Progress>) -> Html {
+    let Some(progress) = progress else {
+        return html! {
+            <div class="progress" role="status">
+                <progress max="1" />
+                <span class="hint">{ "Starting…" }</span>
+            </div>
+        };
+    };
+    let doing = match progress.stage {
+        Stage::Planning => format!("planning the route, at level {}", progress.level),
+        Stage::Improving { pass, passes } => {
+            format!("improving the route, pass {pass} of {passes}")
+        }
+        Stage::LongMoves => "taking quests along from earlier visits".to_owned(),
+    };
+    let percent = (progress.done * 100.0).round().clamp(0.0, 100.0);
+    html! {
+        <div class="progress" role="status">
+            <progress max="1" value={progress.done.clamp(0.0, 1.0).to_string()} />
+            <span class="hint">{ format!(
+                "Levels {}–{}: {doing} · {percent}%",
+                progress.from_level, progress.to_level
+            ) }</span>
+        </div>
+    }
+}
+
 #[function_component(App)]
 fn app() -> Html {
     let data = use_state(|| Data::Loading);
-    let form = use_state(Form::default);
+    let form = use_state(|| Form::new(load_skips()));
     let output = use_state(|| None::<Rc<Output>>);
     let planning = use_state(|| false);
+    // How far the worker has got with the newest request.
+    let progress = use_state(|| None::<Progress>);
     let character = use_state(|| Character::None);
-
+    // Zone maps with art, for the guide map's background.
+    let art = use_state(|| Rc::new(BTreeSet::<u32>::new()));
     {
-        let data = data.clone();
+        let art = art.clone();
         use_effect_with((), move |_| {
             yew::platform::spawn_local(async move {
-                let loaded = async {
-                    let response = gloo::net::http::Request::get("dataset.cbor")
-                        .send()
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if !response.ok() {
-                        return Err(format!("dataset.cbor: HTTP {}", response.status()));
-                    }
-                    let bytes = response.binary().await.map_err(|error| error.to_string())?;
-                    ciborium::from_reader::<Dataset, _>(bytes.as_slice())
-                        .map_err(|error| error.to_string())
-                };
-                data.set(match loaded.await {
-                    Ok(dataset) => Data::Ready(Rc::new(dataset)),
-                    Err(error) => Data::Failed(error),
-                });
+                art.set(Rc::new(web::planning::load_art().await));
             });
             || ()
         });
     }
+
+    // Load the dataset (again, after a failure).
+    let load = {
+        let data = data.clone();
+        Callback::from(move |_: ()| {
+            let data = data.clone();
+            data.set(Data::Loading);
+            yew::platform::spawn_local(async move {
+                data.set(match load_dataset("dataset.cbor").await {
+                    Ok(dataset) => Data::Ready(Rc::new(dataset)),
+                    Err(error) => Data::Failed(error),
+                });
+            });
+        })
+    };
+    {
+        let load = load.clone();
+        use_effect_with((), move |_| {
+            load.emit(());
+            || ()
+        });
+    }
+
+    // The planning worker, started once and kept for the page's lifetime. Requests are
+    // numbered; only the answer to the newest one is shown, and "Planning…" lasts until it
+    // comes.
+    let requested = use_mut_ref(|| 0u32);
+    let worker = {
+        let output = output.clone();
+        let planning = planning.clone();
+        let progress = progress.clone();
+        let requested = requested.clone();
+        use_mut_ref(move || {
+            PlanWorker::spawner()
+                .encoding::<Cbor>()
+                .callback(move |response: Response| match response {
+                    Response::Progress {
+                        number,
+                        progress: report,
+                    } => {
+                        if number == *requested.borrow() {
+                            progress.set(Some(report));
+                        }
+                    }
+                    Response::Planned(planned) => {
+                        if planned.number < *requested.borrow() {
+                            return;
+                        }
+                        output.set(Some(Rc::new(*planned)));
+                        planning.set(false);
+                        progress.set(None);
+                    }
+                    Response::Failed(error) => {
+                        gloo::console::error!(format!("planning worker: {error}"));
+                        planning.set(false);
+                        progress.set(None);
+                    }
+                })
+                // Versioned, so a cached worker from another build is never used.
+                .spawn(&format!("./worker.js?v={}", env!("WGM_BUILD_ID")))
+        })
+    };
+
+    // The target follows the character: 20, or 10 levels above a pasted one when that's
+    // higher, until the player sets it themselves.
+    let start_level = match &*character {
+        Character::Ready(snapshot) => snapshot.level.max(1),
+        _ => 1,
+    };
+    let target_edited = use_mut_ref(|| false);
+    {
+        let form = form.clone();
+        let target_edited = target_edited.clone();
+        use_effect_with(start_level, move |&start_level| {
+            if !*target_edited.borrow() {
+                let mut next = (*form).clone();
+                next.target_level = default_target(start_level);
+                if next != *form {
+                    form.set(next);
+                }
+            }
+            || ()
+        });
+    }
+    let on_target = {
+        let form = form.clone();
+        let target_edited = target_edited.clone();
+        Callback::from(move |event: Event| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            *target_edited.borrow_mut() = true;
+            let mut next = (*form).clone();
+            next.target_level = input
+                .value()
+                .parse::<u8>()
+                .unwrap_or(next.target_level)
+                .clamp(2, 60);
+            form.set(next);
+        })
+    };
 
     let update = |change: fn(&mut Form, String)| {
         let form = form.clone();
@@ -326,35 +334,35 @@ fn app() -> Html {
         })
     };
 
-    // Plan with these settings.
+    // Plan with these settings, in the worker.
     let run = {
         let data = data.clone();
         let output = output.clone();
         let planning = planning.clone();
+        let progress = progress.clone();
         let character = character.clone();
+        let worker = worker.clone();
+        let requested = requested.clone();
         Callback::from(move |form: Form| {
-            let Data::Ready(dataset) = (*data).clone() else {
+            if !matches!(*data, Data::Ready(_)) {
                 return;
-            };
+            }
             planning.set(true);
+            progress.set(None);
             let pasted = match &*character {
-                Character::Ready(snapshot) => Some(snapshot.clone()),
+                Character::Ready(snapshot) => Some(Snapshot::clone(snapshot)),
                 _ => None,
             };
-            let output = output.clone();
-            let planning = planning.clone();
-            // Let the page show "Planning…" before the work starts.
-            let number = output.as_ref().map_or(1, |previous| previous.number + 1);
-            Timeout::new(50, move || {
-                output.set(Some(Rc::new(plan(
-                    &dataset,
-                    &form,
-                    number,
-                    pasted.as_deref(),
-                ))));
-                planning.set(false);
-            })
-            .forget();
+            let shown = output.as_ref().map_or(0, |previous| previous.number);
+            let number = (*requested.borrow()).max(shown) + 1;
+            *requested.borrow_mut() = number;
+            let bridge: std::cell::Ref<'_, WorkerBridge<PlanWorker>> = worker.borrow();
+            bridge.send(Request {
+                number,
+                form,
+                character: pasted,
+                dataset: dataset_address(),
+            });
         })
     };
     let on_plan = {
@@ -384,9 +392,17 @@ fn app() -> Html {
 
     let status = match &*data {
         Data::Loading => html! { <p class="status">{ "Loading quest data…" }</p> },
-        Data::Failed(error) => html! {
-            <p class="status error">{ format!("Couldn't load the quest data: {error}") }</p>
-        },
+        Data::Failed(error) => {
+            let load = load.clone();
+            html! {
+                <p class="status error">
+                    { format!("Couldn't load the quest data: {error}") }
+                    <button class="retry" onclick={Callback::from(move |_: MouseEvent| load.emit(()))}>
+                        { "Try again" }
+                    </button>
+                </p>
+            }
+        }
         Data::Ready(dataset) => html! {
             <p class="status">{ format!("Quest data: {}", dataset.meta.version) }</p>
         },
@@ -443,7 +459,7 @@ fn app() -> Html {
                 </label>
                 <label>{ "Target level" }
                     <input type="number" min="2" max="60" value={current.target_level.to_string()}
-                        onchange={update(|form, value| form.target_level = value.parse::<u8>().unwrap_or(10).clamp(2, 60))} />
+                        onchange={on_target} />
                 </label>
                 <label>{ "Highest quest level" }
                     <select onchange={update(|form, value| form.max_above = value.parse().unwrap_or(2))}>
@@ -509,13 +525,23 @@ fn app() -> Html {
                 <button onclick={on_plan} disabled={!ready || busy}>
                     { if busy { "Planning…" } else { "Plan my guide" } }
                 </button>
+                { if busy { view_progress(progress.as_ref()) } else { html! {} } }
             </section>
             { match &*output {
-                Some(guide) => view_guide(guide, &set_skip, busy),
+                Some(guide) => html! {
+                    <GuideView key={guide.number} guide={guide.clone()} set_skip={set_skip.clone()} {busy}
+                        art={(*art).clone()} />
+                },
                 None => html! {},
             } }
             <footer>
-                <p>{ "Open source (GPL-3.0). Quest data from QuestieDB. Not affiliated with Blizzard Entertainment." }</p>
+                <p>
+                    { "Open source (GPL-3.0). Quest data from QuestieDB. Flight network and transports from " }
+                    <a href="https://github.com/openmap-world/openmap">{ "OpenMap" }</a>
+                    { ", Copyright (c) 2026 OpenMap contributors (" }
+                    <a href="OpenMap-MIT.txt">{ "MIT licence" }</a>
+                    { "). Not affiliated with Blizzard Entertainment, Questie or OpenMap." }
+                </p>
             </footer>
         </main>
     }
@@ -533,7 +559,7 @@ fn view_character(character: &UseStateHandle<Character>) -> Html {
             character.set(if text.trim().is_empty() {
                 Character::None
             } else {
-                match importer::snapshot::from_string(&text) {
+                match exchange::snapshot::from_string(&text) {
                     Ok(snapshot) => Character::Ready(Rc::new(snapshot)),
                     Err(error) => Character::Invalid(error.to_string()),
                 }
@@ -615,7 +641,279 @@ fn view_skipped(
     }
 }
 
-fn view_guide(guide: &Rc<Output>, set_skip: &Callback<(QuestId, bool)>, busy: bool) -> Html {
+#[derive(Properties)]
+struct GuideProps {
+    guide: Rc<Output>,
+    set_skip: Callback<(QuestId, bool)>,
+    busy: bool,
+    /// Zone maps with art.
+    art: Rc<BTreeSet<u32>>,
+}
+
+// By pointer: comparing a 1-60 guide's contents on every render of the page would be slow, and
+// a new plan is always a new `Rc`.
+impl PartialEq for GuideProps {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.guide, &other.guide)
+            && self.set_skip == other.set_skip
+            && self.busy == other.busy
+            && Rc::ptr_eq(&self.art, &other.art)
+    }
+}
+
+/// One step of the list, with the level header before it when the level changes.
+#[derive(Properties)]
+struct StepRowProps {
+    guide: Rc<Output>,
+    /// Index into `guide.rows`.
+    index: usize,
+    selected: bool,
+    busy: bool,
+    pick: Callback<usize>,
+    hover: Callback<Option<usize>>,
+    set_skip: Callback<(QuestId, bool)>,
+}
+
+// A component per row, so that picking or hovering a step re-renders only the rows it
+// changes: a 1-60 guide has over 2,000.
+impl PartialEq for StepRowProps {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.guide, &other.guide)
+            && self.index == other.index
+            && self.selected == other.selected
+            && self.busy == other.busy
+            && self.pick == other.pick
+            && self.hover == other.hover
+            && self.set_skip == other.set_skip
+    }
+}
+
+#[function_component(StepRow)]
+fn step_row(props: &StepRowProps) -> Html {
+    let rows = &props.guide.rows;
+    let row = &rows[props.index];
+    let number = row.number;
+    let header = (props.index == 0 || rows[props.index - 1].level != row.level)
+        .then(|| html! { <li class="level">{ format!("Level {}", row.level) }</li> });
+    let select = props.pick.reform(move |_: MouseEvent| number);
+    let enter = props.hover.reform(move |_: MouseEvent| Some(number));
+    let leave = props.hover.reform(|_: MouseEvent| None);
+    html! {
+        <>
+            { header.unwrap_or_default() }
+            <li class={classes!("step", props.selected.then_some("selected"))}
+                data-step={number.to_string()}
+                onclick={select} onmouseenter={enter} onmouseleave={leave}>
+                <span class="number">{ row.number }</span>
+                <span class="text">{ rich(&row.text) }</span>
+                <span class="place">{ &row.place }</span>
+                <span class="time">{ &row.time }</span>
+                if row.travel.is_some() || row.on_the_way.is_some() {
+                    // One cell for both notes, one under the other.
+                    <span class="notes">
+                        { row.travel.as_deref().map(|travel| html! {
+                            <span class="note travel">{ travel }</span>
+                        }).unwrap_or_default() }
+                        { row.on_the_way.as_deref().map(|note| html! {
+                            <span class="note">{ rich(note) }</span>
+                        }).unwrap_or_default() }
+                    </span>
+                }
+                { row.quest.map(|id| {
+                    let set_skip = props.set_skip.clone();
+                    html! {
+                        <button class="skip" data-quest={id.0.to_string()} disabled={props.busy}
+                            title="Never plan this quest (not available, or not wanted) and re-plan"
+                            onclick={Callback::from(move |event: MouseEvent| {
+                                event.stop_propagation();
+                                set_skip.emit((id, true));
+                            })}>
+                            { "Skip" }
+                        </button>
+                    }
+                }).unwrap_or_default() }
+            </li>
+        </>
+    }
+}
+
+/// The planned guide: downloads, the steps, and the map beside them. Clicking a step shows it
+/// on the map; clicking the map picks the step in the list.
+#[function_component(GuideView)]
+fn guide_view(props: &GuideProps) -> Html {
+    let guide = &props.guide;
+    let set_skip = &props.set_skip;
+    let busy = props.busy;
+    // Following the list (the default): the step at the scroll line is selected, and the map
+    // shows it and the next few. Or the whole route.
+    let follow = use_state(|| true);
+    let selected = use_state_eq(|| Some(1usize));
+    let hovered = use_state_eq(|| None::<usize>);
+    let route = {
+        let guide = guide.clone();
+        // The component is keyed by the plan's number: a new plan, a new map.
+        use_memo((), move |_| guide.map.clone())
+    };
+    // Scrolling moves the selection. After a step is picked, the page scrolls to it; the
+    // rows passed on the way don't count until it gets there (or a moment has passed).
+    let aiming = use_mut_ref(|| None::<usize>);
+    {
+        let selected = selected.clone();
+        let aiming = aiming.clone();
+        use_effect_with(*follow, move |&follow| {
+            let listener = follow.then(|| {
+                gloo::events::EventListener::new(&gloo::utils::window(), "scroll", move |_| {
+                    let Some(number) = map::step_at_scroll_line() else {
+                        return;
+                    };
+                    let mut aim = aiming.borrow_mut();
+                    match *aim {
+                        Some(target) if target != number => return,
+                        Some(_) => *aim = None,
+                        None => {}
+                    }
+                    selected.set(Some(number));
+                })
+            });
+            move || drop(listener)
+        });
+    }
+    // Picking a step (in the list or on the map) scrolls its row to the scroll line, so
+    // scrolling and picking agree.
+    // The same callback from render to render (until following changes), so the rows that
+    // get it don't re-render.
+    let pick = {
+        let selected = selected.clone();
+        let aiming = aiming.clone();
+        use_callback(*follow, move |number: usize, &following| {
+            selected.set(Some(number));
+            if following {
+                *aiming.borrow_mut() = Some(number);
+                let aiming = aiming.clone();
+                Timeout::new(1500, move || {
+                    aiming.borrow_mut().take_if(|target| *target == number);
+                })
+                .forget();
+                map::scroll_to_step(number);
+            }
+        })
+    };
+    let hover = {
+        let hovered = hovered.clone();
+        use_callback((), move |number: Option<usize>, _| hovered.set(number))
+    };
+    let on_map_select = {
+        let pick = pick.clone();
+        let follow = follow.clone();
+        Callback::from(move |number: usize| {
+            pick.emit(number);
+            if !*follow {
+                map::scroll_to_step(number);
+            }
+        })
+    };
+    let toggle_follow = {
+        let follow = follow.clone();
+        Callback::from(move |_: MouseEvent| follow.set(!*follow))
+    };
+    // Stepping by hand: the left and right arrow keys, and (following the list) the mouse
+    // wheel over the list, one step a notch. Scrolling by position could pass two rows in one
+    // notch.
+    let list = use_node_ref();
+    let wheel_sum = use_mut_ref(|| 0.0_f64);
+    let wheel_stepped_at = use_mut_ref(|| f64::NEG_INFINITY);
+    {
+        let list = list.clone();
+        let step_to = on_map_select.clone();
+        let last = guide.rows.len();
+        use_effect_with((*selected, *follow), move |&(selected, following)| {
+            let current = selected.unwrap_or(1);
+            let keys = {
+                let step_to = step_to.clone();
+                gloo::events::EventListener::new_with_options(
+                    &gloo::utils::window(),
+                    "keydown",
+                    gloo::events::EventListenerOptions::enable_prevent_default(),
+                    move |event| {
+                        let Some(event) = event.dyn_ref::<web_sys::KeyboardEvent>() else {
+                            return;
+                        };
+                        if event.alt_key()
+                            || event.ctrl_key()
+                            || event.meta_key()
+                            || event.shift_key()
+                            || typing(event)
+                        {
+                            return;
+                        }
+                        let next = match event.key().as_str() {
+                            "ArrowRight" if current < last => current + 1,
+                            "ArrowLeft" if current > 1 => current - 1,
+                            _ => return,
+                        };
+                        event.prevent_default();
+                        step_to.emit(next);
+                    },
+                )
+            };
+            let wheel = following
+                .then(|| list.cast::<web_sys::Element>())
+                .flatten()
+                .map(|list| {
+                    gloo::events::EventListener::new_with_options(
+                        &list,
+                        "wheel",
+                        gloo::events::EventListenerOptions::enable_prevent_default(),
+                        move |event| {
+                            let Some(event) = event.dyn_ref::<web_sys::WheelEvent>() else {
+                                return;
+                            };
+                            let delta = event.delta_y()
+                                * match event.delta_mode() {
+                                    web_sys::WheelEvent::DOM_DELTA_LINE => 16.0,
+                                    web_sys::WheelEvent::DOM_DELTA_PAGE => 800.0,
+                                    _ => 1.0,
+                                };
+                            // Above the first step and below the last, and while the list
+                            // is still coming into view, the page scrolls as usual.
+                            let arriving = delta > 0.0
+                                && current == 1
+                                && map::row_top(1).is_some_and(|top| top > map::SCROLL_LINE + 4.0);
+                            if delta == 0.0
+                                || (delta < 0.0 && current <= 1)
+                                || (delta > 0.0 && current >= last)
+                                || arriving
+                            {
+                                return;
+                            }
+                            event.prevent_default();
+                            let mut sum = wheel_sum.borrow_mut();
+                            *sum += delta;
+                            let now = js_sys::Date::now();
+                            // A notch (or a trackpad's worth of one) a step, and not faster
+                            // than the page can follow.
+                            if sum.abs() < WHEEL_NOTCH
+                                || now - *wheel_stepped_at.borrow() < WHEEL_PAUSE_MS
+                            {
+                                return;
+                            }
+                            let next = if *sum > 0.0 { current + 1 } else { current - 1 };
+                            *sum = 0.0;
+                            *wheel_stepped_at.borrow_mut() = now;
+                            step_to.emit(next);
+                        },
+                    )
+                });
+            move || {
+                drop(keys);
+                drop(wheel);
+            }
+        });
+    }
+    let window = (*follow).then(|| {
+        let first = selected.unwrap_or(1);
+        (first, (first + FOLLOW_STEPS).min(guide.rows.len()))
+    });
     let markdown = {
         let guide = guide.clone();
         Callback::from(move |_: MouseEvent| {
@@ -643,65 +941,74 @@ fn view_guide(guide: &Rc<Output>, set_skip: &Callback<(QuestId, bool)>, busy: bo
             );
         })
     };
-    let game = {
+    // Copy part `index`'s string; its box is `game-string` (one part) or `game-string-N`.
+    let copy_part = |index: usize| {
         let guide = guide.clone();
         Callback::from(move |_: MouseEvent| {
+            let id = if guide.game.len() == 1 {
+                "game-string".to_owned()
+            } else {
+                format!("game-string-{}", index + 1)
+            };
             let area = gloo::utils::document()
-                .get_element_by_id("game-string")
+                .get_element_by_id(&id)
                 .and_then(|element| element.dyn_into::<HtmlTextAreaElement>().ok());
-            copy_text(&guide.game, area);
+            if let Some(part) = guide.game.get(index) {
+                copy_text(&part.string, area);
+            }
         })
     };
-    let mut level = 0;
     html! {
         <section class="guide" data-plan={guide.number.to_string()}>
             <h2>{ &guide.name }</h2>
             <p>{ &guide.summary }</p>
             <div class="game">
-                <button onclick={game}>{ "Copy guide for the game" }</button>
-                <p class="hint">{ "In game: right-click the WoWGuideMaker minimap button and press Ctrl+V. It appears in RestedXP under WoWGuideMaker." }</p>
-                <textarea id="game-string" rows="2" readonly=true value={guide.game.clone()} />
+                if let [only] = guide.game.as_slice() {
+                    <button onclick={copy_part(0)}>{ "Copy guide for the game" }</button>
+                    <p class="hint">{ "In game: right-click the WoWGuideMaker minimap button and press Ctrl+V. It appears in RestedXP under WoWGuideMaker." }</p>
+                    <textarea id="game-string" rows="2" readonly=true value={only.string.clone()} />
+                } else {
+                    <p class="hint">{ format!(
+                        "This guide goes to RestedXP in {} parts, each leading to the next: one long guide crashes it. Import the parts in game one at a time (right-click the WoWGuideMaker minimap button, Ctrl+V); you can import later parts when you get to them.",
+                        guide.game.len()
+                    ) }</p>
+                    <ol class="game-parts">
+                        { for guide.game.iter().enumerate().map(|(index, part)| html! {
+                            <li>
+                                <button onclick={copy_part(index)}>{ format!("Copy {}", part.label.to_lowercase()) }</button>
+                                <textarea id={format!("game-string-{}", index + 1)} rows="1" readonly=true
+                                    value={part.string.clone()} />
+                            </li>
+                        }) }
+                    </ol>
+                }
             </div>
             <div class="downloads">
                 <button onclick={restedxp}>{ "Download RestedXP guide" }</button>
                 <button onclick={markdown}>{ "Download Markdown" }</button>
             </div>
             <p class="hint">{ format!("Unzip into Interface/AddOns (it makes the {ADDON} folder); needs RestedXP.") }</p>
-            <ol>
-                { for guide.rows.iter().map(|row| {
-                    let header = (row.level != level).then(|| {
-                        level = row.level;
-                        html! { <li class="level">{ format!("Level {}", row.level) }</li> }
-                    });
-                    html! {
-                        <>
-                            { header.unwrap_or_default() }
-                            <li class="step">
-                                <span class="number">{ row.number }</span>
-                                <span class="text">{ rich(&row.text) }</span>
-                                <span class="place">{ &row.place }</span>
-                                <span class="time">{ &row.time }</span>
-                                { row.travel.as_deref().map(|travel| html! {
-                                    <span class="note travel">{ travel }</span>
-                                }).unwrap_or_default() }
-                                { row.on_the_way.as_deref().map(|note| html! {
-                                    <span class="note">{ rich(note) }</span>
-                                }).unwrap_or_default() }
-                                { row.quest.map(|id| {
-                                    let set_skip = set_skip.clone();
-                                    html! {
-                                        <button class="skip" data-quest={id.0.to_string()} disabled={busy}
-                                            title="Never plan this quest (not available, or not wanted) and re-plan"
-                                            onclick={Callback::from(move |_: MouseEvent| set_skip.emit((id, true)))}>
-                                            { "Skip" }
-                                        </button>
-                                    }
-                                }).unwrap_or_default() }
-                            </li>
-                        </>
-                    }
-                }) }
-            </ol>
+            <div class={classes!("guide-body", follow.then_some("following"))}>
+                <ol ref={list}>
+                    { for guide.rows.iter().enumerate().map(|(index, row)| html! {
+                        <StepRow key={row.number} guide={guide.clone()} {index}
+                            selected={*selected == Some(row.number)} {busy} pick={pick.clone()}
+                            hover={hover.clone()} set_skip={set_skip.clone()} />
+                    }) }
+                </ol>
+                <div class="map-column">
+                    <map::GuideMapView map={route} selected={*selected} hovered={*hovered}
+                        {window} on_select={on_map_select} art={props.art.clone()}>
+                        <button class="show-all" onclick={toggle_follow}>
+                            { if *follow {
+                                "Show all steps"
+                            } else {
+                                "Follow the list"
+                            } }
+                        </button>
+                    </map::GuideMapView>
+                </div>
+            </div>
         </section>
     }
 }

@@ -49,10 +49,40 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
   "Bring 8 pieces of Tough Wolf Meat"):
   - It matches the target name, or its ending, allowing plurals ("Tidehunters" for "Murloc
     Tidehunter").
+  - The number must be in the same clause: it doesn't carry across a comma, "and", "or" or
+    "then" ("2 Priests and Captain Ironhill" gives Ironhill 1, not 2).
+  - A mention inside a longer target's name doesn't count ("Night Web Spiders" inside "Young
+    Night Web Spiders").
+  - An ending shared by several targets carries their total, split evenly ("the 3 Scytheclaw
+    nests" is 1 per nest).
   - A name found without a number means 1.
-  - On the current build this covers about 4,500 of 5,900 targets by name. Most of the rest
-    have no numbers in their text at all (single items). About 20 remain uncertain.
+  - On the current build this covers about 3,500 of 4,000 targets by name. Most of the rest
+    have no numbers in their text at all (single items).
   - All counts are `Source::Heuristic`.
+- **Friendly targets.** Questie stores "speak with" objectives as creature targets, and marks
+  some hostile mobs friendly too (Mottled Boar in Cutting Teeth, Young Night Web Spider). A
+  target friendly to the quest's faction is:
+  - a kill when the text asks to kill it: a kill word (kill, slay, hunt, defeat, ...) earlier
+    in the same sentence, not cut off by "then" or "return" (51 in the current build);
+  - something to use or interact with, without killing, when the text wants several of it but
+    doesn't ask to kill ("Heal 5 Injured Deathguard", "Free 15 Darrowshire Spirits": `UseOn`,
+    7);
+  - otherwise someone to talk to (`Talk`, 297).
+- **Spell objectives** (slot 6 of the objectives): a spell to cast, by id only. They become
+  `Cast`, named by the quest's objective text. Two in the current build: The Goddess Provides
+  (Night Elf: Elune's Light and Shadowmeld) and Falling With Style (Skyborne: Walk on Air from
+  a watchtower). Before, they were skipped, and The Goddess Provides looked like a quest to
+  accept and hand straight back. Reputation objectives are still skipped.
+- **Event quests** are left out. Holidays are only there while their event runs. QuestieDB
+  files them by quest category (`zoneOrSort`, its `constants.sortKeys`): Winter Veil, Harvest
+  Festival, Children's Week, Love is in the Air, Pilgrim's Bounty, Noblegarden, Brewfest,
+  Midsummer, Lunar Festival, Darkmoon Faire, Day of the Dead, Seasonal and Hallow's End.
+  Classic files Children's Week under Special with library quests, so there the orphan
+  matrons' "Children's Week" quests mark it. Quests that need a skipped one first go too, down
+  the chain, so no follow-up looks free once its prerequisite is gone. The Ahn'Qiraj war
+  effort and the Scourge Invasion are one-off world events that aren't running on Forever:
+  left out too, by category (one of them, Message from the Supreme Magister, is a Forever
+  quest). 210 quests in the current build (327 with the repeatable ones).
 - **Rewards.** Not in Questie. Empty for now.
 - **Elite and dungeon tags.** Not stored as such:
   - Elite: a kill target has elite rank. Such quests get `suggested_group: 2`.
@@ -124,7 +154,8 @@ The addon is in `addon/WoWGuideMakerDump`; see its README. It records three thin
   - Path lengths are straight-line distances (`Heuristic`) until flight times are measured.
 
 Spawns inside dungeons (Questie's `{-1, -1}`) are placed at the dungeon's entrance. That is
-what travel time depends on.
+what travel time depends on. Spawns listed twice at exactly the same spot are kept once (421 in
+the current build, mostly herbs and ores).
 
 Deprecated client nodes (named `zzOLD…`) are dropped.
 
@@ -182,7 +213,9 @@ committed) adds it, read by `wgm import` (`--corrections` for another file):
 
 `data/forever/objective_counts.ron` (ours, committed) holds objective counts the game
 reported in character snapshots, written by `wgm replan --save-counts`. `wgm import` applies
-them over the counts guessed from quest text, as `Source::Log`.
+them over the counts guessed from quest text, as `Source::Log`. Entries are keyed by the
+objective's index in the dataset; the import report lists any that no longer match an
+objective with a count, so a stale entry shows up instead of vanishing.
 
 ## Profession trainers
 
@@ -237,7 +270,7 @@ rates have no sample sizes.
 `wgm import` prints two reports.
 
 - **Import report:**
-  - quests skipped (repeatable or unplayable), and quests without XP;
+  - quests skipped (repeatable, unplayable or from events), and quests without XP;
   - how each objective count was found;
   - spawns placed, placed at dungeon entrances, or unplaced, with the zones that couldn't be
     placed;
@@ -272,6 +305,28 @@ rates have no sample sizes.
 - **16 quests** had a quest level below their minimum level. The importer raises them to the
   minimum level.
 
+## Zone map art
+
+The web app's guide map draws each zone's world map under the route. The images are
+Blizzard's art: 1002 × 668 PNGs named `Zone_<area id>_<Zone_Name>_<InternalName>.png`, each
+the zone map's frame from (0, 0) to (1, 1), kept in the ignored `zones/` folder (51 of the
+dataset's 51 zone maps; battlegrounds and Darkspear Islands go unused).
+
+- `wgm web-data --maps zones` matches them to the dataset's zone maps by name (letters and
+  digits only, so "UnGoro_Crater" is Un'Goro Crater; Zephras Isle's two maps share one
+  image), and writes them as JPEG (quality 82, about a tenth of the size, the art unchanged)
+  to `crates/web/data/maps/<UiMap id>.jpg`, with `maps.json` listing them.
+- The page fetches the list and the images with a hash of the list, so new art is never
+  hidden by a cached old file; without a list the map draws without art.
+- Each image is placed on the zone's map rectangle. Only zones the guide has steps in get
+  their art (`MapZone::has_steps`); zones only run or flown through don't.
+
+Blizzard's Legal FAQ allows fan sites to use its images "within certain limits": home,
+non-commercial and personal use, with all copyright notices kept, the content not altered,
+and a licence Blizzard may revoke at any time. So the art is credited ("Map art © Blizzard
+Entertainment") wherever it is shown, shown as it is (only converted to JPEG), and the site
+stays non-commercial. If Blizzard asks, the art goes; the map works without it.
+
 ## Licensing
 
 This project is **GPL-3.0**, so we can distribute a dataset derived from QuestieDB.
@@ -290,7 +345,10 @@ dataset from a user's local QuestieDB copy, in case we ever need to stop shippin
 
 OpenMap's code and data tables are **MIT**, which is compatible with GPL-3.0. A distributed
 dataset that includes its flight data must carry OpenMap's copyright notice and MIT licence
-text; the README credits it. Its map textures are Blizzard's, but we don't use them.
+text. The licence is committed verbatim in `licenses/OpenMap-MIT.txt`; `wgm import --openmap`
+puts it in the dataset's `meta.notices`, and the web app ships it next to the page and links
+it from the footer. Its map textures are Blizzard's, and we don't use them; the zone map art
+comes from the `zones/` images (above).
 
 Wowhead content: ship only derived numbers (XP, drop rates), never page content.
 **(verify)** that this is acceptable to Wowhead before the first public release.

@@ -246,10 +246,34 @@ pub struct Network {
     next: Vec<Vec<Option<usize>>>,
     /// The step taken from `i` to its direct neighbour `j`, when it isn't running.
     direct: Vec<Vec<Option<Edge>>>,
+    /// `flight_next[i][j]`: the next flight node after `i` on the fastest flight to `j`, with
+    /// any number of connections. A connecting flight is one hub-to-hub step (`Edge::Fly`),
+    /// so it pays `flight_overhead` once, not once per hop.
+    flight_next: Vec<Vec<Option<usize>>>,
 }
 
 /// Hubs considered at each end of a query: the nearest few on the same map.
 const NEAR_HUBS: usize = 6;
+
+/// All-pairs fastest times in place, with `next` the first step of each. Hub counts are small
+/// (60 to 90 with the full flight network).
+fn floyd_warshall(time: &mut [Vec<f32>], next: &mut [Vec<Option<usize>>]) {
+    let n = time.len();
+    for k in 0..n {
+        for i in 0..n {
+            if time[i][k] == f32::INFINITY {
+                continue;
+            }
+            for j in 0..n {
+                let through = time[i][k] + time[k][j];
+                if through < time[i][j] {
+                    time[i][j] = through;
+                    next[i][j] = next[i][k];
+                }
+            }
+        }
+    }
+}
 
 impl Network {
     pub fn new(dataset: &Dataset, params: TravelParams, traveller: &Traveller) -> Self {
@@ -310,7 +334,12 @@ impl Network {
             };
         let ramp = if traveller.speed_ramp {
             let ramp = params.plainsrunning;
-            let steps = (ramp.max_bonus / ramp.step_bonus).round().max(0.0) as usize;
+            // A ramp with no steps (or nonsense values) is no ramp at all.
+            let steps = if ramp.step_bonus > 0.0 && ramp.max_bonus > 0.0 {
+                (ramp.max_bonus / ramp.step_bonus).round().min(1000.0) as usize
+            } else {
+                0
+            };
             let mut covered = 0.0;
             (0..steps)
                 .map(|step| {
@@ -363,6 +392,7 @@ impl Network {
             time: Vec::new(),
             next: Vec::new(),
             direct: Vec::new(),
+            flight_next: Vec::new(),
         };
         let hubs = &network.hubs;
         let n = hubs.len();
@@ -389,36 +419,44 @@ impl Network {
             }
         };
         let index_of = |id: TaxiNodeId| hubs.iter().position(|hub| hub.kind == HubKind::Flight(id));
+        // Flights first, on their own: the fastest flight between any two nodes, connections
+        // included. Each becomes one step with a single overhead (getting on and off).
+        let mut flight_time = vec![vec![f32::INFINITY; n]; n];
+        let mut flight_next = vec![vec![None; n]; n];
+        for (i, hub) in hubs.iter().enumerate() {
+            if matches!(hub.kind, HubKind::Flight(_)) {
+                flight_time[i][i] = 0.0;
+                flight_next[i][i] = Some(i);
+            }
+        }
         for path in &dataset.taxi_paths {
             if let (Some(i), Some(j)) = (index_of(path.from), index_of(path.to)) {
                 let seconds = path
                     .time
                     .map_or(path.length.value / params.flight_speed, |time| time.value);
-                relax(i, j, seconds + params.flight_overhead, Edge::Fly);
+                if i != j && seconds < flight_time[i][j] {
+                    flight_time[i][j] = seconds;
+                    flight_next[i][j] = Some(j);
+                }
+            }
+        }
+        floyd_warshall(&mut flight_time, &mut flight_next);
+        for (i, row) in flight_time.iter().enumerate() {
+            for (j, &seconds) in row.iter().enumerate() {
+                if i != j && seconds.is_finite() {
+                    relax(i, j, seconds + params.flight_overhead, Edge::Fly);
+                }
             }
         }
         for (i, j, seconds, route) in transport_edges {
             relax(i, j, seconds, Edge::Transport(route));
         }
 
-        // Floyd–Warshall: hub counts are small (~150).
-        for k in 0..n {
-            for i in 0..n {
-                if time[i][k] == f32::INFINITY {
-                    continue;
-                }
-                for j in 0..n {
-                    let through = time[i][k] + time[k][j];
-                    if through < time[i][j] {
-                        time[i][j] = through;
-                        next[i][j] = next[i][k];
-                    }
-                }
-            }
-        }
+        floyd_warshall(&mut time, &mut next);
         network.time = time;
         network.next = next;
         network.direct = direct;
+        network.flight_next = flight_next;
         network
     }
 
@@ -437,11 +475,17 @@ impl Network {
     /// exits take (elevators). `None` on another map.
     fn run_path(&self, from: &Position, to: &Position) -> Option<(f32, Vec<Position>, f32)> {
         let direct = from.distance(to)?;
-        let leaving = self.walls.iter().find(|walls| self.contains(walls, from));
-        let entering = self.walls.iter().find(|walls| self.contains(walls, to));
+        let leaving = self
+            .walls
+            .iter()
+            .position(|walls| self.contains(walls, from));
+        let entering = self.walls.iter().position(|walls| self.contains(walls, to));
+        // Compare which enclosure, not the walls themselves: a zone's grid is large.
         if leaving == entering {
             return Some((direct, Vec::new(), 0.0));
         }
+        let leaving = leaving.map(|index| &self.walls[index]);
+        let entering = entering.map(|index| &self.walls[index]);
         let waiting = leaving.map_or(0.0, |walls| walls.exit_seconds)
             + entering.map_or(0.0, |walls| walls.exit_seconds);
         let outs: Vec<Option<Position>> = match leaving {
@@ -517,21 +561,28 @@ impl Network {
             let mut at = start;
             while at != end {
                 let step = self.next[at][end]?;
-                legs.push(match &self.direct[at][step] {
-                    Some(Edge::Fly) => match (&self.hubs[at].kind, &self.hubs[step].kind) {
-                        (HubKind::Flight(a), HubKind::Flight(b)) => Leg::Fly { from: *a, to: *b },
-                        _ => Leg::Run {
-                            to: self.hubs[step].position,
-                        },
-                    },
-                    Some(Edge::Transport(route)) => Leg::Transport {
+                match &self.direct[at][step] {
+                    // A flight, perhaps with connections: one leg per hop.
+                    Some(Edge::Fly) => {
+                        let mut hop = at;
+                        while hop != step {
+                            let after = self.flight_next[hop][step]?;
+                            if let (HubKind::Flight(a), HubKind::Flight(b)) =
+                                (&self.hubs[hop].kind, &self.hubs[after].kind)
+                            {
+                                legs.push(Leg::Fly { from: *a, to: *b });
+                            }
+                            hop = after;
+                        }
+                    }
+                    Some(Edge::Transport(route)) => legs.push(Leg::Transport {
                         route: route.clone(),
                         to: self.hubs[step].position,
-                    },
-                    None => Leg::Run {
+                    }),
+                    None => legs.push(Leg::Run {
                         to: self.hubs[step].position,
-                    },
-                });
+                    }),
+                }
                 at = step;
             }
         }
@@ -673,6 +724,53 @@ mod tests {
     }
 
     #[test]
+    fn connecting_flights_pay_the_overhead_once() {
+        let mut data = model::fixture::thornvale();
+        // Brookmere → Highport goes on to a third node far away, with no direct flight.
+        data.taxi_nodes.insert(
+            TaxiNodeId(903),
+            model::TaxiNode {
+                id: TaxiNodeId(903),
+                name: "Far Reach".into(),
+                position: at(12000.0, 2020.0),
+                faction: Some(Faction::Alliance),
+            },
+        );
+        data.taxi_paths.push(model::TaxiPath {
+            from: TaxiNodeId(902),
+            to: TaxiNodeId(903),
+            length: model::Sourced::new(6000.0, model::Source::Fixture),
+            time: Some(model::Sourced::new(200.0, model::Source::Fixture)),
+        });
+        let params = TravelParams::default();
+        let network = Network::new(&data, params, &traveller(FlightAccess::All));
+        let route = network
+            .route(&at(1380.0, 280.0), &at(12000.0, 2020.0))
+            .expect("route");
+        let hops: Vec<&Leg> = route
+            .legs
+            .iter()
+            .filter(|leg| matches!(leg, Leg::Fly { .. }))
+            .collect();
+        assert_eq!(
+            hops,
+            [
+                &Leg::Fly {
+                    from: TaxiNodeId(901),
+                    to: TaxiNodeId(902)
+                },
+                &Leg::Fly {
+                    from: TaxiNodeId(902),
+                    to: TaxiNodeId(903)
+                }
+            ]
+        );
+        // Both flights' measured times and one overhead: the runs at the ends are zero.
+        let expected = 172.0 + 200.0 + params.flight_overhead;
+        assert!((route.seconds - expected).abs() < 0.01, "{}", route.seconds);
+    }
+
+    #[test]
     fn faction_limits_transports() {
         let data = model::fixture::thornvale();
         let horde = Traveller {
@@ -738,6 +836,19 @@ mod tests {
         assert!((tauren.seconds_for(1354.5) - 150.0).abs() < 1e-2);
         assert!((tauren.seconds_for(1354.5 + 112.0) - 160.0).abs() < 1e-2);
         assert!(plain.seconds_for(1354.5) > 190.0);
+
+        // A ramp without steps is no ramp, not an endless one.
+        let mut params = TravelParams::default();
+        params.plainsrunning.step_bonus = 0.0;
+        let flat = Network::new(
+            &data,
+            params,
+            &Traveller {
+                speed_ramp: true,
+                ..traveller(FlightAccess::None)
+            },
+        );
+        assert!((flat.seconds_for(700.0) - plain.seconds_for(700.0)).abs() < 1e-3);
     }
 
     #[test]

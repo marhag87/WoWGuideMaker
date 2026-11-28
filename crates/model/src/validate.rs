@@ -1,6 +1,7 @@
 //! Dataset consistency checks. The importer prints these as its validation report.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::dataset::Dataset;
@@ -10,6 +11,7 @@ use crate::ids::NpcId;
 use crate::ids::ObjectId;
 use crate::ids::QuestId;
 use crate::ids::TaxiNodeId;
+use crate::ids::UiMapId;
 use crate::quest::Endpoint;
 use crate::quest::Objective;
 use crate::quest::Quest;
@@ -68,6 +70,8 @@ pub enum Issue {
     InvalidTaxiPath { from: TaxiNodeId, to: TaxiNodeId },
     #[error("prerequisite cycle: {}", join(.quests))]
     PrerequisiteCycle { quests: Vec<QuestId> },
+    #[error("enclosure {name} is in unknown {zone}: it would be ignored")]
+    UnknownEnclosureZone { name: String, zone: UiMapId },
 }
 
 impl Issue {
@@ -87,6 +91,7 @@ impl Issue {
             Issue::UnknownFlightMasterNode { .. } => "unknown flight master node",
             Issue::InvalidTaxiPath { .. } => "invalid taxi path",
             Issue::PrerequisiteCycle { .. } => "prerequisite cycle",
+            Issue::UnknownEnclosureZone { .. } => "unknown enclosure zone",
         }
     }
 }
@@ -160,6 +165,14 @@ impl Dataset {
                 });
             }
         }
+        for enclosure in &self.enclosures {
+            if !self.zones.contains_key(&enclosure.zone) {
+                issues.push(Issue::UnknownEnclosureZone {
+                    name: enclosure.name.clone(),
+                    zone: enclosure.zone,
+                });
+            }
+        }
         issues.extend(self.prerequisite_cycles());
         issues
     }
@@ -192,15 +205,24 @@ impl Dataset {
         }
         for (index, objective) in quest.objectives.iter().enumerate() {
             match objective {
-                Objective::Kill { npc, .. }
-                | Objective::Talk { npc }
-                | Objective::UseOn { npc, .. } => {
+                Objective::Kill { npc, .. } | Objective::Talk { npc } => {
                     self.check_npc(id, *npc, issues);
+                }
+                Objective::UseOn { npc, item, .. } => {
+                    self.check_npc(id, *npc, issues);
+                    if let Some(item) = item
+                        && self.item(*item).is_none()
+                    {
+                        issues.push(Issue::UnknownReference {
+                            from,
+                            to: Ref::Item(*item),
+                        });
+                    }
                 }
                 Objective::KillAny { npcs, .. } => self.check_any_npc(id, npcs, issues),
                 Objective::Collect { item, .. } => self.check_lootable(id, *item, issues),
                 Objective::Interact { object, .. } => self.check_object(id, *object, issues),
-                Objective::Explore { .. } | Objective::Skill { .. } => {}
+                Objective::Explore { .. } | Objective::Skill { .. } | Objective::Cast { .. } => {}
             }
             if objective.count() == 0 {
                 issues.push(Issue::ZeroCount { quest: id, index });
@@ -306,21 +328,51 @@ impl Dataset {
         }
     }
 
-    /// Cycles in the `all_of` / `any_of` prerequisite graph. Each cycle is reported once,
+    /// Cycles in the `all_of` / `any_of` prerequisite graph that make quests impossible. A
+    /// cycle through one `any_of` alternative is fine while another alternative can be done,
+    /// so only quests that can never be satisfied are searched. Each cycle is reported once,
     /// starting from the quest where the search entered it.
     fn prerequisite_cycles(&self) -> Vec<Issue> {
+        let possible = self.satisfiable();
         let mut state = BTreeMap::new();
         let mut stack = Vec::new();
         let mut issues = Vec::new();
         for &id in self.quests.keys() {
-            self.visit(id, &mut state, &mut stack, &mut issues);
+            if !possible.contains(&id) {
+                self.visit(id, &possible, &mut state, &mut stack, &mut issues);
+            }
         }
         issues
+    }
+
+    /// Quests whose prerequisites can all be met: every `all_of`, and one `any_of` if there
+    /// are any. Unknown prerequisites count as met (they are reported on their own).
+    fn satisfiable(&self) -> BTreeSet<QuestId> {
+        let mut possible = BTreeSet::new();
+        loop {
+            let before = possible.len();
+            for quest in self.quests.values() {
+                if possible.contains(&quest.id) {
+                    continue;
+                }
+                let met = |id: &QuestId| possible.contains(id) || self.quest(*id).is_none();
+                let prerequisites = &quest.prerequisites;
+                if prerequisites.all_of.iter().all(met)
+                    && (prerequisites.any_of.is_empty() || prerequisites.any_of.iter().any(met))
+                {
+                    possible.insert(quest.id);
+                }
+            }
+            if possible.len() == before {
+                return possible;
+            }
+        }
     }
 
     fn visit(
         &self,
         id: QuestId,
+        possible: &BTreeSet<QuestId>,
         state: &mut BTreeMap<QuestId, Visit>,
         stack: &mut Vec<QuestId>,
         issues: &mut Vec<Issue>,
@@ -344,7 +396,9 @@ impl Dataset {
         stack.push(id);
         let prerequisites = &quest.prerequisites;
         for &next in prerequisites.all_of.iter().chain(&prerequisites.any_of) {
-            self.visit(next, state, stack, issues);
+            if !possible.contains(&next) {
+                self.visit(next, possible, state, stack, issues);
+            }
         }
         stack.pop();
         state.insert(id, Visit::Done);
@@ -586,6 +640,26 @@ mod tests {
             issues[0].to_string(),
             "prerequisite cycle: quest 1 -> quest 2 -> quest 3 -> quest 1"
         );
+    }
+
+    #[test]
+    fn a_cycle_with_a_way_out_is_fine() {
+        // 1 needs 2 or 3; 2 needs 1. Through 3, both can be done.
+        let one = Quest {
+            prerequisites: Prerequisites {
+                any_of: vec![QuestId(2), QuestId(3)],
+                ..Default::default()
+            },
+            ..quest(1)
+        };
+        let two = Quest {
+            prerequisites: Prerequisites {
+                all_of: vec![QuestId(1)],
+                ..Default::default()
+            },
+            ..quest(2)
+        };
+        assert_eq!(dataset(vec![one, two, quest(3)]).validate(), Vec::new());
     }
 
     #[test]

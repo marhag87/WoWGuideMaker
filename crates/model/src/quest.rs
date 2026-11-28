@@ -8,6 +8,7 @@ use crate::ids::NpcId;
 use crate::ids::ObjectId;
 use crate::ids::QuestId;
 use crate::ids::SkillId;
+use crate::ids::SpellId;
 use crate::position::Position;
 use crate::profession::Profession;
 use crate::source::Sourced;
@@ -108,6 +109,14 @@ pub enum Objective {
     /// Raise a profession to a skill level (Camping 101: Fishing needs Fishing 20). QuestieDB
     /// doesn't have these; they come from the hand-made quest corrections.
     Skill { profession: Profession, level: u16 },
+    /// Cast a spell, wherever the character is: The Goddess Provides has a Night Elf cast
+    /// Elune's Light and Shadowmeld. QuestieDB has the spell but not its name, so `text` is
+    /// the quest's objective text, which names it ("Cast Elune's Light and Shadowmeld.").
+    Cast {
+        spell: SpellId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
 }
 
 impl Objective {
@@ -119,7 +128,10 @@ impl Objective {
             | Objective::Collect { count, .. }
             | Objective::Interact { count, .. }
             | Objective::UseOn { count, .. } => count.value,
-            Objective::Explore { .. } | Objective::Talk { .. } | Objective::Skill { .. } => 1,
+            Objective::Explore { .. }
+            | Objective::Talk { .. }
+            | Objective::Skill { .. }
+            | Objective::Cast { .. } => 1,
         }
     }
 
@@ -134,7 +146,10 @@ impl Objective {
                 *count = new;
                 true
             }
-            Objective::Explore { .. } | Objective::Talk { .. } | Objective::Skill { .. } => false,
+            Objective::Explore { .. }
+            | Objective::Talk { .. }
+            | Objective::Skill { .. }
+            | Objective::Cast { .. } => false,
         }
     }
 }

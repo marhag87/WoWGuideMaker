@@ -1,5 +1,5 @@
 # Rebuild on changes to the core crates too, not just this one: the planner and the simulator
 # run in the page.
 [watch]
-watch = [".", "../model", "../travel", "../sim", "../planner", "../export", "../importer"]
+watch = [".", "../model", "../travel", "../sim", "../planner", "../export", "../exchange"]
 ignore = ["dist"]

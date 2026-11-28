@@ -14,6 +14,7 @@ path = "src/main.rs"
 ciborium.workspace = true
 clap.workspace = true
 export.workspace = true
+image.workspace = true
 importer.workspace = true
 model.workspace = true
 planner.workspace = true

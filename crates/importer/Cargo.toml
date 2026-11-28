@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 ciborium.workspace = true
+exchange.workspace = true
 flate2.workspace = true
 full_moon.workspace = true
 model.workspace = true

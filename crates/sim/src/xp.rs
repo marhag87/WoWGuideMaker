@@ -1,4 +1,5 @@
-//! XP rules. Classic Era values; all **(verify)** for Forever against the wiki and our logs.
+//! XP rules. Classic Era values unless marked as Forever's; the Classic ones are all
+//! **(verify)** for Forever against the wiki and our logs.
 
 /// XP needed to go from level `n` to `n + 1`, indexed by `n` (1..=59). Classic Era.
 const XP_TO_LEVEL: [u32; 60] = [
@@ -26,21 +27,26 @@ pub fn total_to_reach(level: u8) -> u64 {
         .sum()
 }
 
-/// Quest XP after the falloff for out-levelled quests: full while the player is at most 5
-/// levels above the quest, then 80/60/40/20% for 6–9 levels above, and 10% beyond. Rounded
-/// to a multiple of 5.
+/// Quest XP after the falloff for out-levelled quests, as Questie computes it for Forever
+/// (`QuestieXP.lua`, `getAdjustedXP`): full while the player is at most 5 levels above the
+/// quest, then 80% and 60% at 6 and 7 levels above, and 50% from 8 on (Classic Era goes on
+/// down to 10%). Rounded like the game: to 5 up to 100 XP, to 10 up to 500, to 25 up to
+/// 1000, to 50 above.
 pub fn quest_xp(base: u32, player_level: u8, quest_level: u8) -> u32 {
-    let above = i32::from(player_level) - i32::from(quest_level);
-    let percent: u32 = match above {
-        ..=5 => 100,
-        6 => 80,
-        7 => 60,
-        8 => 40,
-        9 => 20,
-        _ => 10,
+    // Tenths of the base XP: 2 × (quest level − player level) + 20, from 5 to 10.
+    let tenths = (2 * (i32::from(quest_level) - i32::from(player_level)) + 20).clamp(5, 10);
+    // Ten times the adjusted XP, so the rounding stays in integers.
+    let x10 = u64::from(base) * tenths as u64;
+    let rounded = if x10 <= 1000 {
+        5 * ((x10 + 20) / 50)
+    } else if x10 <= 5000 {
+        10 * ((x10 + 50) / 100)
+    } else if x10 <= 10_000 {
+        25 * ((x10 + 120) / 250)
+    } else {
+        50 * ((x10 + 250) / 500)
     };
-    let xp = base * percent / 100;
-    (xp + 2) / 5 * 5
+    rounded as u32
 }
 
 /// Highest mob level that gives no XP ("gray") for a player.
@@ -87,6 +93,17 @@ pub fn mob_xp(player_level: u8, mob_level: u8, elite: bool) -> u32 {
     xp.round() as u32
 }
 
+/// Expected XP for one kill of an NPC whose level is anywhere in `min..=max`, each level
+/// equally likely, solo and before rested bonus. Rounding the mean level instead would score
+/// every two-level range at its higher level, which nearly doubles XP close to gray.
+pub fn mob_xp_expected(player_level: u8, min: u8, max: u8, elite: bool) -> f32 {
+    let (min, max) = (min.min(max), min.max(max));
+    let total: u32 = (min..=max)
+        .map(|level| mob_xp(player_level, level, elite))
+        .sum();
+    total as f32 / f32::from(max - min + 1)
+}
+
 /// Total group XP bonus: kill XP is multiplied by this, then split between members.
 pub fn group_bonus(size: u8) -> f32 {
     match size {
@@ -99,8 +116,13 @@ pub fn group_bonus(size: u8) -> f32 {
 
 /// Each member's share of one kill's XP.
 pub fn group_share(xp: u32, size: u8) -> u32 {
+    group_share_expected(xp as f32, size).round() as u32
+}
+
+/// Each member's share of an expected (fractional) kill XP, unrounded.
+pub fn group_share_expected(xp: f32, size: u8) -> f32 {
     let size = size.max(1);
-    (xp as f32 * group_bonus(size) / f32::from(size)).round() as u32
+    xp * group_bonus(size) / f32::from(size)
 }
 
 #[cfg(test)]
@@ -121,9 +143,40 @@ mod tests {
         assert_eq!(quest_xp(1000, 10, 10), 1000);
         assert_eq!(quest_xp(1000, 15, 10), 1000);
         assert_eq!(quest_xp(1000, 16, 10), 800);
-        assert_eq!(quest_xp(1000, 19, 10), 200);
-        assert_eq!(quest_xp(1000, 30, 10), 100);
-        assert_eq!(quest_xp(170, 20, 10), 15, "10% of 170, rounded to 5");
+        assert_eq!(quest_xp(1000, 17, 10), 600);
+        assert_eq!(quest_xp(1000, 18, 10), 500, "Forever stops at 50%");
+        assert_eq!(quest_xp(1000, 30, 10), 500);
+        assert_eq!(quest_xp(170, 20, 10), 85, "half of 170, rounded to 5");
+        assert_eq!(
+            quest_xp(250, 20, 10),
+            130,
+            "half of 250 is 125, rounded to 10"
+        );
+    }
+
+    #[test]
+    fn quest_xp_rounding_tiers() {
+        assert_eq!(quest_xp(83, 1, 1), 85, "to 5 up to 100");
+        assert_eq!(quest_xp(337, 1, 1), 340, "to 10 up to 500");
+        assert_eq!(quest_xp(910, 1, 1), 900, "to 25 up to 1000");
+        assert_eq!(quest_xp(2440, 1, 1), 2450, "to 50 above");
+        assert_eq!(
+            quest_xp(1240, 16, 10),
+            1000,
+            "80% of 1240 is 992, rounded to 25"
+        );
+    }
+
+    #[test]
+    fn expected_mob_xp_over_a_level_range() {
+        // Level 4 is gray at 10, level 5 gives 27: the expected value is half of that.
+        assert_eq!(mob_xp(10, 5, false), 27);
+        assert_eq!(mob_xp_expected(10, 4, 5, false), 13.5);
+        assert_eq!(mob_xp_expected(10, 10, 10, false), 95.0);
+        assert_eq!(
+            mob_xp_expected(10, 12, 10, false),
+            mob_xp_expected(10, 10, 12, false)
+        );
     }
 
     #[test]

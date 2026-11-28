@@ -5,6 +5,9 @@
 /cache
 /pages
 
+# Zone map images (Blizzard's art), turned into the web app's maps by `wgm web-data --maps`
+/zones
+
 # Generated datasets and guides
 /out
 *.dataset

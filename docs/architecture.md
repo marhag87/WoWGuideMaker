@@ -6,8 +6,8 @@
 2. **Hosted web app:** a Yew client-side app built with Trunk and served as a static site
    (GitHub Pages, Cloudflare Pages). The planner is compiled to WebAssembly and runs in the
    browser, so there is no backend. Keep it very lightweight to start: plain HTML/CSS, no
-   component library, and as few dependencies as possible. Move the planner into a Web Worker
-   once it gets heavy enough to block the page.
+   component library, and as few dependencies as possible. The planner runs in a Web Worker
+   (`gloo-worker`, already part of `gloo`), so the page stays responsive.
 3. **Standalone app:** to be decided later, depending on how heavy the planner gets. Options:
    - the web app in a native shell;
    - a native binary that runs the planner with `rayon` and serves the Yew UI locally;
@@ -26,26 +26,30 @@ crates/
   sim/        Simulator: XP rules, time model, hotspots, steps; route files (RON).
   planner/    Greedy planner (milestone 4); segments, beam search, ALNS later. See planner.md.
   export/     Guides from a simulated route: Markdown and a RestedXP guide addon.
+  exchange/   What passes between the game and the app: guide and character strings, the
+              addon's snapshot tables (CBOR values of Lua tables). Pure, for the web app.
   importer/   Data pipeline: QuestieDB (TOC store + support files), the in-game dump,
               later the Wowhead cache and logs → dataset. See data-sources.md.
-  calibrate/  Parse addon SavedVariables logs, fit time-model parameters.
+  (calibrate) Fitting time-model parameters from the addon's logs lives in `sim::calibrate`
+              for now (a player's pace); pooled calibration may become its own crate.
   cli/        clap front end (`wgm`) over importer / planner / export.
-  web/        Yew app (Trunk build): settings, route view, export download.
-              Later: a Web Worker running the planner.
+  web/        Yew app (Trunk build): settings, route view, export download. Plans in a Web
+              Worker (`src/bin/worker.rs`).
   (desktop/)  Not yet decided. See "Products" above.
 addon/
   WoWGuideMakerDump/  Records map placements and the flight network for the importer.
-  WoWGuideMakerLog/   (later) Logging addon: timestamps, XP gains, loot, positions.
+  WoWGuideMaker/      Character snapshots, event log, guide strings to RestedXP; movement
+                      logging is planned (see pathfinding.md).
 docs/
 ```
 
 ### Crate rules
 
-- `model`, `travel`, `sim`, `planner` and `export` are pure and WASM-compatible: no I/O, no
-  system time, no OS threads. Parallelism goes behind a feature flag:
+- `model`, `travel`, `sim`, `planner`, `export` and `exchange` are pure and WASM-compatible:
+  no I/O, no system time, no OS threads. Parallelism goes behind a feature flag:
   - `rayon` on native;
   - a single thread on web at first, or `wasm-bindgen-rayon` later if needed.
-- `importer` and `calibrate` run on native only. They are maintainer tools that produce the
+- `importer` runs on native only. It is a maintainer tool that produces the
   dataset.
 
 ## Data flow
@@ -53,8 +57,9 @@ docs/
 ```
 QuestieDB ─┐
 Wowhead    ├─► importer ─► dataset file (versioned, compressed) ─┬─► web app (fetched)
-DB2 export ┤                                                    └─► CLI / standalone (bundled)
-Logs ──────┘ (calibrate → time-model parameters, part of the dataset)
+Dump addon ┤                                                    └─► CLI / standalone (bundled)
+OpenMap ───┤
+Logs ──────┘ (calibration → time-model parameters, part of the dataset; pace per player today)
 
 settings + dataset ─► planner (uses sim) ─► route ─► export ─► guide file ─► game
                                                  └─► UI (steps, predicted level/time, map)

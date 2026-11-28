@@ -119,6 +119,12 @@ pub fn describe(dataset: &Dataset, step: &Step) -> String {
                 .npc(*npc)
                 .map_or(npc.to_string(), |npc| npc.name.clone())
         ),
+        Step::FlightPath(npc) => format!(
+            "get the flight path at {}",
+            dataset
+                .npc(*npc)
+                .map_or(npc.to_string(), |npc| npc.name.clone())
+        ),
         Step::Train(npc) => format!(
             "train at {}",
             dataset

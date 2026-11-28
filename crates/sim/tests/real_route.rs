@@ -1,9 +1,9 @@
 //! Replays the hand-written reference routes in `routes/` against a real dataset and checks
-//! the predictions are plausible. Skipped unless `WGM_DATASET` points at a dataset from
-//! `wgm import --out`:
+//! the predictions are plausible. Ignored by default; run it with `WGM_DATASET` pointing at a
+//! dataset from `wgm import --out`:
 //!
 //! ```text
-//! WGM_DATASET=out/dataset.ron cargo test -p sim --test real_route
+//! WGM_DATASET=out/dataset.ron cargo test -p sim --test real_route -- --ignored
 //! ```
 
 use std::fs::read_to_string;
@@ -16,16 +16,14 @@ use sim::TimeModel;
 use sim::World;
 use testresult::TestResult;
 
-fn dataset() -> TestResult<Option<Dataset>> {
-    let Ok(path) = std::env::var("WGM_DATASET") else {
-        eprintln!("WGM_DATASET not set, skipping");
-        return Ok(None);
-    };
+fn dataset() -> TestResult<Dataset> {
+    let path = std::env::var("WGM_DATASET")
+        .map_err(|_| "set WGM_DATASET to a dataset from `wgm import --out` (see CLAUDE.md)")?;
     // Relative paths are relative to the workspace root, not this crate.
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .join(path);
-    Ok(Some(ron::from_str(&read_to_string(path)?)?))
+    Ok(ron::from_str(&read_to_string(path)?)?)
 }
 
 fn route(name: &str) -> TestResult<RouteFile> {
@@ -36,10 +34,9 @@ fn route(name: &str) -> TestResult<RouteFile> {
 }
 
 #[test]
+#[ignore = "needs WGM_DATASET (a real dataset); run with --ignored"]
 fn northshire_is_plausible() -> TestResult {
-    let Some(data) = dataset()? else {
-        return Ok(());
-    };
+    let data = dataset()?;
     let route = route("northshire-human-warrior.ron")?;
     let world = World::new(&data);
     let simulator = Simulator::new(&world, route.settings.clone(), TimeModel::default());

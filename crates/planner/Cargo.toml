@@ -14,6 +14,8 @@ travel.workspace = true
 
 [dev-dependencies]
 model = { workspace = true, features = ["fixture"] }
+ron.workspace = true
+testresult.workspace = true
 
 [lints]
 workspace = true

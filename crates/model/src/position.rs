@@ -21,7 +21,13 @@ impl Position {
 
     /// Straight-line distance in yards, or `None` if the points are on different maps.
     pub fn distance(&self, other: &Position) -> Option<f32> {
-        (self.map == other.map).then(|| (self.x - other.x).hypot(self.y - other.y))
+        // In f64 with a plain square root, not `hypot`: every platform rounds these the
+        // same way, so the CLI and the web app (WASM) get identical distances and plans.
+        (self.map == other.map).then(|| {
+            let dx = f64::from(self.x - other.x);
+            let dy = f64::from(self.y - other.y);
+            (dx * dx + dy * dy).sqrt() as f32
+        })
     }
 }
 

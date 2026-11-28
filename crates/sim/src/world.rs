@@ -2,11 +2,13 @@
 //! is found in useful numbers (hotspots), and quest XP with estimates for missing values.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use model::Dataset;
 use model::DropChance;
 use model::ItemId;
 use model::ItemSource;
+use model::MapId;
 use model::NpcId;
 use model::ObjectId;
 use model::Objective;
@@ -15,7 +17,7 @@ use model::QuestId;
 use model::Source;
 
 /// Spawns within this many yards of a cluster's center belong to it.
-const CLUSTER_RADIUS: f32 = 200.0;
+pub const CLUSTER_RADIUS: f32 = 200.0;
 
 /// A group of spawns close enough to work through in one visit.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,7 +26,13 @@ pub struct Hotspot {
     pub count: u16,
     /// Average distance from a spawn to its nearest neighbour in the cluster, in yards.
     pub spacing: f32,
+    /// Distance from the center to the farthest spawn, in yards (at least `MIN_RADIUS`): the
+    /// area a guide map shows.
+    pub radius: f32,
 }
+
+/// Smallest radius of a hotspot: a single spawn still covers a little ground.
+const MIN_RADIUS: f32 = 15.0;
 
 /// The dataset plus derived lookups. Build once and share.
 #[derive(Debug)]
@@ -138,58 +146,134 @@ pub fn expected_chance(chance: &DropChance) -> f32 {
 }
 
 /// Greedy clustering: repeatedly take the spawn with the most neighbours within
-/// `CLUSTER_RADIUS`, and make it and those neighbours one hotspot. Largest first.
+/// `CLUSTER_RADIUS`, and make it and those neighbours one hotspot. Largest first; ties go to
+/// the spawn listed first.
+///
+/// Spawns at exactly the same spot are counted once: the data lists some twice, and two
+/// can't stand in one place. Neighbours are found through a grid of `CLUSTER_RADIUS` cells,
+/// so ore veins and herbs with thousands of spawns cluster quickly.
 pub fn clusters(spawns: &[Position]) -> Vec<Hotspot> {
-    let mut remaining: Vec<Position> = spawns.to_vec();
+    let spawns = distinct(spawns);
+    let grid = Grid::new(&spawns);
+    let within = |a: &Position, b: &Position| a.distance(b).is_some_and(|d| d <= CLUSTER_RADIUS);
+    let mut alive = vec![true; spawns.len()];
+    let mut neighbours: Vec<usize> = spawns
+        .iter()
+        .map(|a| grid.near(a).filter(|&b| within(a, &spawns[b])).count())
+        .collect();
+    let mut left = spawns.len();
     let mut hotspots = Vec::new();
-    while !remaining.is_empty() {
-        let within =
-            |a: &Position, b: &Position| a.distance(b).is_some_and(|d| d <= CLUSTER_RADIUS);
-        let (seed, _) = remaining
-            .iter()
-            .enumerate()
-            .map(|(index, a)| (index, remaining.iter().filter(|b| within(a, b)).count()))
-            .fold((0, 0), |best, candidate| {
-                if candidate.1 > best.1 {
-                    candidate
-                } else {
-                    best
+    while left > 0 {
+        let mut seed: Option<usize> = None;
+        for index in (0..spawns.len()).filter(|&index| alive[index]) {
+            if seed.is_none_or(|best| neighbours[index] > neighbours[best]) {
+                seed = Some(index);
+            }
+        }
+        let Some(seed) = seed else { break };
+        let seed = spawns[seed];
+        let mut members: Vec<usize> = grid
+            .near(&seed)
+            .filter(|&index| alive[index] && within(&seed, &spawns[index]))
+            .collect();
+        members.sort_unstable();
+        for &member in &members {
+            alive[member] = false;
+        }
+        left -= members.len();
+        for &member in &members {
+            for other in grid.near(&spawns[member]) {
+                if alive[other] && within(&spawns[member], &spawns[other]) {
+                    neighbours[other] -= 1;
                 }
-            });
-        let seed = remaining[seed];
-        let (members, rest): (Vec<Position>, Vec<Position>) = remaining
-            .into_iter()
-            .partition(|spawn| within(&seed, spawn));
-        remaining = rest;
+            }
+        }
 
-        let count = members.len() as f32;
+        let positions: Vec<Position> = members.iter().map(|&index| spawns[index]).collect();
+        let count = positions.len() as f32;
         let center = Position::new(
             seed.map,
-            members.iter().map(|p| p.x).sum::<f32>() / count,
-            members.iter().map(|p| p.y).sum::<f32>() / count,
+            positions.iter().map(|p| p.x).sum::<f32>() / count,
+            positions.iter().map(|p| p.y).sum::<f32>() / count,
         );
-        let spacing = if members.len() < 2 {
+        let spacing = if positions.len() < 2 {
             CLUSTER_RADIUS / 2.0
         } else {
-            members
+            positions
                 .iter()
-                .map(|a| {
-                    members
+                .enumerate()
+                .map(|(i, a)| {
+                    positions
                         .iter()
-                        .filter(|b| *b != a)
-                        .filter_map(|b| a.distance(b))
+                        .enumerate()
+                        .filter(|(j, _)| *j != i)
+                        .filter_map(|(_, b)| a.distance(b))
                         .fold(f32::INFINITY, f32::min)
                 })
                 .sum::<f32>()
                 / count
         };
+        let radius = positions
+            .iter()
+            .filter_map(|p| p.distance(&center))
+            .fold(MIN_RADIUS, f32::max);
         hotspots.push(Hotspot {
             center,
-            count: u16::try_from(members.len()).unwrap_or(u16::MAX),
+            count: u16::try_from(positions.len()).unwrap_or(u16::MAX),
             spacing,
+            radius,
         });
     }
     hotspots
+}
+
+/// The spawns with exact duplicates removed, keeping the first of each in order.
+fn distinct(spawns: &[Position]) -> Vec<Position> {
+    let key = |p: &Position| (p.map, p.x.to_bits(), p.y.to_bits());
+    let mut seen = BTreeSet::new();
+    spawns
+        .iter()
+        .filter(|spawn| seen.insert(key(spawn)))
+        .copied()
+        .collect()
+}
+
+/// Spawn indexes by `CLUSTER_RADIUS` cell, for neighbour lookups.
+struct Grid {
+    cells: BTreeMap<(MapId, i32, i32), Vec<usize>>,
+}
+
+impl Grid {
+    fn new(spawns: &[Position]) -> Self {
+        let mut cells: BTreeMap<(MapId, i32, i32), Vec<usize>> = BTreeMap::new();
+        for (index, spawn) in spawns.iter().enumerate() {
+            cells.entry(Self::cell(spawn)).or_default().push(index);
+        }
+        Self { cells }
+    }
+
+    fn cell(p: &Position) -> (MapId, i32, i32) {
+        (
+            p.map,
+            (p.x / CLUSTER_RADIUS).floor() as i32,
+            (p.y / CLUSTER_RADIUS).floor() as i32,
+        )
+    }
+
+    /// Indexes of the spawns in the 3 × 3 cells around `p`: everything within
+    /// `CLUSTER_RADIUS`, and some more.
+    fn near(&self, p: &Position) -> impl Iterator<Item = usize> + '_ {
+        let (map, cx, cy) = Self::cell(p);
+        (-1..=1).flat_map(move |dx| {
+            (-1..=1).flat_map(move |dy| {
+                self.cells
+                    .get(&(map, cx + dx, cy + dy))
+                    .into_iter()
+                    .flatten()
+                    .copied()
+            })
+        })
+    }
 }
 
 /// See [`World::quest_difficulty`].
@@ -298,7 +382,78 @@ mod tests {
         assert_eq!(hotspots[0].count, 3);
         assert_eq!(hotspots[0].center, at(10.0, 0.0));
         assert!((hotspots[0].spacing - 10.0).abs() < 1e-4);
+        assert!(
+            (hotspots[0].radius - 15.0).abs() < 1e-4,
+            "10 yd, at least 15"
+        );
         assert_eq!(hotspots[1].count, 1);
+    }
+
+    #[test]
+    fn duplicate_spawns_count_once() {
+        let spawns = [at(0.0, 0.0), at(0.0, 0.0), at(30.0, 0.0), at(30.0, 0.0)];
+        let hotspots = clusters(&spawns);
+        assert_eq!(hotspots.len(), 1);
+        assert_eq!(hotspots[0].count, 2);
+        assert!((hotspots[0].spacing - 30.0).abs() < 1e-4);
+
+        let only_duplicates = clusters(&[at(5.0, 5.0), at(5.0, 5.0)]);
+        assert_eq!(only_duplicates[0].count, 1);
+        assert!(only_duplicates[0].spacing.is_finite());
+    }
+
+    /// The old all-pairs version of [`clusters`], to check the grid gives the same hotspots.
+    fn clusters_by_brute_force(spawns: &[Position]) -> Vec<(u16, Position)> {
+        let mut remaining = distinct(spawns);
+        let within =
+            |a: &Position, b: &Position| a.distance(b).is_some_and(|d| d <= CLUSTER_RADIUS);
+        let mut out = Vec::new();
+        while !remaining.is_empty() {
+            let (mut best, mut best_count) = (0, 0);
+            for (index, a) in remaining.iter().enumerate() {
+                let count = remaining.iter().filter(|b| within(a, b)).count();
+                if count > best_count {
+                    (best, best_count) = (index, count);
+                }
+            }
+            let seed = remaining[best];
+            let (members, rest): (Vec<Position>, Vec<Position>) = remaining
+                .into_iter()
+                .partition(|spawn| within(&seed, spawn));
+            remaining = rest;
+            let count = members.len() as f32;
+            let center = Position::new(
+                seed.map,
+                members.iter().map(|p| p.x).sum::<f32>() / count,
+                members.iter().map(|p| p.y).sum::<f32>() / count,
+            );
+            out.push((members.len() as u16, center));
+        }
+        out
+    }
+
+    #[test]
+    fn grid_clustering_matches_brute_force() {
+        // A fixed pseudo-random scatter over a few square miles, with clumps and duplicates.
+        let mut seed: u32 = 12345;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut spawns = Vec::new();
+        for _ in 0..600 {
+            let clump = (next() * 6.0).floor();
+            let x = clump * 700.0 + next() * 400.0 - 200.0;
+            let y = clump * 300.0 + next() * 400.0 - 200.0;
+            spawns.push(at(x.round(), y.round()));
+        }
+        let repeats = spawns[..20].to_vec();
+        spawns.extend(repeats);
+        let grid: Vec<(u16, Position)> = clusters(&spawns)
+            .iter()
+            .map(|h| (h.count, h.center))
+            .collect();
+        assert_eq!(grid, clusters_by_brute_force(&spawns));
     }
 
     #[test]

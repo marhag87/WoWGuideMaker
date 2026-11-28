@@ -17,7 +17,11 @@ minimap's edge; drag it to move it):
   guide string from the web app (`WGM1G:…`, "Copy guide for the game") and it's imported at
   once. The guide is handed to RestedXP through its public `RXPGuides.RegisterGuide`, appears
   under the WoWGuideMaker group, and is kept: it loads again on every login until you import
-  another. (`/reload` if RestedXP doesn't list it straight away.)
+  another. (`/reload` if RestedXP doesn't list it straight away.) The box is cleared once the
+  string is read: a long text in it is slow to show.
+- **Long guides come in parts** ("…, part 3/11 (14-17)"), each a RestedXP guide that leads to
+  the next. Paste them one at a time; the window says how many of the parts are imported.
+  The parts of one guide are kept together, and importing a different guide replaces them.
 
 The window names the current guide with the web app version that made it, e.g. "Tauren
 Hunter 1-14 (from level 11) v1 (web app 5c3333b)": compare it with the version on the web
@@ -38,13 +42,16 @@ It keeps, per character:
 - **A snapshot**, refreshed every minute while playing, after turn-ins and level-ups, and on
   `/reload` (a logout reading, which the client reports empty, never replaces a good one):
   level, XP, rested XP, position,
-  completed quests, the quest log with each objective's progress, professions, hearthstone and
-  its cooldown, known flight points.
+  completed quests, the quest log with each objective's progress and the time left on timed
+  quests, professions, hearthstone and its cooldown, known flight points.
 - **Where your hearthstone is set**, recorded when you set it at an innkeeper. Set it once
   with the addon running so re-plans know where hearthing takes you.
 - **Known flight points**, recorded each time you open a flight map.
 - **An event log** with timestamps (quests accepted and turned in, level-ups), for calibrating
-  predictions later.
+  predictions later: each event with your level, XP, a turn-in's XP reward, and **/played**.
+  The addon asks the game for /played once a session (at login or `/reload`, without the usual
+  chat message) and counts on from there, so level-ups carry exact /played times to compare
+  with reference runs. The snapshot has /played too.
 
 ## Install
 

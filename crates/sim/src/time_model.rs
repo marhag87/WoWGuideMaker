@@ -16,6 +16,8 @@ pub struct TimeModel {
     pub turn_in_seconds: f32,
     /// Buying an item from a vendor.
     pub buy_seconds: f32,
+    /// Casting a spell a quest asks for, global cooldown included **(verify)**.
+    pub cast_seconds: f32,
     /// One kill of a same-level, normal mob, solo, fighting only.
     pub kill_seconds: f32,
     /// Per level the mob is above the player: kill time grows by this fraction.
@@ -100,6 +102,7 @@ impl Default for TimeModel {
             accept_seconds: 4.0,
             turn_in_seconds: 4.0,
             buy_seconds: 8.0,
+            cast_seconds: 3.0,
             kill_seconds: 14.0,
             harder_per_level: 0.15,
             easier_per_level: 0.08,
