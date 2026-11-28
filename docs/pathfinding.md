@@ -536,6 +536,28 @@ canals, the Thunderbrew Distillery's cellar) whose portals pruning dropped. `end
 such a spot as joined, so the point had no way anywhere; now the nearest spot joined to the
 rest stands in for it, as for a spot joined to no portal.
 
+**Orgrimmar's floors.** Orgrimmar is a building (a WMO) over flat terrain: its streets are 17
+to 48 yards over the terrain, and the grid walks the void between, which the streets can be
+dropped into but not climbed back from. The quest givers of the Drag and the Valley of Honor
+had no way to them, for two reasons:
+- A border's crossings in one pair of parts kept one per cell, the first that goes both ways:
+  the lowest. Parts join what's joined either way, so the Drag's street and the void under
+  it are one part, and the street's crossings lost to the void's. Now each floor of a pair of
+  parts is followed along the border on its own (a track: crossings within 4 yards of the
+  last one's height, `FLOOR_APART`), with its own runs and portals. From one cell to the next
+  a slope or a cave's floor stays on its track; a street and the void 17 yards under it don't.
+- A block's spot is the lowest floor joined to its cluster's portals, chosen before the graph
+  is whole: the void. Once it is, `respot` searches the clusters again where a spot isn't on
+  the walkable network (the graph's largest part, reached and leading back:
+  `NavGraph::largest_reach`), choosing floors on it first: reached in the cluster from one of
+  its portals on the network and reaching one, by the cluster's own searches (a part
+  wouldn't tell the street from the void).
+Tried first and dropped: taking the terrain under a building's floor as covered (Orgrimmar's
+givers were reached, but Stormwind's streets are the terrain itself under its buildings'
+upper floors, and 30 of its givers were then stuck on those), and letting a one-way spot
+fall back to the nearest one that isn't (Orgrimmar's void, a big part of its own, counted as
+not one way).
+
 **Every quest giver reachable** (`crates/travel/tests/real_reach.rs`, `travel::walk_reach`):
 from each race's start, by boats, zeppelins and flight paths too, every NPC and object that
 starts or ends a quest outside instances should be walked to and back from over the graphs.

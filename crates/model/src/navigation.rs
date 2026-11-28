@@ -364,6 +364,17 @@ impl NavGraph {
     /// parts are sets of at least [`MAIN_PART`] nodes that all reach each other (Kosaraju's
     /// strongly connected components); `travel` keeps the answer in [`NavMemo::main`].
     pub fn main_reach(&self) -> (Vec<bool>, Vec<bool>) {
+        self.part_reach(false)
+    }
+
+    /// [`NavGraph::main_reach`] for the largest part alone: the continent's walkable network,
+    /// not an island of its own nor a sealed void that happens to be big (the space under
+    /// Orgrimmar's streets).
+    pub fn largest_reach(&self) -> (Vec<bool>, Vec<bool>) {
+        self.part_reach(true)
+    }
+
+    fn part_reach(&self, largest: bool) -> (Vec<bool>, Vec<bool>) {
         let graph = self;
         let count = graph.nodes.len();
         // The edges reversed, as lists by node.
@@ -429,7 +440,8 @@ impl NavGraph {
             sizes.push(size);
         }
         // The largest part is always a main one, however small the graph.
-        let main = MAIN_PART.min(sizes.iter().copied().max().unwrap_or(0));
+        let most = sizes.iter().copied().max().unwrap_or(0);
+        let main = if largest { most } else { MAIN_PART.min(most) };
         // Reached from a main part, over the edges; reaching one, over them reversed.
         let spread = |forward: bool| {
             let mut marked: Vec<bool> = component
@@ -1657,6 +1669,41 @@ pub(crate) mod tests {
         assert_eq!(again, back);
         assert!(NavGraph::decode(b"nonsense").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn the_largest_part_is_the_network() {
+        // Nodes 0, 1 and 5 reach each other; 2 and 3 too, apart from them; 4 only 3 reaches.
+        // Only the first three are the largest part.
+        let mut graph = two_clusters();
+        for east in [130.0, 160.0, 190.0, 150.0] {
+            graph.nodes.push(NavNode {
+                x: HALF_MAP - 50.0,
+                y: HALF_MAP - east,
+                z: 0.0,
+            });
+        }
+        let edge = |to: u32| NavEdge {
+            to,
+            cost: 1.0,
+            length: 1.0,
+        };
+        // 0 <-> 1 <-> 5; 2 <-> 3; 3 -> 4.
+        graph.edges = vec![
+            edge(1),
+            edge(0),
+            edge(5),
+            edge(3),
+            edge(2),
+            edge(4),
+            edge(1),
+        ];
+        graph.edge_start = vec![0, 1, 3, 4, 6, 6, 7];
+        graph.shape_start = Vec::new();
+        graph.shape_points = Vec::new();
+        let (reached, leads) = graph.largest_reach();
+        assert_eq!(reached, vec![true, true, false, false, false, true]);
+        assert_eq!(leads, vec![true, true, false, false, false, true]);
     }
 
     #[test]
