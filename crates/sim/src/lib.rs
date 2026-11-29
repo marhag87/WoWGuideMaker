@@ -22,6 +22,7 @@ pub use restore::settings_from;
 pub use simulator::ActiveQuest;
 pub use simulator::Away;
 pub use simulator::Cleared;
+pub use simulator::DungeonRuns;
 pub use simulator::EnRouteKills;
 pub use simulator::MemberReport;
 pub use simulator::MemberState;

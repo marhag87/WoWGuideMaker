@@ -5,6 +5,7 @@
 
 pub mod character;
 pub mod dataset;
+pub mod dungeon;
 pub mod enclosure;
 pub mod entity;
 pub mod ids;
@@ -27,6 +28,10 @@ pub use character::Faction;
 pub use character::Race;
 pub use dataset::Dataset;
 pub use dataset::DatasetMeta;
+pub use dungeon::Dungeon;
+pub use dungeon::DungeonCorrection;
+pub use dungeon::DungeonRun;
+pub use dungeon::WingOf;
 pub use enclosure::Enclosure;
 pub use entity::GameObject;
 pub use entity::Item;
@@ -34,6 +39,7 @@ pub use entity::ItemSource;
 pub use entity::Npc;
 pub use entity::Rank;
 pub use entity::Service;
+pub use ids::DungeonId;
 pub use ids::ItemId;
 pub use ids::MapId;
 pub use ids::NpcId;

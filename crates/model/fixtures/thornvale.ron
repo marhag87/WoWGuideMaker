@@ -8,7 +8,9 @@
 //
 // What it covers: kill, collect (drop and object), interact, explore and escort objectives; chains;
 // a breadcrumb pair (exclusive_with); an item-started quest; provided items; class quests;
-// an elite group quest; low- and high-sample drop rates; flight paths.
+// an elite group quest; low- and high-sample drop rates; flight paths; a dungeon (the Hollow
+// Barrow, south-west of the abbey) with a pre-quest, a kill and a drop inside, a quest started by
+// the boss's drop and its follow-up outside.
 (
     meta: (
         name: "Thornvale fixture",
@@ -337,6 +339,80 @@
             objectives: [Talk(npc: 90107), Talk(npc: 90105), Talk(npc: 90102)],
             requirements: (races: [Dwarf]),
         ),
+        (
+            // The Hollow Barrow's pre-quest: Marshal Hale sends you to its warden.
+            id: 90029,
+            name: "The Warden's Word",
+            level: 6,
+            min_level: 5,
+            xp: (value: 150, source: Fixture),
+            starts: [Npc(90101)],
+            ends: [Npc(90128)],
+        ),
+        (
+            // Kill the barrow's boss, inside.
+            id: 90030,
+            name: "Into the Barrow",
+            level: 7,
+            min_level: 5,
+            xp: (value: 900, source: Fixture),
+            starts: [Npc(90128)],
+            ends: [Npc(90128)],
+            objectives: [Kill(npc: 90131, count: (value: 1, source: Fixture))],
+            prerequisites: (all_of: [90029]),
+            tags: [Dungeon],
+        ),
+        (
+            // A drop from mobs inside, asked for at the abbey.
+            id: 90031,
+            name: "Ghoul Dust",
+            level: 7,
+            min_level: 5,
+            xp: (value: 800, source: Fixture),
+            starts: [Npc(90104)],
+            ends: [Npc(90104)],
+            objectives: [Collect(item: 90315, count: (value: 6, source: Fixture))],
+            tags: [Dungeon],
+        ),
+        (
+            // Started by the boss's drop: taken inside, handed in outside.
+            id: 90032,
+            name: "The Tarnished Locket",
+            level: 7,
+            min_level: 5,
+            xp: (value: 500, source: Fixture),
+            starts: [Item(90316)],
+            ends: [Npc(90103)],
+            tags: [Dungeon],
+        ),
+        (
+            // The locket's follow-up, a quest of the valley's.
+            id: 90033,
+            name: "Laid to Rest",
+            level: 7,
+            min_level: 5,
+            xp: (value: 450, source: Fixture),
+            starts: [Npc(90103)],
+            ends: [Npc(90101)],
+            prerequisites: (all_of: [90032]),
+        ),
+        (
+            // On both of the barrow's dungeons, like Into the Scarlet Monastery on its wings:
+            // carried from the first run to the second, handed in after both.
+            id: 90034,
+            name: "The Barrow Lords",
+            level: 8,
+            min_level: 6,
+            xp: (value: 1100, source: Fixture),
+            starts: [Npc(90128)],
+            ends: [Npc(90128)],
+            objectives: [
+                Kill(npc: 90131, count: (value: 1, source: Fixture)),
+                Kill(npc: 90132, count: (value: 1, source: Fixture)),
+            ],
+            prerequisites: (all_of: [90029]),
+            tags: [Dungeon],
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -511,6 +587,36 @@
             level: (min: 5, max: 5),
             spawns: [(map: 0, x: 420.0, y: 420.0)],
         ),
+        // The Hollow Barrow: its warden outside, and inside (placed at the entrance) its ghouls
+        // and its boss.
+        (
+            id: 90128,
+            name: "Warden Brann",
+            level: (min: 20, max: 20),
+            spawns: [(map: 0, x: 230.0, y: 770.0)],
+        ),
+        (
+            id: 90130,
+            name: "Barrow Ghoul",
+            level: (min: 6, max: 7),
+            rank: Elite,
+            spawns: [(map: 0, x: 200.0, y: 800.0)],
+        ),
+        (
+            id: 90131,
+            name: "Old Grimtusk",
+            level: (min: 8, max: 8),
+            rank: Elite,
+            spawns: [(map: 0, x: 200.0, y: 800.0)],
+        ),
+        (
+            // The crypt's boss, entered at the barrow's door.
+            id: 90132,
+            name: "Crypt Lord Vexx",
+            level: (min: 9, max: 9),
+            rank: Elite,
+            spawns: [(map: 0, x: 200.0, y: 800.0)],
+        ),
     ],
     objects: [
         (
@@ -620,6 +726,16 @@
             id: 90314,
             name: "Taming Rod",
         ),
+        (
+            id: 90315,
+            name: "Ghoul Dust",
+            sources: [Drop(npc: 90130, chance: (value: (chance: 0.5, samples: Some(300)), source: Fixture))],
+        ),
+        (
+            id: 90316,
+            name: "Tarnished Locket",
+            sources: [Drop(npc: 90131, chance: (value: (chance: 1.0), source: Fixture))],
+        ),
     ],
     taxi_nodes: [
         (
@@ -699,6 +815,36 @@
             from: (map: 0, x: 6050.0, y: 2050.0),
             to: (map: 0, x: 1550.0, y: 420.0),
             faction: Some(Alliance),
+        ),
+    ],
+    dungeons: [
+        (
+            id: 9101,
+            name: "The Hollow Barrow",
+            entrances: [(map: 0, x: 200.0, y: 800.0)],
+            levels: Some((min: 5, max: 9)),
+            quests: [90030, 90031, 90032, 90034],
+            npcs: [90130, 90131],
+            run: Some((
+                kills: 40,
+                mob_levels: (min: 6, max: 8),
+                source: Fixture,
+            )),
+        ),
+        (
+            // A wing of the barrow run on its own, like Scarlet Monastery's: the same door,
+            // its own boss, the ghouls in both.
+            id: 9102,
+            name: "The Barrow Crypt",
+            entrances: [(map: 0, x: 200.0, y: 800.0)],
+            levels: Some((min: 7, max: 10)),
+            quests: [90034],
+            npcs: [90130, 90132],
+            run: Some((
+                kills: 30,
+                mob_levels: (min: 7, max: 9),
+                source: Fixture,
+            )),
         ),
     ],
 )

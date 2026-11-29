@@ -69,6 +69,9 @@ pub struct Guide<'a> {
     /// The character whose RestedXP guide this is, by its place in the settings: 0, the main,
     /// for a solo guide.
     pub member: usize,
+    /// What the guide is for when it isn't leveling: "Wailing Caverns now". A group's RestedXP
+    /// guide is named for it in place of its levels.
+    pub title: Option<&'a str>,
 }
 
 /// A guide longer than this many steps goes to RestedXP in parts, each a guide of its own
@@ -714,8 +717,69 @@ impl Guide<'_> {
                 self.learned_at(*npc),
                 self.npc_name(*npc)
             ),
+            Step::Dungeon(id) => {
+                let report = &self.reports[index];
+                let mut text = self.dungeon_run_text(&format!("**{}**", self.dungeon_name(*id)));
+                let mut quests: Vec<(QuestId, Vec<String>)> = Vec::new();
+                for &(quest, objective) in &report.done_inside {
+                    let Some(objective) = self
+                        .dataset
+                        .quest(quest)
+                        .and_then(|found| found.objectives.get(objective))
+                    else {
+                        continue;
+                    };
+                    let line = self.objective_text(objective);
+                    match quests.iter_mut().find(|(id, _)| *id == quest) {
+                        Some((_, lines)) if !lines.contains(&line) => lines.push(line),
+                        Some(_) => {}
+                        None => quests.push((quest, vec![line])),
+                    }
+                }
+                if !quests.is_empty() {
+                    let done: Vec<String> = quests
+                        .iter()
+                        .map(|(quest, lines)| {
+                            format!("**{}** ({})", self.quest_name(*quest), lines.join("; "))
+                        })
+                        .collect();
+                    text.push_str(&format!(": {}", done.join(", ")));
+                }
+                for quest in &report.started {
+                    match self.start_item(*quest) {
+                        Some(item) => text.push_str(&format!(
+                            "; use **{}**{} to accept **{}**",
+                            item.name,
+                            self.item_source(item, None)
+                                .map(|source| format!(" ({source})"))
+                                .unwrap_or_default(),
+                            self.quest_name(*quest)
+                        )),
+                        None => text.push_str(&format!("; accept **{}**", self.quest_name(*quest))),
+                    }
+                }
+                text
+            }
             // (`inner` has unwrapped steps done alone.)
             Step::Alone(..) => String::new(),
+        }
+    }
+
+    fn dungeon_name(&self, id: model::DungeonId) -> String {
+        self.dataset
+            .dungeon(id)
+            .map_or(id.to_string(), |dungeon| dungeon.name.clone())
+    }
+
+    /// "Find a group of five and run Wailing Caverns all the way (about 60 minutes)", or
+    /// "Get boosted through ..." (`sim::DungeonRuns`), for a dungeon named `name`.
+    fn dungeon_run_text(&self, name: &str) -> String {
+        let runs = self.settings.dungeon_runs;
+        let minutes = runs.minutes.max(0.0).round() as u32;
+        if runs.boosted {
+            format!("Get boosted through {name} all the way (about {minutes} minutes)")
+        } else {
+            format!("Find a group of five and run {name} all the way (about {minutes} minutes)")
         }
     }
 
@@ -815,14 +879,17 @@ impl Guide<'_> {
             "if UnitFactionGroup(\"player\") ~= \"{}\" then return end\n",
             self.faction()
         );
-        // Every character's guide: all accounts load the same AddOns folder, and each guide
-        // shows only for its character.
-        for member in 0..self.group_size() {
-            for part in self.for_member(member).parts() {
-                let _ = writeln!(out, "RXPGuides.RegisterGuide([=[");
-                out.push_str(&part.text);
-                let _ = writeln!(out, "]=])");
-            }
+        // The group's one guide, or every character's own: all accounts load the same AddOns
+        // folder, and each guide shows only for its character.
+        let parts = self.group_parts().unwrap_or_else(|| {
+            (0..self.group_size())
+                .flat_map(|member| self.for_member(member).parts())
+                .collect()
+        });
+        for part in parts {
+            let _ = writeln!(out, "RXPGuides.RegisterGuide([=[");
+            out.push_str(&part.text);
+            let _ = writeln!(out, "]=])");
         }
         out
     }
@@ -866,6 +933,135 @@ impl Guide<'_> {
         self.parts_named(&self.naming(), &self.shown_for(), None, None)
     }
 
+    /// The group's one RestedXP guide, for every character in it: what everyone does once, and
+    /// a step that differs (one's training, its wait in the other's guide) once per character,
+    /// shown only to it (`step << Mage`). For a group whose characters RestedXP can tell apart
+    /// by class, or race and class; `None` alone or when it can't: then a guide each.
+    pub fn group_parts(&self) -> Option<Vec<GuidePart>> {
+        let tags = self.member_tags()?;
+        let main = self.for_member(0);
+        let naming = Naming::Group {
+            who: main.group_who(),
+            tag: clean(&main.tag()),
+            title: main.title.map(clean),
+        };
+        let faction = main.faction();
+        let shown_for = tags
+            .iter()
+            .map(|tag| format!("{faction} {tag}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        Some(main.parts_shared(&naming, &shown_for, &tags))
+    }
+
+    /// [`Guide::group_parts`] as strings for the addon's Import guide box.
+    pub fn group_game_strings(&self) -> Option<Vec<String>> {
+        Some(
+            self.group_parts()?
+                .iter()
+                .map(|part| encode_game_string(GUIDE_PREFIX, part.text.as_bytes()))
+                .collect(),
+        )
+    }
+
+    /// How RestedXP tells each character apart (`<<`): its class ("Mage"), or its race and
+    /// class ("Undead Mage") when another shares the class. `None` alone, or when two can't
+    /// be told apart.
+    fn member_tags(&self) -> Option<Vec<String>> {
+        let members = &self.settings.members;
+        if members.len() < 2 {
+            return None;
+        }
+        let distinct = |tags: &[String]| {
+            tags.iter()
+                .enumerate()
+                .all(|(index, tag)| !tags[..index].contains(tag))
+        };
+        let classes: Vec<String> = members
+            .iter()
+            .map(|member| member.class.name().to_owned())
+            .collect();
+        if distinct(&classes) {
+            return Some(classes);
+        }
+        let races: Vec<String> = members
+            .iter()
+            .map(|member| {
+                Some(format!(
+                    "{} {}",
+                    rxp_race(member.race)?,
+                    member.class.name()
+                ))
+            })
+            .collect::<Option<_>>()?;
+        distinct(&races).then_some(races)
+    }
+
+    /// Each route step's text in `range` in this character's guide, its header left out.
+    fn report_chunks(&self, range: std::ops::Range<usize>) -> Vec<String> {
+        let header = Header {
+            name: "",
+            next: None,
+            shown_for: "",
+            meet: None,
+        };
+        let text = self.steps_text(&header, range, true);
+        let mut chunks: Vec<String> = Vec::new();
+        for line in text.lines() {
+            if line == REPORT_MARK {
+                chunks.push(String::new());
+            } else if let Some(chunk) = chunks.last_mut() {
+                chunk.push_str(line);
+                chunk.push('\n');
+            }
+        }
+        chunks
+    }
+
+    /// The group's guide text for the route steps in `range`: a step the same in every
+    /// character's guide once (its predicted level the main's), else each character's own,
+    /// shown only to it.
+    fn shared_text(
+        &self,
+        header: &Header<'_>,
+        range: std::ops::Range<usize>,
+        tags: &[String],
+    ) -> String {
+        let mut out = String::new();
+        self.write_header(&mut out, header);
+        let chunks: Vec<Vec<String>> = (0..self.group_size())
+            .map(|member| self.for_member(member).report_chunks(range.clone()))
+            .collect();
+        // The predicted level is each character's own: not a difference in what to do.
+        let doing = |chunk: &str| -> Vec<String> {
+            chunk
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("-- predicted:"))
+                .map(str::to_owned)
+                .collect()
+        };
+        for index in 0..range.len() {
+            let main = &chunks[0][index];
+            let same = chunks[1..]
+                .iter()
+                .all(|other| doing(&other[index]) == doing(main));
+            if same {
+                out.push_str(main);
+                continue;
+            }
+            for (member, chunk) in chunks.iter().enumerate() {
+                for line in chunk[index].lines() {
+                    if line == "step" {
+                        let _ = writeln!(out, "step << {}", tags[member]);
+                    } else {
+                        let _ = writeln!(out, "{line}");
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// [`Guide::parts`], named by `naming` and shown for `shown_for`, the last part going on
     /// to `then` (`#next`) and its last step saying `meet` when given.
     fn parts_named(
@@ -874,6 +1070,28 @@ impl Guide<'_> {
         shown_for: &str,
         then: Option<&str>,
         meet: Option<&str>,
+    ) -> Vec<GuidePart> {
+        self.parts_with(naming, shown_for, then, meet, &|header, range| {
+            self.guide_text(header, range)
+        })
+    }
+
+    /// The group's guide in parts (see [`Guide::group_parts`]), each character told apart by
+    /// `tags`.
+    fn parts_shared(&self, naming: &Naming, shown_for: &str, tags: &[String]) -> Vec<GuidePart> {
+        self.parts_with(naming, shown_for, None, None, &|header, range| {
+            self.shared_text(header, range, tags)
+        })
+    }
+
+    /// [`Guide::parts_named`] with each part's text from `text`.
+    fn parts_with(
+        &self,
+        naming: &Naming,
+        shown_for: &str,
+        then: Option<&str>,
+        meet: Option<&str>,
+        text: &dyn Fn(&Header<'_>, std::ops::Range<usize>) -> String,
     ) -> Vec<GuidePart> {
         let ranges = self.part_ranges();
         let of = ranges.len();
@@ -906,7 +1124,7 @@ impl Guide<'_> {
                     meet,
                 };
                 GuidePart {
-                    text: self.guide_text(&header, range),
+                    text: text(&header, range),
                     name,
                     levels,
                     number: index + 1,
@@ -951,6 +1169,7 @@ impl Guide<'_> {
             Naming::Group {
                 who: self.group_who(),
                 tag,
+                title: self.title.map(clean),
             }
         } else {
             Naming::Solo(format!("{} {tag}", clean(self.name)))
@@ -991,9 +1210,13 @@ impl Guide<'_> {
 
     /// The guide text RestedXP parses, for the steps in `range`: headers and steps.
     fn guide_text(&self, header: &Header<'_>, range: std::ops::Range<usize>) -> String {
-        let others_quests = self.others_quests();
-        let last = self.reports.len().checked_sub(1);
         let mut out = String::new();
+        self.write_header(&mut out, header);
+        out.push_str(&self.steps_text(header, range, false));
+        out
+    }
+
+    fn write_header(&self, out: &mut String, header: &Header<'_>) {
         let _ = writeln!(out, "#classic\n#forever\n<< {}", header.shown_for);
         let _ = writeln!(out, "#group WoWGuideMaker");
         let _ = writeln!(out, "#name {}", header.name);
@@ -1001,6 +1224,19 @@ impl Guide<'_> {
             let _ = writeln!(out, "#next {next}");
         }
         let _ = writeln!(out, "#version {}", self.version);
+    }
+
+    /// The steps of the route's steps in `range`, as this character's guide has them; with
+    /// `marked`, each route step's begin with a `REPORT_MARK` line, to tell them apart.
+    fn steps_text(
+        &self,
+        header: &Header<'_>,
+        range: std::ops::Range<usize>,
+        marked: bool,
+    ) -> String {
+        let others_quests = self.others_quests();
+        let last = self.reports.len().checked_sub(1);
+        let mut out = String::new();
         for (index, report) in self
             .reports
             .iter()
@@ -1008,6 +1244,9 @@ impl Guide<'_> {
             .take(range.end)
             .skip(range.start)
         {
+            if marked {
+                let _ = writeln!(out, "{REPORT_MARK}");
+            }
             let label = format!("wgm{}", index + 1);
             let mine = self.is_mine(report);
             // Someone else's step alone: this character waits where the group is.
@@ -1079,7 +1318,7 @@ impl Guide<'_> {
                 }
             }
             // Flights and boats on the way: each its own step at the flight master or dock,
-            // after the walk to it when that winds or takes an elevator.
+            // after the walk's elevators and zone borders on the way to it.
             for (group, ride) in report.rides.iter().enumerate() {
                 self.write_walk(&mut out, index, group);
                 let _ = writeln!(out, "step");
@@ -1127,7 +1366,7 @@ impl Guide<'_> {
                     },
                 }
             }
-            // The walk to the step's own spot, when it winds or takes an elevator (Undercity to
+            // The walk to the step's own spot: its elevators and zone borders (Undercity to
             // Brill).
             if !matches!(report.step.inner(), Step::Hearth | Step::Abandon(_)) {
                 self.write_walk(&mut out, index, report.rides.len());
@@ -1224,46 +1463,52 @@ impl Guide<'_> {
         out
     }
 
-    /// Steps along a winding walk before a step's spot or ride: "Take the elevator" where it
-    /// boards one, "This way" at the way's main turns, "This way to Tirisfal Glades" when it
-    /// leaves the zone it starts in. The arrow alone
-    /// points straight at the step, through Undercity's walls ("I didn't understand I should
-    /// leave Undercity").
+    /// Steps of their own on the walk before a step's spot or ride, where the way passes from
+    /// one place to another and the arrow alone, pointing straight at the step, doesn't show
+    /// how: "Take the elevator" where one is boarded, and "Out of Undercity into Tirisfal
+    /// Glades" where the walk crosses into another zone (a city's gate, a pass). Not every
+    /// turn: "It would be enough with "take elevator", "take zeppelin", "enter city", "exit
+    /// city", "enter cave", "exit cave"". Before a flight only the elevators: "Flying with
+    /// flight master already has one" (its step's arrow).
     fn write_walk(&self, out: &mut String, index: usize, group: usize) {
-        let Walk { waypoints, ends } = self.walk_waypoints(index, group);
-        // The zone the walk leads to, when it leaves the one it starts in.
-        let zone = |at: &Position| self.dataset.zone_at(at).map(|(zone, ..)| zone.id);
-        let toward = ends
-            .filter(|(start, end)| zone(start) != zone(end))
-            .and_then(|(_, end)| self.dataset.zone_at(&end))
-            .map(|(zone, ..)| zone.name.clone());
-        for (spot, boards) in waypoints {
+        let flight = matches!(
+            self.reports
+                .get(index)
+                .and_then(|report| report.rides.get(group)),
+            Some(sim::Ride::Fly { .. })
+        );
+        for (spot, passage) in self.passages(index, group) {
             let goto = self.goto(&spot);
             if !goto.starts_with(".goto") {
                 continue;
             }
-            let _ = writeln!(out, "step");
-            if boards {
-                let _ = writeln!(out, "    {goto},{ELEVATOR_YARDS} >>Take the elevator");
-            } else {
-                let text = toward.as_deref().map_or_else(
-                    || "This way".to_owned(),
-                    |zone| format!("This way to {zone}"),
-                );
-                let _ = writeln!(out, "    {goto},{WAYPOINT_YARDS} >>{}", clean(&text));
+            match passage {
+                Passage::Elevator => {
+                    let _ = writeln!(out, "step");
+                    let _ = writeln!(out, "    {goto},{ELEVATOR_YARDS} >>Take the elevator");
+                }
+                Passage::Border { from, to } if !flight => {
+                    let _ = writeln!(out, "step");
+                    let _ = writeln!(
+                        out,
+                        "    {goto},{BORDER_YARDS} >>{}",
+                        clean(&format!("Out of {from} into {to}"))
+                    );
+                }
+                Passage::Border { .. } => {}
             }
         }
     }
 
-    /// The points worth a step of their own on run `group` of step `index` (the walk to ride
-    /// `group`, or after the last ride to the step's spot, up to its first camp): none unless
-    /// it takes an elevator or winds (at least `WINDING_YARDS` and `WINDING` times the straight
-    /// line); else its main turns (`WALK_TOLERANCE` off the simplified way, at most
-    /// `WALK_STEPS`), each saying whether an elevator is boarded there. And where the walk
-    /// starts and ends.
-    fn walk_waypoints(&self, index: usize, group: usize) -> Walk {
+    /// Where run `group` of step `index` (the walk to ride `group`, or after the last ride to
+    /// the step's spot, up to its first camp) passes from one place to another, in order:
+    /// where it boards an elevator, and where it crosses into another zone and stays there for
+    /// `BORDER_STAY` yards (zones are told by their spawns, so a way along a border wavers),
+    /// unless that is within `BORDER_CLEAR` yards of the walk's ends (the step is right there)
+    /// or of an elevator (which says as much).
+    fn passages(&self, index: usize, group: usize) -> Vec<(Position, Passage)> {
         let Some(report) = self.reports.get(index) else {
-            return Walk::default();
+            return Vec::new();
         };
         let start = if group == 0 {
             index
@@ -1275,10 +1520,10 @@ impl Guide<'_> {
             match report.rides.get(group - 1) {
                 Some(sim::Ride::Fly { to, .. }) => match self.dataset.taxi_node(*to) {
                     Some(node) => node.position,
-                    None => return Walk::default(),
+                    None => return Vec::new(),
                 },
                 Some(sim::Ride::Transport { to, .. } | sim::Ride::Teleport { to, .. }) => *to,
-                None => return Walk::default(),
+                None => return Vec::new(),
             }
         };
         let mut points: Vec<Position> = report
@@ -1300,48 +1545,75 @@ impl Guide<'_> {
             points.truncate(cut + 1);
         }
         let path: Vec<Position> = std::iter::once(start).chain(points).collect();
-        let Some(&end) = path.last() else {
-            return Walk::default();
-        };
-        let ends = Some((start, end));
-        if path.len() < 3 {
-            return Walk {
-                waypoints: Vec::new(),
-                ends,
-            };
-        }
-        let boards: BTreeSet<usize> = (0..path.len() - 1)
-            .filter(|&at| report.elevators.contains(&(path[at], path[at + 1])))
-            .collect();
-        let length: f32 = path
-            .windows(2)
-            .filter_map(|pair| pair[0].distance(&pair[1]))
-            .sum();
-        let straight = path[0].distance(&end).unwrap_or(length);
-        if boards.is_empty() && (length < WINDING_YARDS || length < WINDING * straight) {
-            return Walk {
-                waypoints: Vec::new(),
-                ends,
-            };
-        }
-        // Elevators' ends always stay: where to board and where it lets off.
-        let forced: BTreeSet<usize> = boards.iter().flat_map(|&at| [at, at + 1]).collect();
-        let mut tolerance = WALK_TOLERANCE;
-        loop {
-            let kept = simplify(&path, tolerance, &forced);
-            let inner: Vec<usize> = kept
-                .into_iter()
-                .filter(|&at| at != 0 && at != path.len() - 1)
-                .collect();
-            if inner.len() <= WALK_STEPS.max(forced.len()) || tolerance > 2000.0 {
-                let waypoints = inner
-                    .into_iter()
-                    .map(|at| (path[at], boards.contains(&at)))
-                    .collect();
-                return Walk { waypoints, ends };
+        // Points along the way every `BORDER_SAMPLE` yards or less, each with the yards walked
+        // to it; and where elevators are boarded, with the yards walked to them.
+        let mut samples = vec![(start, 0.0)];
+        let mut elevators = Vec::new();
+        let mut walked = 0.0;
+        for pair in path.windows(2) {
+            let (from, to) = (pair[0], pair[1]);
+            if report.elevators.contains(&(from, to)) {
+                elevators.push((from, walked));
             }
-            tolerance *= 1.5;
+            let length = from.distance(&to).unwrap_or(0.0);
+            let count = (length / BORDER_SAMPLE).ceil().max(1.0) as usize;
+            for step in 1..=count {
+                let part = step as f32 / count as f32;
+                let at = Position::new(
+                    to.map,
+                    from.x + (to.x - from.x) * part,
+                    from.y + (to.y - from.y) * part,
+                );
+                samples.push((at, walked + length * part));
+            }
+            walked += length;
         }
+        let zones: Vec<Option<model::UiMapId>> = samples
+            .iter()
+            .map(|(at, _)| self.dataset.zone_at(at).map(|(zone, ..)| zone.id))
+            .collect();
+        let near = |yards: f32, places: &[(Position, f32)]| {
+            places
+                .iter()
+                .any(|(_, at)| (at - yards).abs() <= BORDER_CLEAR)
+        };
+        let name =
+            |zone: model::UiMapId| self.dataset.zones.get(&zone).map(|zone| zone.name.clone());
+        let mut passages: Vec<(f32, Position, Passage)> = elevators
+            .iter()
+            .map(|(at, yards)| (*yards, *at, Passage::Elevator))
+            .collect();
+        let mut current = zones.iter().flatten().next().copied();
+        for (sample, zone) in zones.iter().enumerate() {
+            let Some(zone) = *zone else {
+                continue;
+            };
+            if Some(zone) == current {
+                continue;
+            }
+            // In the zone (or none) for `BORDER_STAY` yards from here, or to the walk's end.
+            let (spot, yards) = samples[sample];
+            let stays = samples[sample..]
+                .iter()
+                .zip(&zones[sample..])
+                .take_while(|((_, at), _)| *at <= yards + BORDER_STAY)
+                .all(|(_, found)| found.is_none_or(|found| found == zone));
+            if !stays {
+                continue;
+            }
+            let left = current.replace(zone);
+            if yards < BORDER_CLEAR || walked - yards < BORDER_CLEAR || near(yards, &elevators) {
+                continue;
+            }
+            if let (Some(from), Some(to)) = (left.and_then(name), name(zone)) {
+                passages.push((yards, spot, Passage::Border { from, to }));
+            }
+        }
+        passages.sort_by(|a, b| a.0.total_cmp(&b.0));
+        passages
+            .into_iter()
+            .map(|(_, spot, passage)| (spot, passage))
+            .collect()
     }
 
     /// "v3", or the label when there is one.
@@ -1534,7 +1806,60 @@ impl Guide<'_> {
                 id.0,
                 clean(&self.quest_name(*id))
             )],
+            // Done once every objective inside is, and the quests its drops start are taken.
+            Step::Dungeon(id) => {
+                let report = &self.reports[index];
+                let mut lines = vec![format!(
+                    ">>{}",
+                    self.dungeon_run_text(&clean(&self.dungeon_name(*id)))
+                )];
+                for &(quest, index) in &report.done_inside {
+                    if let Some(objective) = self
+                        .dataset
+                        .quest(quest)
+                        .and_then(|found| found.objectives.get(index))
+                    {
+                        lines.push(self.objective_line(quest, index, objective));
+                    }
+                }
+                for quest in &report.started {
+                    if let Some(item) = self.start_item(*quest) {
+                        lines.push(format!(
+                            ".use {} >>Use {} to start the quest",
+                            item.id.0,
+                            clean(&item.name)
+                        ));
+                    }
+                    lines.push(format!(
+                        ".accept {} >>Accept {}",
+                        quest.0,
+                        clean(&self.quest_name(*quest))
+                    ));
+                }
+                lines
+            }
         }
+    }
+}
+
+/// Marks where each route step's text starts, while a group's guide is put together (see
+/// `Guide::report_chunks`). Never in a guide.
+const REPORT_MARK: &str = "\u{1}report";
+
+/// RestedXP's name for a race (`<<`), as the client's `UnitRace` gives it (RestedXP reads
+/// "Undead" as its "Scourge"); `None` for Skyborne, whose name it may not know.
+fn rxp_race(race: model::Race) -> Option<&'static str> {
+    use model::Race;
+    match race {
+        Race::Human => Some("Human"),
+        Race::Dwarf => Some("Dwarf"),
+        Race::Gnome => Some("Gnome"),
+        Race::NightElf => Some("NightElf"),
+        Race::Orc => Some("Orc"),
+        Race::Troll => Some("Troll"),
+        Race::Tauren => Some("Tauren"),
+        Race::Undead => Some("Undead"),
+        Race::SkyborneAlliance | Race::SkyborneHorde => None,
     }
 }
 
@@ -1555,8 +1880,13 @@ enum Naming {
     /// Alone: the guide's name and tag, and ", part 2/3 (4-7)" for a part.
     Solo(String),
     /// In a group, short enough for RestedXP's header: "Paladin & Mage 14-19 7c4fc4b+", the
-    /// levels this character's own, and " (1/2)" for a part.
-    Group { who: String, tag: String },
+    /// levels this character's own, and " (1/2)" for a part. With a title, it instead of the
+    /// levels: "Paladin & Mage: Wailing Caverns now 7c4fc4b+".
+    Group {
+        who: String,
+        tag: String,
+        title: Option<String>,
+    },
 }
 
 impl Naming {
@@ -1568,8 +1898,21 @@ impl Naming {
             (Naming::Solo(base), Some((number, of))) => {
                 format!("{base}, part {number}/{of} ({}-{})", levels.0, levels.1)
             }
-            (Naming::Group { who, tag }, None) => format!("{who} {}-{} {tag}", levels.0, levels.1),
-            (Naming::Group { who, tag }, Some((number, of))) => {
+            (
+                Naming::Group {
+                    who,
+                    tag,
+                    title: Some(title),
+                },
+                part,
+            ) => match part {
+                None => format!("{who}: {title} {tag}"),
+                Some((number, of)) => format!("{who}: {title} {tag} ({number}/{of})"),
+            },
+            (Naming::Group { who, tag, .. }, None) => {
+                format!("{who} {}-{} {tag}", levels.0, levels.1)
+            }
+            (Naming::Group { who, tag, .. }, Some((number, of))) => {
                 format!("{who} {}-{} {tag} ({number}/{of})", levels.0, levels.1)
             }
         }
@@ -1598,71 +1941,26 @@ fn write_rows(out: &mut String, rows: Vec<Row>, heading: &str) {
     }
 }
 
-/// A walk's steps of its own (see `Guide::walk_waypoints`).
-#[derive(Debug, Default)]
-struct Walk {
-    /// Where to go on the way, each saying whether an elevator is boarded there.
-    waypoints: Vec<(Position, bool)>,
-    /// Where the walk starts and ends.
-    ends: Option<(Position, Position)>,
+/// Where a walk passes from one place to another (see `Guide::passages`).
+#[derive(Debug, Clone, PartialEq)]
+enum Passage {
+    /// An elevator is boarded here.
+    Elevator,
+    /// The walk crosses from zone `from` into zone `to` here.
+    Border { from: String, to: String },
 }
 
-/// A walk gets steps of its own when it is at least this long (yards) and `WINDING` times the
-/// straight line, or takes an elevator (see `Guide::walk_waypoints`).
-const WINDING_YARDS: f32 = 120.0;
-const WINDING: f32 = 1.4;
-/// Turns closer than this to the simplified way (yards) get no step of their own.
-const WALK_TOLERANCE: f32 = 25.0;
-/// At most this many walk steps before a step (elevators' ends besides).
-const WALK_STEPS: usize = 6;
-/// How close (yards) counts as there for a walk step: RestedXP's `.goto` radius.
-const WAYPOINT_YARDS: u16 = 20;
+/// How close (yards) counts as there for an elevator's step: RestedXP's `.goto` radius.
 const ELEVATOR_YARDS: u16 = 8;
-
-/// Douglas-Peucker: the indices of `path` to keep so that none dropped is more than
-/// `tolerance` yards off the way through those kept. The ends and `forced` are always kept.
-fn simplify(path: &[Position], tolerance: f32, forced: &BTreeSet<usize>) -> Vec<usize> {
-    fn off(point: &Position, from: &Position, to: &Position) -> f32 {
-        let (dx, dy) = (to.x - from.x, to.y - from.y);
-        let length = dx * dx + dy * dy;
-        let t = if length < 1e-6 {
-            0.0
-        } else {
-            (((point.x - from.x) * dx + (point.y - from.y) * dy) / length).clamp(0.0, 1.0)
-        };
-        ((point.x - from.x - t * dx).powi(2) + (point.y - from.y - t * dy).powi(2)).sqrt()
-    }
-    fn split(path: &[Position], a: usize, b: usize, tolerance: f32, keep: &mut BTreeSet<usize>) {
-        if b <= a + 1 {
-            return;
-        }
-        let Some((far, distance)) = (a + 1..b)
-            .map(|at| (at, off(&path[at], &path[a], &path[b])))
-            .max_by(|x, y| x.1.total_cmp(&y.1))
-        else {
-            return;
-        };
-        if distance > tolerance {
-            keep.insert(far);
-            split(path, a, far, tolerance, keep);
-            split(path, far, b, tolerance, keep);
-        }
-    }
-    let Some(last) = path.len().checked_sub(1) else {
-        return Vec::new();
-    };
-    let mut anchors: Vec<usize> = std::iter::once(0)
-        .chain(forced.iter().copied().filter(|&at| at < last))
-        .chain(std::iter::once(last))
-        .collect();
-    anchors.sort_unstable();
-    anchors.dedup();
-    let mut keep: BTreeSet<usize> = anchors.iter().copied().collect();
-    for pair in anchors.windows(2) {
-        split(path, pair[0], pair[1], tolerance, &mut keep);
-    }
-    keep.into_iter().collect()
-}
+/// The same for a zone border's step.
+const BORDER_YARDS: u16 = 20;
+/// Zones are looked up along a walk at least this often (yards). Zones are told by the
+/// spawns of 50-yard cells.
+const BORDER_SAMPLE: f32 = 10.0;
+/// A walk crosses into a zone when it stays there this far (yards).
+const BORDER_STAY: f32 = 60.0;
+/// A border this near (yards) a walk's ends or an elevator gets no step of its own.
+const BORDER_CLEAR: f32 = 40.0;
 
 /// Keep text from breaking the guide syntax: no long-string ends, comment markers or newlines,
 /// however many of them there are in a row.
@@ -1697,6 +1995,7 @@ mod tests {
     use model::Class;
     use model::MapId;
     use model::Race;
+    use model::UiMapId;
     use sim::Member;
     use sim::Members;
     use sim::Simulator;
@@ -1762,6 +2061,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         assert!(
             guide
@@ -1802,6 +2102,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         assert!(
             guide
@@ -1846,6 +2147,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         assert!(
             guide
@@ -1872,6 +2174,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let text = guide.markdown();
         assert!(text.starts_with("# Thornvale test"));
@@ -1897,6 +2200,7 @@ mod tests {
             members: Members::new(vec![character(Class::Warrior), character(Class::Mage)])
                 .expect("one faction"),
             start: Position::new(MapId(0), 400.0, 400.0),
+            dungeon_runs: Default::default(),
         };
         let reports = {
             let world = World::new(&data);
@@ -1916,7 +2220,7 @@ mod tests {
     }
 
     #[test]
-    fn a_group_gets_a_guide_per_character() -> TestResult {
+    fn a_group_gets_one_guide_with_each_ones_steps_shown_to_it() -> TestResult {
         let (data, settings, reports) = pair_route();
         let guide = Guide {
             dataset: &data,
@@ -1926,6 +2230,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         assert_eq!(
             (guide.member_label(0), guide.member_label(1)),
@@ -1944,15 +2249,45 @@ mod tests {
             "everyone's"
         );
         assert!(markdown.contains("Warrior level 4 and Mage level 4"));
-        // RestedXP: a guide each, each shown for its own class, named short with the
-        // character first.
+        // RestedXP: the group's one guide, shown for both, named short with the main first.
         let lua = guide.restedxp();
         assert!(lua.contains("#name Warrior & Mage 4-4 v1\n"), "{lua}");
-        assert!(lua.contains("#name Mage & Warrior 4-4 v1\n"));
-        assert!(lua.contains("<< Alliance Warrior") && lua.contains("<< Alliance Mage"));
-        assert_eq!(lua.matches("RXPGuides.RegisterGuide").count(), 2);
-        // Own steps as usual; the other's as where to go and a box to tick when they're
-        // done (`+`): text alone (`>>`) would count as done at once. Every step in both.
+        assert!(lua.contains("<< Alliance Warrior/Alliance Mage\n"));
+        assert_eq!(lua.matches("RXPGuides.RegisterGuide").count(), 1);
+        let parts = guide.group_parts().ok_or("one guide for both")?;
+        assert_eq!(parts.len(), 1);
+        let group = &parts[0].text;
+        // Everyone's steps once; one's own step shown to it, its wait to the other (`+`: a box
+        // to tick, so the guide waits).
+        assert_eq!(
+            group
+                .matches(".accept 90001 >>Accept Welcome to Thornvale")
+                .count(),
+            1
+        );
+        assert!(
+            group.contains("step << Warrior\n    .goto")
+                && group.contains("step << Mage\n    .goto"),
+            "{group}"
+        );
+        let shown = |tag: &str, line: &str| {
+            group
+                .split("\nstep")
+                .any(|step| step.starts_with(&format!(" << {tag}\n")) && step.contains(line))
+        };
+        assert!(shown("Warrior", ".accept 90009 >>Accept Steel and Resolve"));
+        assert!(shown("Mage", "+Warrior: Accept Steel and Resolve"));
+        assert!(shown("Mage", ".accept 90010 >>Accept Arcane Study"));
+        assert!(shown("Warrior", "+Mage: Accept Arcane Study"));
+        assert!(shown("Mage", ".trainer >>Train your class spells"));
+        let strings = guide.group_game_strings().ok_or("one string")?;
+        assert_eq!(strings.len(), 1);
+        let text =
+            String::from_utf8(decode_game_string(GUIDE_PREFIX, &strings[0]).ok_or("decodes")?)?;
+        assert!(text.contains("#name Warrior & Mage 4-4 v1\n"));
+        // Each character's own guide, as for a group RestedXP can't tell apart: own steps as
+        // usual; the other's as where to go and a box to tick when they're done (`+`): text
+        // alone (`>>`) would count as done at once. Every step in both.
         let warrior = guide.restedxp_text();
         let mage = guide.for_member(1).restedxp_text();
         assert!(warrior.contains(".accept 90009 >>Accept Steel and Resolve"));
@@ -1967,13 +2302,79 @@ mod tests {
             assert_eq!(text.matches("\nstep\n").count(), reports.len());
             assert!(text.contains(".accept 90001 >>Accept Welcome to Thornvale"));
         }
-        // The guide strings are each character's own guide.
         let strings = guide.for_member(1).game_strings();
-        assert_eq!(strings.len(), 1);
         let text =
             String::from_utf8(decode_game_string(GUIDE_PREFIX, &strings[0]).ok_or("decodes")?)?;
         assert!(text.contains("#name Mage & Warrior 4-4 v1\n"));
         Ok(())
+    }
+
+    #[test]
+    fn a_group_rested_xp_cant_tell_apart_gets_a_guide_each() {
+        let (data, settings, reports) = pair_route();
+        let mage = settings.members[1].clone();
+        let twins = Settings {
+            members: sim::Members::copies(mage.clone(), 2),
+            start: settings.start,
+            dungeon_runs: Default::default(),
+        };
+        let guide = |settings| Guide {
+            dataset: &data,
+            name: "Twins",
+            settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        assert!(guide(&twins).group_parts().is_none());
+        assert_eq!(
+            guide(&twins)
+                .restedxp()
+                .matches("RXPGuides.RegisterGuide")
+                .count(),
+            2
+        );
+        // Two mages of different races: told apart by race and class.
+        let mixed = Settings {
+            members: sim::Members::new(vec![
+                mage.clone(),
+                sim::Member {
+                    race: model::Race::Dwarf,
+                    ..mage
+                },
+            ])
+            .expect("one faction"),
+            start: settings.start,
+            dungeon_runs: Default::default(),
+        };
+        let parts = guide(&mixed).group_parts().expect("told apart by race");
+        assert!(
+            parts[0]
+                .text
+                .contains("<< Alliance Human Mage/Alliance Dwarf Mage\n")
+        );
+    }
+
+    #[test]
+    fn a_dungeon_now_guide_is_named_for_it() {
+        let (data, settings, reports) = pair_route();
+        let guide = Guide {
+            dataset: &data,
+            name: "Thornvale pair: The Hollow Barrow now",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: Some("The Hollow Barrow now"),
+        };
+        let lua = guide.restedxp();
+        assert!(
+            lua.contains("#name Warrior & Mage: The Hollow Barrow now v1\n"),
+            "{lua}"
+        );
     }
 
     #[test]
@@ -1996,6 +2397,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         assert!(
             guide.markdown().contains("Mage, alone: Go"),
@@ -2026,6 +2428,7 @@ mod tests {
                 version: 1,
                 label: None,
                 member: 0,
+                title: None,
             };
             (0..settings.members.len())
                 .map(|index| guide.member_label(index))
@@ -2069,6 +2472,7 @@ mod tests {
             version: 1,
             label: Some("7c4fc4b+"),
             member: 0,
+            title: None,
         };
         assert_eq!(guide.for_member(1).group_who(), "Mage, Warrior & Priest");
         let group = guide.naming();
@@ -2119,6 +2523,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let text = guide.restedxp_text();
         // The abbey's two first, then Brookmere: a step each, with its own arrow.
@@ -2144,55 +2549,173 @@ mod tests {
     }
 
     #[test]
-    fn a_winding_walk_or_an_elevator_gets_steps_of_its_own() {
-        let (data, settings, mut reports) = route();
-        let at = |x, y| Position::new(MapId(0), x, y);
-        // The second step's walk from the abbey (400, 400): up an elevator at (400, 300) to
-        // (402, 300), round a bend at (600, 300) and back down to (420, 420). Hundreds of yards
-        // for a step 28 yards off.
-        let from = reports[0].position;
-        let end = reports[1].position;
-        reports[1].trail = vec![
-            (0, at(from.x, from.y - 100.0)),
-            (0, at(from.x + 2.0, from.y - 100.0)),
-            (0, at(from.x + 200.0, from.y - 100.0)),
-            (0, end),
-        ];
-        reports[1].elevators = vec![(at(from.x, from.y - 100.0), at(from.x + 2.0, from.y - 100.0))];
+    fn a_dungeon_run_lists_what_it_does_inside_and_the_quests_it_starts() -> TestResult {
+        let (data, settings, _) = route();
+        let settings = Settings::solo(
+            Member {
+                start_level: 6,
+                ..settings.main().clone()
+            },
+            settings.start,
+        );
+        let barrow = model::DungeonId(9101);
+        let reports = {
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+            simulator
+                .run(&[
+                    Step::Accept(QuestId(90029)),
+                    Step::TurnIn(QuestId(90029)),
+                    Step::Accept(QuestId(90030)),
+                    Step::Accept(QuestId(90031)),
+                    Step::Dungeon(barrow),
+                    Step::TurnIn(QuestId(90032)),
+                ])
+                .map_err(|error| format!("{error:?}"))?
+                .1
+        };
         let guide = Guide {
             dataset: &data,
-            name: "Walk",
+            name: "Barrow",
             settings: &settings,
             reports: &reports,
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let text = guide.restedxp_text();
-        let elevator = text.find(">>Take the elevator").ok_or("an elevator step");
-        let bend = text.find(">>This way\n").ok_or("a step at the bend");
-        let step = text.find(".turnin 90001").ok_or("the step itself");
+        let run = text
+            .split("\nstep\n")
+            .find(|step| step.contains("run The Hollow Barrow"))
+            .ok_or_else(|| text.clone())?;
+        for line in [
+            ".goto Thornvale,10.00,80.00",
+            ">>Find a group of five and run The Hollow Barrow all the way (about 60 minutes)",
+            ".complete 90030,1 --",
+            ".complete 90031,1 --",
+            ".use 90316 >>Use Tarnished Locket to start the quest",
+            ".accept 90032 >>Accept The Tarnished Locket",
+        ] {
+            assert!(run.contains(line), "{line} missing from {run}");
+        }
+        let markdown = guide.markdown();
         assert!(
-            matches!((elevator, bend, step), (Ok(a), Ok(b), Ok(c)) if a < b && b < c),
-            "{text}"
+            markdown.contains(
+                "Find a group of five and run **The Hollow Barrow** all the way (about 60 \
+                 minutes): **Into the Barrow** (Kill Old Grimtusk (x1)), **Ghoul Dust** \
+                 (Collect Ghoul Dust (x6))"
+            ),
+            "{markdown}"
         );
-        // Each has its own step and a radius, so it completes on arrival.
-        assert!(text.contains(",8 >>Take the elevator\n"), "{text}");
-        // All in Thornvale: no zone to name.
-        assert!(text.contains(",20 >>This way\n"), "{text}");
-        // A straight walk gets none.
-        let (data, settings, reports) = route();
-        let plain = Guide {
-            dataset: &data,
-            name: "Walk",
-            settings: &settings,
-            reports: &reports,
-            version: 1,
-            label: None,
-            member: 0,
+        assert!(
+            markdown.contains("to accept **The Tarnished Locket**"),
+            "{markdown}"
+        );
+        // Boosted, with the time set: no group to find.
+        let boosted = Settings {
+            dungeon_runs: sim::DungeonRuns {
+                minutes: 40.0,
+                boosted: true,
+            },
+            ..settings.clone()
+        };
+        let text = Guide {
+            settings: &boosted,
+            ..guide
         }
         .restedxp_text();
-        assert!(!plain.contains("This way") && !plain.contains("elevator"));
+        assert!(
+            text.contains(">>Get boosted through The Hollow Barrow all the way (about 40 minutes)"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_walk_gets_steps_at_elevators_and_zone_borders_only() -> TestResult {
+        let (mut data, settings, reports) = route();
+        let at = |x, y| Position::new(MapId(0), x, y);
+        let guide = |data: &Dataset, reports: &[StepReport]| {
+            Guide {
+                dataset: data,
+                name: "Walk",
+                settings: &settings,
+                reports,
+                version: 1,
+                label: None,
+                member: 0,
+                title: None,
+            }
+            .restedxp_text()
+        };
+        // The second step's walk from the abbey (400, 400) to a step 28 yards off at (420,
+        // 420), with trails set by hand.
+        let walk = |trail: &[(f32, f32)], elevator: bool| {
+            let mut reports = reports.clone();
+            reports[1].trail = trail.iter().map(|&(x, y)| (0, at(x, y))).collect();
+            let end = reports[1].position;
+            reports[1].trail.push((0, end));
+            if elevator {
+                reports[1].elevators =
+                    vec![(at(trail[0].0, trail[0].1), at(trail[1].0, trail[1].1))];
+            }
+            reports
+        };
+        // Up an elevator at (400, 300) to (402, 300), round a bend at (600, 300) and back:
+        // hundreds of yards, but only the elevator gets a step, with a radius so it completes
+        // on arrival. Every turn would be too many ("We were a bit overzealous with the travel
+        // waypoints").
+        let text = guide(
+            &data,
+            &walk(&[(400.0, 300.0), (402.0, 300.0), (600.0, 300.0)], true),
+        );
+        let elevator = text.find(",8 >>Take the elevator\n").ok_or(text.clone())?;
+        let step = text.find(".turnin 90001").ok_or(text.clone())?;
+        assert!(elevator < step, "{text}");
+        assert_eq!(
+            text.matches("\nstep\n").count(),
+            guide(&data, &reports).matches("\nstep\n").count() + 1
+        );
+        // A town in the valley, east of the abbey (map x 500 to 700, y 300 to 500). Into it
+        // and back out: a step at each border.
+        data.zones.insert(
+            UiMapId(9003),
+            model::Zone {
+                id: UiMapId(9003),
+                name: "Thornhold".to_owned(),
+                map: MapId(0),
+                origin: [500.0, 300.0],
+                right: [700.0, 300.0],
+                down: [500.0, 500.0],
+            },
+        );
+        let town = walk(&[(600.0, 400.0)], false);
+        let text = guide(&data, &town);
+        let into = text
+            .find(",20 >>Out of Thornvale into Thornhold\n")
+            .ok_or(text.clone())?;
+        let out = text
+            .find(",20 >>Out of Thornhold into Thornvale\n")
+            .ok_or(text.clone())?;
+        let step = text.find(".turnin 90001").ok_or(text.clone())?;
+        assert!(into < out && out < step, "{text}");
+        assert!(text.contains(".goto Thornhold,"), "{text}");
+        // Only just over the border and back (less than 60 yards in the town): none.
+        let text = guide(&data, &walk(&[(575.0, 400.0)], false));
+        assert!(!text.contains("Out of"), "{text}");
+        // Before a flight, the flight master's step has the arrow: only the elevator.
+        let mut flight = walk(&[(400.0, 300.0), (402.0, 300.0), (600.0, 400.0)], true);
+        flight[1].rides = vec![sim::Ride::Fly {
+            from: model::TaxiNodeId(901),
+            to: model::TaxiNodeId(902),
+        }];
+        let text = guide(&data, &flight);
+        let elevator = text.find(",8 >>Take the elevator\n").ok_or(text.clone())?;
+        let fly = text.find(".fly ").ok_or(text.clone())?;
+        assert!(elevator < fly, "{text}");
+        assert!(!text.contains("Out of"), "{text}");
+        Ok(())
     }
 
     #[test]
@@ -2206,6 +2729,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let lua = guide.restedxp();
         assert!(lua.contains("RXPGuides.RegisterGuide([=["));
@@ -2257,6 +2781,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let text = guide.markdown();
         assert!(
@@ -2301,6 +2826,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let text = guide.markdown();
         assert!(
@@ -2330,6 +2856,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let lua = guide.restedxp();
         // The sticky stays until the wolves are done, not just until its step is.
@@ -2383,6 +2910,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let lua = guide.restedxp();
         // The wolves' reminder stays until they are done: no later step has them.
@@ -2422,6 +2950,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         assert!(
             guide
@@ -2457,6 +2986,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let text = guide.markdown();
         assert!(text.contains("Hearth to **Innkeeper Bess"), "{text}");
@@ -2495,6 +3025,7 @@ mod tests {
             version: 2,
             label: None,
             member: 0,
+            title: None,
         };
         let parts = guide.parts();
         assert_eq!(
@@ -2546,6 +3077,7 @@ mod tests {
             version: 3,
             label: None,
             member: 0,
+            title: None,
         };
         let strings = guide.game_strings();
         assert_eq!(strings.len(), 1, "a short guide is one part");
@@ -2580,6 +3112,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let lua = guide.restedxp();
         assert!(full_moon::parse(&lua).is_ok(), "{lua}");
@@ -2616,6 +3149,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let markdown = guide.markdown();
         assert!(
@@ -2651,6 +3185,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let skill = Objective::Skill {
             profession: model::Profession::Fishing,

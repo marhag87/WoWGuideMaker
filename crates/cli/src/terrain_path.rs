@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs::read_dir;
@@ -18,26 +17,19 @@ use model::Dataset;
 use model::MapId;
 use model::Position;
 use serde::Deserialize;
-use terrain::adt::Tile;
-use terrain::casc::Storage;
 use terrain::coords::TileId;
 use terrain::grid::GRID_SIDE;
 use terrain::grid::Grids;
 use terrain::grid::TileGrid;
 use terrain::grid::WalkRules;
-use terrain::models;
-use terrain::models::Mesh;
-use terrain::objects;
-use terrain::objects::ModelFile;
-use terrain::objects::ModelKind;
 use terrain::path::Path;
 use terrain::path::Waypoint;
 use terrain::path::find_path;
-use terrain::wdt::Wdt;
 
 use crate::terrain::ClientArgs;
 use crate::terrain::open;
 use crate::terrain::parse_point3;
+use crate::tile_loader::Loader;
 use crate::web_data::key;
 use crate::web_data::zone_name;
 
@@ -89,115 +81,6 @@ pub struct PathArgs {
     overlay: Option<PathBuf>,
 }
 
-/// A tile's walk grid, read from the client; `None` (with a warning) when it can't be.
-/// Reads tiles and the collision meshes of their models, caching each model file.
-pub(crate) struct Loader<'a> {
-    storage: &'a Storage,
-    wdt: &'a Wdt,
-    /// Leave the models out: terrain and water only.
-    terrain_only: bool,
-    rules: WalkRules,
-    /// Model-space meshes by file; lookups only.
-    meshes: HashMap<(ModelKind, ModelFile), Mesh>,
-}
-
-impl<'a> Loader<'a> {
-    pub(crate) fn new(
-        storage: &'a Storage,
-        wdt: &'a Wdt,
-        terrain_only: bool,
-        rules: WalkRules,
-    ) -> Self {
-        Self {
-            storage,
-            wdt,
-            terrain_only,
-            rules,
-            meshes: HashMap::new(),
-        }
-    }
-
-    /// A tile's walk grid, read from the client; `None` (with a warning) when it can't be.
-    pub(crate) fn grid(&mut self, id: TileId) -> Option<TileGrid> {
-        let entry = self.wdt.tile(id)?;
-        let tile = match self
-            .storage
-            .read_file(entry.root)
-            .and_then(|data| Tile::parse(id, &data))
-        {
-            Ok(tile) => tile,
-            Err(error) => {
-                tracing::warn!("tile {id}: {error}");
-                return None;
-            }
-        };
-        if self.terrain_only {
-            return Some(TileGrid::from_tile(&tile));
-        }
-        let placements = match self
-            .storage
-            .read_file(entry.obj0)
-            .and_then(|data| objects::parse(&data))
-        {
-            Ok(placements) => placements,
-            Err(error) => {
-                tracing::warn!("tile {id} models: {error}");
-                Vec::new()
-            }
-        };
-        let mut seen = BTreeSet::new();
-        let mut meshes = Vec::new();
-        for placement in &placements {
-            if !seen.insert(placement.unique_id) {
-                continue;
-            }
-            let mesh = self.mesh(placement.kind, &placement.file);
-            if !mesh.is_empty() {
-                meshes.push(placement.place(mesh));
-            }
-        }
-        Some(TileGrid::build(&tile, &meshes, &self.rules))
-    }
-
-    fn mesh(&mut self, kind: ModelKind, file: &ModelFile) -> &Mesh {
-        let key = (kind, file.clone());
-        if !self.meshes.contains_key(&key) {
-            let mesh = self.read_mesh(kind, file).unwrap_or_else(|error| {
-                tracing::warn!("model {file:?}: {error}");
-                Mesh::default()
-            });
-            self.meshes.insert(key.clone(), mesh);
-        }
-        &self.meshes[&key]
-    }
-
-    fn read_mesh(&self, kind: ModelKind, file: &ModelFile) -> Result<Mesh, Box<dyn Error>> {
-        let id = match file {
-            ModelFile::Id(id) => *id,
-            ModelFile::Path(path) => {
-                // Placements may name the old .mdx; the file is the .m2.
-                let path = path.replace(".mdx", ".m2").replace(".MDX", ".m2");
-                self.storage
-                    .file_id(&path)
-                    .ok_or_else(|| format!("no file {path}"))?
-            }
-        };
-        let data = self.storage.read_file(id)?;
-        Ok(match kind {
-            ModelKind::M2 => models::m2_collision(&data)?,
-            ModelKind::Wmo => {
-                let mut mesh = Mesh::default();
-                for group in models::wmo_groups(&data)? {
-                    let (part, _flags) =
-                        models::wmo_group_collision(&self.storage.read_file(group)?)?;
-                    mesh.extend(&part);
-                }
-                mesh
-            }
-        })
-    }
-}
-
 pub fn run(args: PathArgs) -> Result<(), Box<dyn Error>> {
     let defaults = WalkRules::default();
     let rules = WalkRules {
@@ -207,7 +90,7 @@ pub fn run(args: PathArgs) -> Result<(), Box<dyn Error>> {
         ..defaults
     };
     let (storage, wdt) = open(&args.client)?;
-    let mut loader = Loader::new(&storage, &wdt, args.terrain_only, rules);
+    let mut loader = Loader::new(&storage, &wdt, args.terrain_only, rules).cached(&args.client);
     let mut grids = Grids::new(|id: TileId| loader.grid(id));
     let path = find_path(&mut grids, args.from, args.to, &rules, args.limit)?;
     print!(
@@ -554,7 +437,7 @@ pub fn addon(args: AddonArgs) -> Result<(), Box<dyn Error>> {
     let routes = read_routes(&args.routes)?;
     let rules = WalkRules::default();
     let (storage, wdt) = open(&args.client)?;
-    let mut loader = Loader::new(&storage, &wdt, args.terrain_only, rules);
+    let mut loader = Loader::new(&storage, &wdt, args.terrain_only, rules).cached(&args.client);
     let mut grids = Grids::new(|id: TileId| loader.grid(id));
     let mut lua = String::new();
     lua.push_str("-- Generated by `wgm terrain addon` from the walk grid (docs/pathfinding.md).\n");
@@ -631,17 +514,379 @@ fn lua_string(text: &str) -> String {
     out
 }
 
+/// A surface of the walk grid: cell column and row, layer.
+type Spot = (u32, u32, usize);
+
+/// Steps refused off an area's edge, by reason: the rise and both ends.
+type Refused = BTreeMap<&'static str, Vec<(f32, Spot, Spot)>>;
+
+/// The surfaces walked to from `start` within the window `inside` allows, and the refused
+/// steps off their edge (to the surface nearest in height of each neighbour cell no step
+/// reaches).
+fn walk_out<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    start: Spot,
+    inside: &dyn Fn(u32, u32) -> bool,
+    rules: &WalkRules,
+) -> (BTreeSet<Spot>, Refused) {
+    let mut seen: BTreeSet<Spot> = BTreeSet::from([start]);
+    let mut queue = std::collections::VecDeque::from([start]);
+    let mut refused = Refused::new();
+    let climb = terrain::grid::CELL_SIZE * rules.max_slope.to_radians().tan();
+    while let Some((x, y, layer)) = queue.pop_front() {
+        let Some(cell) = grids.cell(x, y, layer) else {
+            continue;
+        };
+        // Diagonal steps as the search takes them (past a corner nothing solid comes near);
+        // the refused steps listed are the straight ones.
+        for (dx, dy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            let (Some(nx), Some(ny)) = (x.checked_add_signed(dx), y.checked_add_signed(dy)) else {
+                continue;
+            };
+            if !inside(nx, ny) || !grids.diagonal_open((x, y), &cell, (dx, dy), rules) {
+                continue;
+            }
+            let distance = terrain::grid::CELL_SIZE * std::f32::consts::SQRT_2;
+            for next_layer in 0..grids.layers(nx, ny) {
+                let Some(next) = grids.cell(nx, ny, next_layer) else {
+                    continue;
+                };
+                if terrain::grid::step_cost(&cell, &next, distance, rules).is_some()
+                    && seen.insert((nx, ny, next_layer))
+                {
+                    queue.push_back((nx, ny, next_layer));
+                }
+            }
+        }
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (Some(nx), Some(ny)) = (x.checked_add_signed(dx), y.checked_add_signed(dy)) else {
+                continue;
+            };
+            if !inside(nx, ny) {
+                continue;
+            }
+            let mut nearest: Option<(f32, usize)> = None;
+            let mut open = false;
+            for next_layer in 0..grids.layers(nx, ny) {
+                let Some(next) = grids.cell(nx, ny, next_layer) else {
+                    continue;
+                };
+                if terrain::grid::step_cost(&cell, &next, terrain::grid::CELL_SIZE, rules).is_some()
+                {
+                    open = true;
+                    if seen.insert((nx, ny, next_layer)) {
+                        queue.push_back((nx, ny, next_layer));
+                    }
+                } else {
+                    let rise = next.ground - cell.ground;
+                    if nearest.is_none_or(|(known, _)| rise.abs() < known.abs()) {
+                        nearest = Some((rise, next_layer));
+                    }
+                }
+            }
+            let (false, Some((rise, next_layer))) = (open, nearest) else {
+                continue;
+            };
+            let Some(next) = grids.cell(nx, ny, next_layer) else {
+                continue;
+            };
+            let reason =
+                if cell.ground.max(next.ground) + rules.height > cell.ceiling.min(next.ceiling) {
+                    "headroom"
+                } else if (cell.steep || next.steep) && rise > rules.jump {
+                    "steep"
+                } else if cell.steep && next.steep && rise > 0.0 {
+                    "steep to steep"
+                } else if rise > climb {
+                    "too high"
+                } else if rise < -rules.max_drop {
+                    "too deep"
+                } else {
+                    "other (water)"
+                };
+            refused
+                .entry(reason)
+                .or_default()
+                .push((rise, (x, y, layer), (nx, ny, next_layer)));
+        }
+    }
+    (seen, refused)
+}
+
+/// The surface of the cell at `at` nearest the height `z`.
+fn spot_near<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    at: (f32, f32),
+    z: f32,
+) -> Result<Spot, Box<dyn Error>> {
+    let (gx, gy) = terrain::grid::cell_at(at.0, at.1).ok_or("off the map")?;
+    let layer = (0..grids.layers(gx, gy))
+        .filter_map(|layer| {
+            let cell = grids.cell(gx, gy, layer)?;
+            Some((layer, (cell.ground - z).abs()))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(layer, _)| layer)
+        .ok_or("no surface there")?;
+    Ok((gx, gy, layer))
+}
+
+/// Walks out from the surface nearest `z` at a point, within `radius` cells, and prints a map
+/// of the cells reached (`@` the start, `#` reached, `x` a refused step's target, `:` reached
+/// from `toward`) and, by reason, the refused steps off the reached area's edge nearest in
+/// height (a doorway too low, a step too high, a drop too deep): with `toward`, the steps into
+/// the area reached from there, and where the two areas come nearest. `png` draws the window:
+/// the area red, `toward`'s green, other ground grey by height.
+pub(crate) fn flood(
+    client: &ClientArgs,
+    at: (f32, f32),
+    z: f32,
+    toward: Option<(f32, f32, Option<f32>)>,
+    radius: u32,
+    png: Option<&std::path::Path>,
+) -> Result<(), Box<dyn Error>> {
+    let rules = WalkRules::default();
+    let (storage, wdt) = open(client)?;
+    let mut loader = Loader::new(&storage, &wdt, false, rules).cached(client);
+    let mut grids = Grids::new(|id: TileId| loader.grid(id));
+    let start = spot_near(&mut grids, at, z)?;
+    let (gx, gy, _) = start;
+    let inside = |x: u32, y: u32| x.abs_diff(gx) <= radius && y.abs_diff(gy) <= radius;
+    let (seen, mut refused) = walk_out(&mut grids, start, &inside, &rules);
+    let other = match toward {
+        Some((x, y, z)) => {
+            let from = spot_near(&mut grids, (x, y), z.unwrap_or(f32::INFINITY))?;
+            if seen.contains(&from) {
+                println!("{x:.1}, {y:.1} is reached from the start");
+            }
+            let (other, _) = walk_out(&mut grids, from, &inside, &rules);
+            println!("{} surfaces reached from {x:.1}, {y:.1}", other.len());
+            // Where the two areas come nearest (a doorway between them, say), at most 6
+            // cells apart and 4 yards in height.
+            let mut by_cell: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+            for (cx, cy, layer) in &seen {
+                by_cell.entry((*cx, *cy)).or_default().push(*layer);
+            }
+            let mut near: Vec<(u32, Spot, Spot)> = Vec::new();
+            for &(ox, oy, olayer) in &other {
+                let Some(there) = grids.cell(ox, oy, olayer) else {
+                    continue;
+                };
+                for dx in -6_i32..=6 {
+                    for dy in -6_i32..=6 {
+                        let (Some(sx), Some(sy)) =
+                            (ox.checked_add_signed(dx), oy.checked_add_signed(dy))
+                        else {
+                            continue;
+                        };
+                        for &layer in by_cell.get(&(sx, sy)).into_iter().flatten() {
+                            let Some(here) = grids.cell(sx, sy, layer) else {
+                                continue;
+                            };
+                            if (here.ground - there.ground).abs() <= 4.0 {
+                                let apart = (dx * dx + dy * dy) as u32;
+                                near.push((apart, (sx, sy, layer), (ox, oy, olayer)));
+                            }
+                        }
+                    }
+                }
+            }
+            near.sort_unstable();
+            // The nearest pair at each height (in 4-yard bands of this area's surface): a
+            // building's upper floor shouldn't hide its ground floor's doorway.
+            let mut bands = BTreeSet::new();
+            near.retain(|(_, here, _)| {
+                grids
+                    .cell(here.0, here.1, here.2)
+                    .is_some_and(|cell| bands.insert((cell.ground / 4.0).floor() as i32))
+            });
+            println!("nearest surfaces of the two areas, at each height:");
+            for (apart, here, there) in near.iter().take(16) {
+                let (Some(a), Some(b)) = (
+                    grids.cell(here.0, here.1, here.2),
+                    grids.cell(there.0, there.1, there.2),
+                ) else {
+                    continue;
+                };
+                let (ax, ay) = terrain::grid::cell_centre(here.0, here.1);
+                let (bx, by) = terrain::grid::cell_centre(there.0, there.1);
+                println!(
+                    "  {:.1} cells: {ax:.1}, {ay:.1} at {:.1} (headroom to {:.1}) and {bx:.1}, \
+                     {by:.1} at {:.1} (headroom to {:.1})",
+                    f64::from(*apart).sqrt(),
+                    a.ground,
+                    a.ceiling,
+                    b.ground,
+                    b.ceiling
+                );
+            }
+            for steps in refused.values_mut() {
+                steps.retain(|(_, _, to)| other.contains(to));
+            }
+            refused.retain(|_, steps| !steps.is_empty());
+            other
+        }
+        None => BTreeSet::new(),
+    };
+    let reached: BTreeSet<(u32, u32)> = seen.iter().map(|(x, y, _)| (*x, *y)).collect();
+    let reached_other: BTreeSet<(u32, u32)> = other.iter().map(|(x, y, _)| (*x, *y)).collect();
+    let targets: BTreeSet<(u32, u32)> = refused
+        .values()
+        .flatten()
+        .filter(|(rise, ..)| rise.abs() < 3.0)
+        .map(|(_, _, (x, y, _))| (*x, *y))
+        .collect();
+    println!(
+        "{} surfaces reached from {:.1} at {:.1}, {:.1}; rules: height {}, jump {}, drop {}, \
+         slope {}",
+        seen.len(),
+        grids.cell(gx, gy, start.2).map_or(z, |cell| cell.ground),
+        at.0,
+        at.1,
+        rules.height,
+        rules.jump,
+        rules.max_drop,
+        rules.max_slope
+    );
+    if let Some(png) = png {
+        let side = 2 * radius + 1;
+        let mut image = RgbImage::new(side, side);
+        let (x0, y0) = (gx.saturating_sub(radius), gy.saturating_sub(radius));
+        for py in 0..side {
+            for px in 0..side {
+                let (x, y) = (x0 + px, y0 + py);
+                let layers = grids.layers(x, y);
+                let colour = if (0..layers).any(|layer| seen.contains(&(x, y, layer))) {
+                    Rgb([230, 40, 40])
+                } else if (0..layers).any(|layer| other.contains(&(x, y, layer))) {
+                    Rgb([40, 200, 60])
+                } else {
+                    // The highest surface under the start's height plus 25, grey by height.
+                    let top = (0..layers)
+                        .filter_map(|layer| grids.cell(x, y, layer))
+                        .map(|cell| cell.ground)
+                        .filter(|ground| *ground < z + 25.0)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    if top.is_finite() {
+                        let shade =
+                            (((top - (z - 45.0)) / 70.0).clamp(0.0, 1.0) * 200.0) as u8 + 30;
+                        Rgb([shade, shade, shade])
+                    } else {
+                        Rgb([0, 0, 60])
+                    }
+                };
+                image.put_pixel(px, py, colour);
+            }
+        }
+        image.put_pixel(gx - x0, gy - y0, Rgb([255, 255, 0]));
+        image.save(png)?;
+        println!("drew {}", png.display());
+    }
+    if radius <= 60 {
+        println!("rows north to south, columns west to east");
+        for y in gy.saturating_sub(radius)..=gy + radius {
+            let line: String = (gx.saturating_sub(radius)..=gx + radius)
+                .map(|x| {
+                    if (x, y) == (gx, gy) {
+                        '@'
+                    } else if targets.contains(&(x, y)) {
+                        'x'
+                    } else if reached.contains(&(x, y)) {
+                        '#'
+                    } else if reached_other.contains(&(x, y)) {
+                        ':'
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            println!("{line}");
+        }
+    }
+    for (reason, steps) in &mut refused {
+        steps.sort_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
+        println!("{reason}: {} steps; nearest in height:", steps.len());
+        for (rise, from, to) in steps.iter().take(12) {
+            let (Some(a), Some(b)) = (
+                grids.cell(from.0, from.1, from.2),
+                grids.cell(to.0, to.1, to.2),
+            ) else {
+                continue;
+            };
+            let (x, y) = terrain::grid::cell_centre(to.0, to.1);
+            println!(
+                "  at {x:.1}, {y:.1}: {:.1}{} (headroom to {:.1}) to {:.1}{} (headroom to \
+                 {:.1}), rise {rise:.1}",
+                a.ground,
+                if a.steep { "*" } else { "" },
+                a.ceiling,
+                b.ground,
+                if b.steep { "*" } else { "" },
+                b.ceiling
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Prints the surfaces of the cells around a point: height, headroom, water; `*` marks steep.
 pub(crate) fn cells(
     client: &ClientArgs,
     at: (f32, f32),
     radius: u32,
+    corners: bool,
 ) -> Result<(), Box<dyn Error>> {
     let rules = WalkRules::default();
     let (storage, wdt) = open(client)?;
-    let mut loader = Loader::new(&storage, &wdt, false, rules);
+    let mut loader = Loader::new(&storage, &wdt, false, rules).cached(client);
     let mut grids = Grids::new(|id: TileId| loader.grid(id));
     let (gx, gy) = terrain::grid::cell_at(at.0, at.1).ok_or("off the map")?;
+    if corners {
+        println!(
+            "each cell's surfaces, lowest first: height ^ceiling [the bottom..top of the solid \
+             under it near the north-west, north-east, south-west and south-east corners; - \
+             none]"
+        );
+        for row in gy.saturating_sub(radius)..=gy + radius {
+            for column in gx.saturating_sub(radius)..=gx + radius {
+                let (id, index) = terrain::grid::split(column, row);
+                let Some(grid) = grids.tile(id) else {
+                    continue;
+                };
+                let mut below = f32::NEG_INFINITY;
+                let text: Vec<String> = grid
+                    .cell_surfaces(index)
+                    .iter()
+                    .map(|surface| {
+                        let near: Vec<String> = (0..4)
+                            .map(|corner| {
+                                surface
+                                    .corner_range(corner, below)
+                                    .map_or("-".to_owned(), |(bottom, top)| {
+                                        format!("{bottom:.1}..{top:.1}")
+                                    })
+                            })
+                            .collect();
+                        below = surface.ceiling;
+                        format!(
+                            "{:.1}^{:.1} [{}]",
+                            surface.z,
+                            surface.ceiling,
+                            near.join(" ")
+                        )
+                    })
+                    .collect();
+                let (x, y) = terrain::grid::cell_centre(column, row);
+                println!(
+                    "row {}, column {} ({x:.1}, {y:.1}): {}",
+                    i64::from(row) - i64::from(gy),
+                    i64::from(column) - i64::from(gx),
+                    text.join(" / ")
+                );
+            }
+        }
+        return Ok(());
+    }
     println!(
         "rows north to south, columns west to east; surface height, `*` steep, `~level` water"
     );

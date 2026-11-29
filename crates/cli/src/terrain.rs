@@ -35,6 +35,28 @@ pub struct ClientArgs {
     /// The continent's WDT by FileDataID, for maps the tool doesn't know.
     #[arg(long)]
     wdt: Option<u32>,
+    /// Where tiles' walk grids are kept once built, a file each, to be read back instead of
+    /// built again (until the grid code, the walk rules or the client's build change).
+    #[arg(long, default_value = "out/grid-cache")]
+    grid_cache: PathBuf,
+    /// Build every tile's walk grid from the client, neither reading nor writing the cache.
+    #[arg(long)]
+    no_grid_cache: bool,
+}
+
+impl ClientArgs {
+    /// The grid cache's folder, unless it's turned off.
+    pub(crate) fn grid_cache(&self) -> Option<PathBuf> {
+        (!self.no_grid_cache).then(|| self.grid_cache.clone())
+    }
+
+    /// The map, as the grid cache names its sets: the folder name, and the WDT when given.
+    pub(crate) fn map_label(&self) -> String {
+        match self.wdt {
+            Some(wdt) => format!("{}.{wdt}", self.map),
+            None => self.map.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -112,6 +134,9 @@ pub enum TerrainCommand {
     },
     /// The way on foot over the navigation graph between two points, and why there's none.
     Way(crate::terrain_graph::WayArgs),
+    /// How two navigation graphs of a map differ, however their nodes are numbered: a full
+    /// build against an area rebuilt into one, or before and after a fix.
+    Diff(crate::terrain_graph::DiffArgs),
     /// How open the walk grid is, cluster by cluster: open ground, rough, walls, water.
     Survey(crate::terrain_survey::SurveyArgs),
     /// Print the walk grid's surfaces in the cells around a point.
@@ -124,6 +149,22 @@ pub enum TerrainCommand {
         /// Cells on each side of it.
         #[arg(long, default_value_t = 2)]
         radius: u32,
+        /// Walk out from the surface nearest this height instead, within `--radius` cells:
+        /// draws what's reached and lists why the steps off its edge are refused.
+        #[arg(long, allow_hyphen_values = true)]
+        flood: Option<f32>,
+        /// With `--flood`: walk out from this point `x,y,z` too, and list the refused steps
+        /// from the first area into this one (why one can't walk from there to here).
+        #[arg(long, allow_hyphen_values = true, value_parser = parse_point3)]
+        toward: Option<(f32, f32, Option<f32>)>,
+        /// With `--flood`: draw the window, a pixel a cell (north up): the area red, the one
+        /// reached from `--toward` green, other ground grey by height.
+        #[arg(long)]
+        png: Option<PathBuf>,
+        /// List each cell's surfaces with the top of the solid near each of its corners
+        /// (what a diagonal step past the corner checks).
+        #[arg(long, conflicts_with = "flood")]
+        corners: bool,
     },
     /// Print a model's collision mesh: size and bounds.
     Model {
@@ -178,6 +219,7 @@ pub fn run(command: TerrainCommand) -> Result<(), Box<dyn Error>> {
         TerrainCommand::Docks(args) => crate::terrain_graph::docks(args),
         TerrainCommand::Compare(args) => crate::terrain_graph::compare(args),
         TerrainCommand::Way(args) => crate::terrain_graph::way(args),
+        TerrainCommand::Diff(args) => crate::terrain_graph::diff(args),
         TerrainCommand::Survey(args) => crate::terrain_survey::survey(args),
         TerrainCommand::Maps { client } => maps(&client),
         TerrainCommand::Recode {
@@ -205,9 +247,18 @@ pub fn run(command: TerrainCommand) -> Result<(), Box<dyn Error>> {
             );
             Ok(())
         }
-        TerrainCommand::Cells { client, at, radius } => {
-            crate::terrain_path::cells(&client, at, radius)
-        }
+        TerrainCommand::Cells {
+            client,
+            at,
+            radius,
+            flood,
+            toward,
+            png,
+            corners,
+        } => match flood {
+            Some(z) => crate::terrain_path::flood(&client, at, z, toward, radius, png.as_deref()),
+            None => crate::terrain_path::cells(&client, at, radius, corners),
+        },
         TerrainCommand::Model { client, file, wmo } => {
             let storage = Storage::open(&client.client, &client.product)?;
             let data = storage.read_file(file)?;

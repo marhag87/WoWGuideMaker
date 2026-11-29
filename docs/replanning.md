@@ -21,8 +21,8 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
 
 ## What's built (milestone 6, part 1)
 
-- **Addon** `addon/WoWGuideMaker`: a snapshot per character on every `/reload` and logout
-  (everything in the table below), the hearthstone's position when you set it, known flight
+- **Addon** `addon/WoWGuideMaker`: a snapshot per character on every `/reload` and logout,
+  and every minute while you play (everything in the table below), the hearthstone's position when you set it, known flight
   points when you open a flight map, and an event log of accepts, turn-ins and level-ups with
   timestamps. See its README.
 - **Reading it:** `importer::snapshot::parse` reads the SavedVariables file into
@@ -79,7 +79,7 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
   (`WGM1S:`, CBOR of the snapshot and recent events, Deflate, base64 via `C_EncodingUtil`) and
   imports guide strings (`WGM1G:`, the RestedXP guide text, Deflate, base64), registering them
   with RestedXP and keeping them across logins. The web app reads character strings
-  (`importer::snapshot::from_string`) and re-plans from them in the browser; `wgm replan
+  (`exchange::snapshot::from_string`) and re-plans from them in the browser; `wgm replan
   --snapshot` also accepts a file holding one. `wgm plan`/`replan --restedxp` also write
   `guide-string.txt`.
 
@@ -98,7 +98,7 @@ Questie uses all of them.
 | Quest timers | `C_QuestLog.GetTimeAllowed(questID)` where the client has it, else `GetQuestTimers()` with `GetQuestIndexForTimer` |
 | Level, XP, rested | `UnitLevel("player")`, `UnitXP`, `UnitXPMax`, `GetXPExhaustion()` |
 | Position | `C_Map.GetBestMapForUnit("player")`, `C_Map.GetPlayerMapPosition`, then `C_Map.GetWorldPosFromMapPos` for world yards |
-| Hearthstone | `GetBindLocation()` (the inn's area name, matched to an innkeeper on import); cooldown from `GetItemCooldown(6948)` |
+| Hearthstone | `GetBindLocation()` for the inn's name; the position is recorded when the hearthstone is set (`HEARTHSTONE_BOUND`), and a bind set before the addon gets a note on import; cooldown from `GetItemCooldown(6948)` |
 | Known flight points | Only visible at a flight master: record the node states on `TAXIMAP_OPENED`, per character (the dump addon already hooks this event) |
 | Race, class, faction | `UnitRace`, `UnitClass`, `UnitFactionGroup` |
 | Gold, professions | `GetMoney()`, `GetSkillLineInfo` |
@@ -122,13 +122,11 @@ currently guess from quest text (`Source::Heuristic`, see
 
 - **CLI and standalone app:** read the addon's SavedVariables file directly. The game writes it
   on `/reload` or logout.
-- **Web app:** a browser can't read the game folder on its own. Two options, and we should
-  offer both:
-  - The user picks the SavedVariables file in a file dialog, and the page reads it locally.
-    Nothing is uploaded.
-  - The addon shows an export string the user copies and pastes into the page. It would be
-    compressed and base64-encoded with `C_EncodingUtil`, the way QuestieDB stores its data.
-    This needs no `/reload`.
+- **Web app:** a browser can't read the game folder on its own.
+  - Built: the addon's character string (`WGM1S:`, compressed and base64-encoded with
+    `C_EncodingUtil`), copied in game and pasted into the page. This needs no `/reload`.
+  - Not built: picking the SavedVariables file in a file dialog, read locally (nothing
+    uploaded).
 
 ## 3. What can change
 
@@ -143,11 +141,9 @@ apply to every later re-plan, until removed.
 | Settings changed | Group size, dungeons, professions, class quests: any planner setting |
 | Must do | Pin a quest you want regardless (e.g. a class quest reward) |
 
-The simulator takes these as overrides in `Settings` and `TimeModel`:
-
-- a skip set;
-- multipliers per quest, NPC and zone;
-- drop-chance overrides.
+Built (`planner::Adjustments`): skips (`PlanOptions::skip`) and time multipliers per NPC
+(`TimeModel::npc_factor`). Still to do: multipliers per quest and zone, drop-chance overrides,
+and pinned quests.
 
 The planner treats skipped quests like quests that don't exist, and pinned quests as
 mandatory.
@@ -180,9 +176,6 @@ consistent pattern.
 
 ## Open questions
 
-- **Bind point:** `GetBindLocation()` only gives an area name. Is matching it to an innkeeper
-  in that area always unambiguous, or does the addon need to record the innkeeper when you
-  set your hearthstone?
 - **Picked-up items:** quests started by items, and items picked up for future quests, are
   not in the quest log until used. Should the snapshot also record relevant bag items
   (`GetItemCount`)?

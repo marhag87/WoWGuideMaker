@@ -20,6 +20,7 @@ use crate::coords::TILES;
 use crate::coords::TileId;
 use crate::models::Mesh;
 use crate::voxel::Columns;
+use crate::voxel::NOT_NEAR as NOT_NEAR_SPAN;
 use crate::voxel::Span;
 
 /// Cells per tile side.
@@ -61,6 +62,10 @@ pub struct WalkRules {
     /// Extra seconds per move on or onto steep ground (jumping up, sliding down), which
     /// players avoid when there's a way round.
     pub steep_cost: f32,
+    /// How far a character's body reaches across, in yards: a diagonal step between two
+    /// blocked cells passes their shared corner when nothing solid comes this close to it
+    /// (a doorway at an angle to the grid). (verify)
+    pub radius: f32,
 }
 
 impl WalkRules {
@@ -87,6 +92,7 @@ impl Default for WalkRules {
             crease_slope: 40.0,
             climb_cost: 0.3,
             steep_cost: 0.5,
+            radius: 0.35,
         }
     }
 }
@@ -134,7 +140,7 @@ impl Cell {
     }
 
     /// The height a character moves at: the water surface when swimming, else the ground.
-    fn surface(&self, rules: &WalkRules) -> f32 {
+    pub fn surface(&self, rules: &WalkRules) -> f32 {
         match self.water {
             Some(level) if self.swims(rules) => level,
             _ => self.ground,
@@ -212,6 +218,41 @@ pub struct Surface {
     /// Under the terrain's sheet (a floor of Undercity, a cave's): the water over the terrain
     /// there (a lake, a river) doesn't reach it.
     pub under: bool,
+    /// For each corner of the cell (north-west, north-east, south-west, south-east), the
+    /// solid under the surface (down to the ceiling of the one below) within
+    /// [`WalkRules::radius`] of it, walls and other steep faces only (a floor is stood on,
+    /// not walked into; the terrain counts whole): how far under `z` its top is, in quarter
+    /// yards rounded down (never too low), at most 254, or [`NOT_NEAR`] when none comes that
+    /// near ...
+    pub corner_drops: [u8; 4],
+    /// ... and how far under that its bottom is, in quarter yards rounded up (never too
+    /// high), or [`ALL_THE_WAY`] down to the surface below's ceiling.
+    pub corner_depths: [u8; 4],
+}
+
+/// No solid near a corner ([`Surface::corner_drops`]).
+pub const NOT_NEAR: u8 = u8::MAX;
+
+/// Solid near a corner from the top all the way down ([`Surface::corner_depths`]).
+pub const ALL_THE_WAY: u8 = u8::MAX;
+
+impl Surface {
+    /// The bottom and top of the solid under the surface near `corner` (0..4), if any comes
+    /// near; `below` is the ceiling of the surface under this one.
+    pub fn corner_range(&self, corner: usize, below: f32) -> Option<(f32, f32)> {
+        let drop = self.corner_drops[corner];
+        if drop == NOT_NEAR {
+            return None;
+        }
+        let top = self.z - f32::from(drop) / 4.0;
+        let depth = self.corner_depths[corner];
+        let bottom = if depth == ALL_THE_WAY {
+            below
+        } else {
+            top - f32::from(depth) / 4.0
+        };
+        Some((bottom, top))
+    }
 }
 
 /// One tile's cells, row by row (rows south, columns east): each cell's surfaces, lowest
@@ -279,7 +320,7 @@ impl TileGrid {
                     [north - x, west - y, z]
                 };
                 let triangle = [corner(*a), corner(*b), corner(*c)];
-                columns.rasterize(triangle, upright(&triangle) >= flat_enough);
+                columns.rasterize(triangle, upright(&triangle) >= flat_enough, rules.radius);
             }
         }
         Self::from_columns(id, &columns, water, (&creases, &terrain), rules.height)
@@ -298,7 +339,13 @@ impl TileGrid {
         let mut surfaces = Vec::with_capacity(columns.cells.len());
         for (cell, spans) in columns.cells.iter().enumerate() {
             start.push(surfaces.len() as u32);
+            // Near each corner, the bottom and top of the spans since the last surface (those
+            // too low to stand under among them).
+            let mut near = [NOT_NEAR_SPAN; 4];
             for (index, span) in spans.iter().enumerate() {
+                for (range, span_range) in near.iter_mut().zip(span.corners) {
+                    *range = (range.0.min(span_range.0), range.1.max(span_range.1));
+                }
                 let ceiling = spans
                     .get(index + 1)
                     .map_or(f32::INFINITY, |above| above.low);
@@ -309,7 +356,26 @@ impl TileGrid {
                         steep: !span.walkable,
                         crease: creases[cell].is_some_and(|z| (z - span.high).abs() < 1e-3),
                         under: terrain[cell].is_some_and(|z| span.high < z - TERRAIN_SHEET),
+                        corner_drops: near.map(|(_, top)| {
+                            if top.is_finite() {
+                                ((span.high - top) * 4.0).floor().clamp(0.0, 254.0) as u8
+                            } else {
+                                NOT_NEAR
+                            }
+                        }),
+                        corner_depths: near.map(|(bottom, top)| {
+                            // From the top as stored (rounded up), so the bottom never comes
+                            // out too high.
+                            let drop = ((span.high - top) * 4.0).floor().clamp(0.0, 254.0);
+                            let depth = ((span.high - drop / 4.0 - bottom) * 4.0).ceil();
+                            if (0.0..255.0).contains(&depth) {
+                                depth as u8
+                            } else {
+                                ALL_THE_WAY
+                            }
+                        }),
                     });
+                    near = [NOT_NEAR_SPAN; 4];
                 }
             }
         }
@@ -381,6 +447,22 @@ impl TileGrid {
         })
     }
 
+    /// Whether nothing solid in the cell at `index` comes near `corner` (0..4: north-west,
+    /// north-east, south-west, south-east) between the heights `low` and `high` (a lintel
+    /// over a door is above them, a jamb isn't): the solid under each surface near the
+    /// corner ([`Surface::corner_range`]).
+    pub fn corner_clear(&self, index: usize, corner: usize, low: f32, high: f32) -> bool {
+        let mut below = f32::NEG_INFINITY;
+        for surface in self.cell_surfaces(index) {
+            let near = surface.corner_range(corner, below);
+            if near.is_some_and(|(bottom, top)| bottom <= high && top >= low) {
+                return false;
+            }
+            below = surface.ceiling;
+        }
+        true
+    }
+
     /// The highest surface no higher than `z + reach` (where something at height `z`
     /// stands), else the lowest.
     pub fn layer_near(&self, index: usize, z: f32, reach: f32) -> Option<usize> {
@@ -390,6 +472,149 @@ impl TileGrid {
             .rposition(|surface| surface.z <= z + reach)
             .or_else(|| (!surfaces.is_empty()).then_some(0))
     }
+
+    /// The grid as compressed bytes, to keep on disk: the tile, then (deflated) each cell's
+    /// surface count, the surfaces' heights, ceilings, flags and corner drops, and the water.
+    /// Floats are
+    /// stored exactly, a byte plane at a time (all their lowest bytes, then the next ...),
+    /// which compresses far better. [`TileGrid::decode`] gives the same grid back.
+    pub fn encode(&self) -> Vec<u8> {
+        use std::io::Write as _;
+        let cells = self.water.len();
+        let mut raw = Vec::with_capacity(cells * 8 + self.surfaces.len() * 9);
+        raw.extend_from_slice(&(cells as u32).to_le_bytes());
+        raw.extend_from_slice(&(self.surfaces.len() as u32).to_le_bytes());
+        for cell in 0..cells {
+            let count = self.start[cell + 1] - self.start[cell];
+            raw.extend_from_slice(&(count as u16).to_le_bytes());
+        }
+        let heights: Vec<u32> = self.surfaces.iter().map(|s| s.z.to_bits()).collect();
+        let ceilings: Vec<u32> = self.surfaces.iter().map(|s| s.ceiling.to_bits()).collect();
+        put_planes(&mut raw, &heights);
+        put_planes(&mut raw, &ceilings);
+        raw.extend(self.surfaces.iter().map(|surface| {
+            u8::from(surface.steep) | u8::from(surface.crease) << 1 | u8::from(surface.under) << 2
+        }));
+        for corner in 0..4 {
+            raw.extend(
+                self.surfaces
+                    .iter()
+                    .map(|surface| surface.corner_drops[corner]),
+            );
+        }
+        for corner in 0..4 {
+            raw.extend(
+                self.surfaces
+                    .iter()
+                    .map(|surface| surface.corner_depths[corner]),
+            );
+        }
+        raw.extend(self.water.iter().map(|level| u8::from(level.is_some())));
+        let levels: Vec<u32> = self.water.iter().flatten().map(|l| l.to_bits()).collect();
+        put_planes(&mut raw, &levels);
+        let mut out = Vec::with_capacity(raw.len() / 3);
+        out.extend_from_slice(GRID_MAGIC);
+        out.extend_from_slice(&[self.id.x, self.id.y]);
+        let mut encoder = flate2::write::DeflateEncoder::new(out, flate2::Compression::fast());
+        // Writing to a Vec doesn't fail.
+        let _ = encoder.write_all(&raw);
+        encoder.finish().unwrap_or_default()
+    }
+
+    /// A grid from [`TileGrid::encode`]'s bytes.
+    pub fn decode(data: &[u8]) -> crate::Result<Self> {
+        use std::io::Read as _;
+        const WHAT: &str = "stored walk grid";
+        let bad = |message: &str| crate::format_error(WHAT, message.to_owned());
+        let header = GRID_MAGIC.len() + 2;
+        if data.len() < header || &data[..GRID_MAGIC.len()] != GRID_MAGIC {
+            return Err(bad("not a stored walk grid (or an older format)"));
+        }
+        let id = TileId {
+            x: data[GRID_MAGIC.len()],
+            y: data[GRID_MAGIC.len() + 1],
+        };
+        let mut raw = Vec::new();
+        flate2::read::DeflateDecoder::new(&data[header..])
+            .read_to_end(&mut raw)
+            .map_err(|error| bad(&error.to_string()))?;
+        let mut at = 0;
+        let mut take = |count: usize| -> crate::Result<&[u8]> {
+            let part = raw.get(at..at + count).ok_or_else(|| bad("cut short"))?;
+            at += count;
+            Ok(part)
+        };
+        let word = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let cells = word(take(4)?) as usize;
+        let count = word(take(4)?) as usize;
+        let mut start = Vec::with_capacity(cells + 1);
+        start.push(0);
+        let mut total = 0u32;
+        let (pairs, _) = take(cells * 2)?.as_chunks::<2>();
+        for pair in pairs {
+            total += u32::from(u16::from_le_bytes(*pair));
+            start.push(total);
+        }
+        if total as usize != count {
+            return Err(bad("surface counts don't add up"));
+        }
+        let heights = get_planes(take(count * 4)?, count);
+        let ceilings = get_planes(take(count * 4)?, count);
+        let flags = take(count)?;
+        let drops = take(count * 4)?;
+        let depths = take(count * 4)?;
+        let surfaces = (0..count)
+            .map(|index| Surface {
+                z: f32::from_bits(heights[index]),
+                ceiling: f32::from_bits(ceilings[index]),
+                steep: flags[index] & 1 != 0,
+                crease: flags[index] & 2 != 0,
+                under: flags[index] & 4 != 0,
+                corner_drops: [0, 1, 2, 3].map(|corner| drops[corner * count + index]),
+                corner_depths: [0, 1, 2, 3].map(|corner| depths[corner * count + index]),
+            })
+            .collect();
+        let wet: Vec<bool> = take(cells)?.iter().map(|flag| *flag != 0).collect();
+        let wet_count = wet.iter().filter(|wet| **wet).count();
+        let mut levels = get_planes(take(wet_count * 4)?, wet_count).into_iter();
+        let water = wet
+            .iter()
+            .map(|wet| {
+                if *wet {
+                    levels.next().map(f32::from_bits)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Ok(Self {
+            id,
+            start,
+            surfaces,
+            water,
+        })
+    }
+}
+
+/// Bytes a stored walk grid starts with ([`TileGrid::encode`]); a new format gets a new one.
+const GRID_MAGIC: &[u8; 8] = b"WGMGRID2";
+
+/// Appends 32-bit values a byte plane at a time: every value's lowest byte, then the next.
+fn put_planes(out: &mut Vec<u8>, values: &[u32]) {
+    for shift in [0, 8, 16, 24] {
+        out.extend(values.iter().map(|value| (value >> shift) as u8));
+    }
+}
+
+/// The `count` values [`put_planes`] stored in `bytes` (`count * 4` of them).
+fn get_planes(bytes: &[u8], count: usize) -> Vec<u32> {
+    (0..count)
+        .map(|index| {
+            (0..4).fold(0u32, |value, plane| {
+                value | u32::from(bytes[plane * count + index]) << (8 * plane)
+            })
+        })
+        .collect()
 }
 
 /// Per cell, its ground height when it is lower than the ground one or two cells away on
@@ -454,6 +679,27 @@ fn upright([a, b, c]: &[[f32; 3]; 3]) -> f32 {
     } else {
         normal[2].abs() / length
     }
+}
+
+/// Solid this little over the floor at a corner is stepped over, not walked into, passing
+/// the corner diagonally.
+pub const CORNER_STEP: f32 = 0.5;
+
+/// The heights a character standing on `here` passes a corner at: from [`CORNER_STEP`]
+/// over its surface to its height over it.
+pub fn corner_band(here: &Cell, rules: &WalkRules) -> (f32, f32) {
+    let at = here.surface(rules);
+    (at + CORNER_STEP, at + rules.height)
+}
+
+/// The corner (0..4: north-west, north-east, south-west, south-east) of cell `side` that a
+/// diagonal step from cell `from` by `(dx, dy)` (columns east, rows south) passes: the
+/// lattice point the two cells beside the step share with both ends.
+pub fn corner_of(side: (u32, u32), from: (u32, u32), (dx, dy): (i32, i32)) -> usize {
+    let point = (from.0 + u32::from(dx > 0), from.1 + u32::from(dy > 0));
+    let east = point.0 > side.0;
+    let south = point.1 > side.1;
+    usize::from(south) * 2 + usize::from(east)
 }
 
 /// World `(x, y)` of a cell's centre.
@@ -524,9 +770,54 @@ impl<F: FnMut(TileId) -> Option<TileGrid>> Grids<F> {
             .map_or(0, |grid| grid.cell_surfaces(index).len())
     }
 
+    /// Whether nothing solid in the cell comes near `corner` between `low` and `high`
+    /// ([`TileGrid::corner_clear`]); clear off the map and where there's no tile.
+    pub fn corner_clear(&mut self, gx: u32, gy: u32, corner: usize, low: f32, high: f32) -> bool {
+        if gx >= GRID_SIDE || gy >= GRID_SIDE {
+            return true;
+        }
+        let (id, index) = split(gx, gy);
+        self.tile(id)
+            .is_none_or(|grid| grid.corner_clear(index, corner, low, high))
+    }
+
+    /// Whether a diagonal step from the surface `here` of cell `(gx, gy)` by `(dx, dy)` gets
+    /// past the corner between: each of the two cells beside it can be stepped onto from
+    /// `here`, or has nothing solid near the corner at the height a character passes it
+    /// ([`corner_band`]). A wall through the corner blocks; a doorway at an angle to the
+    /// grid, its open cells meeting only at a corner between two cells of wall, doesn't.
+    pub fn diagonal_open(
+        &mut self,
+        (gx, gy): (u32, u32),
+        here: &Cell,
+        (dx, dy): (i32, i32),
+        rules: &WalkRules,
+    ) -> bool {
+        let (Some(nx), Some(ny)) = (gx.checked_add_signed(dx), gy.checked_add_signed(dy)) else {
+            return false;
+        };
+        let (low, high) = corner_band(here, rules);
+        for side in [(nx, gy), (gx, ny)] {
+            let open = (0..self.layers(side.0, side.1)).any(|layer| {
+                self.cell(side.0, side.1, layer)
+                    .is_some_and(|there| step_cost(here, &there, CELL_SIZE, rules).is_some())
+            });
+            let corner = corner_of(side, (gx, gy), (dx, dy));
+            if !open && !self.corner_clear(side.0, side.1, corner, low, high) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Forgets the loaded tiles `drop` picks, to free their memory.
     pub fn unload(&mut self, drop: impl Fn(TileId) -> bool) {
         self.tiles.retain(|id, _| !drop(*id));
+    }
+
+    /// The tiles loaded so far, to read from several threads at once: nothing more loads.
+    pub fn view(&self) -> Loaded<'_> {
+        Loaded { tiles: &self.tiles }
     }
 
     /// The tiles loaded so far, sorted.
@@ -539,6 +830,37 @@ impl<F: FnMut(TileId) -> Option<TileGrid>> Grids<F> {
             .collect();
         ids.sort();
         ids
+    }
+}
+
+/// Tiles already loaded ([`Grids::view`]), read only: a tile not loaded is no tile.
+#[derive(Clone, Copy)]
+pub struct Loaded<'a> {
+    tiles: &'a HashMap<TileId, Option<TileGrid>>,
+}
+
+impl Loaded<'_> {
+    pub fn tile(&self, id: TileId) -> Option<&TileGrid> {
+        self.tiles.get(&id).and_then(Option::as_ref)
+    }
+
+    /// A surface of a cell, as [`Grids::cell`].
+    pub fn cell(&self, gx: u32, gy: u32, layer: usize) -> Option<Cell> {
+        if gx >= GRID_SIDE || gy >= GRID_SIDE {
+            return None;
+        }
+        let (id, index) = split(gx, gy);
+        self.tile(id).and_then(|grid| grid.cell(index, layer))
+    }
+
+    /// How many surfaces a cell has, as [`Grids::layers`].
+    pub fn layers(&self, gx: u32, gy: u32) -> usize {
+        if gx >= GRID_SIDE || gy >= GRID_SIDE {
+            return 0;
+        }
+        let (id, index) = split(gx, gy);
+        self.tile(id)
+            .map_or(0, |grid| grid.cell_surfaces(index).len())
     }
 }
 
@@ -584,6 +906,35 @@ mod tests {
             split(PER * 2 + 3, PER + 1),
             (TileId { x: 2, y: 1 }, CELLS_PER_TILE + 3)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_grid_comes_back_the_same() -> TestResult {
+        // Hills, a pond, holes, steep cells, creases and a roof: every field of a surface.
+        let id = TileId { x: 31, y: 29 };
+        let grid = TileGrid::from_fn(id, |row, column| Cell {
+            water: (row < 40 && column < 40).then_some(3.25),
+            hole: row % 61 == 7,
+            ceiling: if (200..220).contains(&row) {
+                12.5
+            } else {
+                f32::INFINITY
+            },
+            steep: column % 13 == 0,
+            crease: column % 17 == 0,
+            ..Cell::ground((row as f32 / 9.0).sin() * 4.0 + column as f32 * 0.01)
+        });
+        let bytes = grid.encode();
+        assert_eq!(TileGrid::decode(&bytes)?, grid);
+        // Compressed well below the 8 bytes or so of each cell and surface.
+        assert!(
+            bytes.len() < CELLS_PER_TILE * CELLS_PER_TILE * 4,
+            "{}",
+            bytes.len()
+        );
+        assert!(TileGrid::decode(&bytes[..bytes.len() / 2]).is_err());
+        assert!(TileGrid::decode(b"WGMNAV7").is_err());
         Ok(())
     }
 

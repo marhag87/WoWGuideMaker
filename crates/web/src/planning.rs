@@ -13,12 +13,15 @@ use gloo::worker::Worker;
 use gloo::worker::WorkerScope;
 use model::Class;
 use model::Dataset;
+use model::DungeonId;
 use model::Profession;
 use model::QuestId;
 use model::Race;
 use model::Snapshot;
 use planner::PlanOptions;
 use planner::Progress;
+use planner::dungeon::DungeonChoices;
+use planner::dungeon::DungeonTimes;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -26,6 +29,7 @@ use sim::Member;
 use sim::Members;
 use sim::Settings;
 use sim::Simulator;
+use sim::State;
 use sim::TimeModel;
 use sim::World;
 use travel::FlightAccess;
@@ -156,6 +160,24 @@ pub struct Form {
     pub prefer_lower: f32,
     /// Quests never to plan: not available, not wanted, or failed.
     pub skip: BTreeSet<QuestId>,
+    /// Dungeons to run along the way: their quests and chains taken when passed, each run at
+    /// the level of its quests (see `planner::DungeonPlan`).
+    #[serde(default)]
+    pub dungeons: BTreeSet<DungeonId>,
+    /// A dungeon "now": the guide is that dungeon alone (its chains, its quests, the run and
+    /// the hand-ins), from where the character is, whatever the target level.
+    #[serde(default)]
+    pub dungeon_now: Option<DungeonId>,
+    /// Minutes at a dungeon, every one (`sim::DungeonRuns::minutes`).
+    #[serde(default = "default_dungeon_minutes")]
+    pub dungeon_minutes: u16,
+    /// Boosted through dungeons: no kill XP, only the quests (`sim::DungeonRuns::boosted`).
+    #[serde(default)]
+    pub boosted: bool,
+}
+
+fn default_dungeon_minutes() -> u16 {
+    sim::DungeonRuns::DEFAULT_MINUTES as u16
 }
 
 /// Another character in the group: multiboxing, or a static group.
@@ -200,8 +222,28 @@ impl Form {
             max_above: PlanOptions::default().max_levels_above,
             prefer_lower: PlanOptions::default().above_level_factor,
             skip,
+            dungeons: BTreeSet::new(),
+            dungeon_now: None,
+            dungeon_minutes: default_dungeon_minutes(),
+            boosted: false,
         }
     }
+
+    /// Whether any dungeon is planned, now or along the way.
+    pub fn any_dungeon(&self) -> bool {
+        self.dungeon_now.is_some() || !self.dungeons.is_empty()
+    }
+}
+
+/// The dungeons the page offers: those with a run to plan, raids left out, lowest first.
+pub fn plannable_dungeons(data: &Dataset) -> Vec<&model::Dungeon> {
+    let mut dungeons: Vec<&model::Dungeon> = data
+        .dungeons
+        .values()
+        .filter(|dungeon| dungeon.run.is_some() && !dungeon.raid)
+        .collect();
+    dungeons.sort_by_key(|dungeon| (dungeon.levels.map(|levels| levels.min), dungeon.id));
+    dungeons
 }
 
 /// One guide string for the game, and what it covers when the guide is in parts.
@@ -233,21 +275,57 @@ pub struct Output {
     /// The guide as strings for the addon's Import guide box: one, or one per part of a long
     /// guide (see `export::PART_STEPS`).
     pub game: Vec<GamePart>,
+    /// A group's one guide, for every character in it (`export::Guide::group_parts`).
+    #[serde(default)]
+    pub everyone: bool,
+    /// What the route spent on each planned dungeon: the run, and each of its quests with its
+    /// chain (`planner::dungeon::times`).
+    #[serde(default)]
+    pub dungeon_times: Vec<DungeonTimes>,
     /// The route as lines and areas, for the map.
     pub map: export::GuideMap,
 }
 
-/// Plan a guide, telling `progress` how far it has got as it goes: from level 1 with the form's
-/// settings, or from pasted characters (`pasted`, one per character, the main first: race,
-/// class, position and progress come from them). A group starts where the main is.
-pub fn plan(
+/// Why a quest is far from a character's level, for a dungeon "now" ("warn if some quests are
+/// high/low"): 3 or more levels above ("3 levels above you"), or low enough to give less XP
+/// ("80% XP").
+pub fn level_warning(data: &Dataset, quest: QuestId, level: u8) -> Option<String> {
+    let quest = data.quest(quest)?;
+    let above = quest.level.saturating_sub(level);
+    if above >= 3 {
+        return Some(format!("{above} levels above you"));
+    }
+    let share = sim::xp::quest_xp(1000, level, quest.level);
+    (share < 1000).then(|| format!("{}% XP", share / 10))
+}
+
+/// Each planned dungeon's quests to pick from (`planner::dungeon::choices`), from where the
+/// pasted characters are, or from the start.
+pub fn dungeon_choices(
     world: &World<'_>,
     form: &Form,
-    number: u32,
     pasted: &[Option<&Snapshot>],
-    progress: &mut dyn FnMut(Progress),
-) -> Output {
-    let data = world.data;
+) -> Vec<DungeonChoices> {
+    let (settings, options) = setup(form, pasted);
+    if options.dungeons.is_empty() {
+        return Vec::new();
+    }
+    let simulator = Simulator::new(world, settings, TimeModel::default());
+    let start = start_state(&simulator, pasted);
+    planner::dungeon::choices(&simulator, &start, &options.dungeons, &options.skip)
+}
+
+/// Where planning starts: from the pasted characters, or fresh.
+fn start_state(simulator: &Simulator<'_>, pasted: &[Option<&Snapshot>]) -> State {
+    if pasted.iter().any(Option::is_some) {
+        simulator.restore_group(pasted).state
+    } else {
+        simulator.start()
+    }
+}
+
+/// The group and the planner's options, from the form and the pasted characters.
+fn setup(form: &Form, pasted: &[Option<&Snapshot>]) -> (Settings, PlanOptions) {
     let fresh = |race: Race, class: Class, professions: BTreeSet<Profession>| Member {
         race,
         class,
@@ -269,6 +347,10 @@ pub fn plan(
         // The page offers only the main's faction: when that fails, the main alone.
         members: Members::new(members).unwrap_or_else(|_| Members::solo(main)),
         start: starts::start_of(form.race),
+        dungeon_runs: sim::DungeonRuns {
+            minutes: f32::from(form.dungeon_minutes),
+            boosted: form.boosted,
+        },
     };
     let settings = match pasted {
         [] | [None] => planned,
@@ -283,8 +365,39 @@ pub fn plan(
         skip: form.skip.clone(),
         max_levels_above: form.max_above,
         above_level_factor: form.prefer_lower,
+        dungeons: match form.dungeon_now {
+            Some(dungeon) => vec![planner::DungeonPlan {
+                dungeon,
+                level: None,
+                alone: true,
+            }],
+            None => form
+                .dungeons
+                .iter()
+                .map(|&dungeon| planner::DungeonPlan {
+                    dungeon,
+                    level: None,
+                    alone: false,
+                })
+                .collect(),
+        },
         ..PlanOptions::default()
     };
+    (settings, options)
+}
+
+/// Plan a guide, telling `progress` how far it has got as it goes: from level 1 with the form's
+/// settings, or from pasted characters (`pasted`, one per character, the main first: race,
+/// class, position and progress come from them). A group starts where the main is.
+pub fn plan(
+    world: &World<'_>,
+    form: &Form,
+    number: u32,
+    pasted: &[Option<&Snapshot>],
+    progress: &mut dyn FnMut(Progress),
+) -> Output {
+    let data = world.data;
+    let (settings, options) = setup(form, pasted);
     let who: Vec<String> = settings
         .members
         .iter()
@@ -315,18 +428,60 @@ pub fn plan(
         }
     }
     let simulator = Simulator::new(world, settings.clone(), TimeModel::default());
-    let start = if pasted.iter().any(Option::is_some) {
-        simulator.restore_group(pasted).state
-    } else {
-        simulator.start()
-    };
+    let start = start_state(&simulator, pasted);
+    let choices = planner::dungeon::choices(&simulator, &start, &options.dungeons, &options.skip);
     let levels: Vec<String> = start
         .members
         .iter()
         .map(|character| character.level.to_string())
         .collect();
     let planned = planner::plan_with_progress(&simulator, start, &options, progress);
-    let mut name = format!("{} 1-{}", who.join(" and "), form.target_level);
+    let dungeon_times = choices
+        .iter()
+        .map(|choices| planner::dungeon::times(&planned.reports, choices))
+        .collect();
+    let now = form.dungeon_now.and_then(|id| data.dungeon(id));
+    if now.is_some() {
+        // "For now it should ignore level, but warn if some quests are high/low".
+        let mut far: Vec<String> = Vec::new();
+        for dungeon in &choices {
+            for choice in &dungeon.quests {
+                if options.skip.contains(&choice.quest) {
+                    continue;
+                }
+                for id in choice.all() {
+                    if let (Some(warning), Some(quest)) =
+                        (level_warning(data, id, dungeon.xp_level), data.quest(id))
+                    {
+                        let line = format!("{} ({warning})", quest.name);
+                        if !far.contains(&line) {
+                            far.push(line);
+                        }
+                    }
+                }
+            }
+        }
+        if !far.is_empty() {
+            note.push_str(&format!("Far from your level: {}. ", far.join(", ")));
+        }
+    }
+    if let Some(dungeon) = now
+        && !planned
+            .steps
+            .iter()
+            .any(|step| matches!(step, sim::Step::Dungeon(_)))
+    {
+        note.push_str(&format!(
+            "No run of {} planned from here: its quests and the chains to them need a higher \
+             level, or are done. ",
+            dungeon.name
+        ));
+    }
+    let title = now.map(|dungeon| format!("{} now", dungeon.name));
+    let mut name = match &title {
+        Some(title) => format!("{}: {title}", who.join(" and ")),
+        None => format!("{} 1-{}", who.join(" and "), form.target_level),
+    };
     if pasted.iter().any(Option::is_some) {
         match levels.as_slice() {
             [level] => name.push_str(&format!(" (from level {level})")),
@@ -342,9 +497,12 @@ pub fn plan(
         // The page's version, rather than v1 each time.
         label: Some(BUILD),
         member: 0,
+        title: title.as_deref(),
     };
     Output {
         number,
+        everyone: guide.group_parts().is_some(),
+        dungeon_times,
         summary: format!("{note}{}", guide.summary_line()),
         rows: guide.rows(),
         sections: Vec::new(),
@@ -373,6 +531,7 @@ fn journey_output(
         version: 1,
         label: Some(BUILD),
         member: 0,
+        title: None,
     };
     let alone: Vec<export::Guide<'_>> = journey
         .alone
@@ -415,6 +574,9 @@ fn journey_output(
         .collect();
     Output {
         number,
+        // Each alone first: a guide each.
+        everyone: false,
+        dungeon_times: Vec::new(),
         summary: guides.summary(),
         rows,
         sections,
@@ -431,6 +593,20 @@ fn journey_output(
 /// Every character's guide strings, part by part: by character in a group, and by part for a
 /// long guide.
 fn game_parts(guide: &export::Guide<'_>) -> Vec<GamePart> {
+    // A group's one guide: the same strings for everyone.
+    if let Some(parts) = guide.group_parts() {
+        return parts
+            .into_iter()
+            .map(|part| GamePart {
+                character: String::new(),
+                label: part_label(&part),
+                string: export::encode_game_string(
+                    export::GUIDE_PREFIX,
+                    stamped(&part.text).as_bytes(),
+                ),
+            })
+            .collect();
+    }
     let size = guide.group_size();
     (0..size)
         .flat_map(|member| {
@@ -443,24 +619,27 @@ fn game_parts(guide: &export::Guide<'_>) -> Vec<GamePart> {
                 .for_member(member)
                 .parts()
                 .into_iter()
-                .map(move |part| {
-                    let (number, of, (from, to)) = (part.number, part.of, part.levels);
-                    GamePart {
-                        character: character.clone(),
-                        label: if of == 1 {
-                            String::new()
-                        } else {
-                            format!("Part {number} of {of}: levels {from}–{to}")
-                        },
-                        string: export::encode_game_string(
-                            export::GUIDE_PREFIX,
-                            stamped(&part.text).as_bytes(),
-                        ),
-                    }
+                .map(move |part| GamePart {
+                    character: character.clone(),
+                    label: part_label(&part),
+                    string: export::encode_game_string(
+                        export::GUIDE_PREFIX,
+                        stamped(&part.text).as_bytes(),
+                    ),
                 })
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// "Part 2 of 9: levels 14–19", or nothing for a guide in one part.
+fn part_label(part: &export::GuidePart) -> String {
+    let (number, of, (from, to)) = (part.number, part.of, part.levels);
+    if of == 1 {
+        String::new()
+    } else {
+        format!("Part {number} of {of}: levels {from}–{to}")
+    }
 }
 
 /// The guide text with the page's build after its `#version` line, so the addon (and anyone
@@ -498,6 +677,9 @@ pub struct Request {
     pub others: Vec<Option<Snapshot>>,
     /// Where the dataset is, as an absolute URL: the worker loads it on the first request.
     pub dataset: String,
+    /// Only the planned dungeons' quests to pick from ([`Response::Choices`]), no plan.
+    #[serde(default)]
+    pub choices_only: bool,
 }
 
 /// The worker's answer to a [`Request`]: progress reports while it plans, then the plan.
@@ -509,6 +691,11 @@ pub enum Response {
         progress: Progress,
     },
     Planned(Box<Output>),
+    /// The planned dungeons' quests, for a request with `choices_only`.
+    Choices {
+        number: u32,
+        dungeons: Vec<DungeonChoices>,
+    },
     /// The worker couldn't load the dataset.
     Failed(String),
 }
@@ -567,6 +754,11 @@ impl PlanWorker {
                 let pasted: Vec<Option<&Snapshot>> = std::iter::once(request.character.as_ref())
                     .chain(request.others.iter().map(Option::as_ref))
                     .collect();
+                if request.choices_only {
+                    let dungeons = dungeon_choices(world, &request.form, &pasted);
+                    scope.respond(id, Response::Choices { number, dungeons });
+                    return;
+                }
                 let planned = plan(world, &request.form, number, &pasted, &mut |progress| {
                     scope.respond(id, Response::Progress { number, progress })
                 });

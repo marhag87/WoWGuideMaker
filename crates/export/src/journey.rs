@@ -359,6 +359,7 @@ impl Journey<'_> {
             let naming = Naming::Group {
                 who: format!("{} alone", clean(&self.member_label(member))),
                 tag: clean(&alone.tag()),
+                title: None,
             };
             let meet = self
                 .runs(member)
@@ -467,6 +468,7 @@ mod tests {
         let settings = Settings {
             members: Members::new(vec![member(Class::Warrior), member(Class::Mage)])?,
             start: abbey,
+            dungeon_runs: Default::default(),
         };
         let split = Split {
             starts: vec![abbey, brookmere],
@@ -494,6 +496,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let alone: Vec<Guide<'_>> = journey
             .alone

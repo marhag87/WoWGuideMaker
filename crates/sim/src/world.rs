@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 
 use model::Dataset;
 use model::DropChance;
+use model::DungeonId;
+use model::Endpoint;
 use model::ItemId;
 use model::ItemSource;
 use model::MapId;
@@ -47,19 +49,55 @@ pub struct World<'a> {
     object_drops: BTreeMap<ObjectId, Vec<(ItemId, f32)>>,
     /// See [`World::quest_difficulty`].
     quest_difficulty: BTreeMap<QuestId, u8>,
+    /// Where each NPC found inside a dungeon has its spawns placed (the dungeon's entrances):
+    /// those spawns stand for ones inside, which only a run reaches.
+    inside_npcs: BTreeMap<NpcId, Vec<Position>>,
+    /// Quests started by an item that drops inside each dungeon (The Glowing Shard, from
+    /// Mutanus): taken during the run.
+    dungeon_starts: BTreeMap<DungeonId, Vec<QuestId>>,
 }
 
 impl<'a> World<'a> {
     pub fn new(data: &'a Dataset) -> Self {
+        let mut inside_npcs: BTreeMap<NpcId, Vec<Position>> = BTreeMap::new();
+        let mut inside_objects: BTreeMap<ObjectId, Vec<Position>> = BTreeMap::new();
+        for dungeon in data.dungeons.values() {
+            for npc in &dungeon.npcs {
+                inside_npcs
+                    .entry(*npc)
+                    .or_default()
+                    .extend(&dungeon.entrances);
+            }
+            for object in &dungeon.objects {
+                inside_objects
+                    .entry(*object)
+                    .or_default()
+                    .extend(&dungeon.entrances);
+            }
+        }
+        // Hotspots are for work outside: spawns standing for ones inside a dungeon are left out.
+        let outside = |spawns: &[Position], inside: Option<&Vec<Position>>| -> Vec<Position> {
+            spawns
+                .iter()
+                .filter(|spawn| inside.is_none_or(|inside| !inside.contains(spawn)))
+                .copied()
+                .collect()
+        };
         let npc_hotspots = data
             .npcs
             .values()
-            .map(|npc| (npc.id, clusters(&npc.spawns)))
+            .map(|npc| {
+                let spawns = outside(&npc.spawns, inside_npcs.get(&npc.id));
+                (npc.id, clusters(&spawns))
+            })
             .collect();
         let object_hotspots = data
             .objects
             .values()
-            .map(|object| (object.id, clusters(&object.spawns)))
+            .map(|object| {
+                let spawns = outside(&object.spawns, inside_objects.get(&object.id));
+                (object.id, clusters(&spawns))
+            })
             .collect();
         let mut npc_drops: BTreeMap<NpcId, Vec<(ItemId, f32)>> = BTreeMap::new();
         let mut object_drops: BTreeMap<ObjectId, Vec<(ItemId, f32)>> = BTreeMap::new();
@@ -82,6 +120,32 @@ impl<'a> World<'a> {
                 }
             }
         }
+        let mut dungeon_starts: BTreeMap<DungeonId, Vec<QuestId>> = BTreeMap::new();
+        for dungeon in data.dungeons.values() {
+            let drops_inside = |item: &ItemId| {
+                data.item(*item).is_some_and(|item| {
+                    item.sources.iter().any(|source| match source {
+                        ItemSource::Drop { npc, .. } => dungeon.npcs.contains(npc),
+                        ItemSource::Object { object, .. } => dungeon.objects.contains(object),
+                        ItemSource::Vendor { .. } => false,
+                    })
+                })
+            };
+            let starts: Vec<QuestId> = data
+                .quests
+                .values()
+                .filter(|quest| {
+                    quest.starts.iter().any(|start| match start {
+                        Endpoint::Item(item) => drops_inside(item),
+                        _ => false,
+                    })
+                })
+                .map(|quest| quest.id)
+                .collect();
+            if !starts.is_empty() {
+                dungeon_starts.insert(dungeon.id, starts);
+            }
+        }
         Self {
             data,
             npc_hotspots,
@@ -94,6 +158,56 @@ impl<'a> World<'a> {
                 .values()
                 .map(|quest| (quest.id, difficulty(data, quest)))
                 .collect(),
+            inside_npcs,
+            dungeon_starts,
+        }
+    }
+
+    /// Whether this spawn of an NPC stands for one inside a dungeon (placed at its entrance).
+    pub fn inside_spawn(&self, npc: NpcId, spawn: &Position) -> bool {
+        self.inside_npcs
+            .get(&npc)
+            .is_some_and(|inside| inside.contains(spawn))
+    }
+
+    /// Whether an NPC is found only inside dungeons: every spawn stands for one inside.
+    pub fn only_inside(&self, npc: NpcId) -> bool {
+        self.inside_npcs.contains_key(&npc)
+            && self.data.npc(npc).is_some_and(|found| {
+                found
+                    .spawns
+                    .iter()
+                    .all(|spawn| self.inside_spawn(npc, spawn))
+            })
+    }
+
+    /// Quests started by an item that drops inside this dungeon, in id order.
+    pub fn dungeon_starts(&self, dungeon: DungeonId) -> &[QuestId] {
+        self.dungeon_starts.get(&dungeon).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a run of this dungeon does the objective: its kill, drop, object, word or use
+    /// is found inside.
+    pub fn done_inside(&self, dungeon: &model::Dungeon, objective: &Objective) -> bool {
+        let npc = |npc: &NpcId| dungeon.npcs.binary_search(npc).is_ok();
+        let object = |object: &ObjectId| dungeon.objects.binary_search(object).is_ok();
+        match objective {
+            Objective::Kill { npc: id, .. }
+            | Objective::Talk { npc: id }
+            | Objective::UseOn { npc: id, .. } => npc(id),
+            Objective::KillAny { npcs, .. } => npcs.iter().any(npc),
+            Objective::Interact { object: id, .. } => object(id),
+            Objective::Collect { item, .. } => self.data.item(*item).is_some_and(|item| {
+                item.sources.iter().any(|source| match source {
+                    ItemSource::Drop { npc: id, .. } => npc(id),
+                    ItemSource::Object { object: id, .. } => object(id),
+                    ItemSource::Vendor { .. } => false,
+                })
+            }),
+            Objective::Explore { .. }
+            | Objective::Escort { .. }
+            | Objective::Skill { .. }
+            | Objective::Cast { .. } => false,
         }
     }
 

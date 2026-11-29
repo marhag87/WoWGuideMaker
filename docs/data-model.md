@@ -18,8 +18,10 @@ Dataset
 ├── zones: UiMapId → Zone       zone maps, for zone-percentage coordinates
 ├── zone_hints: ZoneHints       which zone a position is in, learned from spawns
 ├── enclosures: [Enclosure]     areas left only through their exits (mesas), hand-made
-└── navigation: [NavGraph]      how to get around on foot, per map, from the client's terrain
-                               (one binary block each; see pathfinding.md)
+├── travel_spells: [TravelSpell] class teleports and portals, hand-made
+├── navigation: [NavGraph]      how to get around on foot, per map, from the client's terrain
+│                              (one binary block each; see pathfinding.md)
+└── dungeons: DungeonId → Dungeon  instances: entrance, levels, quests, what's found inside
 ```
 
 - **Maps:** all maps are `BTreeMap`, for deterministic iteration. They serialize as plain lists
@@ -44,7 +46,12 @@ Dataset
 | `TaxiNode` / `TaxiPath` | Flight network; path `length` in yards, and an optional measured `time` in seconds |
 | `Zone` | A zone map (`UiMapId`, name, map) and its world placement, for zone percentages. `Dataset::zone_at` picks the zone a position is in (see below) |
 | `Enclosure` | An area left and entered only through its `exits`: `zone`, `outline` and exits as zone percentages (no outline: the whole zone), `exit_seconds` (elevators), `source`, `note` |
+| `TravelSpell` | A class teleport or portal: `name`, `class`, `min_level`, `portal` (takes the group), `faction`, the landing `zone` and spot `at` (zone %), `source`, `note`. From `data/forever/travel_spells.ron` |
 | `Transport` | A boat, zeppelin or airship trip, one direction: `kind`, `route`, `from` and `to` docks, optional `faction` and where it comes from (`faction_source`) |
+| `Dungeon` | An instance, by QuestieDB's area id (`DungeonId(718)`, Wailing Caverns): `entrances` (its portal, where its spawns inside are placed), `levels` (the group finder's), `raid`, `quests` (QuestieDB's quests sorted under it), `npcs` and `objects` found inside (some live outside too, like the Deviate creatures of the outer cave), and an optional hand-made `run` |
+| `DungeonRun` | What a full clear by a group of five at the dungeon's level kills: `kills` (elites), `mob_levels`, `source`, `note`. From `data/forever/dungeons.ron`; a dungeon without one isn't planned. How long a run takes is the player's (`sim::DungeonRuns`) |
+| `DungeonCorrection` | An entry of `data/forever/dungeons.ron`: `id`, `name` (checked against QuestieDB's), `run`, and `wing_of` for a wing run on its own |
+| `WingOf` | What makes a wing of a dungeon QuestieDB has as one (Scarlet Monastery's): the `dungeon` and its `name`, and the `npcs` and `objects` found in that wing only. The import makes the wing a dungeon of its own (see [data-sources.md](data-sources.md#dungeons)) |
 
 Class quests are quests with a non-empty `requirements.classes`. There is no separate flag.
 
@@ -68,7 +75,8 @@ On held-out spawns this gets QuestieDB's zone back 99.7% of the time (the margin
 ## Provenance
 
 Values that come from imperfect sources are wrapped in `Sourced<T> { value, source }`. That
-covers quest XP, objective counts, drop chances, respawn times and flight lengths. `Source`
+covers quest XP, objective counts, drop chances, respawn times, quest time limits, and flight
+lengths and measured flight times. `Source`
 names the origin:
 
 - `Fixture`, `Manual`;
@@ -109,6 +117,8 @@ dataset is usable. It checks:
 - cycles in the `all_of` / `any_of` prerequisite graph that make quests impossible: a cycle
   through one `any_of` alternative is fine while another alternative can be done;
 - enclosures in an unknown zone (travel would ignore them, and the wall would vanish);
+- travel spells landing in an unknown zone;
+- dungeons with no entrance, or naming unknown NPCs, objects or quests;
 - unknown items to use on creatures (`UseOn`).
 
 The importer's validation report (see [data-sources.md](data-sources.md#validation-report))
@@ -116,7 +126,7 @@ builds on this.
 
 ## Test fixture
 
-`crates/model/fixtures/thornvale.ron` is **Thornvale**, a fictional starting area with 25 quests.
+`crates/model/fixtures/thornvale.ron` is **Thornvale**, a fictional starting area with 34 quests.
 It is hand-made, not game data, so it carries no licensing concerns. It covers:
 
 - every objective type, including `KillAny` with a heuristic count;
@@ -130,7 +140,11 @@ It is hand-made, not game data, so it carries no licensing concerns. It covers:
 - a vendor source next to an object source;
 - a long-distance turn-in reached by flight, with one measured flight time;
 - a boat between the two towns, one direction Alliance-only;
-- two timed delivery quests, one with enough time and one without.
+- two timed delivery quests, one with enough time and one without;
+- a dungeon, the Hollow Barrow: a pre-quest, a kill and a drop inside, a quest started by the
+  boss's drop and its follow-up outside, and a hand-made run;
+- a wing of it run on its own, the Barrow Crypt, sharing a quest with it (The Barrow Lords);
+- a mage's teleport and, later, portal to Highport.
 
 Other crates load it through the `fixture` feature:
 
@@ -149,5 +163,4 @@ These get added when the simulator needs them:
 
 - bag space and stack sizes;
 - gear effects of reward items;
-- dungeons as entities;
 - vendor inventories.

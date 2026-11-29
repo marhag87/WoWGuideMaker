@@ -14,10 +14,10 @@ sync with the code: when a design decision changes, update the doc in the same c
 ## Hard rules
 
 - **Rust for everything.** The only exception is code that must run inside the WoW client
-  (guide output and the logging addon). That is Lua, kept minimal, under `addon/`.
+  (guide output and the addons). That is Lua, kept minimal, under `addon/`.
 - **Core crates are pure.** `sim`, `planner`, `travel`, `export`, `exchange` and the data
   model do no I/O, no threads they spawn themselves, no system time. They must build for
-  `wasm32-unknown-unknown`. I/O lives in the `importer`, `cli`, `web` and `terrain`
+  `wasm32-unknown-unknown`. I/O lives in the `importer`, `cli`, `web`, `e2e` and `terrain`
   crates (`terrain` reads the client's map data, see
   [docs/pathfinding.md](docs/pathfinding.md)).
 - **Keep the web app light.** Yew with client-side rendering, built with Trunk, hand-written
@@ -90,16 +90,21 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   ```
 
   The dump comes from the in-game addon; see `addon/WoWGuideMakerDump/README.md`. The
-  OpenMap addon is at `Interface/AddOns/OpenMap`. Both OpenMap flags are optional. Hand-made
-  enclosures (mesas), travel spells (teleports, portals) and which faction may take each
-  boat, zeppelin and airship come from `data/forever/enclosures.ron`, `travel_spells.ron` and
-  `transport_factions.ron` by default; run from the repo root.
+  OpenMap addon is at `Interface/AddOns/OpenMap`. Both OpenMap flags are optional. Questie's
+  quest blacklist (quests QuestieDB has that aren't in Forever, such as Season of Discovery's)
+  is read from the `Questie` addon next to QuestieDB (`--questie-addon` for another). Hand-made
+  enclosures (mesas), travel spells (teleports, portals), which faction may take each boat,
+  zeppelin and airship, and dungeon runs (the kills of a full clear, and Scarlet Monastery's
+  wings) come from `data/forever/enclosures.ron`, `travel_spells.ron`,
+  `transport_factions.ron` and `dungeons.ron` by default, quest corrections and observed
+  objective counts from `quest_corrections.ron` and `objective_counts.ron`; run from the repo
+  root.
   SavedVariables are in `D:\Games\World of Warcraft\_forever_\WTF\Account\<ACCOUNT>\SavedVariables`.
 - **Simulate a route:** `cargo run --release -p cli -- simulate --dataset out/dataset.ron
   --route routes/northshire-human-warrior.ron` prints the predicted timeline.
 - **Real-route test:** `WGM_DATASET=out/dataset.ron cargo test -p sim -- --ignored` replays
-  the routes in `routes/` (`crates/sim/tests/real_route.rs`) and checks the predictions are
-  plausible.
+  the Northshire route (`routes/northshire-human-warrior.ron`, `crates/sim/tests/real_route.rs`)
+  and checks the predictions are plausible.
 - **Quest givers reachable:** `WGM_DATASET=out/dataset-nav.ron cargo test --release -p travel
   --test real_reach -- --ignored --nocapture` checks that every quest giver and ender outside
   instances can be walked to from a race's start (with boats, zeppelins and flights) and back,
@@ -110,13 +115,22 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   with `plans/baseline.ron` (`crates/planner/tests/real_plans.rs`). Run it after planner or
   simulator changes. When a change is meant to move the numbers, rerun with
   `WGM_UPDATE_BASELINE=1` and say why in the commit.
+- **No straight runs:** with a dataset that has navigation graphs, `WGM_DATASET=out/dataset-nav.ron
+  cargo test --release -p planner --test real_plans plans_never_run_straight -- --ignored`
+  fails on any run of any `plans/*.ron` drawn as a straight line where a graph is (the
+  player: "There should never be straight paths"); `wgm plan` and `replan` print them as
+  warnings too. Run it after travel, graph or planner changes (about 10 minutes).
+- **Landmarks find the same ways:** `WGM_DATASET=out/dataset-nav.ron cargo test --release -p
+  travel --test real_landmarks -- --ignored --nocapture` searches over a thousand pairs of
+  quest NPCs with and without the graph's landmarks, checks the costs match and prints the
+  times. Run it after changing the search or the graphs' build.
 - **Re-plan from the character's snapshot** (addon `addon/WoWGuideMaker`, `/reload` in game):
   `cargo run --release -p cli -- replan --dataset out/dataset.ron --plan
   plans/tauren-hunter-1-10.ron --snapshot <SavedVariables/WoWGuideMaker.lua> --guide
   out/replan.md --restedxp out/WoWGuideMaker_Guide`. A group plan takes `--snapshot` once per
   character (each account's SavedVariables), the main first.
 - **Navigation graphs** (the client's terrain, local only; see docs/pathfinding.md): build one
-  per continent, about half an hour each for Kalimdor and the Eastern Kingdoms:
+  per continent, about 18 minutes for Kalimdor and 14 for the Eastern Kingdoms:
   `cargo run --release -p cli -- terrain graph --client "D:/Games/World of Warcraft" --map
   Kalimdor --out out/kalimdor.nav` (`--map Azeroth --map-id 0`, `--map Zephras --map-id
   2991`; run from the repo root, as it links the elevators in `data/forever/elevators.ron`),
@@ -125,7 +139,18 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   boarding floors on it, then `terrain attach --dataset out/dataset.ron --navigation
   out/kalimdor.nav` for each. `terrain way --navigation <graph> --from x,y --to x,y` shows one
   route; `terrain recode` rewrites an old graph in the current format (`--prune` also prunes
-  it). The three continents build fastest as three processes at once. `terrain survey
+  it). A build works on each row's clusters with `--threads` threads (by default half the
+  logical processors less two, leaving the rest free) and gives the same graph whatever the
+  count. The user plays on this machine: run heavy jobs one at a time at below-normal
+  priority, e.g. from PowerShell `$p = Start-Process -FilePath .\target\release\wgm.exe
+  -ArgumentList '...' -NoNewWindow -PassThru; $p.PriorityClass = 'BelowNormal';
+  $p.WaitForExit()`, not as three full-speed processes at once. Tiles' walk grids are kept
+  in `out/grid-cache` once built and read back until the grid code, rules or client change
+  (`--no-grid-cache` to leave it). To try a fix in one place, rebuild just that area into the
+  continent's graph: `terrain graph --client ... --tiles X0_Y0 X1_Y1 --into out/kalimdor.nav
+  --out out/kalimdor-try.nav` (half a minute for 3 × 3 tiles; docks there anchored again),
+  then `terrain diff --navigation out/kalimdor.nav --against out/kalimdor-try.nav` lists what
+  changed, and attach it for the reach test; build whole once the fix is right. `terrain survey
   --client .. --tiles X0_Y0 X1_Y1 [--builder]` maps how open the ground is.
 - **Web app:** `cargo run --release -p cli -- web-data --dataset out/dataset.ron --maps zones`
   writes `crates/web/data/dataset.cbor` and the zone map art in `crates/web/data/maps/` (both
@@ -153,9 +178,14 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   `terrain track --client ... --saved <SavedVariables/WoWGuideMakerPath.lua>` checks the
   recorded runs against the grid (`--run 0` lists them; `--maps zones --dataset ...
   --overlay ...` draws them); `terrain cells --client ... --at x,y` prints the grid's
-  surfaces around a point.
+  surfaces around a point. To find why a place is shut in, `terrain cells ... --at x,y --flood
+  <z> --radius 60` walks out from the floor nearest `z` and lists the refused steps off its
+  edge; `--toward x,y,z` (a point on the open network, with a radius that holds it) lists
+  where the two areas come nearest and `--png file` draws them. `--corners` lists each
+  surface's solid near the cell's corners, which decides diagonal steps past a blocked cell
+  (a doorway at an angle to the grid).
 - **Navigation graph** (pathfinding step 3): `cargo run --release -p cli -- terrain graph
-  --client ... --out out/kalimdor.nav` (about 25 minutes for Kalimdor), then `terrain attach
+  --client ... --out out/kalimdor.nav` (about 18 minutes for Kalimdor), then `terrain attach
   --dataset out/dataset.ron --navigation out/kalimdor.nav --out out/dataset-nav.ron`; plans
   with that dataset run over the real terrain. `terrain compare --client ... --navigation
   out/kalimdor.nav [--pairs 60 --dataset out/dataset.ron]` measures the graph against the

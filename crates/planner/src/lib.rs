@@ -21,6 +21,7 @@
 //! current state. The planner starts from any state, so re-planning from a character snapshot
 //! uses the same code. Better search (segments, beam, ALNS) comes in milestone 5.
 
+pub mod dungeon;
 mod group;
 mod improve;
 pub mod journey;
@@ -28,6 +29,8 @@ pub mod reference;
 
 use std::collections::BTreeSet;
 
+pub use dungeon::DungeonPlan;
+use model::DungeonId;
 use model::NpcId;
 use model::Position;
 use model::QuestId;
@@ -116,6 +119,9 @@ pub struct PlanOptions {
     /// before it (Night Elf Hunter 1-60: 112:45 in 3 minutes, against 119:49 in 8½ at once,
     /// measured with event quests still in the dataset).
     pub segment_levels: u8,
+    /// Dungeons to run, now (alone) or along the way, each with every quest for it and the
+    /// chains leading there (see [`DungeonPlan`]).
+    pub dungeons: Vec<DungeonPlan>,
 }
 
 impl Default for PlanOptions {
@@ -146,6 +152,7 @@ impl Default for PlanOptions {
             improve_passes: 3,
             improve_window: 12,
             segment_levels: 10,
+            dungeons: Vec::new(),
         }
     }
 }
@@ -257,6 +264,8 @@ pub enum StopReason {
     /// No quest is available or worth doing (grinding is not planned yet).
     NothingToDo,
     StepLimit,
+    /// A guide for dungeons alone ("now") is done.
+    DungeonsDone,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -315,7 +324,33 @@ pub fn plan_with_progress(
     options: &PlanOptions,
     progress: &mut dyn FnMut(Progress),
 ) -> Plan {
+    // A guide for a dungeon alone: no target level, one segment, ended by the block, and no
+    // class training ("Skip training spells in these as well").
+    let alone = PlanOptions {
+        target_level: MAX_LEVEL,
+        segment_levels: 0,
+        train: false,
+        ..options.clone()
+    };
+    let options = if dungeon::alone(&options.dungeons) {
+        &alone
+    } else {
+        options
+    };
     let mut plan = plan_route(simulator, start.clone(), options, progress);
+    // A dungeon block carries on past the target, but improving cuts the steps after it: its
+    // hand-ins, when the run reached the target. Finish it from where the route ends.
+    if plan.stop == StopReason::TargetLevel && !options.dungeons.is_empty() {
+        let rest = PlanOptions {
+            target_level: group::lowest_level(&plan.state),
+            improve_passes: 0,
+            ..options.clone()
+        };
+        let tail = plan_segment(simulator, plan.state.clone(), &rest, &mut |_| {});
+        plan.steps.extend(tail.steps);
+        plan.reports.extend(tail.reports);
+        plan.state = tail.state;
+    }
     let mut steps = plan.steps.clone();
     if drop_unused_binds(&mut steps)
         && let Ok((state, reports)) = simulator.run_from(start, &steps)
@@ -484,6 +519,7 @@ fn plan_segment(
         on_the_way: false,
         stretch: (0, 0),
         on_level: Some(&mut on_level),
+        dungeons: Dungeons::new(simulator, options, &start),
     };
     planner.drop_unwanted();
     planner.settle_timed();
@@ -556,11 +592,49 @@ struct Planner<'a, 'w> {
     stretch: (u8, u8),
     /// Told the route's level as it rises, for a progress display.
     on_level: Option<&'a mut dyn FnMut(u8)>,
+    dungeons: Dungeons,
+}
+
+/// The dungeons planned, and where the planner is with them.
+#[derive(Debug, Default)]
+struct Dungeons {
+    blocks: Vec<dungeon::Block>,
+    /// Quests a block gave up on: nothing for them could be done from where it was.
+    dropped: BTreeSet<QuestId>,
+    /// Dungeons whose run failed. Those run are in the state (`MemberState::ran`).
+    no_run: BTreeSet<DungeonId>,
+    /// Along the way: the quests of dungeons whose level isn't reached yet, and the chains to
+    /// them, taken when passed ([`dungeon::Block::gather`]). Worked out each round.
+    along: BTreeSet<QuestId>,
+    /// While a block is on: the only quests to take, do and hand in, and those carried to the
+    /// run, not worked before it.
+    focus: Option<Focus>,
+    /// A guide for dungeons alone: done when the blocks are.
+    alone: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Focus {
+    quests: BTreeSet<QuestId>,
+    for_the_run: BTreeSet<QuestId>,
+}
+
+impl Dungeons {
+    fn new(simulator: &Simulator<'_>, options: &PlanOptions, start: &State) -> Self {
+        Self {
+            blocks: dungeon::blocks(simulator, &options.dungeons, &options.skip, start),
+            alone: dungeon::alone(&options.dungeons),
+            ..Self::default()
+        }
+    }
 }
 
 /// The highest a quest may be above the character, however little is left to do: red quests
 /// (5 or more above) are too dangerous.
 pub const MAX_STRETCH: u8 = 4;
+
+/// The level cap.
+const MAX_LEVEL: u8 = 60;
 
 /// Simulated outcome of some steps.
 #[derive(Debug, Clone, Copy)]
@@ -588,7 +662,41 @@ impl Planner<'_, '_> {
                     on_level(reported);
                 }
             }
-            if group::lowest_level(&self.state) >= self.options.target_level {
+            // A dungeon block first, once its level is reached: carried on past the target, so
+            // its hand-ins come with it.
+            self.dungeons.focus = None;
+            match self.next_block() {
+                Some(dungeon::Next::Run(id)) => {
+                    if self.steps.len() >= self.options.max_steps {
+                        return StopReason::StepLimit;
+                    }
+                    // Nothing picked up on the way there either.
+                    self.dungeons.focus = Some(Focus {
+                        quests: BTreeSet::new(),
+                        for_the_run: BTreeSet::new(),
+                    });
+                    if !self.go_do(Step::Dungeon(id)) {
+                        self.dungeons.no_run.insert(id);
+                    }
+                    self.dungeons.focus = None;
+                    continue;
+                }
+                Some(dungeon::Next::Quests {
+                    quests,
+                    for_the_run,
+                }) => {
+                    self.dungeons.focus = Some(Focus {
+                        quests,
+                        for_the_run,
+                    });
+                }
+                None if self.dungeons.alone => return StopReason::DungeonsDone,
+                None => {}
+            }
+            self.dungeons.along = self.along_the_way();
+            if group::lowest_level(&self.state) >= self.options.target_level
+                && self.dungeons.focus.is_none()
+            {
                 return StopReason::TargetLevel;
             }
             if self.stretch.0 > 0 && self.stretch.1 != group::lowest_level(&self.state) {
@@ -610,6 +718,15 @@ impl Planner<'_, '_> {
                 && (self.learn_professions(self.options.train_detour_seconds)
                     || self.get_flight_paths(self.options.flight_detour_seconds)
                     || self.train_trip());
+            if self.dungeons.focus.is_some() {
+                if !(here || worked || turned_in || picked || learned) && !self.move_on_focus() {
+                    // Nothing for the block can be done from here: leave those quests out.
+                    if let Some(focus) = self.dungeons.focus.take() {
+                        self.dungeons.dropped.extend(focus.quests);
+                    }
+                }
+                continue;
+            }
             if !(here || worked || turned_in || picked || learned) && !self.move_on() {
                 // The last steps may have reached the target on their own.
                 if group::lowest_level(&self.state) >= self.options.target_level {
@@ -649,10 +766,116 @@ impl Planner<'_, '_> {
         moved
     }
 
-    /// Target level (for everyone) or step limit reached: stop adding steps.
+    /// Target level (for everyone, with no dungeon block on) or step limit reached: stop
+    /// adding steps.
     fn done(&self) -> bool {
-        group::lowest_level(&self.state) >= self.options.target_level
+        (group::lowest_level(&self.state) >= self.options.target_level
+            && self.dungeons.focus.is_none())
             || self.steps.len() >= self.options.max_steps
+    }
+
+    /// What the first dungeon block whose level is reached wants next. Blocks go in order: a
+    /// later one waits until the one before is done.
+    fn next_block(&self) -> Option<dungeon::Next> {
+        let level = group::lowest_level(&self.state);
+        for block in &self.dungeons.blocks {
+            if level < block.level {
+                return None;
+            }
+            let elsewhere = self.carried_elsewhere(block.dungeon);
+            let view = dungeon::View {
+                simulator: self.simulator,
+                state: &self.state,
+                skip: &self.options.skip,
+                dropped: &self.dungeons.dropped,
+                no_run: self.dungeons.no_run.contains(&block.dungeon),
+                elsewhere: &elsewhere,
+            };
+            if let Some(next) = block.next(&view) {
+                return Some(next);
+            }
+        }
+        None
+    }
+
+    /// The quests of the dungeons ahead (their level not reached yet) and the chains to them:
+    /// taken when passed, "pick up quests while we do other stuff".
+    fn along_the_way(&self) -> BTreeSet<QuestId> {
+        let level = group::lowest_level(&self.state);
+        let mut along = BTreeSet::new();
+        for block in &self.dungeons.blocks {
+            if level >= block.level {
+                continue;
+            }
+            let elsewhere = self.carried_elsewhere(block.dungeon);
+            let view = dungeon::View {
+                simulator: self.simulator,
+                state: &self.state,
+                skip: &self.options.skip,
+                dropped: &self.dungeons.dropped,
+                no_run: self.dungeons.no_run.contains(&block.dungeon),
+                elsewhere: &elsewhere,
+            };
+            along.extend(block.gather(&view));
+        }
+        along
+    }
+
+    /// The quests in the log with objectives still to do on the runs to come of dungeons other
+    /// than `dungeon`: Into the Scarlet Monastery, after the Library, still needs the Armory's
+    /// Herod. Hearts of Zeal, done in the first wing, needs no other.
+    fn carried_elsewhere(&self, dungeon: DungeonId) -> BTreeSet<QuestId> {
+        let world = self.simulator.world();
+        let mut carried = BTreeSet::new();
+        for block in &self.dungeons.blocks {
+            if block.dungeon == dungeon
+                || dungeon::ran(&self.state, block.dungeon)
+                || self.dungeons.no_run.contains(&block.dungeon)
+            {
+                continue;
+            }
+            let Some(found) = world.data.dungeon(block.dungeon) else {
+                continue;
+            };
+            for active in self
+                .state
+                .members
+                .iter()
+                .flat_map(|character| &character.log)
+            {
+                let left_inside = block.inside.contains(&active.id)
+                    && world.data.quest(active.id).is_some_and(|quest| {
+                        quest.objectives.iter().zip(&active.progress).any(
+                            |(objective, progress)| {
+                                world.done_inside(found, objective)
+                                    && *progress + 1e-3 < f32::from(objective.count())
+                            },
+                        )
+                    });
+                if left_inside {
+                    carried.insert(active.id);
+                }
+            }
+        }
+        carried
+    }
+
+    /// Carried to a dungeon's run, not worked before it: one of its quests with objectives
+    /// done inside, while the run is still to come.
+    fn carried(&self, id: QuestId) -> bool {
+        self.dungeons.blocks.iter().any(|block| {
+            block.inside.contains(&id)
+                && !dungeon::ran(&self.state, block.dungeon)
+                && !self.dungeons.no_run.contains(&block.dungeon)
+        })
+    }
+
+    /// Whether a dungeon block is on and wants this quest.
+    fn in_focus(&self, id: QuestId) -> bool {
+        self.dungeons
+            .focus
+            .as_ref()
+            .is_some_and(|focus| focus.quests.contains(&id))
     }
 
     fn apply(&mut self, step: Step) -> bool {
@@ -892,7 +1115,9 @@ impl Planner<'_, '_> {
             let alone = self
                 .trial(&[Step::Accept(id), Step::Complete(id), Step::TurnIn(id)])
                 .is_some_and(|trial| self.judged(id, trial.efficiency()) >= carry);
-            let worth = alone
+            // A dungeon's quest or its chain, along the way: taken when passed.
+            let worth = self.dungeons.along.contains(&id)
+                || alone
                 || self
                     .detour_efficiency(id, there, detour, false)
                     .is_some_and(|efficiency| self.judged(id, efficiency) >= threshold);
@@ -1010,7 +1235,8 @@ impl Planner<'_, '_> {
     /// Train when new ranks are due and a class trainer is right here (`here_seconds`), each
     /// class at its own: in a group, the next class's trainer too when it is also right here
     /// (Cain Firesong and Shari Stilwell, the mage's and the paladin's, 40 yards apart in
-    /// Brill). Training never makes a trip of its own: see also [`Planner::train_on_the_way`].
+    /// Brill). On the way it is an errand (`errands_on_the_way`), and when overdue a trip of
+    /// its own ([`Planner::train_trip`]).
     fn train(&mut self) {
         // Each trainer trains every character of its class: at most one per character.
         for _ in 0..self.state.members.len() {
@@ -1193,6 +1419,14 @@ impl Planner<'_, '_> {
         let Some(character) = state.members.get(member) else {
             return Vec::new();
         };
+        // While a dungeon block is on, only its quests: a dungeon now has no others (the mage
+        // went off to Orgrimmar for Meal Appeal in the middle of Blackfathom Deeps).
+        let wanted = |id: QuestId| {
+            self.dungeons
+                .focus
+                .as_ref()
+                .is_none_or(|focus| focus.quests.contains(&id))
+        };
         let mut errands = Vec::new();
         if group::ranks_due(self.simulator, self.options, character) > 0 {
             errands.extend(
@@ -1207,7 +1441,7 @@ impl Planner<'_, '_> {
             );
         }
         for active in &character.log {
-            let Some(quest) = data.quest(active.id) else {
+            let Some(quest) = data.quest(active.id).filter(|_| wanted(active.id)) else {
                 continue;
             };
             if self.simulator.is_complete_for(state, member, active.id) {
@@ -1220,6 +1454,7 @@ impl Planner<'_, '_> {
         }
         for quest in data.quests.values() {
             if self.options.skip.contains(&quest.id)
+                || !wanted(quest.id)
                 || self.unusable.contains(&quest.id)
                 || quest.time_limit.is_some()
                 || !near(&ends(&quest.starts))
@@ -1411,11 +1646,26 @@ impl Planner<'_, '_> {
     /// Quests that could be accepted now and fit the options, before judging their value. The
     /// level window and the half-XP cutoff hold for someone who can take the quest.
     fn available(&self) -> Vec<QuestId> {
+        // In a dungeon block, its quests whatever their level or tags.
+        if let Some(focus) = &self.dungeons.focus {
+            return focus
+                .quests
+                .iter()
+                .copied()
+                .filter(|id| !self.options.skip.contains(id) && !self.unusable.contains(id))
+                .filter(|&id| {
+                    (0..self.state.members.len())
+                        .any(|index| self.simulator.can_accept_for(&self.state, index, id))
+                })
+                .collect();
+        }
         let data = self.simulator.world().data;
         let highest = group::highest_level(&self.state);
         let lowest = group::lowest_level(&self.state);
         let above = self.levels_above();
         let group = self.simulator.settings().members.len();
+        // A dungeon's quests along the way, elite or not, within the level window.
+        let along = &self.dungeons.along;
         let fits = |difficulty: u8, quest_level: u8, level: u8| {
             difficulty <= level.saturating_add(above)
                 // 10 or more levels below gives half XP on Forever, in a zone the character
@@ -1431,9 +1681,10 @@ impl Planner<'_, '_> {
                     // Quick first: for someone in the group's range of levels.
                     && difficulty <= highest.saturating_add(above)
                     && u16::from(quest.level) + 10 > u16::from(lowest)
-                    && !quest.has_tag(QuestTag::Dungeon)
+                    && (!quest.has_tag(QuestTag::Dungeon) || along.contains(&quest.id))
                     && !quest.has_tag(QuestTag::Raid)
                     && (!quest.has_tag(QuestTag::Elite)
+                        || along.contains(&quest.id)
                         || self.options.group_quests.unwrap_or(group >= 2))
                     && self.skill_up_needed(quest.id).is_none_or(|profession| {
                         self.options.camping_recipes.contains(&profession)
@@ -1544,6 +1795,9 @@ impl Planner<'_, '_> {
     /// those it is for ([`group::quest_level`]), and never below the threshold for pinned
     /// quests.
     fn judged(&self, id: QuestId, efficiency: f32) -> f32 {
+        if self.in_focus(id) {
+            return efficiency.max(self.threshold());
+        }
         let above = self
             .simulator
             .world()
@@ -1557,18 +1811,30 @@ impl Planner<'_, '_> {
         }
     }
 
-    /// Quests in anyone's log with objectives left for someone.
+    /// Quests in anyone's log with objectives left for someone, but those carried to a
+    /// dungeon's run. In a dungeon block, only its own.
     fn unfinished(&self) -> Vec<QuestId> {
         group::logged(&self.state)
             .into_iter()
+            .filter(|id| match &self.dungeons.focus {
+                Some(focus) => focus.quests.contains(id) && !focus.for_the_run.contains(id),
+                None => !self.carried(*id),
+            })
             .filter(|id| !self.simulator.is_complete(&self.state, *id))
             .collect()
     }
 
-    /// Quests in someone's log that everyone who has them has done.
+    /// Quests in someone's log that everyone who has them has done. In a dungeon block, only
+    /// its own.
     fn finished(&self) -> Vec<QuestId> {
         group::logged(&self.state)
             .into_iter()
+            .filter(|id| {
+                self.dungeons
+                    .focus
+                    .as_ref()
+                    .is_none_or(|focus| focus.quests.contains(id))
+            })
             .filter(|id| self.simulator.is_complete(&self.state, *id))
             .collect()
     }
@@ -1604,13 +1870,17 @@ impl Planner<'_, '_> {
                 .collect();
             near.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
             let chosen = near.into_iter().find(|&(id, seconds)| {
-                let worth = self
-                    .trial(&[Step::Accept(id), Step::Complete(id), Step::TurnIn(id)])
-                    .map(|trial| self.judged(id, trial.efficiency()))
-                    .is_some_and(|efficiency| {
-                        efficiency >= threshold
-                            || (seconds <= self.options.here_seconds && efficiency >= carry)
-                    })
+                // A dungeon block's quests are taken whatever they are worth on their own, and
+                // along the way, a dungeon's quests and chains when this near.
+                let worth = self.in_focus(id)
+                    || self.dungeons.along.contains(&id)
+                    || self
+                        .trial(&[Step::Accept(id), Step::Complete(id), Step::TurnIn(id)])
+                        .map(|trial| self.judged(id, trial.efficiency()))
+                        .is_some_and(|efficiency| {
+                            efficiency >= threshold
+                                || (seconds <= self.options.here_seconds && efficiency >= carry)
+                        })
                     || self
                         .marginal_efficiency(id)
                         .is_some_and(|marginal| self.judged(id, marginal) >= threshold);
@@ -1835,31 +2105,57 @@ impl Planner<'_, '_> {
                 .then_with(|| quest_of(&b.1).cmp(&quest_of(&a.1)))
         });
         match best {
-            Some((_, step)) => {
-                // Back to a hub: hearth there when that saves enough, after any errands a
-                // character's own teleport reaches first. With such errands waiting (a druid's
-                // Moonglade), hearth even when it costs the next step a little.
-                let detour = if self.hearth_ready() {
-                    self.pending_detour()
-                } else {
-                    None
-                };
-                let hearth = self.hearth_first(&step)
-                    || (detour.is_some() && self.hearth_saves(&step, -DETOUR_HEARTH_SECONDS))
-                    // Out of a camp or a cave whenever hearthing is no slower than running.
-                    || (self.on_hostile_ground() && self.hearth_saves(&step, 0.0));
-                if hearth {
-                    for errand in detour.into_iter().flatten() {
-                        if !self.apply(errand) {
-                            break;
-                        }
-                    }
-                    self.apply(Step::Hearth);
-                }
-                self.apply(step)
-            }
+            Some((_, step)) => self.go_do(step),
             None => false,
         }
+    }
+
+    /// In a dungeon block, when nothing is nearby: its nearest step, whatever it is worth.
+    fn move_on_focus(&mut self) -> bool {
+        let mut options: Vec<(f32, Step)> = Vec::new();
+        let steps = self
+            .available()
+            .into_iter()
+            .map(Step::Accept)
+            .chain(self.unfinished().into_iter().map(Step::Complete))
+            .chain(self.finished().into_iter().map(Step::TurnIn));
+        for step in steps {
+            if let Some(trial) = self.trial(std::slice::from_ref(&step)) {
+                options.push((trial.seconds, step));
+            }
+        }
+        let nearest = options.into_iter().min_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| quest_of(&a.1).cmp(&quest_of(&b.1)))
+        });
+        match nearest {
+            Some((_, step)) => self.go_do(step),
+            None => false,
+        }
+    }
+
+    /// Go and do `step`, from wherever the route is: back to a hub, hearth there when that
+    /// saves enough, after any errands a character's own teleport reaches first. With such
+    /// errands waiting (a druid's Moonglade), hearth even when it costs the step a little.
+    fn go_do(&mut self, step: Step) -> bool {
+        let detour = if self.hearth_ready() {
+            self.pending_detour()
+        } else {
+            None
+        };
+        let hearth = self.hearth_first(&step)
+            || (detour.is_some() && self.hearth_saves(&step, -DETOUR_HEARTH_SECONDS))
+            // Out of a camp or a cave whenever hearthing is no slower than running.
+            || (self.on_hostile_ground() && self.hearth_saves(&step, 0.0));
+        if hearth {
+            for errand in detour.into_iter().flatten() {
+                if !self.apply(errand) {
+                    break;
+                }
+            }
+            self.apply(Step::Hearth);
+        }
+        self.apply(step)
     }
 }
 
@@ -1983,6 +2279,7 @@ mod tests {
             ])
             .expect("one faction"),
             start: Position::new(MapId(0), 400.0, 400.0),
+            dungeon_runs: Default::default(),
         }
     }
 
@@ -2010,6 +2307,7 @@ mod tests {
                 on_the_way: false,
                 stretch: (0, 0),
                 on_level: None,
+                dungeons: Dungeons::default(),
             };
             planner.on_hostile_ground()
         };
@@ -2078,6 +2376,7 @@ mod tests {
             on_the_way: false,
             stretch: (0, 0),
             on_level: None,
+            dungeons: Dungeons::default(),
         };
         planner.train();
         // Brother Tomas and Lyra Ashwick stand 20 yards apart at the abbey: each trains its own,
@@ -2150,7 +2449,17 @@ mod tests {
             on_the_way: false,
             stretch: (0, 0),
             on_level: None,
+            dungeons: Dungeons::default(),
         };
+        // While a dungeon block is on, nothing but its quests: no errand (the mage off to
+        // Orgrimmar for Meal Appeal in the middle of Blackfathom Deeps now).
+        planner.dungeons.focus = Some(Focus {
+            quests: BTreeSet::from([QuestId(90030)]),
+            for_the_run: BTreeSet::new(),
+        });
+        planner.detour_before_hearth();
+        assert!(planner.steps.is_empty(), "{:?}", planner.steps);
+        planner.dungeons.focus = None;
         planner.detour_before_hearth();
         assert_eq!(
             planner.steps,
@@ -2272,6 +2581,415 @@ mod tests {
         assert!(!plan.steps.contains(&Step::Accept(QuestId(90012))));
     }
 
+    /// Where each of these steps is in `steps`.
+    fn index_of(steps: &[Step], step: &Step) -> usize {
+        steps
+            .iter()
+            .position(|found| found == step)
+            .unwrap_or_else(|| panic!("{step:?} missing from {steps:#?}"))
+    }
+
+    #[test]
+    fn a_dungeon_now_does_its_chain_then_the_run_then_every_hand_in() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        let barrow = DungeonId(9101);
+        // Level 6 comes during the hand-ins: the block still finishes them.
+        for (target_level, improve_passes) in [(7, 0), (7, 3), (6, 3)] {
+            let options = PlanOptions {
+                target_level,
+                improve_passes,
+                // Right away, at the dungeon's lowest.
+                dungeons: vec![DungeonPlan {
+                    dungeon: barrow,
+                    level: Some(5),
+                    alone: false,
+                }],
+                ..PlanOptions::default()
+            };
+            let plan = plan(&simulator, simulator.start(), &options);
+            let steps = &plan.steps;
+            let run = index_of(steps, &Step::Dungeon(barrow));
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|step| **step == Step::Dungeon(barrow))
+                    .count(),
+                1
+            );
+            // The pre-quest and the quests for the run first...
+            for before in [
+                Step::Accept(QuestId(90029)),
+                Step::TurnIn(QuestId(90029)),
+                Step::Accept(QuestId(90030)),
+                Step::Accept(QuestId(90031)),
+            ] {
+                assert!(index_of(steps, &before) < run, "{before:?} after the run");
+            }
+            // ...nothing done outside that the run does...
+            assert!(!steps.contains(&Step::Complete(QuestId(90030))));
+            assert!(!steps.contains(&Step::Complete(QuestId(90031))));
+            // ...then every hand-in, the locket's quest from the boss and what follows it.
+            for after in [
+                Step::TurnIn(QuestId(90030)),
+                Step::TurnIn(QuestId(90031)),
+                Step::TurnIn(QuestId(90032)),
+                Step::Accept(QuestId(90033)),
+                Step::TurnIn(QuestId(90033)),
+            ] {
+                assert!(index_of(steps, &after) > run, "{after:?} before the run");
+            }
+            if improve_passes == 0 {
+                // Nothing else in between, the first quests of the valley neither.
+                let first = index_of(steps, &Step::Accept(QuestId(90029)));
+                let last = index_of(steps, &Step::TurnIn(QuestId(90033)));
+                let others: Vec<&Step> = steps[first..=last]
+                    .iter()
+                    .filter(|step| {
+                        quest_of(step).is_some_and(|id| !(90029..=90033).contains(&id.0))
+                    })
+                    .collect();
+                assert!(others.is_empty(), "{others:?}");
+            }
+            let (replayed, _) = simulator.run(steps).expect("plan replays");
+            assert_eq!(replayed, plan.state);
+        }
+    }
+
+    #[test]
+    fn along_the_way_a_dungeon_is_run_at_its_quests_level() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(6), TimeModel::default());
+        let barrow = DungeonId(9101);
+        let options = PlanOptions {
+            target_level: 9,
+            improve_passes: 0,
+            dungeons: vec![DungeonPlan {
+                dungeon: barrow,
+                level: Some(8),
+                alone: false,
+            }],
+            ..PlanOptions::default()
+        };
+        let plan = plan(&simulator, simulator.start(), &options);
+        let steps = &plan.steps;
+        let level_at = |index: usize| plan.reports[index].level;
+        let run = index_of(steps, &Step::Dungeon(barrow));
+        // The run once the group is at its level...
+        assert!(level_at(run - 1) >= 8, "run at level {}", level_at(run - 1));
+        // ...its quests and the pre-quest taken before, along the way: the Warden's Word at the
+        // abbey with the first quests there, the others when near, with other quests between.
+        for quest in [90029, 90030, 90031] {
+            let accepted = index_of(steps, &Step::Accept(QuestId(quest)));
+            assert!(
+                accepted < run && level_at(accepted) < 8,
+                "{quest} at {accepted}"
+            );
+        }
+        let first = index_of(steps, &Step::Accept(QuestId(90029)));
+        assert!(
+            steps[first..run]
+                .iter()
+                .filter_map(quest_of)
+                .any(|id| !(90029..=90033).contains(&id.0)),
+            "a block, not along the way"
+        );
+        // Carried to the run, not worked outside; handed in after it.
+        assert!(!steps.contains(&Step::Complete(QuestId(90030))));
+        assert!(!steps.contains(&Step::Complete(QuestId(90031))));
+        for after in [90030, 90031, 90032, 90033] {
+            assert!(index_of(steps, &Step::TurnIn(QuestId(after))) > run);
+        }
+        let (replayed, _) = simulator.run(steps).expect("plan replays");
+        assert_eq!(replayed, plan.state);
+    }
+
+    #[test]
+    fn a_dungeons_quests_come_with_their_chains_xp_and_time() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        let barrow = DungeonId(9101);
+        let plans = [DungeonPlan {
+            dungeon: barrow,
+            level: None,
+            alone: true,
+        }];
+        let start = simulator.start();
+        let [choices] = dungeon::choices(&simulator, &start, &plans, &BTreeSet::new())
+            .try_into()
+            .expect("one dungeon");
+        assert_eq!(choices.level, 0, "now");
+        assert_eq!(choices.xp_level, 5);
+        let ids: Vec<u32> = choices.quests.iter().map(|choice| choice.quest.0).collect();
+        assert_eq!(ids, [90030, 90031, 90032]);
+        let [into, dust, locket] = &choices.quests[..] else {
+            panic!("{choices:?}");
+        };
+        // Into the Barrow after the Warden's Word; the locket's quest started on the run, with
+        // its follow-up.
+        assert_eq!(into.chain, [QuestId(90029)]);
+        assert!(into.inside && !into.started_inside);
+        assert!(dust.chain.is_empty() && dust.inside);
+        assert!(locket.started_inside);
+        assert_eq!(locket.follow_ups, [QuestId(90033)]);
+        let xp = |id| sim::xp::quest_xp(world.quest_xp(QuestId(id)).0, 5, 7);
+        assert_eq!(
+            into.xp,
+            sim::xp::quest_xp(world.quest_xp(QuestId(90029)).0, 5, 6) + xp(90030)
+        );
+        assert_eq!(locket.xp, xp(90032) + xp(90033));
+
+        // Skipped: still listed, and not planned.
+        let skip = BTreeSet::from([QuestId(90031)]);
+        let listed = dungeon::choices(&simulator, &start, &plans, &skip);
+        assert_eq!(listed[0].quests.len(), 3);
+        let options = PlanOptions {
+            skip: skip.clone(),
+            dungeons: plans.to_vec(),
+            ..PlanOptions::default()
+        };
+        let plan = plan(&simulator, start.clone(), &options);
+        assert!(!plan.steps.contains(&Step::Accept(QuestId(90031))));
+
+        // What each chain took in the plan, and the run.
+        let times = dungeon::times(&plan.reports, &choices);
+        let run = times.run.expect("a run");
+        assert!(run.seconds >= 3600.0, "{run:?}");
+        let quests: Vec<u32> = times.quests.iter().map(|(id, _)| id.0).collect();
+        assert_eq!(quests, [90030, 90032], "Ghoul Dust skipped");
+        for (id, spent) in &times.quests {
+            assert!(spent.seconds > 0.0 && spent.xp > 0, "{id}: {spent:?}");
+        }
+        assert!(times.total.seconds >= run.seconds + times.quests[0].1.seconds);
+        assert!(times.total.xp_per_hour().is_some());
+    }
+
+    #[test]
+    fn a_quest_on_two_dungeons_is_carried_from_one_run_to_the_next() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(6), TimeModel::default());
+        let (barrow, crypt) = (DungeonId(9101), DungeonId(9102));
+        let plan_of = |dungeon, level| DungeonPlan {
+            dungeon,
+            level: Some(level),
+            alone: false,
+        };
+        let lords = QuestId(90034);
+        let options = PlanOptions {
+            target_level: 9,
+            improve_passes: 0,
+            dungeons: vec![plan_of(barrow, 7), plan_of(crypt, 8)],
+            ..PlanOptions::default()
+        };
+        let plan = plan(&simulator, simulator.start(), &options);
+        let steps = &plan.steps;
+        let first = index_of(steps, &Step::Dungeon(barrow));
+        let second = index_of(steps, &Step::Dungeon(crypt));
+        assert!(index_of(steps, &Step::Accept(lords)) < first);
+        assert!(first < second);
+        // Old Grimtusk on the first, Vexx on the second: handed in after both, not given up.
+        assert!(index_of(steps, &Step::TurnIn(lords)) > second);
+        assert!(!steps.contains(&Step::Complete(lords)));
+        let (replayed, _) = simulator.run(steps).expect("plan replays");
+        assert_eq!(replayed, plan.state);
+
+        // The barrow alone: the quest needs the crypt too, so it is left out.
+        let alone = PlanOptions {
+            dungeons: vec![DungeonPlan {
+                alone: true,
+                ..plan_of(barrow, 7)
+            }],
+            ..options.clone()
+        };
+        let only = super::plan(&simulator, simulator.start(), &alone);
+        assert!(!only.steps.contains(&Step::Accept(lords)));
+        let listed = dungeon::choices(
+            &simulator,
+            &simulator.start(),
+            &alone.dungeons,
+            &BTreeSet::new(),
+        );
+        assert!(listed[0].quests.iter().all(|choice| choice.quest != lords));
+    }
+
+    #[test]
+    fn a_dungeon_is_run_at_the_level_of_its_quests_unless_set() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        let plan = |level| DungeonPlan {
+            dungeon: DungeonId(9101),
+            level,
+            alone: false,
+        };
+        let level = |plans: &[DungeonPlan]| {
+            dungeon::blocks(&simulator, plans, &BTreeSet::new(), &simulator.start())
+                .first()
+                .map(|block| block.level)
+        };
+        // Into the Barrow and Ghoul Dust are level 7; the locket's quest, started inside, and
+        // the follow-up don't count.
+        assert_eq!(level(&[plan(None)]), Some(7));
+        assert_eq!(level(&[plan(Some(9))]), Some(9));
+        assert_eq!(
+            level(&[DungeonPlan {
+                alone: true,
+                ..plan(Some(9))
+            }]),
+            Some(0),
+            "now: right away"
+        );
+    }
+
+    #[test]
+    fn a_dungeon_now_alone_is_the_whole_guide() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        let barrow = DungeonId(9101);
+        let options = PlanOptions {
+            // Ignored: the guide ends with the dungeon.
+            target_level: 20,
+            dungeons: vec![DungeonPlan {
+                dungeon: barrow,
+                level: Some(30),
+                alone: true,
+            }],
+            ..PlanOptions::default()
+        };
+        let plan = plan(&simulator, simulator.start(), &options);
+        assert_eq!(plan.stop, StopReason::DungeonsDone);
+        let steps = &plan.steps;
+        let run = index_of(steps, &Step::Dungeon(barrow));
+        assert!(index_of(steps, &Step::Accept(QuestId(90030))) < run);
+        // No other quest, the abbey's first ones at level 5 neither, and the guide ends with
+        // the locket's follow-up handed in.
+        let others: Vec<&Step> = steps
+            .iter()
+            .filter(|step| quest_of(step).is_some_and(|id| !(90029..=90033).contains(&id.0)))
+            .collect();
+        assert!(others.is_empty(), "{others:?}");
+        let last = steps
+            .iter()
+            .rposition(|step| quest_of(step).is_some())
+            .unwrap_or_default();
+        assert_eq!(steps[last], Step::TurnIn(QuestId(90033)));
+        // No class training either.
+        assert!(!steps.iter().any(|step| matches!(step, Step::Train(_))));
+        let (replayed, _) = simulator.run(steps).expect("plan replays");
+        assert_eq!(replayed, plan.state);
+    }
+
+    #[test]
+    fn a_dungeon_ticked_is_run_once_quests_or_not() -> TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(7), TimeModel::default());
+        let (barrow, crypt) = (DungeonId(9101), DungeonId(9102));
+        let runs = |steps: &[Step], id| {
+            steps
+                .iter()
+                .filter(|step| **step == Step::Dungeon(id))
+                .count()
+        };
+        // The crypt alone: its one quest, The Barrow Lords, needs the barrow too, so no quest
+        // is for it. Run all the same ("If a dungeon is ticked, it means the user wants to run
+        // it"), once, and that is the guide.
+        let now = |dungeon| PlanOptions {
+            dungeons: vec![DungeonPlan {
+                dungeon,
+                level: None,
+                alone: true,
+            }],
+            ..PlanOptions::default()
+        };
+        let plan = plan(&simulator, simulator.start(), &now(crypt));
+        assert_eq!(runs(&plan.steps, crypt), 1, "{:?}", plan.steps);
+        assert_eq!(plan.stop, StopReason::DungeonsDone);
+        assert!(
+            plan.steps.iter().all(|step| quest_of(step).is_none()),
+            "{:?}",
+            plan.steps
+        );
+        // Along the way, with its quest skipped: run once, at the dungeon's lowest level.
+        let along = PlanOptions {
+            target_level: 9,
+            improve_passes: 0,
+            skip: BTreeSet::from([QuestId(90034)]),
+            dungeons: vec![DungeonPlan {
+                dungeon: crypt,
+                level: None,
+                alone: false,
+            }],
+            ..PlanOptions::default()
+        };
+        let plan = super::plan(&simulator, simulator.start(), &along);
+        assert_eq!(runs(&plan.steps, crypt), 1, "{:?}", plan.steps);
+        // Re-planned from a snapshot after the barrow's run, which doesn't say it was run: its
+        // quests in the log show it, so the hand-ins and no second run.
+        let whole = super::plan(&simulator, simulator.start(), &now(barrow));
+        let run = index_of(&whole.steps, &Step::Dungeon(barrow));
+        let (mut after, _) = simulator
+            .run(&whole.steps[..=run])
+            .map_err(|(at, error)| format!("step {at}: {error:?}"))?;
+        for character in &mut after.members {
+            character.ran.clear();
+        }
+        let rest = super::plan(&simulator, after.clone(), &now(barrow));
+        assert_eq!(runs(&rest.steps, barrow), 0, "{:?}", rest.steps);
+        assert!(
+            rest.steps.contains(&Step::TurnIn(QuestId(90030))),
+            "{:?}",
+            rest.steps
+        );
+        // Once its quests are all handed in, nothing shows it: ticked again, it is run again.
+        let (mut done, _) = simulator
+            .run(&whole.steps)
+            .map_err(|(at, error)| format!("step {at}: {error:?}"))?;
+        for character in &mut done.members {
+            character.ran.clear();
+        }
+        let again = super::plan(&simulator, done, &now(barrow));
+        assert_eq!(runs(&again.steps, barrow), 1, "{:?}", again.steps);
+        Ok(())
+    }
+
+    #[test]
+    fn dungeon_quests_wait_for_a_dungeon_plan() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        let plan = plan(&simulator, simulator.start(), &options());
+        assert!(
+            !plan
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Dungeon(_))
+                    || *step == Step::Accept(QuestId(90030)))
+        );
+        // Below the dungeon's level, its block waits.
+        let simulator = Simulator::new(&world, at_level(1), TimeModel::default());
+        let options = PlanOptions {
+            target_level: 3,
+            dungeons: vec![DungeonPlan {
+                dungeon: DungeonId(9101),
+                level: None,
+                alone: false,
+            }],
+            ..PlanOptions::default()
+        };
+        let low = super::plan(&simulator, simulator.start(), &options);
+        assert!(
+            !low.steps
+                .iter()
+                .any(|step| matches!(step, Step::Dungeon(_)))
+        );
+    }
+
     #[test]
     fn plans_in_segments_from_where_the_last_ended() {
         let data = model::fixture::thornvale();
@@ -2365,6 +3083,7 @@ mod tests {
                 on_the_way: false,
                 stretch: (0, 0),
                 on_level: None,
+                dungeons: Dungeons::default(),
             }
         };
         // Highport to the abbey: thousands of yards. Hearthing there saves far more than 3
@@ -2466,6 +3185,7 @@ mod tests {
                         group_size,
                     ),
                     start: Position::new(MapId(0), 400.0, 400.0),
+                    dungeon_runs: Default::default(),
                 },
                 TimeModel::default(),
             );
@@ -2483,6 +3203,7 @@ mod tests {
                 on_the_way: false,
                 stretch: (0, 0),
                 on_level: None,
+                dungeons: Dungeons::default(),
             };
             planner.available().contains(&QuestId(90012))
         };
@@ -2679,6 +3400,7 @@ mod tests {
                 on_the_way: false,
                 stretch: (0, 0),
                 on_level: None,
+                dungeons: Dungeons::default(),
             }
         };
         // Far from a trainer: no training right here.
@@ -2747,6 +3469,7 @@ mod tests {
                 on_the_way: false,
                 stretch: (0, 0),
                 on_level: None,
+                dungeons: Dungeons::default(),
             }
         };
         // Wend the Gryphon Master, Brookmere's flight master, is at (1380, 280).
@@ -2829,6 +3552,7 @@ mod tests {
             on_the_way: false,
             stretch: (0, 0),
             on_level: None,
+            dungeons: Dungeons::default(),
         };
         let word = QuestId(90015);
         let alone = planner
@@ -2859,6 +3583,7 @@ mod tests {
             on_the_way: false,
             stretch: (0, 0),
             on_level: None,
+            dungeons: Dungeons::default(),
         };
         assert!(planner.apply(Step::GoTo(Position::new(MapId(0), 1400.0, 300.0))));
         let edda = [QuestId(90003), QuestId(90011), QuestId(90020)];

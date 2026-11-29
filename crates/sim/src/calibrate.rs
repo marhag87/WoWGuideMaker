@@ -289,9 +289,12 @@ mod tests {
             waypoints: Vec::new(),
             trail: Vec::new(),
             elevators: Vec::new(),
+            straight: Vec::new(),
             rides: Vec::new(),
             areas: Vec::new(),
             run_instead_seconds: None,
+            done_inside: Vec::new(),
+            started: Vec::new(),
             members: Vec::new(),
         }
     }

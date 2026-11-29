@@ -17,11 +17,11 @@ use terrain::path::find_path;
 
 use crate::terrain::ClientArgs;
 use crate::terrain::open;
-use crate::terrain_path::Loader;
 use crate::terrain_path::Mark;
 use crate::terrain_path::draw_on_zones;
 use crate::terrain_path::path_marks;
 use crate::terrain_path::read_routes;
+use crate::tile_loader::Loader;
 
 #[derive(Debug, Args)]
 pub struct TrackArgs {
@@ -221,7 +221,7 @@ pub fn run(args: TrackArgs) -> Result<(), Box<dyn Error>> {
         ..defaults.plain()
     };
     let (storage, wdt) = open(&args.client)?;
-    let mut loader = Loader::new(&storage, &wdt, false, rules);
+    let mut loader = Loader::new(&storage, &wdt, false, rules).cached(&args.client);
     let mut grids = Grids::new(|id: TileId| loader.grid(id));
     let mut disagreements = Vec::new();
     for pair in run.samples.windows(2) {

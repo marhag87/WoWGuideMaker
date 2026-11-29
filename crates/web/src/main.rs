@@ -20,11 +20,13 @@ use gloo::worker::Spawnable;
 use gloo::worker::WorkerBridge;
 use model::Class;
 use model::Dataset;
+use model::DungeonId;
 use model::Profession;
 use model::QuestId;
 use model::Snapshot;
 use planner::Progress;
 use planner::Stage;
+use planner::dungeon::DungeonChoices;
 use wasm_bindgen::JsCast;
 use web::planning::BUILD;
 use web::planning::Cbor;
@@ -37,6 +39,7 @@ use web::planning::Request;
 use web::planning::Response;
 use web::planning::class_name;
 use web::planning::default_target;
+use web::planning::level_warning;
 use web::planning::load_dataset;
 use web::planning::race_name;
 use web::starts;
@@ -262,11 +265,17 @@ fn app() -> Html {
     // numbered; only the answer to the newest one is shown, and "Planning…" lasts until it
     // comes.
     let requested = use_mut_ref(|| 0u32);
+    // The planned dungeons' quests to pick from, asked of the worker whenever the dungeons or
+    // the characters change; only the answer to the newest request is shown.
+    let choices = use_state(|| None::<Rc<Vec<DungeonChoices>>>);
+    let choices_requested = use_mut_ref(|| 0u32);
     let worker = {
         let output = output.clone();
         let planning = planning.clone();
         let progress = progress.clone();
         let requested = requested.clone();
+        let choices = choices.clone();
+        let choices_requested = choices_requested.clone();
         use_mut_ref(move || {
             PlanWorker::spawner()
                 .encoding::<Cbor>()
@@ -287,6 +296,11 @@ fn app() -> Html {
                         planning.set(false);
                         progress.set(None);
                     }
+                    Response::Choices { number, dungeons } => {
+                        if number == *choices_requested.borrow() {
+                            choices.set(Some(Rc::new(dungeons)));
+                        }
+                    }
                     Response::Failed(error) => {
                         gloo::console::error!(format!("planning worker: {error}"));
                         planning.set(false);
@@ -297,6 +311,44 @@ fn app() -> Html {
                 .spawn(&format!("./worker.js?v={}", env!("WGM_BUILD_ID")))
         })
     };
+
+    {
+        let form = form.clone();
+        let choices = choices.clone();
+        let worker = worker.clone();
+        let choices_requested = choices_requested.clone();
+        let character = character.clone();
+        let companions = companions.clone();
+        let key = (
+            form.dungeons.clone(),
+            form.dungeon_now,
+            form.race,
+            form.class,
+            form.others.clone(),
+            (*character).clone(),
+            (*companions).clone(),
+            matches!(*data, Data::Ready(_)),
+        );
+        use_effect_with(key, move |key| {
+            let (dungeons, now, .., ready) = key;
+            if !*ready || (dungeons.is_empty() && now.is_none()) {
+                choices.set(None);
+            } else {
+                let number = *choices_requested.borrow() + 1;
+                *choices_requested.borrow_mut() = number;
+                let bridge: std::cell::Ref<'_, WorkerBridge<PlanWorker>> = worker.borrow();
+                bridge.send(Request {
+                    number,
+                    form: (*form).clone(),
+                    character: character.snapshot(),
+                    others: companions.iter().map(Character::snapshot).collect(),
+                    dataset: dataset_address(),
+                    choices_only: true,
+                });
+            }
+            || ()
+        });
+    }
 
     // The target follows the characters: 20, or 10 levels above the lowest pasted one when
     // that's higher, until the player sets it themselves.
@@ -398,6 +450,7 @@ fn app() -> Html {
                 character: pasted,
                 others,
                 dataset: dataset_address(),
+                choices_only: false,
             });
         })
     };
@@ -423,6 +476,21 @@ fn app() -> Html {
             if output.is_some() {
                 run.emit(next);
             }
+        })
+    };
+
+    // Pick a dungeon's quest or leave it out: skipped like any other, without re-planning.
+    let pick = {
+        let form = form.clone();
+        Callback::from(move |(id, skip): (QuestId, bool)| {
+            let mut next = (*form).clone();
+            if skip {
+                next.skip.insert(id);
+            } else {
+                next.skip.remove(&id);
+            }
+            save_skips(&next.skip);
+            form.set(next);
         })
     };
 
@@ -493,8 +561,10 @@ fn app() -> Html {
                 { view_group(&form, &companions) }
                 <label>{ "Target level" }
                     <input type="number" min="2" max="60" value={current.target_level.to_string()}
+                        disabled={current.dungeon_now.is_some()}
                         onchange={on_target} />
                 </label>
+                { view_dungeon_now(&data, &form) }
                 <label>{ "Highest quest level" }
                     <select onchange={update(|form, value| form.max_above = value.parse().unwrap_or(2))}>
                         { for (0..=4u8).map(|above| html! {
@@ -559,6 +629,9 @@ fn app() -> Html {
                         </label>
                     }) }
                 </fieldset>
+                { view_dungeons(&data, &form) }
+                { view_dungeon_runs(&form) }
+                { view_dungeon_quests(&data, &current, choices.as_deref(), output.as_deref(), &pick) }
                 <label class="check">
                     <input type="checkbox" checked={current.improve}
                         onchange={{
@@ -720,7 +793,7 @@ fn view_group(form: &UseStateHandle<Form>, companions: &UseStateHandle<Vec<Chara
     html! {
         <fieldset class="group">
             <legend>{ "Group" }</legend>
-            <p class="hint">{ "Multiboxing or a static group: add the others. Each character gets its own guide, and they start where the first one is. Paste a character string to plan one from where it is." }</p>
+            <p class="hint">{ "Multiboxing or a static group: add the others. They share one guide (a guide each when two have the same race and class), and they start where the first one is. Paste a character string to plan one from where it is." }</p>
             { for form.others.iter().enumerate().map(|(index, other)| {
                 let pasted = companions.get(index).cloned().unwrap_or(Character::None);
                 html! {
@@ -837,6 +910,277 @@ fn copy_text(text: &str, area: Option<HtmlTextAreaElement>) {
     }
     if let Some(window) = web_sys::window() {
         let _ = window.navigator().clipboard().write_text(text);
+    }
+}
+
+/// A dungeon's name with the group finder's levels: "Wailing Caverns (15–24)".
+fn dungeon_label(dungeon: &model::Dungeon) -> String {
+    match dungeon.levels {
+        Some(levels) => format!("{} ({}–{})", dungeon.name, levels.min, levels.max),
+        None => dungeon.name.clone(),
+    }
+}
+
+/// "Dungeon now": a guide for one dungeon alone, from where you are, instead of a leveling
+/// guide.
+fn view_dungeon_now(data: &UseStateHandle<Data>, form: &UseStateHandle<Form>) -> Html {
+    let Data::Ready(dataset) = &**data else {
+        return html! {};
+    };
+    let dungeons = web::planning::plannable_dungeons(dataset);
+    if dungeons.is_empty() {
+        return html! {};
+    }
+    let on_change = {
+        let form = form.clone();
+        Callback::from(move |event: Event| {
+            let Some(select) = event.target_dyn_into::<HtmlSelectElement>() else {
+                return;
+            };
+            let mut next = (*form).clone();
+            next.dungeon_now = select.value().parse().ok().map(DungeonId);
+            form.set(next);
+        })
+    };
+    html! {
+        <label class="dungeon-now"
+            title="A guide for this dungeon alone, from where you are: every quest for it and the chains leading there, the run with a group of five, then the hand-ins. No other quests, whatever the target level.">
+            { "Dungeon now" }
+            <select onchange={on_change}>
+                <option value="" selected={form.dungeon_now.is_none()}>
+                    { "None: a leveling guide" }
+                </option>
+                { for dungeons.into_iter().map(|dungeon| html! {
+                    <option value={dungeon.id.0.to_string()}
+                        selected={form.dungeon_now == Some(dungeon.id)}>
+                        { dungeon_label(dungeon) }
+                    </option>
+                }) }
+            </select>
+        </label>
+    }
+}
+
+/// Dungeons to run along the way, each a box: their quests and chains taken when passed, the
+/// run at the level of its quests. Not with a dungeon now.
+fn view_dungeons(data: &UseStateHandle<Data>, form: &UseStateHandle<Form>) -> Html {
+    let Data::Ready(dataset) = &**data else {
+        return html! {};
+    };
+    let dungeons = web::planning::plannable_dungeons(dataset);
+    if dungeons.is_empty() || form.dungeon_now.is_some() {
+        return html! {};
+    }
+    let toggle = |id: DungeonId| {
+        let form = form.clone();
+        Callback::from(move |_: Event| {
+            let mut next = (*form).clone();
+            if !next.dungeons.remove(&id) {
+                next.dungeons.insert(id);
+            }
+            form.set(next);
+        })
+    };
+    html! {
+        <fieldset class="dungeons">
+            <legend>{ "Dungeons along the way" }</legend>
+            <p class="hint">{ "Their quests and the chains leading to them are picked up as you pass, and each is run at the level of its quests: what's still missing first, then the run, then the hand-ins, then on with leveling." }</p>
+            { for dungeons.into_iter().map(|dungeon| html! {
+                <label class="check" data-dungeon={dungeon.id.0.to_string()}>
+                    <input type="checkbox" checked={form.dungeons.contains(&dungeon.id)}
+                        onchange={toggle(dungeon.id)} />
+                    { dungeon_label(dungeon) }
+                </label>
+            }) }
+        </fieldset>
+    }
+}
+
+/// How dungeons are run, once one is planned: minutes at each, and whether boosted.
+fn view_dungeon_runs(form: &UseStateHandle<Form>) -> Html {
+    if !form.any_dungeon() {
+        return html! {};
+    }
+    let on_minutes = {
+        let form = form.clone();
+        Callback::from(move |event: Event| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            if let Ok(minutes) = input.value().parse::<u16>() {
+                let mut next = (*form).clone();
+                next.dungeon_minutes = minutes.clamp(5, 600);
+                form.set(next);
+            }
+        })
+    };
+    let on_boosted = {
+        let form = form.clone();
+        Callback::from(move |event: Event| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            let mut next = (*form).clone();
+            next.boosted = input.checked();
+            form.set(next);
+        })
+    };
+    html! {
+        <fieldset class="dungeon-runs">
+            <legend>{ "Dungeon runs" }</legend>
+            <label title="From reaching the entrance to coming out: getting a group together and the run. The same for every dungeon.">
+                { "Minutes at a dungeon" }
+                <input type="number" min="5" max="600" value={form.dungeon_minutes.to_string()}
+                    onchange={on_minutes} />
+            </label>
+            <label class="check" title="Carried through by a much higher character: the kills give you no XP, only the quests do.">
+                <input type="checkbox" checked={form.boosted} onchange={on_boosted} />
+                { "Boosted: no kill XP, only quests" }
+            </label>
+        </fieldset>
+    }
+}
+
+/// The planned dungeons' quests, to pick which to do: each with the chain before it and what
+/// follows, the XP of it all and, for a dungeon now, how far it is from your level; once
+/// planned, what it took in the guide.
+fn view_dungeon_quests(
+    data: &Data,
+    form: &Form,
+    choices: Option<&Vec<DungeonChoices>>,
+    output: Option<&Output>,
+    pick: &Callback<(QuestId, bool)>,
+) -> Html {
+    let (Data::Ready(dataset), Some(choices)) = (data, choices) else {
+        return html! {};
+    };
+    let name = |id: QuestId| {
+        dataset
+            .quest(id)
+            .map_or(id.to_string(), |quest| quest.name.clone())
+    };
+    let names = |ids: &[QuestId]| {
+        ids.iter()
+            .map(|id| name(*id))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let rate = |spent: &planner::dungeon::Spent| {
+        spent
+            .xp_per_hour()
+            .map_or(String::new(), |rate| format!(", {rate:.0} XP/h"))
+    };
+    let now = form.dungeon_now.is_some();
+    let shown = choices.iter().filter(|dungeon| match form.dungeon_now {
+        Some(id) => dungeon.dungeon == id,
+        None => form.dungeons.contains(&dungeon.dungeon),
+    });
+    html! {
+        <>
+        { for shown.map(|dungeon| {
+            let title = dataset
+                .dungeon(dungeon.dungeon)
+                .map_or(dungeon.dungeon.to_string(), |found| found.name.clone());
+            let times = output.and_then(|output| {
+                output
+                    .dungeon_times
+                    .iter()
+                    .find(|times| times.dungeon == dungeon.dungeon)
+            });
+            let when = match dungeon.level {
+                0 => "now".to_owned(),
+                level => format!("the run at level {level}"),
+            };
+            html! {
+                <fieldset class="dungeon-quests" data-dungeon={dungeon.dungeon.0.to_string()}>
+                    <legend>{ format!("{title} quests") }</legend>
+                    <p class="hint">{ format!(
+                        "Untick the ones you don't want. XP at level {} ({when}), the chain before each and what follows included.",
+                        dungeon.xp_level
+                    ) }</p>
+                    { for dungeon.quests.iter().map(|choice| {
+                        let id = choice.quest;
+                        let on_change = {
+                            let pick = pick.clone();
+                            Callback::from(move |event: Event| {
+                                if let Some(input) = event.target_dyn_into::<HtmlInputElement>() {
+                                    pick.emit((id, !input.checked()));
+                                }
+                            })
+                        };
+                        // " (22) · after The Forgotten Pools, ... · then ... · 5585 XP"
+                        let mut details = dataset
+                            .quest(id)
+                            .map(|quest| format!(" ({})", quest.level))
+                            .unwrap_or_default();
+                        if !choice.chain.is_empty() {
+                            details.push_str(&format!(" · after {}", names(&choice.chain)));
+                        }
+                        if !choice.follow_ups.is_empty() {
+                            details.push_str(&format!(" · then {}", names(&choice.follow_ups)));
+                        }
+                        if choice.started_inside {
+                            details.push_str(" · starts inside");
+                        }
+                        details.push_str(&format!(" · {} XP", choice.xp));
+                        let warnings: Vec<String> = if now {
+                            choice
+                                .all()
+                                .filter_map(|other| {
+                                    let warning = level_warning(dataset, other, dungeon.xp_level)?;
+                                    Some(if other == id {
+                                        warning
+                                    } else {
+                                        format!("{}: {warning}", name(other))
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let planned = times
+                            .and_then(|times| times.quests.iter().find(|(quest, _)| *quest == id))
+                            .map(|(_, spent)| {
+                                format!(
+                                    " · planned {} XP in {}{}",
+                                    spent.xp,
+                                    export::clock(spent.seconds),
+                                    rate(spent)
+                                )
+                            });
+                        html! {
+                            <label class="check quest-choice">
+                                <input type="checkbox" data-quest={id.0.to_string()}
+                                    checked={!form.skip.contains(&id)} onchange={on_change} />
+                                <span>
+                                    <strong>{ name(id) }</strong>
+                                    { details }
+                                    { for warnings.iter().map(|warning| html! {
+                                        <span class="warning">{ format!(" · {warning}") }</span>
+                                    }) }
+                                    { planned.map(|planned| html! { <span class="hint">{ planned }</span> }) }
+                                </span>
+                            </label>
+                        }
+                    }) }
+                    { times.map(|times| {
+                        let run = times
+                            .run
+                            .map(|run| format!("The run: {} XP in {}{}. ", run.xp, export::clock(run.seconds), rate(&run)))
+                            .unwrap_or_else(|| "No run planned. ".to_owned());
+                        html! {
+                            <p class="hint dungeon-total">{ format!(
+                                "{run}All of it: {} XP in {}{}.",
+                                times.total.xp,
+                                export::clock(times.total.seconds),
+                                rate(&times.total)
+                            ) }</p>
+                        }
+                    }) }
+                </fieldset>
+            }
+        }) }
+        </>
     }
 }
 
@@ -1210,10 +1554,19 @@ fn guide_view(props: &GuideProps) -> Html {
             <div class="game">
                 if let [only] = guide.game.as_slice() {
                     <button onclick={copy_part(0)}>{ "Copy guide for the game" }</button>
-                    <p class="hint">{ "In game: right-click the WoWGuideMaker minimap button and press Ctrl+V. It appears in RestedXP under WoWGuideMaker." }</p>
+                    if guide.everyone {
+                        <p class="hint">{ "One guide for the whole group: import it in each character's game (right-click the WoWGuideMaker minimap button, Ctrl+V). Each sees its own steps. It appears in RestedXP under WoWGuideMaker." }</p>
+                    } else {
+                        <p class="hint">{ "In game: right-click the WoWGuideMaker minimap button and press Ctrl+V. It appears in RestedXP under WoWGuideMaker." }</p>
+                    }
                     <textarea id="game-string" rows="2" readonly=true value={only.string.clone()} />
                 } else {
-                    if guide.game.iter().any(|part| !part.character.is_empty()) {
+                    if guide.everyone {
+                        <p class="hint">{ format!(
+                            "One guide for the whole group, in {} parts, each leading to the next: import them in each character's game one at a time (right-click the WoWGuideMaker minimap button, Ctrl+V). Each sees its own steps.",
+                            guide.game.len()
+                        ) }</p>
+                    } else if guide.game.iter().any(|part| !part.character.is_empty()) {
                         <p class="hint">{ "A guide for each character: import each in that character's game (right-click the WoWGuideMaker minimap button, Ctrl+V). A long guide comes in parts, each leading to the next: import them one at a time." }</p>
                     } else {
                         <p class="hint">{ format!(

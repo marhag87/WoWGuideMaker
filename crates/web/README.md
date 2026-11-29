@@ -10,7 +10,8 @@ browser, so it can be hosted anywhere static (GitHub Pages, Cloudflare Pages).
 ## Build and run
 
 The dataset is derived from QuestieDB, so it isn't committed. Make it from an imported dataset
-(see the main README), then serve the app from this folder:
+(see "Full import" in CLAUDE.md, and `addon/WoWGuideMakerDump/README.md` for the dump), then
+serve the app from this folder (add `--navigation` to keep the navigation graphs):
 
 ```powershell
 cargo run --release -p cli -- web-data --dataset out\dataset.ron --maps zones
@@ -45,18 +46,25 @@ one and a good one, re-planned from), a second race, and skipping a quest (re-pl
 it, kept across a reload, then unskipped). It also checks that the dataset is fetched with
 its hash, that OpenMap's licence is served, that the page keeps responding while the worker
 plans with the improvement pass, and (a second test) that a failed dataset load can be
-retried. It takes about 30 seconds.
+retried. Other scenarios cover dungeons (now and along the way, Scarlet Monastery's wings,
+run minutes and Boosted, picking quests), guides over 250 steps in parts, groups (copies, one
+guide for a Hunter and a Warrior, starting apart) and group quests. It takes about 3
+minutes.
 
 ## What it does
 
 - **Settings:** race (with its starting area), class, the rest of the group, target level,
   highest quest level (your level by default; higher only when nothing else is left), how
   strongly to prefer quests at your level, group quests (elites: on when there's more than one
-  character, until you change it), professions, Camping 101 recipes, and whether to run the
+  character, until you change it), professions, Camping 101 recipes, dungeons ("Dungeon now"
+  for a guide of one dungeon alone, or "Dungeons along the way"; "Dungeon runs": minutes at a
+  dungeon and Boosted; each chosen dungeon's quests to tick), and whether to run the
   improvement pass.
 - **Group:** for multiboxing or a static group, Add a character: its race (the first one's
   faction), class and, optionally, its pasted character string. Everyone starts where the
-  first character is, and each gets a guide of its own (see `docs/groups.md`).
+  first character is, unless "Start in their own zones" is ticked (then the page shows where
+  they meet). The group gets one guide when RestedXP can tell its characters apart, else a
+  guide each (see `docs/groups.md`).
 - **Flight paths:** a new character knows its home city's (a Tauren Thunder Bluff's, an Orc or
   Troll Orgrimmar's) and gets the others as the route passes a flight master ("Get the **Crossroads** flight path from **Devrak**"); flights only use those. A
   pasted character starts with the flight points it knows.
@@ -130,16 +138,18 @@ retried. It takes about 30 seconds.
 - **Copy guide for the game:** the guide as a string for the addon's Import guide box, which
   hands it to RestedXP. No files. A long guide (over 250 steps) is in parts, each a RestedXP
   guide leading to the next, with a copy button per part ("Copy part 2 of 9: levels 14–19"):
-  import them one at a time, later parts when you get to them. A group (group size 2 or more)
-  gets a guide per character, each with its own button ("Copy Hunter 2's guide"), to import
-  in that character's game.
+  import them one at a time, later parts when you get to them. A group gets one guide for
+  everyone (one button, to import in each character's game), or, when two characters can't be
+  told apart (or for a split group's parts alone), a guide per character with its own button
+  ("Copy Hunter 2's guide").
 - **Downloads:** Markdown, and the RestedXP addon as a stored (uncompressed) zip written by
   `src/zip.rs`.
 
 ## Sizes
 
-- `dataset.cbor`: 7.4 MB, 1.6 MB gzipped (static hosts compress it).
-- The app: about 1 MB of WebAssembly for the page, and as much again for the worker.
+- `dataset.cbor`: 6.8 MB, about 1.4 MB gzipped, without the navigation graphs; 82.3 MB with
+  all three (`wgm web-data --navigation`). Static hosts compress it.
+- The app: about 1.5 MB of WebAssembly for the page, and 1.7 MB for the worker.
 
 ## Not yet
 

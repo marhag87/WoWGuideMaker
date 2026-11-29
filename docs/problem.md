@@ -41,7 +41,7 @@ NP-hard, so we use heuristics plus a fast simulator, not an exact solver.
 
 | Setting | Effect on the model |
 |---|---|
-| Group | Kill speed, XP split and group bonus, cost of drop quests, whether elite quests are allowed. Today copies of one character; a static group of different characters is planned ([groups.md](groups.md)) |
+| Group | Kill speed, XP split and group bonus, cost of drop quests, whether elite quests are allowed. One character, copies of one, or a static group of different characters ([groups.md](groups.md)) |
 | Faction, race, starting zone | Starting state and which quests are available |
 | Class | Kill-speed profile, and which class quests are available |
 | Class quests | Optional. Valued by their effect: gear changes the kill-time model, skills get a user weight or deadline |

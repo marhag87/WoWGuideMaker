@@ -23,7 +23,7 @@ use terrain::navgraph::open_ground_of;
 
 use crate::terrain::ClientArgs;
 use crate::terrain::open;
-use crate::terrain_path::Loader;
+use crate::tile_loader::Loader;
 
 #[derive(Debug, Args)]
 pub struct SurveyArgs {
@@ -100,7 +100,7 @@ pub fn survey(args: SurveyArgs) -> Result<(), Box<dyn Error>> {
         .map(|tile| tile.id)
         .filter(|id| inside(*id))
         .collect();
-    let mut loader = Loader::new(&storage, &wdt, false, rules);
+    let mut loader = Loader::new(&storage, &wdt, false, rules).cached(&args.client);
     let mut grids = Grids::new(|id: TileId| {
         if tiles.contains(&id) {
             loader.grid(id)

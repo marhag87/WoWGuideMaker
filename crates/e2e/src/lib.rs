@@ -187,7 +187,7 @@ impl Page {
     pub fn select(&self, label: &str, value: &str) -> Result<(), Error> {
         self.eval(&format!(
             "(() => {{
-                const field = [...document.querySelectorAll('.form > label')]
+                const field = [...document.querySelectorAll('.form label')]
                     .find(l => l.firstChild.textContent.trim() === {label:?});
                 const select = field.querySelector('select');
                 select.value = {value:?};
@@ -273,7 +273,7 @@ impl Page {
     pub fn fill(&self, label: &str, value: &str) -> Result<(), Error> {
         self.eval(&format!(
             "(() => {{
-                const label = [...document.querySelectorAll('.form > label')]
+                const label = [...document.querySelectorAll('.form label')]
                     .find(label => label.firstChild.textContent.trim() === {label:?});
                 const input = label.querySelector('input');
                 input.value = {value:?};
@@ -286,7 +286,7 @@ impl Page {
     /// The value of the input labelled `label`.
     pub fn value(&self, label: &str) -> Result<String, Error> {
         let value = self.eval(&format!(
-            "[...document.querySelectorAll('.form > label')]
+            "[...document.querySelectorAll('.form label')]
                 .find(label => label.firstChild.textContent.trim() === {label:?})
                 .querySelector('input').value"
         ))?;

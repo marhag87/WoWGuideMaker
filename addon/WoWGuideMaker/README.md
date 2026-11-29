@@ -23,9 +23,9 @@ minimap's edge; drag it to move it):
   the next. Paste them one at a time; the window says how many of the parts are imported.
   The parts of one guide are kept together, and importing a different guide replaces them.
 
-The window names the current guide with the web app version that made it, e.g. "Tauren
-Hunter 1-14 (from level 11) v1 (web app 5c3333b)": compare it with the version on the web
-page.
+The window names the current guide with the web app version that made it, in place of
+`v1`, e.g. "Tauren Hunter 1-14 (from level 11) b9d50ff": compare it with the version on the
+web page. (Older guides show it after the name: "… v1 (web app 5c3333b)".)
 
 `/wgm` opens the same window with buttons for both (Copy my character, Import guide).
 `/wgm minimap` hides or shows the button.
@@ -64,7 +64,7 @@ New-Item -ItemType Junction -Path "D:\Games\World of Warcraft\_forever_\Interfac
 
 ## Use
 
-1. Play. `/wgm` prints what the next snapshot holds.
+1. Play. `/wgm status` prints what the next snapshot holds.
 2. When you want a new guide, `/reload` so the game writes the SavedVariables file.
 3. Re-plan:
 
@@ -81,5 +81,5 @@ New-Item -ItemType Junction -Path "D:\Games\World of Warcraft\_forever_\Interfac
    reported, for the next `wgm import`.
 4. Copy the guide addon to `Interface\AddOns` and `/reload`.
 
-The addon only reads game state. It has no UI, does nothing in combat, and prints a line only
-when you type `/wgm`.
+The addon only reads game state and does nothing in combat. Its only UI is the minimap button
+and the copy/paste window; it prints a line when it copies your character, and on errors.

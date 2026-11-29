@@ -1,15 +1,17 @@
 # Pathfinding
 
-Status: **in progress, top priority** (decided 2026-11-26). Step 1 (reading the client) is
-built: `crates/terrain` and `wgm terrain`. Everything after it is planned; until then travel
-uses the hand-made enclosures that exist today.
+Status: **in progress, top priority** (decided 2026-11-26). Steps 1 to 3 are built for
+Kalimdor, the Eastern Kingdoms and Zephras Isle: `crates/terrain`, `wgm terrain`, and routing
+over the graphs in `travel`. Travel goes over a map's navigation graph where the dataset has
+one, and falls back to straight lines through the hand-made enclosures elsewhere. See "Steps"
+for what is left.
 
 ## Why
 
-Travel today is a hub network (flights, boats, zeppelins) with straight-line running between
-places, stretched by a winding factor, plus hand-made enclosures (Red Cloud Mesa, Thunder
-Bluff's elevators). It knows nothing about water, cliffs, mountains, caves or floors, so routes
-and times are wrong wherever the straight line is:
+Before the navigation graph, travel was a hub network (flights, boats, zeppelins) with
+straight-line running between places, stretched by a winding factor, plus hand-made enclosures
+(Red Cloud Mesa, Thunder Bluff's elevators). It knew nothing about water, cliffs, mountains,
+caves or floors, so routes and times were wrong wherever the straight line was:
 
 - **Water:** from Ratchet the guide pointed straight across the bay to Durotar. Swimming is
   slower than running, and a Tauren loses the Plainsrunning speed ramp.
@@ -53,8 +55,8 @@ Per continent (map 0 Eastern Kingdoms, map 1 Kalimdor):
   water level and type per chunk cell, so depth = water level − ground).
 - **WMO:** buildings and caves, placed on the tiles: collision geometry, with indoor/outdoor
   flags per group. Cave entrances are where outdoor ground meets an indoor group.
-- **M2 doodads:** trees, rocks and fences with collision. Most are small; later, if logs show
-  they matter.
+- **M2 doodads:** trees, rocks and fences. Those with collision are read with the rest and
+  block the walk grid (step 2); models without collision don't.
 
 Forever's own changes (new Skyborne areas, changed terrain) come with the client, which is
 the point of reading it rather than another version's data.
@@ -69,7 +71,7 @@ What reading it showed (client 1.60.1.71139):
   (`Azeroth`) 775971, the same as in the other clients. Each WDT's `MAID` chunk gives its
   tiles' FileDataIDs. Kalimdor has 988 tiles, the Eastern Kingdoms 736; all of them decode.
 - **Root ADTs are the split format:** heights (`MCVT`), holes and `MH2O` in the root file;
-  textures and object placements (WMOs, doodads, for step 5) in `_tex0` and `_obj0`/`_obj1`.
+  textures and object placements (WMOs, doodads) in `_tex0` and `_obj0`/`_obj1`.
 - **Liquid types are Forever's own ids,** not Classic's 1–4: around Ratchet the sea is type
   1250 and the Southfury River 1240, and Kalimdor has about 200 type/object pairs in all.
   Every layer on both continents names a liquid object (42 for the sea) instead of a vertex
@@ -94,12 +96,12 @@ client (CASC) ──terrain crate──▶ walk grid per continent ──▶ tra
    CASC storage, find each continent's WDT and tiles, decode heights, holes, liquids and WMO
    placements. First pick: an existing Rust CASC reader if one handles this client; otherwise
    our own (the format is well documented and we only need reading local files).
-2. **Walk grid** (fine, ~2 yards per cell, built offline). Per cell: ground height, water
+2. **Walk grid** (fine, about a yard per cell, built offline). Per cell: ground height, water
    depth, and whether it can be walked. A cell is blocked when the ground is too steep, or
    sits under or inside WMO collision outdoors. Neighbouring cells connect when the height step
    between them can be walked (up and down differ: you can drop off a ledge you can't climb).
-   Deep water connects at swim speed. Indoor WMO floors are a second layer at their height,
-   joined to the ground at entrances: enough for caves and multi-floor buildings.
+   Deep water connects at swim speed. Every floor with room over it is a surface of its own
+   (a building's floors, a cave's under the terrain), joined to the ground at entrances.
 3. **Travel graph** (what ships). The fine grid is too big for the browser and too slow to
    search for every leg the planner tries. It is coarsened into regions with portal points
    between them, hierarchical path search in the style of HPA*. Shortest paths over it give
@@ -109,24 +111,31 @@ client (CASC) ──terrain crate──▶ walk grid per continent ──▶ tra
    entrances, elevators and other connections the geometry can't show. Today's enclosures
    become one kind of touch-up.
 5. **Travel crate** (pure, WASM): route over the graph with run, swim and ramp speeds, flights
-   and transports as today. Results are cached per pair of regions, since the planner asks
+   and transports as today. Ways are cached per pair of sample spots, since the planner asks
    the same legs again and again.
 
 ## In the guide
 
-- **Detours get markers.** When the path leaves the straight line by a lot (the entrance to a
-  zone forces you far south and back north), the step gets an extra `.goto` at each turning
-  point. Small wiggles don't.
-- **Cave and building entrances get markers:** "Enter the cave" at the entrance, then the
-  target inside. Leaving goes back the same way.
-- **Swims say so:** "Swim across the river here" on a short crossing that beats the long way
-  round.
-- Markdown and the web page show the same waypoints under the step.
+- **Passages get markers, turns don't.** A walk gets a `.goto` of its own where it boards an
+  elevator and where it crosses into another zone ("Out of Undercity into Tirisfal Glades"),
+  not at its turns: "We were a bit overzealous with the travel waypoints. It would be enough
+  with "take elevator", "take zeppelin", "enter city", "exit city", "enter cave", "exit cave"
+  etc." (see [planner.md](planner.md), the RestedXP guide).
+- **Cave and building entrances get markers** (still to do: the graph doesn't know what is
+  indoors yet): "Enter the cave" at the entrance, then the target inside. Leaving goes back
+  the same way.
+- **Swims say so** (still to do): "Swim across the river here" on a short crossing that beats
+  the long way round.
+- The elevator and zone-border steps are in the RestedXP guide only. Markdown and the web page
+  show each step's place (or its camps), and the web map draws the way walked.
 
 ## Logged movement (backup)
 
-The addon records the position every couple of seconds while playing, with flags: swimming,
-indoors, mounted, on a flight. It is cheap and useful from day one:
+Planned (step 7): the addon records the position every couple of seconds while playing, with
+flags: swimming, indoors, mounted, on a flight. Today only the path-check addon
+(`WoWGuideMakerPath`) records positions, once a second during a check run, flagged swimming,
+falling and mounted, and `wgm terrain track` compares them with the walk grid. Logging all play
+would be cheap and useful:
 
 - compare walked paths and times with what the navigation data predicts, and flag big gaps;
 - find blocked spots and shortcuts the extraction missed, as candidate touch-ups;
@@ -154,7 +163,7 @@ play.
      `WGM_CLIENT` is set.
 2. **Walk grid for Kalimdor,** terrain and water only. Done when Ratchet to Sen'jin goes round
    by land or crosses the river where it's narrow, and Red Cloud Mesa needs no enclosure.
-   ✅ Done (walked in game; Thunder Bluff's elevators still need their enclosure):
+   ✅ Done (walked in game; Thunder Bluff's elevators came later, as links on the graph):
    - `terrain::grid`: 512 × 512 cells per tile (~1.04 yards), built as a search reaches
      them (a route across Ratchet and Durotar takes 3–4 s, seven to nine tiles). Moves
      between the 8 neighbours: up a rise no steeper than `max_slope` (55°), down a drop of
@@ -272,8 +281,9 @@ play.
      Co. mine, and the spot over it was a ledge only dropped onto, so the Crossroads had no
      way there and the map drew a line over the mountains; now 2,328 yards. Cut off both
      ways (Thunder Bluff's top, joined by elevators) keeps its spot. Cave interiors (Fel
-     Rock, the mine) stay rough until step 5: the way goes to ground beside them, where it
-     used to be a straight line through the rock.
+     Rock, the mine) were rough at first, the way going to ground beside them; since the
+     terrain is a sheet with floors under it (see "Floors under the terrain and elevators"),
+     cave floors are on the graph.
      Costs and lengths are yards at running speed (a swum yard counts 1.48); costs add the
      preferences, lengths don't.
    - Kalimdor: 988 tiles, 3,952 clusters, 87,966 nodes, 991,884 edges; 58.8 MB as bytes
@@ -323,8 +333,8 @@ play.
      of it), with costs to and from the portals worked out over the cluster's cells like a
      sample spot's. `travel` locates a point within a yard of an anchor's place at its spot.
      `wgm terrain docks --client ... --navigation <graph> --dataset <dataset>` adds them, a
-     few seconds a continent, before `terrain attach`; the graph format is `WGMNAV4` (anchors
-     after each cluster's samples; `WGMNAV3` still reads, with none).
+     few seconds a continent, before `terrain attach`. Anchors came with the graph format
+     `WGMNAV4` (after each cluster's samples; older graphs still read, with none).
      - Results (2026-11-28): Mulgore's airship boards at 192 (96 above the valley), Durotar's
        zeppelins at 54 and 56 (30 to 33 above the ground), Grom'gol's at 32 and 34, Zephras
        Isle's airships at 645 and 664 (the isle floats over ground far below). From the
@@ -340,8 +350,8 @@ play.
    - **In the dataset:** `Dataset::navigation`, one graph per map behind an `Rc` (the
      networks share it and its cache), serialized as one binary block (base64 in RON).
      `wgm terrain attach --dataset ... --navigation out/kalimdor.nav` adds it.
-   - **The binary format** (`WGMNAV4`, with anchors; `WGMNAV3`, `WGMNAV2` and `WGMNAV1` still read, and `wgm terrain
-     recode` rewrites an old file without building it again). Clusters come first, so an
+   - **The binary format** (now `WGMNAV7`; `WGMNAV1` to `WGMNAV6` still read, and `wgm
+     terrain recode` rewrites an old file without building it again). Clusters come first, so an
      edge names its target by its place in the cluster's portals (one byte, mostly); edge
      lengths are quarter yards and costs the quarter yards above the length, as LEB128
      numbers. A sample spot stores which portals it reaches and is reached from as bit
@@ -357,16 +367,56 @@ play.
      25.8 MB, shapes are 9 MB, sample costs 8 and edges 5: letting an edge share a shape
      with an edge back within 2% of its length saved only 0.5 MB more.
    - **Routing** (`travel`, pure): a point's sample spot, then A* over the portals from the
-     spot's portals to the goal spot's; two points in the same connected part of one cluster
-     go straight (×1.1). Lengths between spots are cached (in the graph, shared by every
-     network); ends on different islands of the graph (union-find, worked out once) have no
-     way at once. `Network::run_time` uses the graph for runs up to 2,500 yards where it
-     covers both ends, and falls back to the straight line × winding through the enclosures
-     otherwise, or where the graph finds no way (Thunder Bluff's elevators). Through an
-     enclosure's exits, each piece between them still goes over the graph where it has a
-     way: from Thunder Bluff's elevator to the Barrens' harpies was one straight line over
-     the mountains, as the whole run had no way (the bluff's top isn't joined). Picking a
-     query's nearest hubs now measures running time only to the 12 nearest by straight line.
+     spot's portals to the goal spot's; for two points in the same connected part of one
+     cluster, the straight line (×1.1, or an open cluster's own factor) when that is cheaper.
+     Ways between spots are cached (in the graph, shared by every
+     network), with the portals they turn at; one not found holds only up to the limit it
+     was searched with. Ends on different islands of the graph (union-find, worked out once)
+     have no way at once. `Network::run_time` uses the graph wherever it covers both ends,
+     searching as far as it takes, and falls back to the straight line × winding through the
+     enclosures otherwise, or where the graph finds no way. Through an enclosure's exits, each
+     piece between them still goes over the graph where it has a way: from Thunder Bluff's
+     elevator to the Barrens' harpies was one straight line over the mountains, as the whole
+     run had no way (the bluff's top isn't joined). Picking a query's nearest hubs measures
+     running time only to the 12 nearest by straight line.
+   - **No straight lines** (2026-11-29). The player, of Blackfathom Deeps now: "there is a
+     straight path from Stonetalon to Ashenvale. There should never be straight paths, if
+     there is I would consider it a bug, not just for this plan". Two limits drew them:
+     runs over 2,500 yards in a straight line weren't searched at all (Sun Rock Retreat to
+     Zoram'gar Outpost, 2,550 yards; 3,676 over the graph), and searches gave up past 4 times
+     the straight line plus 500 yards of cost (Skull Rock's medallion, 62 yards off and 1,706
+     round by the cave's mouth; Sharing the Land, 789 and 6,464). Every one had a way. Now
+     the search has no limit. A run over 2,500 yards (to or from a hub, or all the way) first
+     counts at its floor, 0.8 of its straight line at full speed, which no way beats (ways
+     through portals are scaled back by 1/1.15); the best way so far is worked out for real
+     until it is all real (`Network::best`), and a long run between hubs is searched only
+     when its floor beats the way there already is (`Network::new`). A quest giver on the
+     other continent, far from every hub there, cost 12 long searches each without that:
+     Tauren Hunter 1-10 planned in 94 s instead of 17. With it 22 s (Undead Mage 1-12 38 s
+     from 27, Tauren Druid and Orc Rogue 1-12 247 s from 189), and none of the four plans
+     checked has a straight run left (7 before). Routes report the straight pieces left
+     (`Route::straight`, `StepReport::straight`); `wgm plan` and `replan` print them as
+     warnings, and `plans_never_run_straight` (`crates/planner/tests/real_plans.rs`, with
+     a dataset that has graphs) fails on any.
+   - **Landmarks** (2026-11-29, ALT: A*, landmarks, triangle inequality). The straight line
+     to the goal knows nothing of the mountains in between, so a long search fanned out over
+     much of a continent first. Each graph now gets 8 landmarks the first time it is
+     searched: nodes of its largest island, each as far by the graph from those before as
+     can be, with the cost from each to every node and back (two searches of the whole
+     graph each, about a second a continent; whole yards, 2 bytes a node each way, kept in
+     the graph's cache, not in the dataset). What is left from a node is at least, for each
+     landmark, the difference between its costs to the goal and to the node, and between the
+     node's and the goal's costs to it (less 2 yards for the rounding); the search takes the
+     largest of those and the straight line. Over 1,116 pairs of quest NPCs near and far
+     (`crates/travel/tests/real_landmarks.rs`): every way costs exactly what it did (66 are
+     another way as cheap, another length: a portal pair a yard apart), and searching took
+     1.5 s instead of 11.2 on the Eastern Kingdoms, 1.3 instead of 7.0 on Kalimdor. 4
+     landmarks were slower on the Eastern Kingdoms (2.3 s), 16 no faster than 8 and twice as
+     long to set up. Plans: Tauren Hunter 1-10 18 s (17 before today's changes, 22 without
+     landmarks), Undead Mage 1-12 28 s (27, 38), and the browser tests 182 s (about 155,
+     282). Tauren Druid and Orc Rogue 1-12 now meet at level 8 in Thunder Bluff, 7:29:41 in
+     all, against level 10 in Durotar, 8:02:44, before: the druid's run to Durotar was the
+     straight line, 6,185 yards over the mountains, and timed so.
    - **Accuracy** (`wgm terrain compare --pairs 60 --dataset ...`, NPC spawns 100 to 1,500
      yards apart): the graph's ways were a median 1.15 times the walk grid's (quartiles
      1.10 and 1.20), from the bends through each opening's middle and the eight directions
@@ -384,8 +434,8 @@ play.
      and a run's turns include them. The simulator records every run leg's end in the
      step report's `trail` (with how many rides came before it), and the map draws the trail
      instead of one straight line per step, which hadn't shown whether the way to Mulgore's
-     Venture Co. camp went up the mountain or through the mine. (Only the map reads it; the
-     guide's waypoints are still the camps.) Stored as 16-bit fractions of the cluster of
+     Venture Co. camp went up the mountain or through the mine. (The RestedXP guide now takes
+     its elevator and zone-border steps from it too.) Stored as 16-bit fractions of the cluster of
      the edge's first node (`WGMNAV2`; `WGMNAV1` graphs still read, with no shapes):
      Kalimdor's graph grows from 27.6 to 37.4 MB, the web dataset to 44.5 MB. Plans:
      Tauren Hunter 1-10 2:40:56 (6.4 s), Night Elf Priest 1-10 2:10:17 (3.1 s), as kills on
@@ -398,15 +448,18 @@ play.
      predicted 118:17 → 116:13 hours to level 60, 1.39 → 1.36 times the real run (the gap
      is the planner's and the time model's, not travel's). Without a graph nothing changes:
      the planner's baseline (`plans/baseline.ron`) still matches.
-4. **Guide markers** for detours and swims.
+4. **Guide markers** for detours and swims. ⏳ Elevator and zone-border steps are built (the
+   RestedXP guide, see "In the guide"); swims and cave entrances are still to do.
 5. **WMOs:** buildings block, caves and floors as a second layer, entrance markers (the
    model reading itself came early, in step 2). Done when
    Ceasing Operations and the Venture Co. mine route through their entrances, and Thunder
-   Bluff works without its hand-made enclosure.
+   Bluff works without its hand-made enclosure. ⏳ WMO collision, floors under the terrain
+   and Thunder Bluff's elevators (links on the graph; its enclosure counts only without one)
+   are done, see the sections below; entrance markers are still to do.
 6. **Eastern Kingdoms,** then the web dataset (size check). ⏳ The graph is built (see step
-   3), and Zephras Isle's; with the smaller format the web dataset is 52.9 MB (25.2 MB
-   gzipped), still a lot for a page. Next would be loading each continent's graph only
-   when a plan goes there.
+   3), and Zephras Isle's. With all three the web dataset is 82.3 MB, a lot for a page, so
+   `wgm web-data` leaves the graphs out unless `--navigation` is given. Next would be loading
+   each continent's graph only when a plan goes there.
 7. **Movement logging** in the addon, and the comparison report.
 8. **Touch-ups** where logs or play show problems.
 
@@ -568,7 +621,8 @@ give way. Left: 12 in Orgrimmar (the Drag, 55-60, 33-37, and the Valley of Honor
 teleport, a link the data doesn't have), two of Forever's NPCs in Ironforge (32-33, 44-48)
 and Piznik in the Venture Co. mine in Stonetalon (reached, no way back: a pit), Laird in
 Auberdine, two captains in the Riverglades (91, 40: maybe on a ship), and a mound of dirt off
-every zone map.
+every zone map. With each floor's crossings and the spots moved onto the network
+(2026-11-29), 6: see "Building in parallel" below.
 
 - Size (pruned, with docks): Kalimdor 16.7 MB (22.4 before), the Eastern Kingdoms 13.2 (16.9),
   Zephras Isle 0.5 (0.6); built in 36, 28 and 1 minutes as three processes at once. The docks
@@ -581,6 +635,114 @@ every zone map.
 - The walk grid slides down the central mesa's south face (about Thunder Bluff 49, 69): 64
   yards at about 75°, in steps under `max_drop` (4 yards), so ways down from the mesas there
   skip the elevators. Whether that's survivable is to check in game.
+
+## Building in parallel (2026-11-29)
+
+A continent took half an hour to build, too slow to iterate on, and three built at once took
+every core of a machine someone plays on. Now `terrain graph` shares each row of clusters
+among `--threads` threads (by default half the logical processors less two: 6 of 16), and is
+started at below-normal priority, one continent at a time (CLAUDE.md has the command):
+- Per row, the tiles of the row and the next are read first, one at a time; then the
+  clusters' parts, the borders' openings and the clusters' searches run on the threads, which
+  share the loaded tiles read-only (`Grids::view`). Nodes and edges are numbered in the
+  clusters' order after each step, so the graph is the same, byte for byte, whatever the count
+  (`threads_build_the_same_graph`). `respot` works the same way, a row of tiles at a time.
+- Kalimdor in 18 minutes (11 for the rows; 185 s in all reading tiles), the Eastern Kingdoms
+  17, Zephras Isle 41 s: 36, 28 and 1 minutes before, as three processes at once. Respotting
+  and pruning take the last 7 minutes of each, and reading tiles isn't shared yet: the next
+  places to gain.
+
+These are the first full graphs with each floor's crossings and the spots on the network
+(the Orgrimmar fixes above):
+- Quest givers: 6 of 2,230 not reached both ways (20 before). All of Orgrimmar's are, and
+  Ironforge's two, Piznik, Laird and the Riverglades captains. Left: Archmage Xylem and the
+  mound of dirt, as before, and the Slaughtered Lamb's four warlock trainers in Stormwind
+  (39-40, 84-85), reached with no way back. Their only way before went through the void under
+  the city, where no spot stands now, and the Lamb's own door is shut in the walk grid.
+  `terrain cells --flood <z> --toward <x,y,z> --png <file>` showed why: the doorway is at an
+  angle to the grid (Stormwind is turned 38°), so its open cells meet only at a corner,
+  between two cells of wall, and a diagonal step there isn't allowed. Allowing it, the walk
+  out of the Lamb is 304 yards. Fixed next ("Doorways at an angle" below).
+- Against the walk grid: medians 0.99 and 0.99 (quartiles 0.95-1.02 and 0.94-1.06), with more
+  pairs joined (44 and 42 of 60; 39 and 39 before).
+- Size: Kalimdor 38.2 MB, the Eastern Kingdoms 33.2, Zephras 0.6 (16.7, 13.2 and 0.5 before):
+  each floor's crossings are portals of their own, and a cluster's portals are all joined to
+  each other. The web dataset with them is 78.8 MB (37.2).
+- Plans: Tauren Hunter 1-10 2:59:06 → 2:58:04, Night Elf Priest 2:39:06 → 2:38:16, Human
+  Warrior 2:12:13 → 2:13:37, Undead Mage 1-16 7:48:49 → 7:39:22.
+
+## Stored grids and rebuilding an area (2026-11-29)
+
+Most fixes are tried in one place (a city, a cave, a doorway), and a whole continent's build
+to check one is 18 minutes. Two things cut that:
+- **The grid cache.** Each tile's walk grid, once built, is kept on disk
+  (`out/grid-cache/<map>-<key>/X_Y.grid`; `--grid-cache` elsewhere, `--no-grid-cache` to
+  leave it) and read back instead of built from the client's files. `TileGrid::encode` stores
+  it exactly, deflated, floats a byte plane at a time: about 1.6 MB a tile (Kalimdor's 988,
+  1.6 GB). The key hashes the client's build, the walk rules, terrain-only or not, and the
+  source of everything a grid comes from (`tile_loader.rs` and the terrain crate's readers,
+  `grid.rs` and `voxel.rs`), so any change to that code, a comment even, starts a new set and
+  removes the map's older ones. A graph built from stored grids is the same, byte for byte, as
+  one built from the client. It saves the grids' share of a build: 3-5 s of a 30 s window,
+  about 3 of Kalimdor's 18 minutes.
+- **Rebuilding an area into a graph** (`terrain graph --tiles A B --into <graph> --out ..`,
+  `navgraph::rebuild_area`): the area's clusters and the ring of clusters bordering it are
+  searched again, every border of theirs crossed again; across the ring's outer borders the
+  crossings join the nodes the graph has there, and where it has none (pruned) the ring keeps
+  the portal until pruning, as a full build does. Everything else stays. Rides with both ends
+  in rebuilt clusters are placed again from `elevators.ron`; docks there are anchored again.
+  Where neither the grid nor the code changed, the result is the full build's, numbering
+  aside: Orgrimmar's 9 tiles into Kalimdor's graph and Undercity's into the Eastern Kingdoms'
+  (its elevator and three docks among them) both came out the same as the full builds by
+  `terrain diff`, which compares graphs by nodes' places, edges, links and each cluster's
+  spots, however they're numbered (`navgraph::fingerprint`). A 3 × 3-tile area takes 30-45 s.
+  The test `rebuilding_an_area_gives_what_a_full_build_would` checks the same on two tiles,
+  with the grid unchanged and with a gap opened in a wall.
+
+So a fix goes: change the code, rebuild the area into the continent's graph, `terrain diff`
+it against the graph before, attach and run the reach test or plans; build the continents
+whole once it's right. Where the change reaches beyond the area (grid code does), the seam
+at the area's edge joins the new to the old: fine for a check, not for keeping.
+
+The terrain crate's tests build and search whole tiles, so the workspace builds it optimized
+in dev and test profiles too (`[profile.dev.package.terrain]`): its 56 tests take 7 s, not a
+minute.
+
+## Doorways at an angle, and the client's face flags (2026-11-29)
+
+The Slaughtered Lamb's door, in a city turned 38° to the grid, is a passage about 2.25 yards
+wide at about 45°: its open cells meet only corner to corner, each step between two cells
+of wall, and the walk grid refused every diagonal step past a blocked cell. Its four
+warlock trainers had no way out but the void under Stormwind, gone since the spots moved
+onto the network.
+- **Corners.** The voxelizer records, for each corner of a cell, the bottom and top of the
+  steep faces within `WalkRules::radius` (0.35 yards, a body's half-width, **(verify)**) of
+  it; floors don't count (they're stood on), the terrain counts whole. A surface keeps that
+  for the solid under it as two bytes a corner (`Surface::corner_drops`, `corner_depths`:
+  quarter yards, rounded so the range only grows). A diagonal step from one floor to
+  another needs each cell beside it to be walkable from the first, or clear near the shared
+  corner from half a yard over the floor to a body's height (`Grids::diagonal_open`, which
+  the path search, its straightening and the graph's cluster searches all use). Two cells
+  touching only at a corner can only be parted by solid through that very point, so a wall
+  never leaks: it's at distance 0. A doorway's lintel is over the band, its jambs a yard and
+  more off, and the step passes. `terrain cells --corners` lists each surface's corner
+  ranges; the test `walks_through_a_doorway_at_an_angle_and_not_through_a_wall` builds a wall
+  at 45° from triangles: a 2-yard doorway passes, a wall without one or a 0.5-yard gap don't.
+- **`MPY2`.** This client's WMO groups store their triangle flags in `MPY2` (a `u16` of
+  flags and a `u16` of material each) rather than `MOPY`, which the reader looked for, so
+  every face collided: the detail faces too (door frames' trim, decoration), which the game
+  walks through. `wmo_group_collision` reads both, and `MOVX` (`u32` indices) as well as
+  `MOVI`.
+- With both, the Lamb's floor reaches the Mage Quarter's streets by its door (`terrain
+  path` from Gakin: 293 yards, up the stairs and out at 122).
+- The continents built again with both: Kalimdor 40.4 MB in 19 minutes, the Eastern Kingdoms
+  34.4 in 14, Zephras 0.8 (the grids built from the client again, 196 s of Kalimdor's); the
+  web dataset 82.3 MB. Quest givers not reached both ways: 2 of 2,230 (6 before), Archmage
+  Xylem (a teleport) and the mound of dirt off every zone map. Against the walk grid: medians
+  0.99 and 0.98, and the walk grid against the straight line unchanged (medians 1.16 and
+  1.21): no shortcuts through walls. Plans: Night Elf Priest, Human Warrior 1-10 and Undead
+  Mage 1-16 within 1.5 minutes; Tauren Hunter 1-10 2:58:04 → 2:51:12, the same as before for
+  its first 11 steps and then another order of quests.
 
 ## Open questions
 
@@ -596,7 +758,6 @@ every zone map.
   instead of guessing, or keep a small hand-made table of Forever's ids. Needed before magma
   and slime cost anything.
 - Grid resolution and the height step and slope limits that match the game's movement (verify
-  against logs).
+  against logs), and the body's half-width a corner needs clear (`WalkRules::radius`, 0.35).
 - How much the web dataset grows, and whether the browser needs the whole graph or only the
   continent being planned.
-- Doodads (trees, fences): ignore at first; add if logs show they matter.

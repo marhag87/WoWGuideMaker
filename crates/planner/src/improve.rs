@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use model::DungeonId;
 use model::Position;
 use model::Profession;
 use model::QuestId;
@@ -84,6 +85,7 @@ pub(crate) fn improve(
             _ => None,
         })
         .collect();
+    let runs = runs(simulator, &steps, &before);
     let unbounded = Bounds {
         best: f32::INFINITY,
         offset: 0,
@@ -91,6 +93,7 @@ pub(crate) fn improve(
         reference: &[],
         must_reach: false,
         worked_at: &worked_at,
+        runs: &runs,
         rejoin: None,
     };
     let Some(first) = finish(simulator, start.clone(), &steps, options, &unbounded) else {
@@ -108,6 +111,7 @@ pub(crate) fn improve(
         // prefer that, and the steps after the target are cut.
         errands: Errands::at_target(&before, options.target_level),
         worked_at: &worked_at,
+        runs: &runs,
         best: first.time,
         steps,
         before,
@@ -139,6 +143,7 @@ struct Search<'a, 's> {
     must_reach: bool,
     errands: Errands,
     worked_at: &'a BTreeMap<QuestId, u8>,
+    runs: &'a BTreeMap<DungeonId, BTreeSet<QuestId>>,
     /// Time to the target of the current route.
     best: f32,
     steps: Vec<Step>,
@@ -181,6 +186,7 @@ impl Search<'_, '_> {
             reference: &self.before,
             must_reach: self.must_reach,
             worked_at: self.worked_at,
+            runs: self.runs,
             rejoin: slack.map(|slack| Rejoin {
                 slack,
                 current: self.best,
@@ -545,6 +551,37 @@ fn states_before(simulator: &Simulator<'_>, start: &State, steps: &[Step]) -> Ve
 }
 
 /// Steps that give no XP but must happen before the target, so moves can't push them past it.
+/// The quests in the log at each dungeon run with objectives done on it.
+fn runs(
+    simulator: &Simulator<'_>,
+    steps: &[Step],
+    before: &[State],
+) -> BTreeMap<DungeonId, BTreeSet<QuestId>> {
+    let world = simulator.world();
+    steps
+        .iter()
+        .zip(before)
+        .filter_map(|(step, state)| {
+            let Step::Dungeon(id) = step else {
+                return None;
+            };
+            let dungeon = world.data.dungeon(*id)?;
+            let quests = group::logged(state)
+                .into_iter()
+                .filter(|quest| {
+                    world.data.quest(*quest).is_some_and(|quest| {
+                        quest
+                            .objectives
+                            .iter()
+                            .any(|objective| world.done_inside(dungeon, objective))
+                    })
+                })
+                .collect();
+            Some((*id, quests))
+        })
+        .collect()
+}
+
 fn is_errand(step: &Step) -> bool {
     matches!(
         step,
@@ -665,6 +702,9 @@ struct Bounds<'a> {
     /// The character level the planner accepted each quest at: its objectives may not be done
     /// at a lower level when the quest is above the level window.
     worked_at: &'a BTreeMap<QuestId, u8>,
+    /// The quests in the log for each dungeon run, with objectives done on it: a move may not
+    /// leave one out (the run would miss it, and its hand-in may come after the target).
+    runs: &'a BTreeMap<DungeonId, BTreeSet<QuestId>>,
     /// For moves that needn't save time: a replay back on the current route at most this many
     /// seconds behind it is done, the rest playing out the same, shifted. `None` for moves that
     /// must be faster, which a replay back on the route can't be.
@@ -713,6 +753,14 @@ fn finish(
                 > level.saturating_add(options.max_levels_above)
                 && level < bounds.worked_at.get(id).copied().unwrap_or(0)
             {
+                return None;
+            }
+        }
+        if let Step::Dungeon(id) = step
+            && let Some(quests) = bounds.runs.get(id)
+        {
+            let logged = group::logged(&state);
+            if !quests.iter().all(|quest| logged.contains(quest)) {
                 return None;
             }
         }
@@ -948,6 +996,7 @@ mod tests {
                 reference: &[],
                 must_reach: false,
                 worked_at: &worked_at,
+                runs: &BTreeMap::new(),
                 rejoin: None,
             };
             let options = PlanOptions {
@@ -1315,6 +1364,7 @@ mod tests {
                 reference: &[],
                 must_reach: false,
                 worked_at: &none,
+                runs: &BTreeMap::new(),
                 rejoin: None,
             };
             finish(&simulator, start.clone(), steps, &options, &unbounded)

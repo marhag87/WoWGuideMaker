@@ -5,7 +5,10 @@
 //!   - `nodes[id] = { name, continent, worldX, worldY, factions }`, where factions is
 //!     1 Alliance, 2 Horde, 3 both.
 //!   - `paths[i] = { from, to, length (yards), cost (copper), points }`.
-//! - `Data/Forever/Places.lua`: `ns.MapPlaces = { transports = {...} }`.
+//! - `Data/Forever/Places.lua`: `ns.MapPlaces = { instances = {...}, transports = {...} }`.
+//!   - `instances[i] = { continent, x, y, { { mapID, name, raid, minLevel, maxLevel }, ... } }`:
+//!     a dungeon's entrance, in world yards, with its wings; or `{ nil, x, y, { ... }, map =
+//!     uiMapID }`, a spot on that zone's map (0..1).
 //!   - `transports[i] = { kind, route, continent, x, y, toContinent, toX, toY, faction = ? }`.
 //! - `SavedVariables/OpenMap.lua`: `flightTimes["<from name>|<to name>"] = seconds`, for direct
 //!   legs flown with OpenMap loaded.
@@ -49,11 +52,38 @@ pub struct OpenMapTransport {
     pub faction: Option<u8>,
 }
 
+/// A dungeon's entrance and the instances entered there (a dungeon's wings, or raids next
+/// to it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenMapInstance {
+    pub at: OpenMapSpot,
+    pub wings: Vec<OpenMapWing>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OpenMapSpot {
+    /// Continent and world yards.
+    World(u16, f64, f64),
+    /// A UiMap and a spot on it, 0..1.
+    Zone(u32, f64, f64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenMapWing {
+    /// The instance's map id.
+    pub map: u16,
+    pub name: String,
+    pub raid: bool,
+    pub min_level: u8,
+    pub max_level: u8,
+}
+
 /// Everything read from OpenMap.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OpenMapData {
     pub nodes: BTreeMap<u16, OpenMapNode>,
     pub paths: Vec<OpenMapPath>,
+    pub instances: Vec<OpenMapInstance>,
     pub transports: Vec<OpenMapTransport>,
     /// Measured direct flight times in seconds, by `(from name, to name)`.
     pub flight_times: BTreeMap<(String, String), f64>,
@@ -83,6 +113,13 @@ pub fn read(
             .collect();
     }
     let places = table(places, "ns.MapPlaces")?;
+    if let Some(instances) = field(&places, "instances") {
+        data.instances = lua::array(instances)
+            .into_iter()
+            .flatten()
+            .filter_map(read_instance)
+            .collect();
+    }
     if let Some(transports) = field(&places, "transports") {
         data.transports = lua::array(transports)
             .into_iter()
@@ -162,6 +199,29 @@ fn read_path(path: &Value) -> Option<OpenMapPath> {
     })
 }
 
+fn read_instance(instance: &Value) -> Option<OpenMapInstance> {
+    let number = |index| lua::get(instance, index).and_then(lua::number);
+    let (x, y) = (number(2)?, number(3)?);
+    let at = match small(lua::get(instance, 1)) {
+        Some(continent) => OpenMapSpot::World(continent, x, y),
+        None => OpenMapSpot::Zone(small(field(instance, "map"))?, x, y),
+    };
+    let wings = lua::array(lua::get(instance, 4)?)
+        .into_iter()
+        .flatten()
+        .filter_map(|wing| {
+            Some(OpenMapWing {
+                map: small(lua::get(wing, 1))?,
+                name: lua::text(lua::get(wing, 2)?)?.into_owned(),
+                raid: matches!(lua::get(wing, 3), Some(Value::Bool(true))),
+                min_level: small(lua::get(wing, 4))?,
+                max_level: small(lua::get(wing, 5))?,
+            })
+        })
+        .collect();
+    Some(OpenMapInstance { at, wings })
+}
+
 fn read_transport(transport: &Value) -> Option<OpenMapTransport> {
     let number = |index| lua::get(transport, index).and_then(lua::number);
     Some(OpenMapTransport {
@@ -195,6 +255,11 @@ mod tests {
     const PLACES: &str = r#"
         local _, ns = ...
         ns.MapPlaces = {
+            instances = {
+                { 1, -751.1, -2209.2, { { 43, "Wailing Caverns", false, 15, 24 } } },
+                { 0, -7522.5, -1233.0, { { 229, "Lower Blackrock Spire", false, 55, 60 }, { 409, "Molten Core", true, 60, 60 } } },
+                { nil, 0.085, 0.593, { { 2959, "City of Dalaran", false, 28, 35 } }, map = 1416 },
+            },
             transports = {
                 { "zeppelin", "Grom'gol - Orgrimmar", 0, -12464.0, 231.6, 1, 1360.9, -4631.3 },
                 { "boat", "Theramore", 1, 1.0, 2.0, 1, 3.0, 4.0, faction = 1 },
@@ -225,6 +290,20 @@ OpenMapDB = {
                 cost: 110,
             }]
         );
+        assert_eq!(data.instances.len(), 3);
+        assert_eq!(data.instances[0].at, OpenMapSpot::World(1, -751.1, -2209.2));
+        assert_eq!(
+            data.instances[0].wings,
+            vec![OpenMapWing {
+                map: 43,
+                name: "Wailing Caverns".to_owned(),
+                raid: false,
+                min_level: 15,
+                max_level: 24,
+            }]
+        );
+        assert!(data.instances[1].wings[1].raid);
+        assert_eq!(data.instances[2].at, OpenMapSpot::Zone(1416, 0.085, 0.593));
         assert_eq!(data.transports.len(), 2);
         assert_eq!(data.transports[0].kind, "zeppelin");
         assert_eq!(data.transports[0].to, (1, 1360.9, -4631.3));

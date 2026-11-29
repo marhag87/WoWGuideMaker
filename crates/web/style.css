@@ -121,6 +121,19 @@ label.check {
   font-weight: normal;
 }
 
+/* A dungeon's quests to pick: one a line, the checkbox by the first line of a long one. */
+fieldset.dungeon-quests {
+  flex-direction: column;
+}
+
+label.quest-choice {
+  align-items: flex-start;
+}
+
+label.quest-choice input {
+  margin-top: 3px;
+}
+
 select,
 input[type="number"],
 button {

@@ -144,7 +144,7 @@ impl Guide<'_> {
                 number: index + 1,
                 kind: match *report.step.inner() {
                     Step::Accept(_) => MarkKind::Accept,
-                    Step::Complete(_) => MarkKind::Complete,
+                    Step::Complete(_) | Step::Dungeon(_) => MarkKind::Complete,
                     Step::TurnIn(_) => MarkKind::TurnIn,
                     Step::Train(_) | Step::Learn(_) | Step::FlightPath(_) | Step::SetHearth(_) => {
                         MarkKind::Service
@@ -274,6 +274,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
+            title: None,
         };
         let map = guide.map();
         assert_eq!(map.steps.len(), reports.len());

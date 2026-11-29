@@ -157,7 +157,10 @@ pub fn plan_journey(
     let alone_settings: Vec<Settings> = members
         .iter()
         .zip(&split.starts)
-        .map(|(member, start)| Settings::solo(member.clone(), *start))
+        .map(|(member, start)| Settings {
+            dungeon_runs: settings.dungeon_runs,
+            ..Settings::solo(member.clone(), *start)
+        })
         .collect();
     let simulators: Vec<Simulator<'_>> = alone_settings
         .iter()
@@ -411,6 +414,7 @@ fn together_settings(settings: &Settings, meeting: &Meeting, ends: &[State]) -> 
     Settings {
         members: sim::Members::new(members).unwrap_or_else(|_| settings.members.clone()),
         start: meeting.place,
+        dungeon_runs: settings.dungeon_runs,
     }
 }
 
@@ -552,6 +556,7 @@ mod tests {
             members: Members::new(vec![member(Class::Warrior), member(Class::Mage)])
                 .expect("one faction"),
             start: ABBEY,
+            dungeon_runs: Default::default(),
         };
         let split = Split {
             starts: vec![ABBEY, BROOKMERE],
@@ -691,6 +696,7 @@ mod tests {
             legs: vec![travel::Leg::Run {
                 to: Position::new(MapId(0), 1700.0, 600.0),
             }],
+            straight: Vec::new(),
         };
         let danger = |level| dangerous(&world, Faction::Alliance, &givers, &from, &route, level);
         assert_eq!(danger(1), vec![(NpcId(90123), 2)]);
@@ -700,6 +706,7 @@ mod tests {
         let town = travel::Route {
             seconds: 20.0,
             legs: vec![travel::Leg::Run { to: BROOKMERE }],
+            straight: Vec::new(),
         };
         assert_eq!(
             dangerous(&world, Faction::Alliance, &givers, &ABBEY, &town, 1),

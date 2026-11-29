@@ -20,7 +20,7 @@ use terrain::navgraph;
 
 use crate::terrain::ClientArgs;
 use crate::terrain::open;
-use crate::terrain_path::Loader;
+use crate::tile_loader::Loader;
 
 #[derive(Debug, Args)]
 pub struct GraphArgs {
@@ -32,9 +32,15 @@ pub struct GraphArgs {
     /// The map's id (1 for Kalimdor, 0 for the Eastern Kingdoms).
     #[arg(long, default_value_t = 1)]
     map_id: u16,
-    /// Only the tiles from `X0_Y0` to `X1_Y1` (column_row, inclusive), for trying it out.
+    /// Only the tiles from `X0_Y0` to `X1_Y1` (column_row, inclusive), for trying it out; with
+    /// `--into`, the area to rebuild.
     #[arg(long, num_args = 2, value_names = ["FIRST", "LAST"])]
     tiles: Option<Vec<TileId>>,
+    /// Rebuild only `--tiles` (and the clusters bordering them) into this graph of the whole
+    /// map, built before, keeping the rest: a fix tried in one place in a minute. Docks there
+    /// are anchored again. Where nothing changed, the graph comes out as a full build's.
+    #[arg(long, requires = "tiles")]
+    into: Option<PathBuf>,
     /// Widest opening between clusters one portal stands for, in cells (yards, about);
     /// narrower gives shorter, truer ways and a bigger graph.
     #[arg(long, default_value_t = navgraph::MAX_OPENING)]
@@ -54,6 +60,16 @@ pub struct GraphArgs {
     /// Elevators to link (hand-made, RON); run from the repo root for the default.
     #[arg(long, default_value = "data/forever/elevators.ron")]
     elevators: PathBuf,
+    /// Threads working on clusters at once; by default half the logical processors less two,
+    /// leaving the rest for other work (a game). Start it at below-normal priority too.
+    #[arg(long)]
+    threads: Option<usize>,
+}
+
+/// Threads for heavy work by default: half the logical processors less two, at least one.
+pub fn gentle_threads() -> usize {
+    let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    (available / 2).saturating_sub(2).max(1)
 }
 
 /// An elevator in `data/forever/elevators.ron`: the floors beside its shaft where it stops,
@@ -103,10 +119,16 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
             None => true,
         })
         .collect();
-    let mut loader = Loader::new(&storage, &wdt, false, rules);
+    let mut loader = Loader::new(&storage, &wdt, false, rules).cached(&args.client);
+    // Time spent reading tiles and building their walk grids, apart from the graph's own.
+    let loading = std::cell::Cell::new(std::time::Duration::ZERO);
+    // Rebuilding an area reads the tiles round it too.
     let mut grids = Grids::new(|id: TileId| {
-        if tiles.contains(&id) {
-            loader.grid(id)
+        if args.into.is_some() || tiles.contains(&id) {
+            let started = Instant::now();
+            let grid = loader.grid(id);
+            loading.set(loading.get() + started.elapsed());
+            grid
         } else {
             None
         }
@@ -127,26 +149,66 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
             .collect();
         println!("{}: {}", ride.name, ends.join(" and "));
     }
+    let threads = args.threads.unwrap_or_else(gentle_threads);
+    eprintln!("building with {threads} threads");
     let started = Instant::now();
-    let graph = navgraph::build_with(
-        &mut grids,
-        MapId(args.map_id),
-        &tiles,
-        &rules,
-        args.opening,
-        args.min_part,
-        !args.no_open_ground,
-        &rides,
-        |done, total| {
-            eprint!(
-                "\rrows of clusters: {done}/{total} ({:.0} s)",
-                started.elapsed().as_secs_f32()
+    let (mut graph, anchors) = match &args.into {
+        Some(whole) => {
+            let mut graph = read_graph(whole)?;
+            if graph.map != MapId(args.map_id) {
+                return Err(format!(
+                    "{} is map {}'s graph, not map {}'s (--map-id)",
+                    whole.display(),
+                    graph.map.0,
+                    args.map_id
+                )
+                .into());
+            }
+            let rebuilt = navgraph::rebuild_area(
+                &mut grids,
+                &mut graph,
+                &tiles,
+                &rules,
+                args.opening,
+                args.min_part,
+                !args.no_open_ground,
+                &rides,
+                threads,
+            )?;
+            println!(
+                "rebuilt {} clusters and the {} bordering them into {}: {} nodes there, {} \
+                 before",
+                rebuilt.area,
+                rebuilt.ring,
+                whole.display(),
+                rebuilt.nodes_after,
+                rebuilt.nodes_before
             );
-            let _ = std::io::stderr().flush();
-        },
-    );
-    eprintln!();
-    let mut graph = graph;
+            (graph, rebuilt.anchors)
+        }
+        None => {
+            let graph = navgraph::build_with(
+                &mut grids,
+                MapId(args.map_id),
+                &tiles,
+                &rules,
+                args.opening,
+                args.min_part,
+                !args.no_open_ground,
+                &rides,
+                threads,
+                |done, total| {
+                    eprint!(
+                        "\rrows of clusters: {done}/{total} ({:.0} s)",
+                        started.elapsed().as_secs_f32()
+                    );
+                    let _ = std::io::stderr().flush();
+                },
+            );
+            eprintln!();
+            (graph, Vec::new())
+        }
+    };
     if !args.keep_cut_off {
         let pruned = graph.prune();
         println!(
@@ -154,10 +216,29 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
             pruned.nodes, pruned.edges, pruned.spots
         );
     }
+    // Docks in the rebuilt clusters, on their boarding floors again (as `terrain docks`).
+    for place in anchors {
+        match navgraph::anchor_boarding(
+            &mut grids,
+            &mut graph,
+            &rules,
+            place,
+            navgraph::BOARDING_YARDS,
+        ) {
+            Some((x, y, z)) => println!(
+                "dock at {:.1}, {:.1}: boards at {x:.1}, {y:.1}, {z:.1}",
+                place.0, place.1
+            ),
+            None => println!(
+                "dock at {:.1}, {:.1}: no floor to board from",
+                place.0, place.1
+            ),
+        }
+    }
     let bytes = graph.encode();
     write(&args.out, &bytes)?;
     println!(
-        "{} tiles: {} clusters ({} open ground), {} nodes, {} edges, {} elevators, {:.1} MB, in {:.0} s; wrote {}",
+        "{} tiles: {} clusters ({} open ground), {} nodes, {} edges, {} elevators, {:.1} MB, in {:.0} s ({:.0} s reading tiles); wrote {}",
         tiles.len(),
         graph.clusters.len(),
         graph
@@ -170,6 +251,7 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
         graph.links.len() / 2,
         bytes.len() as f64 / 1_000_000.0,
         started.elapsed().as_secs_f32(),
+        loading.get().as_secs_f32(),
         args.out.display()
     );
     Ok(())
@@ -236,7 +318,7 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
     let mut graph = read_graph(&args.navigation)?;
     let dataset = crate::simulate::load_dataset(&args.dataset)?;
     let (storage, wdt) = open(&args.client)?;
-    let mut loader = Loader::new(&storage, &wdt, false, rules);
+    let mut loader = Loader::new(&storage, &wdt, false, rules).cached(&args.client);
     let mut grids = Grids::new(|id: TileId| loader.grid(id));
     let mut docks: Vec<(&str, model::Position)> = dataset
         .transports
@@ -367,6 +449,83 @@ pub fn way(args: WayArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// A navigation graph (`wgm terrain graph`).
+    #[arg(long)]
+    navigation: PathBuf,
+    /// The graph to compare it with.
+    #[arg(long)]
+    against: PathBuf,
+    /// Clusters that differ to list.
+    #[arg(long, default_value_t = 20)]
+    show: usize,
+}
+
+pub fn diff(args: DiffArgs) -> Result<(), Box<dyn Error>> {
+    let (first, second) = (read_graph(&args.navigation)?, read_graph(&args.against)?);
+    let (a, b) = (
+        navgraph::fingerprint(&first),
+        navgraph::fingerprint(&second),
+    );
+    // How many of each sorted list aren't in the other.
+    let apart = |x: &[u64], y: &[u64]| {
+        let (mut i, mut j, mut only) = (0, 0, (0, 0));
+        while i < x.len() || j < y.len() {
+            match (x.get(i), y.get(j)) {
+                (Some(p), Some(q)) if p == q => (i, j) = (i + 1, j + 1),
+                (Some(p), Some(q)) if p < q => (i, only.0) = (i + 1, only.0 + 1),
+                (Some(_), None) => (i, only.0) = (i + 1, only.0 + 1),
+                _ => (j, only.1) = (j + 1, only.1 + 1),
+            }
+        }
+        only
+    };
+    for (what, x, y) in [
+        ("nodes", &a.nodes, &b.nodes),
+        ("edges", &a.edges, &b.edges),
+        ("links", &a.links, &b.links),
+    ] {
+        let (first_only, second_only) = apart(x, y);
+        println!(
+            "{what}: {} and {}; {first_only} only in the first, {second_only} only in the second",
+            x.len(),
+            y.len()
+        );
+    }
+    let indices: std::collections::BTreeSet<u32> = a
+        .clusters
+        .keys()
+        .chain(b.clusters.keys())
+        .copied()
+        .collect();
+    let differ: Vec<u32> = indices
+        .into_iter()
+        .filter(|index| a.clusters.get(index) != b.clusters.get(index))
+        .collect();
+    println!("clusters: {} differ", differ.len());
+    let side = first.clusters_per_side;
+    let cells = navgraph::CLUSTER_CELLS;
+    for index in differ.iter().take(args.show) {
+        let (cx, cy) = (index % side, index / side);
+        let (x, y) = terrain::grid::cell_centre(cx * cells + cells / 2, cy * cells + cells / 2);
+        let (tile, _) = terrain::grid::split(cx * cells, cy * cells);
+        let which = match (
+            a.clusters.contains_key(index),
+            b.clusters.contains_key(index),
+        ) {
+            (true, false) => " (only in the first)",
+            (false, true) => " (only in the second)",
+            _ => "",
+        };
+        println!("  cluster {index}, tile {tile}, around {x:.0}, {y:.0}{which}");
+    }
+    if a == b {
+        println!("the same graph, numbering aside");
+    }
+    Ok(())
+}
+
 pub(crate) fn read_graph(file: &std::path::Path) -> Result<NavGraph, Box<dyn Error>> {
     let bytes = read(file).map_err(|error| format!("{}: {error}", file.display()))?;
     Ok(NavGraph::decode(&bytes).map_err(|error| format!("{}: {error}", file.display()))?)
@@ -395,7 +554,7 @@ pub fn compare(args: CompareArgs) -> Result<(), Box<dyn Error>> {
     let graph = read_graph(&args.navigation)?;
     let rules = WalkRules::default();
     let (storage, wdt) = open(&args.client)?;
-    let mut loader = Loader::new(&storage, &wdt, false, rules);
+    let mut loader = Loader::new(&storage, &wdt, false, rules).cached(&args.client);
     let mut grids = Grids::new(|id: TileId| loader.grid(id));
     let routes = match (args.pairs, &args.dataset) {
         (Some(count), Some(dataset)) => spawn_pairs(dataset, graph.map, count)?,

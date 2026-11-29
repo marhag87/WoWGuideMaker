@@ -5,8 +5,10 @@
 //!   models with these collide; grass and small props have none.
 //! - **WMO**: the root lists its groups' FileDataIDs (`GFID`, `MOHD` gives the count); each
 //!   group file holds `MOGP` (a 0x44-byte header, then `MOPY` triangle flags, `MOVI` indices,
-//!   `MOVT` vertices). A triangle collides when flagged collision (`0x08`), or rendered
-//!   (`0x20`) and not detail (`0x04`), as TrinityCore's extractor reads it.
+//!   `MOVT` vertices; newer groups, as all of this client's, have `MPY2` flags, a `u16` each,
+//!   and may have `MOVX` indices, a `u32` each). A triangle collides when flagged collision
+//!   (`0x08`), or rendered (`0x20`) and not detail (`0x04`), as TrinityCore's extractor reads
+//!   it.
 //!
 //! Model space is `x`, `y`, `z` up. A placement scales it, rotates it by `Rz(b)·Ry(a)·Rx(c)`
 //! for stored degrees `(a, b, c)`, and moves it to its position; in that frame `x` points
@@ -141,13 +143,17 @@ pub fn wmo_group_collision(data: &[u8]) -> Result<(Mesh, u32)> {
         .body
         .get(MOGP_HEADER_LEN..)
         .ok_or_else(|| format_error(WHAT_WMO, "MOGP shorter than its header"))?;
-    let mut materials: &[u8] = &[];
-    let mut indices: &[u8] = &[];
+    // Triangle flags: `MOPY` (a byte of flags and a byte of material per triangle), or in
+    // newer groups `MPY2` (a `u16` of each); indices `MOVI` (`u16`), or `MOVX` (`u32`).
+    let mut materials: (&[u8], usize) = (&[], 2);
+    let mut indices: (&[u8], usize) = (&[], 2);
     let mut vertices: &[u8] = &[];
     for chunk in chunks(sub, WHAT_WMO)? {
         match &chunk.tag {
-            b"MOPY" => materials = chunk.body,
-            b"MOVI" => indices = chunk.body,
+            b"MOPY" => materials = (chunk.body, 2),
+            b"MPY2" => materials = (chunk.body, 4),
+            b"MOVI" => indices = (chunk.body, 2),
+            b"MOVX" => indices = (chunk.body, 4),
             b"MOVT" => vertices = chunk.body,
             _ => {}
         }
@@ -158,15 +164,21 @@ pub fn wmo_group_collision(data: &[u8]) -> Result<(Mesh, u32)> {
         mesh.vertices
             .push([reader.f32_le()?, reader.f32_le()?, reader.f32_le()?]);
     }
-    let mut reader = Reader::new(indices, WHAT_WMO);
-    for triangle in 0..indices.len() / 6 {
-        let corners = [
-            u32::from(reader.u16_le()?),
-            u32::from(reader.u16_le()?),
-            u32::from(reader.u16_le()?),
-        ];
-        let flag = materials
-            .get(triangle * 2)
+    let (index_data, index_size) = indices;
+    let mut reader = Reader::new(index_data, WHAT_WMO);
+    let mut index = || -> Result<u32> {
+        if index_size == 4 {
+            reader.u32_le()
+        } else {
+            reader.u16_le().map(u32::from)
+        }
+    };
+    for triangle in 0..index_data.len() / (3 * index_size) {
+        let corners = [index()?, index()?, index()?];
+        // The flags' low byte; a triangle without one collides.
+        let (flag_data, stride) = materials;
+        let flag = flag_data
+            .get(triangle * stride)
             .copied()
             .unwrap_or(MOPY_COLLISION);
         let rendered = flag & MOPY_RENDER != 0 && flag & MOPY_DETAIL == 0;

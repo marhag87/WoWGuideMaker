@@ -46,6 +46,35 @@ fn hand_made_data_files_read() -> TestResult {
             .any(|route| route.route == "Stormwind - Auberdine"
                 && route.faction == Some(model::Faction::Alliance))
     );
+    let dungeons: Vec<model::DungeonCorrection> =
+        ron::from_str(&read_to_string(data("dungeons.ron"))?)?;
+    assert!(
+        dungeons
+            .iter()
+            .any(|dungeon| dungeon.name == "Wailing Caverns")
+    );
+    // Scarlet Monastery a wing at a time, each wing with an id of its own.
+    let wings: Vec<&model::DungeonCorrection> = dungeons
+        .iter()
+        .filter(|dungeon| {
+            dungeon
+                .wing_of
+                .as_ref()
+                .is_some_and(|wing| wing.name == "Scarlet Monastery")
+        })
+        .collect();
+    assert_eq!(wings.len(), 4);
+    let ids: std::collections::BTreeSet<_> = dungeons.iter().map(|dungeon| dungeon.id).collect();
+    assert_eq!(ids.len(), dungeons.len(), "an id each");
+    for dungeon in &dungeons {
+        let run = &dungeon.run;
+        assert!(run.kills > 0, "{}", dungeon.name);
+        assert!(
+            run.mob_levels.min <= run.mob_levels.max,
+            "{}: mob levels",
+            dungeon.name
+        );
+    }
     Ok(())
 }
 

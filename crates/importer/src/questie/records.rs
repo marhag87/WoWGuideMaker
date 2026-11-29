@@ -123,6 +123,8 @@ pub struct QuestieQuest {
     pub breadcrumb_for: Option<u32>,
     pub breadcrumbs: Vec<u32>,
     pub required_max_level: Option<u8>,
+    /// Reputation given: faction (`Faction.dbc` id) and amount.
+    pub reputation_reward: Vec<(u32, i32)>,
 }
 
 impl QuestieQuest {
@@ -401,6 +403,19 @@ fn quest(row: &RawRow) -> QuestieQuest {
         breadcrumb_for: optional_id(row, 27),
         breadcrumbs: ids(row, 28),
         required_max_level: Some(small(row, 32)).filter(|&level| level != 0),
+        reputation_reward: row
+            .field(26)
+            .map(lua::array)
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .filter_map(|pair| {
+                Some((
+                    u32::try_from(lua::int(lua::get(pair, 1)?)?).ok()?,
+                    i32::try_from(lua::int(lua::get(pair, 2)?)?).ok()?,
+                ))
+            })
+            .collect(),
     }
 }
 

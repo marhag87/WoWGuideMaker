@@ -19,6 +19,7 @@ pub use nav::describe as walk_describe;
 pub use nav::length as walk_length;
 pub use nav::reach as walk_reach;
 pub use nav::way as walk_way;
+pub use nav::way_cost as walk_cost;
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -173,6 +174,12 @@ pub enum Leg {
 pub struct Route {
     pub seconds: f32,
     pub legs: Vec<Leg>,
+    /// Runs in a straight line on a map with a navigation graph: the graph gave no way (or
+    /// wasn't searched), so the line may cross mountains or water. Each is two ends of
+    /// consecutive run legs. The player: "There should never be straight paths, if there is I
+    /// would consider it a bug".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub straight: Vec<(Position, Position)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -327,12 +334,40 @@ pub struct Network {
     flight_next: Vec<Vec<Option<usize>>>,
 }
 
+/// A run's time in [`Network::best`]: worked out, or its floor until it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Run {
+    Known(f32),
+    Floor(f32),
+}
+
+impl Run {
+    /// Worked out: no way is never quicker.
+    fn known(seconds: Option<f32>) -> Self {
+        Run::Known(seconds.unwrap_or(f32::INFINITY))
+    }
+
+    fn seconds(self) -> f32 {
+        match self {
+            Run::Known(seconds) | Run::Floor(seconds) => seconds,
+        }
+    }
+}
+
 /// Hubs considered at each end of a query: the nearest few on the same map.
 const NEAR_HUBS: usize = 6;
 
-/// Runs longer than this (straight line, yards) keep the straight-line estimate: the graph is
-/// searched for the legs that matter, and long runs are rarely the best way anyway.
+/// Runs longer than this (straight line, yards) are searched over the navigation graph only
+/// when even their straight line beats the other ways there (flights, boats, other hubs):
+/// searching every long pair would take long, and long runs are rarely the best way. When
+/// searched, as far as it takes: a way the limits cut off was a straight line over the
+/// mountains (Sun Rock Retreat to Zoram'gar Outpost, 2550 yards). The player: "There should
+/// never be straight paths, if there is I would consider it a bug".
 const LONG_RUN: f32 = 2500.0;
+
+/// A run's way over the graph is at least this much of its straight line: ways through
+/// portals are scaled back to the walk grid's (`nav::THROUGH_PORTALS`), so a little under it.
+const RUN_FLOOR: f32 = 0.8;
 
 /// All-pairs fastest times in place, with `next` the first step of each. Hub counts are small
 /// (60 to 90 with the full flight network).
@@ -486,12 +521,18 @@ impl Network {
         let mut time = vec![vec![f32::INFINITY; n]; n];
         let mut next = vec![vec![None; n]; n];
         let mut direct: Vec<Vec<Option<Edge>>> = vec![vec![None; n]; n];
+        // Long runs between hubs over the graph wait until the rest is known (`LONG_RUN`).
+        let mut far = Vec::new();
         for i in 0..n {
             time[i][i] = 0.0;
             next[i][i] = Some(i);
             for j in 0..n {
-                if i != j
-                    && let Some(seconds) = network.run_time(&hubs[i].position, &hubs[j].position)
+                if i == j {
+                    continue;
+                }
+                if network.searched_only_if_quicker(&hubs[i].position, &hubs[j].position) {
+                    far.push((i, j));
+                } else if let Some(seconds) = network.run_time(&hubs[i].position, &hubs[j].position)
                 {
                     time[i][j] = seconds;
                     next[i][j] = Some(j);
@@ -549,6 +590,27 @@ impl Network {
         }
 
         floyd_warshall(&mut time, &mut next);
+        // The long runs, where even their straight line beats the way there is now. One that
+        // can't improve its own pair can't improve any other either: every way through it
+        // is at least as long as going round it.
+        let mut added = false;
+        for (i, j) in far {
+            let (from, to) = (&hubs[i].position, &hubs[j].position);
+            if network
+                .run_floor(from, to)
+                .is_some_and(|floor| floor < time[i][j])
+                && let Some(seconds) = network.run_time(from, to)
+                && seconds < time[i][j]
+            {
+                time[i][j] = seconds;
+                next[i][j] = Some(j);
+                direct[i][j] = None;
+                added = true;
+            }
+        }
+        if added {
+            floyd_warshall(&mut time, &mut next);
+        }
         network.time = time;
         network.next = next;
         network.direct = direct;
@@ -627,14 +689,25 @@ impl Network {
         )
     }
 
-    /// The graph for a run, and how far to search it.
+    /// The graph for a run, and how far to search it: as far as it takes, however winding.
+    /// Skull Rock's medallion, 62 yards off in a straight line, is 1706 round by the cave's
+    /// mouth; a limit at 1500 drew the straight line.
     fn walk_graph(&self, from: &Position, to: &Position) -> Option<(&NavGraph, f32)> {
-        let straight = from.distance(to)?;
-        if straight > LONG_RUN {
-            return None;
-        }
+        from.distance(to)?;
         let graph = self.graphs.iter().find(|graph| graph.map == from.map)?;
-        Some((graph, (straight * 4.0).max(1000.0) + 500.0))
+        Some((graph, f32::INFINITY))
+    }
+
+    /// A run searched over the graph only when its straight line beats what else there is
+    /// (`LONG_RUN`).
+    fn searched_only_if_quicker(&self, from: &Position, to: &Position) -> bool {
+        from.distance(to)
+            .is_some_and(|straight| straight > LONG_RUN && self.has_graph(from.map))
+    }
+
+    /// The least a run can take: `RUN_FLOOR` of its straight line at full speed.
+    fn run_floor(&self, from: &Position, to: &Position) -> Option<f32> {
+        Some(self.seconds_for(from.distance(to)? * RUN_FLOOR))
     }
 
     /// Straight-line path length, the exits it passes through, and the extra seconds those
@@ -772,6 +845,7 @@ impl Network {
         // Runs through an enclosure's exit go via the exit, so callers see the real path.
         let mut at = *from;
         let mut expanded = Vec::with_capacity(legs.len());
+        let mut straight = Vec::new();
         for leg in legs {
             match leg {
                 Leg::Run { to } => {
@@ -786,10 +860,15 @@ impl Network {
                             if let Some((_, exits, _)) = self.run_path(&at, &to) {
                                 let mut piece = at;
                                 for point in exits.into_iter().chain(std::iter::once(to)) {
-                                    let turns = self.walk_turns(&piece, &point).unwrap_or_default();
-                                    expanded.extend(
-                                        turns.into_iter().map(|turn| Leg::Run { to: turn }),
-                                    );
+                                    match self.walk_turns(&piece, &point) {
+                                        Some(turns) => expanded.extend(
+                                            turns.into_iter().map(|turn| Leg::Run { to: turn }),
+                                        ),
+                                        None if piece != point && self.has_graph(piece.map) => {
+                                            straight.push((piece, point));
+                                        }
+                                        None => {}
+                                    }
                                     if point != to {
                                         expanded.push(Leg::Run { to: point });
                                     }
@@ -821,49 +900,91 @@ impl Network {
         Some(Route {
             seconds,
             legs: expanded,
+            straight,
         })
+    }
+
+    /// Whether the map has a navigation graph.
+    fn has_graph(&self, map: model::MapId) -> bool {
+        self.graphs.iter().any(|graph| graph.map == map)
     }
 
     /// Best time, and the hubs used (`None` when running all the way is fastest). A teleport
     /// starts from anywhere, on any map.
+    ///
+    /// A run searched only if quicker (`LONG_RUN`: to or from a far hub, or all the way) first
+    /// counts at its floor (`RUN_FLOOR` of its straight line), which no way over the graph
+    /// beats. The best way so far is then worked out for real, its far runs searched, until
+    /// the best is all real: a quest on another continent, far from any hub there, costs a
+    /// search or two, not one to each of its nearest hubs.
     fn best(&self, from: &Position, to: &Position) -> Option<(f32, Option<Via>)> {
-        let mut best: Option<(f32, Option<Via>)> =
-            self.run_time(from, to).map(|seconds| (seconds, None));
-        let mut starts: Vec<(usize, f32, bool)> = self
+        let mut direct = if self.searched_only_if_quicker(from, to) {
+            Run::Floor(self.run_floor(from, to)?)
+        } else {
+            Run::known(self.run_time(from, to))
+        };
+        let mut starts: Vec<(usize, Run, bool)> = self
             .near(from)
             .into_iter()
-            .map(|(hub, seconds)| (hub, seconds, false))
+            .map(|(hub, run)| (hub, run, false))
             .collect();
         starts.extend(
             self.hubs
                 .iter()
                 .enumerate()
                 .filter_map(|(hub, kind)| match kind.kind {
-                    HubKind::Teleport(index) => Some((hub, self.teleports[index].seconds, true)),
+                    HubKind::Teleport(index) => {
+                        Some((hub, Run::Known(self.teleports[index].seconds), true))
+                    }
                     _ => None,
                 }),
         );
-        let ends = self.near(to);
-        for &(i, to_hub, teleported) in &starts {
-            for &(j, from_hub) in &ends {
-                let seconds = to_hub + self.time[i][j] + from_hub;
-                if seconds.is_finite() && best.is_none_or(|(current, _)| seconds < current) {
-                    best = Some((
-                        seconds,
-                        Some(Via {
-                            start: i,
-                            end: j,
-                            teleported,
-                        }),
-                    ));
+        let mut ends = self.near(to);
+        loop {
+            // The best by what is known: running all the way first, a hub's way when quicker.
+            let mut best: Option<(f32, Option<(usize, usize)>)> =
+                Some((direct.seconds(), None)).filter(|(seconds, _)| seconds.is_finite());
+            for (start, &(i, to_hub, _)) in starts.iter().enumerate() {
+                for (end, &(j, from_hub)) in ends.iter().enumerate() {
+                    let seconds = to_hub.seconds() + self.time[i][j] + from_hub.seconds();
+                    if seconds.is_finite() && best.is_none_or(|(current, _)| seconds < current) {
+                        best = Some((seconds, Some((start, end))));
+                    }
+                }
+            }
+            let (seconds, via) = best?;
+            match via {
+                None => match direct {
+                    Run::Known(_) => return Some((seconds, None)),
+                    Run::Floor(_) => direct = Run::known(self.run_time(from, to)),
+                },
+                Some((start, end)) => {
+                    let (i, to_hub, teleported) = starts[start];
+                    let (j, from_hub) = ends[end];
+                    if let (Run::Known(_), Run::Known(_)) = (to_hub, from_hub) {
+                        return Some((
+                            seconds,
+                            Some(Via {
+                                start: i,
+                                end: j,
+                                teleported,
+                            }),
+                        ));
+                    }
+                    if let Run::Floor(_) = to_hub {
+                        starts[start].1 = Run::known(self.run_time(from, &self.hubs[i].position));
+                    }
+                    if let Run::Floor(_) = from_hub {
+                        ends[end].1 = Run::known(self.run_time(&self.hubs[j].position, to));
+                    }
                 }
             }
         }
-        best
     }
 
-    /// The nearest hubs on the same map, with the running time to them.
-    fn near(&self, position: &Position) -> Vec<(usize, f32)> {
+    /// The nearest hubs on the same map, with the running time to them: worked out for those
+    /// a short run away, a floor for those farther (see [`Network::best`]).
+    fn near(&self, position: &Position) -> Vec<(usize, Run)> {
         // Candidates by straight distance first, so only a few running times are worked out.
         let mut candidates: Vec<(usize, f32)> = self
             .hubs
@@ -873,14 +994,22 @@ impl Network {
             .collect();
         candidates.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         candidates.truncate(NEAR_HUBS * 2);
-        let mut near: Vec<(usize, f32)> = candidates
+        let mut near: Vec<(usize, Run)> = candidates
             .into_iter()
             .filter_map(|(index, _)| {
-                Some((index, self.run_time(position, &self.hubs[index].position)?))
+                let hub = &self.hubs[index].position;
+                if self.searched_only_if_quicker(position, hub) {
+                    Some((index, Run::Floor(self.run_floor(position, hub)?)))
+                } else {
+                    Some((index, Run::Known(self.run_time(position, hub)?)))
+                }
             })
             .collect();
-        near.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-        near.truncate(NEAR_HUBS);
+        // Floors are kept whatever they are: they may still turn out quicker.
+        if near.iter().all(|(_, run)| matches!(run, Run::Known(_))) {
+            near.sort_by(|a, b| a.1.seconds().total_cmp(&b.1.seconds()).then(a.0.cmp(&b.0)));
+            near.truncate(NEAR_HUBS);
+        }
         near
     }
 }
@@ -1236,6 +1365,50 @@ mod tests {
         assert_eq!(rides, vec![20.0], "{:?}", route.legs);
         // The ride's seconds are in the route's time, on top of the walk.
         assert!(route.seconds > 20.0, "{}", route.seconds);
+        assert!(route.straight.is_empty(), "{:?}", route.straight);
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_run_goes_over_the_graph() -> testresult::TestResult {
+        use model::navigation::HALF_MAP;
+        // The nav tests' graph 30 times over: 4500 yards in a straight line from the west
+        // cluster's walled-in part to the east cluster, round the wall through the portal.
+        let mut data = model::fixture::thornvale();
+        data.navigation
+            .push(std::rc::Rc::new(nav::tests::graph_scaled(30.0)));
+        let network = Network::new(
+            &data,
+            TravelParams::default(),
+            &traveller(FlightAccess::None),
+        );
+        let point = |south: f32, east: f32| {
+            Position::new(MapId(1), HALF_MAP - south * 30.0, HALF_MAP - east * 30.0)
+        };
+        let (from, to) = (point(25.0, 25.0), point(25.0, 175.0));
+        assert!(from.distance(&to).ok_or("same map")? > LONG_RUN);
+        let route = network.route(&from, &to).ok_or("a route")?;
+        assert!(route.straight.is_empty(), "{:?}", route.straight);
+        assert!(
+            route.legs.contains(&Leg::Run {
+                to: point(50.0, 99.0)
+            }),
+            "through the portal: {:?}",
+            route.legs
+        );
+        let way = nav::length(
+            &network.graphs[0],
+            (from.x, from.y),
+            (to.x, to.y),
+            f32::INFINITY,
+        )
+        .ok_or("over the graph")?;
+        assert!(
+            (route.seconds - way.length / 7.0).abs() < 0.1,
+            "{} vs {}",
+            route.seconds,
+            way.length / 7.0
+        );
         Ok(())
     }
 
@@ -1277,6 +1450,8 @@ mod tests {
         // Off the graph up there: to the exit straight, then on over the graph, through the
         // portal.
         let route = network.route(&top, &east).expect("route");
+        // That piece is a straight line where the map has a graph: reported.
+        assert_eq!(route.straight, vec![(top, exit)]);
         let portal = point(50.0, 99.0);
         assert_eq!(
             route.legs,

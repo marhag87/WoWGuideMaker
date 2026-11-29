@@ -86,7 +86,7 @@ pub fn returned(source: &str) -> Result<Value, LuaError> {
     }
 }
 
-fn parse(source: &str) -> Result<full_moon::ast::Ast, LuaError> {
+pub(crate) fn parse(source: &str) -> Result<full_moon::ast::Ast, LuaError> {
     full_moon::parse(source).map_err(|errors| {
         LuaError::Parse(
             errors

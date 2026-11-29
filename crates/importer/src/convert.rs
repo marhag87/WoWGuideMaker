@@ -11,6 +11,7 @@ use model::Class;
 use model::Dataset;
 use model::DatasetMeta;
 use model::DropChance;
+use model::DungeonId;
 use model::Endpoint;
 use model::Faction;
 use model::GameObject;
@@ -51,6 +52,7 @@ use model::ZoneHints;
 use crate::dump::ClientDump;
 use crate::dump::DumpTaxiNode;
 use crate::openmap::OpenMapData;
+use crate::openmap::OpenMapSpot;
 use crate::questie::QuestieDb;
 use crate::questie::counts;
 use crate::questie::records::ICON_INTERACT;
@@ -86,11 +88,18 @@ pub struct Inputs<'a> {
     pub drops: &'a DropRates,
     pub area_to_ui_map: &'a BTreeMap<u16, u32>,
     pub dungeons: &'a BTreeMap<u16, Dungeon>,
+    /// Instance map id → AreaTable id (`Zones/instanceIdToAreaId.lua`), to match OpenMap's
+    /// entrances to the dungeons.
+    pub instance_areas: &'a BTreeMap<u16, u16>,
+    /// Hand-made dungeon runs (`data/forever/dungeons.ron`).
+    pub dungeon_runs: &'a [model::DungeonCorrection],
     pub dump: &'a ClientDump,
     /// Flight network, transports and measured flight times; optional.
     pub openmap: Option<&'a OpenMapData>,
     /// Hand-made quest data QuestieDB lacks (`data/forever/quest_corrections.ron`).
     pub corrections: &'a [model::QuestCorrection],
+    /// Quests Questie hides on Forever (its quest blacklist): not in the game.
+    pub hidden: &'a BTreeSet<u32>,
 }
 
 /// OpenMap's MIT licence, which must travel with any dataset that includes its flight
@@ -114,9 +123,16 @@ pub struct ImportReport {
     /// Event quests (holidays, world events that aren't running), and quests that need one
     /// first.
     pub skipped_events: usize,
+    /// Quests Questie's blacklist hides on Forever, and quests that need one first.
+    pub skipped_hidden: usize,
+    /// Whether Questie's blacklist was read, and its entries this couldn't evaluate.
+    pub blacklist_read: bool,
+    pub blacklist_not_understood: Vec<String>,
     /// Ids of imported quests with no XP data.
     pub quests_without_xp: Vec<u32>,
     pub levels_raised_to_min: usize,
+    /// Quests without a race mask kept to one faction, by a reputation only it can earn.
+    pub factions_from_reputation: usize,
     pub objectives_skipped: usize,
     /// Creature objectives whose target is friendly: speak with, not kill.
     pub talk_objectives: usize,
@@ -139,6 +155,17 @@ pub struct ImportReport {
     pub spawns_duplicate: usize,
     pub spawns_at_dungeon_entrance: usize,
     pub spawns_unplaced: usize,
+    /// Dungeons imported, those whose entrance is OpenMap's portal (else QuestieDB's), and
+    /// those with a hand-made run.
+    pub dungeons: usize,
+    pub dungeon_portals: usize,
+    pub dungeon_runs: usize,
+    /// Targets of dungeon quests with no spawns anywhere (Lady Anacondra), taken to be inside.
+    pub dungeon_spawnless: usize,
+    /// Wings imported as dungeons of their own (Scarlet Monastery's).
+    pub dungeon_wings: usize,
+    /// Hand-made runs whose dungeon is missing or named differently.
+    pub dungeon_runs_unmatched: Vec<String>,
     /// Observed objective counts (`data/forever/objective_counts.ron`) applied.
     pub observed_counts_applied: usize,
     /// Observed counts that matched no objective that has a count: stale entries.
@@ -192,13 +219,30 @@ impl fmt::Display for ImportReport {
         writeln!(
             f,
             "quests: {} imported, {} repeatable skipped, {} unplayable skipped, {} event \
-             skipped, {} levels raised to their min level",
+             skipped, {} hidden by Questie's blacklist, {} levels raised to their min level, {} \
+             kept to one faction by their reputation",
             self.quests_imported,
             self.skipped_repeatable,
             self.skipped_unplayable,
             self.skipped_events,
-            self.levels_raised_to_min
+            self.skipped_hidden,
+            self.levels_raised_to_min,
+            self.factions_from_reputation
         )?;
+        if !self.blacklist_read {
+            writeln!(
+                f,
+                "Questie's quest blacklist not read: quests not in Forever (Season of Discovery's) \
+                 may be planned"
+            )?;
+        }
+        if !self.blacklist_not_understood.is_empty() {
+            writeln!(
+                f,
+                "Questie's blacklist entries not understood (their quests kept): {}",
+                self.blacklist_not_understood.join("; ")
+            )?;
+        }
         let forever_new = self
             .quests_without_xp
             .iter()
@@ -252,6 +296,24 @@ impl fmt::Display for ImportReport {
             self.spawns_duplicate,
             self.spawns_at_dungeon_entrance,
             self.spawns_unplaced
+        )?;
+        writeln!(
+            f,
+            "dungeons: {} ({} entered at OpenMap's portal, {} wings run on their own), {} with a \
+             run, {} spawnless targets of their quests taken to be inside{}",
+            self.dungeons,
+            self.dungeon_portals,
+            self.dungeon_wings,
+            self.dungeon_runs,
+            self.dungeon_spawnless,
+            if self.dungeon_runs_unmatched.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; runs matching no dungeon: {}",
+                    self.dungeon_runs_unmatched.join(", ")
+                )
+            }
         )?;
         writeln!(
             f,
@@ -370,6 +432,12 @@ struct Converter<'a> {
     inputs: &'a Inputs<'a>,
     /// Dungeon by any of its area ids.
     dungeon_areas: BTreeMap<u16, &'a Dungeon>,
+    /// Where each dungeon (by its area) is entered; see [`Converter::dungeon_entrances`].
+    entrances: BTreeMap<u16, Vec<Position>>,
+    /// NPCs and objects with spawns inside each dungeon, and its quests (QuestieDB ids).
+    inside_npcs: BTreeMap<u16, BTreeSet<u32>>,
+    inside_objects: BTreeMap<u16, BTreeSet<u32>>,
+    dungeon_quests: BTreeMap<u16, BTreeSet<u32>>,
     /// Each placed spawn with the zone map QuestieDB says it is in, to check `zone_at`.
     zone_samples: Vec<(UiMapId, Position)>,
     /// The quests each breadcrumb leads to, from both sides of QuestieDB's breadcrumb fields:
@@ -405,6 +473,10 @@ impl<'a> Converter<'a> {
         Self {
             inputs,
             dungeon_areas,
+            entrances: BTreeMap::new(),
+            inside_npcs: BTreeMap::new(),
+            inside_objects: BTreeMap::new(),
+            dungeon_quests: BTreeMap::new(),
             zone_samples: Vec::new(),
             breadcrumb_targets,
             report: ImportReport::default(),
@@ -438,10 +510,16 @@ impl<'a> Converter<'a> {
             ..Dataset::default()
         };
 
+        self.entrances = self.dungeon_entrances();
         let mut events = BTreeSet::new();
+        let mut hidden = BTreeSet::new();
         for quest in questie.quests.values() {
             if quest.is_event() {
                 events.insert(QuestId(quest.id));
+                continue;
+            }
+            if self.inputs.hidden.contains(&quest.id) {
+                hidden.insert(QuestId(quest.id));
                 continue;
             }
             if let Some(converted) = self.quest(quest) {
@@ -449,7 +527,9 @@ impl<'a> Converter<'a> {
             }
         }
         self.drop_follow_ups(&mut dataset, &mut events);
+        self.drop_follow_ups(&mut dataset, &mut hidden);
         self.report.skipped_events = events.len();
+        self.report.skipped_hidden = hidden.len();
         self.report.quests_imported = dataset.quests.len();
         self.remove_dangling_references(&mut dataset);
 
@@ -471,7 +551,10 @@ impl<'a> Converter<'a> {
         }
         for &id in &object_ids {
             if let Some(object) = questie.objects.get(&id) {
-                let spawns = self.place(&object.spawns);
+                let (spawns, inside) = self.place(&object.spawns);
+                for dungeon in inside {
+                    self.inside_objects.entry(dungeon).or_default().insert(id);
+                }
                 dataset.objects.insert(
                     ObjectId(id),
                     GameObject {
@@ -512,7 +595,220 @@ impl<'a> Converter<'a> {
         self.check_zone_lookup(&dataset, &samples);
         dataset.zone_hints = ZoneHints::from_samples(ZONE_HINT_CELL, samples);
         self.report.zone_hint_cells = dataset.zone_hints.cells.len();
+        self.dungeons(&mut dataset);
         dataset
+    }
+
+    /// Where each dungeon is entered: OpenMap's entrance for its instance, the spot the client
+    /// puts a ghost at (by its portal), matched through `instance_areas`; else QuestieDB's
+    /// entrances, which are often the way in from the zone (Wailing Caverns' cave mouth).
+    fn dungeon_entrances(&mut self) -> BTreeMap<u16, Vec<Position>> {
+        let mut portals: BTreeMap<u16, Vec<Position>> = BTreeMap::new();
+        for instance in self.inputs.openmap.iter().flat_map(|data| &data.instances) {
+            let at = match instance.at {
+                OpenMapSpot::World(continent, x, y) => {
+                    Some(Position::new(MapId(continent), x as f32, y as f32))
+                }
+                OpenMapSpot::Zone(ui_map, x, y) => self
+                    .inputs
+                    .dump
+                    .maps
+                    .get(&ui_map)
+                    .and_then(|map| map.placement)
+                    .map(|placement| {
+                        let [x, y] = placement.world(x, y);
+                        Position::new(MapId(placement.instance), x as f32, y as f32)
+                    }),
+            };
+            let Some(at) = at else { continue };
+            for wing in &instance.wings {
+                let dungeon = self
+                    .inputs
+                    .instance_areas
+                    .get(&wing.map)
+                    .and_then(|area| self.dungeon_areas.get(area));
+                if let Some(dungeon) = dungeon {
+                    let entrances = portals.entry(dungeon.area).or_default();
+                    if !entrances.contains(&at) {
+                        entrances.push(at);
+                    }
+                }
+            }
+        }
+        let mut entrances = BTreeMap::new();
+        for dungeon in self.inputs.dungeons.values() {
+            let found = match portals.remove(&dungeon.area) {
+                Some(portal) => {
+                    self.report.dungeon_portals += 1;
+                    portal
+                }
+                None => {
+                    let mut found = Vec::new();
+                    for &(zone, x, y) in &dungeon.entrances {
+                        if let Some(position) = self.zone_position(zone, x, y)
+                            && !found.contains(&position)
+                        {
+                            found.push(position);
+                        }
+                    }
+                    found
+                }
+            };
+            entrances.insert(dungeon.area, found);
+        }
+        entrances
+    }
+
+    /// The dungeons, each with its entrance, levels, quests, what is found inside and its
+    /// hand-made run. Dungeons with no entrance are left out.
+    fn dungeons(&mut self, dataset: &mut Dataset) {
+        let mut levels: BTreeMap<u16, (LevelRange, bool)> = BTreeMap::new();
+        for instance in self.inputs.openmap.iter().flat_map(|data| &data.instances) {
+            for wing in &instance.wings {
+                let Some(dungeon) = self
+                    .inputs
+                    .instance_areas
+                    .get(&wing.map)
+                    .and_then(|area| self.dungeon_areas.get(area))
+                else {
+                    continue;
+                };
+                let entry = levels
+                    .entry(dungeon.area)
+                    .or_insert((LevelRange::new(wing.min_level, wing.max_level), true));
+                entry.0.min = entry.0.min.min(wing.min_level);
+                entry.0.max = entry.0.max.max(wing.max_level);
+                entry.1 &= wing.raid;
+            }
+        }
+        // OpenMap's levels for each wing, by name ("Scarlet Monastery - Library").
+        let wing_levels: BTreeMap<&str, LevelRange> = self
+            .inputs
+            .openmap
+            .iter()
+            .flat_map(|data| &data.instances)
+            .flat_map(|instance| &instance.wings)
+            .map(|wing| {
+                (
+                    wing.name.as_str(),
+                    LevelRange::new(wing.min_level, wing.max_level),
+                )
+            })
+            .collect();
+        let mut runs: BTreeMap<u16, &model::DungeonCorrection> = BTreeMap::new();
+        // A dungeon run a wing at a time: its wings, matched by the dungeon.
+        let mut wings: BTreeMap<u16, Vec<&model::DungeonCorrection>> = BTreeMap::new();
+        for run in self.inputs.dungeon_runs {
+            let (id, name) = match &run.wing_of {
+                Some(wing) => (wing.dungeon, &wing.name),
+                None => (run.id, &run.name),
+            };
+            match self.inputs.dungeons.get(&id.0) {
+                Some(dungeon) if dungeon.name == *name => match run.wing_of {
+                    Some(_) => wings.entry(id.0).or_default().push(run),
+                    None => {
+                        runs.insert(id.0, run);
+                    }
+                },
+                Some(dungeon) => self
+                    .report
+                    .dungeon_runs_unmatched
+                    .push(format!("{id} is {}, not {name}", dungeon.name)),
+                None => self
+                    .report
+                    .dungeon_runs_unmatched
+                    .push(format!("{name} ({id})")),
+            }
+        }
+        for dungeon in self.inputs.dungeons.values() {
+            let entrances = self
+                .entrances
+                .get(&dungeon.area)
+                .cloned()
+                .unwrap_or_default();
+            if entrances.is_empty() {
+                continue;
+            }
+            let area = dungeon.area;
+            let quests: Vec<QuestId> = self
+                .dungeon_quests
+                .get(&area)
+                .into_iter()
+                .flatten()
+                .map(|&id| QuestId(id))
+                .filter(|id| dataset.quests.contains_key(id))
+                .collect();
+            let mut npcs: BTreeSet<NpcId> = self
+                .inside_npcs
+                .get(&area)
+                .into_iter()
+                .flatten()
+                .map(|&id| NpcId(id))
+                .filter(|id| dataset.npcs.contains_key(id))
+                .collect();
+            let mut objects: BTreeSet<ObjectId> = self
+                .inside_objects
+                .get(&area)
+                .into_iter()
+                .flatten()
+                .map(|&id| ObjectId(id))
+                .filter(|id| dataset.objects.contains_key(id))
+                .collect();
+            // QuestieDB has no spawns at all for some bosses (Lady Anacondra): the targets of
+            // the dungeon's own quests with none anywhere are inside.
+            let (spawnless_npcs, spawnless_objects) = spawnless_targets(dataset, &quests);
+            for npc in spawnless_npcs {
+                self.report.dungeon_spawnless += usize::from(npcs.insert(npc));
+            }
+            for object in spawnless_objects {
+                self.report.dungeon_spawnless += usize::from(objects.insert(object));
+            }
+            let (levels, raid) = levels
+                .get(&area)
+                .map_or((None, false), |(levels, raid)| (Some(*levels), *raid));
+            if let Some(wings) = wings.get(&area) {
+                for dungeon in split_wings(
+                    dataset,
+                    &model::Dungeon {
+                        id: DungeonId(area),
+                        name: dungeon.name.clone(),
+                        entrances,
+                        levels,
+                        raid,
+                        quests,
+                        npcs: npcs.into_iter().collect(),
+                        objects: objects.into_iter().collect(),
+                        run: None,
+                    },
+                    wings,
+                    &wing_levels,
+                ) {
+                    self.report.dungeon_wings += 1;
+                    self.report.dungeon_runs += 1;
+                    dataset.dungeons.insert(dungeon.id, dungeon);
+                }
+                continue;
+            }
+            let npcs = npcs.into_iter().collect();
+            let objects = objects.into_iter().collect();
+            let run = runs.get(&area).map(|run| run.run.clone());
+            self.report.dungeon_runs += usize::from(run.is_some());
+            dataset.dungeons.insert(
+                DungeonId(area),
+                model::Dungeon {
+                    id: DungeonId(area),
+                    name: dungeon.name.clone(),
+                    entrances,
+                    levels,
+                    raid,
+                    quests,
+                    npcs,
+                    objects,
+                    run,
+                },
+            );
+        }
+        self.report.dungeons = dataset.dungeons.len();
     }
 
     /// How well `Dataset::zone_at` finds QuestieDB's zone, measured on held-out spawns: hints
@@ -607,12 +903,25 @@ impl<'a> Converter<'a> {
             self.report.skipped_repeatable += 1;
             return None;
         }
-        let (Some(races), Some(classes)) =
+        let (Some(mut races), Some(classes)) =
             (races(quest.required_races), classes(quest.required_classes))
         else {
             self.report.skipped_unplayable += 1;
             return None;
         };
+        // QuestieDB gives some of one side's quests no race mask: In Search of Thaelrid, from an
+        // Argent Dawn NPC in Darnassus friendly to both, sent a Horde group there. The
+        // reputation it gives tells.
+        if races.is_empty()
+            && let Some(faction) = reputation_faction(&quest.reputation_reward)
+        {
+            races = Race::ALL
+                .iter()
+                .copied()
+                .filter(|race| race.faction() == faction)
+                .collect();
+            self.report.factions_from_reputation += 1;
+        }
 
         let xp_entry = self.inputs.quest_xp.get(&quest.id);
         let xp = match xp_entry {
@@ -689,10 +998,15 @@ impl<'a> Converter<'a> {
         if elite {
             tags.push(QuestTag::Elite);
         }
-        if u16::try_from(quest.zone_or_sort)
-            .is_ok_and(|area| self.dungeon_areas.contains_key(&area))
+        if let Some(dungeon) = u16::try_from(quest.zone_or_sort)
+            .ok()
+            .and_then(|area| self.dungeon_areas.get(&area))
         {
             tags.push(QuestTag::Dungeon);
+            self.dungeon_quests
+                .entry(dungeon.area)
+                .or_default()
+                .insert(quest.id);
         }
         if quest.quest_flags & QuestieQuest::FLAG_RAID != 0 {
             tags.push(QuestTag::Raid);
@@ -919,7 +1233,7 @@ impl<'a> Converter<'a> {
             });
         }
         if let Some(trigger) = &quest.trigger_end
-            && let Some(&position) = self.place(&trigger.spawns).first()
+            && let Some(&position) = self.place(&trigger.spawns).0.first()
         {
             if is_escort(trigger.text.as_deref(), text) {
                 self.report.escorts.push((quest.id, quest.name.clone()));
@@ -1079,7 +1393,10 @@ impl<'a> Converter<'a> {
     }
 
     fn npc(&mut self, npc: &QuestieNpc) -> Npc {
-        let spawns = self.place(&npc.spawns);
+        let (spawns, inside) = self.place(&npc.spawns);
+        for dungeon in inside {
+            self.inside_npcs.entry(dungeon).or_default().insert(npc.id);
+        }
         let mut services = Vec::new();
         if npc.npc_flags & QuestieNpc::FLAG_INNKEEPER != 0 {
             services.push(Service::Innkeeper);
@@ -1277,19 +1594,20 @@ impl<'a> Converter<'a> {
         }
     }
 
-    /// Questie zone percentages → world positions.
-    fn place(&mut self, spawns: &ZoneSpawns) -> Vec<Position> {
+    /// Questie zone percentages → world positions, and the dungeons (by area) with spawns
+    /// inside.
+    fn place(&mut self, spawns: &ZoneSpawns) -> (Vec<Position>, BTreeSet<u16>) {
         let mut placed = Vec::new();
+        let mut inside = BTreeSet::new();
         for (&zone, points) in spawns {
             if let Some(dungeon) = self.dungeon_areas.get(&zone).copied() {
                 // Inside an instance: use the entrance, which is what travel time depends on.
-                for &(entrance_zone, x, y) in &dungeon.entrances {
-                    if let Some(position) = self.zone_position(entrance_zone, x, y)
-                        && !placed.contains(&position)
-                    {
-                        placed.push(position);
+                for position in self.entrances.get(&dungeon.area).into_iter().flatten() {
+                    if !placed.contains(position) {
+                        placed.push(*position);
                     }
                 }
+                inside.insert(dungeon.area);
                 self.report.spawns_at_dungeon_entrance += points.len();
                 continue;
             }
@@ -1316,7 +1634,7 @@ impl<'a> Converter<'a> {
                 }
             }
         }
-        placed
+        (placed, inside)
     }
 
     fn zone_position(&self, zone: u16, x: f32, y: f32) -> Option<Position> {
@@ -1329,6 +1647,170 @@ impl<'a> Converter<'a> {
             world_y as f32,
         ))
     }
+}
+
+/// The NPCs and objects these quests' objectives are done on (kill, talk, use on, drop or
+/// object source of an item, object to use) that have no spawns anywhere.
+/// A dungeon run a wing at a time, as one dungeon per wing (see [`model::WingOf`]).
+fn split_wings(
+    dataset: &Dataset,
+    whole: &model::Dungeon,
+    wings: &[&model::DungeonCorrection],
+    wing_levels: &BTreeMap<&str, LevelRange>,
+) -> Vec<model::Dungeon> {
+    let listed_npcs: BTreeSet<NpcId> = wings
+        .iter()
+        .filter_map(|wing| wing.wing_of.as_ref())
+        .flat_map(|wing| wing.npcs.iter().copied())
+        .collect();
+    let listed_objects: BTreeSet<ObjectId> = wings
+        .iter()
+        .filter_map(|wing| wing.wing_of.as_ref())
+        .flat_map(|wing| wing.objects.iter().copied())
+        .collect();
+    // What each of the dungeon's quests is done on, is given by or handed in to.
+    let touches: Vec<(QuestId, BTreeSet<NpcId>, BTreeSet<ObjectId>)> = whole
+        .quests
+        .iter()
+        .filter_map(|id| {
+            let quest = dataset.quests.get(id)?;
+            let (mut npcs, mut objects) = (BTreeSet::new(), BTreeSet::new());
+            for objective in &quest.objectives {
+                objective_targets(
+                    dataset,
+                    objective,
+                    &mut |npc| {
+                        npcs.insert(npc);
+                    },
+                    &mut |object| {
+                        objects.insert(object);
+                    },
+                );
+            }
+            for end in quest.starts.iter().chain(&quest.ends) {
+                match end {
+                    model::Endpoint::Npc(npc) => {
+                        npcs.insert(*npc);
+                    }
+                    model::Endpoint::Object(object) => {
+                        objects.insert(*object);
+                    }
+                    model::Endpoint::Item(_) => {}
+                }
+            }
+            Some((*id, npcs, objects))
+        })
+        .collect();
+    wings
+        .iter()
+        .filter_map(|correction| {
+            let wing = correction.wing_of.as_ref()?;
+            let own_npcs: BTreeSet<NpcId> = wing.npcs.iter().copied().collect();
+            let own_objects: BTreeSet<ObjectId> = wing.objects.iter().copied().collect();
+            let npcs: BTreeSet<NpcId> = whole
+                .npcs
+                .iter()
+                .copied()
+                .filter(|id| !listed_npcs.contains(id))
+                .chain(wing.npcs.iter().copied())
+                .filter(|id| dataset.npcs.contains_key(id))
+                .collect();
+            let objects: BTreeSet<ObjectId> = whole
+                .objects
+                .iter()
+                .copied()
+                .filter(|id| !listed_objects.contains(id))
+                .chain(wing.objects.iter().copied())
+                .filter(|id| dataset.objects.contains_key(id))
+                .collect();
+            let quests = touches
+                .iter()
+                .filter(|(_, npcs, objects)| {
+                    let in_listed =
+                        !npcs.is_disjoint(&listed_npcs) || !objects.is_disjoint(&listed_objects);
+                    let in_own = !npcs.is_disjoint(&own_npcs) || !objects.is_disjoint(&own_objects);
+                    !in_listed || in_own
+                })
+                .map(|(id, ..)| *id)
+                .collect();
+            Some(model::Dungeon {
+                id: correction.id,
+                name: correction.name.clone(),
+                entrances: whole.entrances.clone(),
+                levels: wing_levels
+                    .get(correction.name.as_str())
+                    .copied()
+                    .or(whole.levels),
+                raid: whole.raid,
+                quests,
+                npcs: npcs.into_iter().collect(),
+                objects: objects.into_iter().collect(),
+                run: Some(correction.run.clone()),
+            })
+        })
+        .collect()
+}
+
+/// What an objective is done on: the NPCs it kills, talks to or uses an item on, or that drop
+/// its items, and the objects it uses or that give its items.
+fn objective_targets(
+    dataset: &Dataset,
+    objective: &Objective,
+    npc: &mut dyn FnMut(NpcId),
+    object: &mut dyn FnMut(ObjectId),
+) {
+    match objective {
+        Objective::Kill { npc: id, .. }
+        | Objective::Talk { npc: id }
+        | Objective::UseOn { npc: id, .. } => npc(*id),
+        Objective::KillAny { npcs: ids, .. } => ids.iter().copied().for_each(npc),
+        Objective::Interact { object: id, .. } => object(*id),
+        Objective::Collect { item, .. } => {
+            for source in dataset.items.get(item).into_iter().flat_map(|i| &i.sources) {
+                match source {
+                    ItemSource::Drop { npc: id, .. } => npc(*id),
+                    ItemSource::Object { object: id, .. } => object(*id),
+                    ItemSource::Vendor { .. } => {}
+                }
+            }
+        }
+        Objective::Explore { .. }
+        | Objective::Escort { .. }
+        | Objective::Skill { .. }
+        | Objective::Cast { .. } => {}
+    }
+}
+
+fn spawnless_targets(
+    dataset: &Dataset,
+    quests: &[QuestId],
+) -> (BTreeSet<NpcId>, BTreeSet<ObjectId>) {
+    let mut npcs = BTreeSet::new();
+    let mut objects = BTreeSet::new();
+    let mut npc = |id: NpcId| {
+        if dataset
+            .npcs
+            .get(&id)
+            .is_some_and(|npc| npc.spawns.is_empty())
+        {
+            npcs.insert(id);
+        }
+    };
+    let mut object = |id: ObjectId| {
+        if dataset
+            .objects
+            .get(&id)
+            .is_some_and(|object| object.spawns.is_empty())
+        {
+            objects.insert(id);
+        }
+    };
+    for quest in quests.iter().filter_map(|id| dataset.quests.get(id)) {
+        for objective in &quest.objectives {
+            objective_targets(dataset, objective, &mut npc, &mut object);
+        }
+    }
+    (npcs, objects)
 }
 
 /// Questie's `friendlyToFaction` (`"A"`, `"H"`, `"AH"`) as factions.
@@ -1352,6 +1834,27 @@ fn quest_faction(required_races: u64) -> Option<Faction> {
         .iter()
         .all(|race| race.faction() == first)
         .then_some(first)
+}
+
+/// Reputations only one faction's players can earn (`Faction.dbc` ids): Stormwind, Ironforge,
+/// Darnassus, Gnomeregan Exiles, Wildhammer Clan and the Alliance's battleground sides ...
+const ALLIANCE_REPUTATIONS: [u32; 8] = [72, 47, 69, 54, 471, 509, 730, 890];
+/// ... and Orgrimmar, Thunder Bluff, Undercity, Darkspear Trolls and the Horde's.
+const HORDE_REPUTATIONS: [u32; 7] = [76, 81, 68, 530, 510, 729, 889];
+
+/// The faction a quest is for by the reputation it gives, when only one side's players can earn
+/// it: In Search of Thaelrid gives Darnassus's.
+fn reputation_faction(rewards: &[(u32, i32)]) -> Option<Faction> {
+    let gives = |ids: &[u32]| {
+        rewards
+            .iter()
+            .any(|(faction, amount)| *amount > 0 && ids.contains(faction))
+    };
+    match (gives(&ALLIANCE_REPUTATIONS), gives(&HORDE_REPUTATIONS)) {
+        (true, false) => Some(Faction::Alliance),
+        (false, true) => Some(Faction::Horde),
+        _ => None,
+    }
 }
 
 /// Whether an NPC with Questie's `friendlyToFaction` (`"A"`, `"H"`, `"AH"`) is friendly to
@@ -1684,6 +2187,7 @@ mod tests {
             breadcrumb_for: None,
             breadcrumbs: Vec::new(),
             required_max_level: None,
+            reputation_reward: Vec::new(),
         };
         let mut questie = QuestieDb::default();
         questie.quests.insert(7, quest);
@@ -1760,7 +2264,10 @@ mod tests {
             drops: &drops,
             area_to_ui_map: &area_to_ui_map,
             dungeons: &dungeons,
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
             corrections: &[],
+            hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -1838,7 +2345,10 @@ mod tests {
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
             dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
             corrections: &[],
+            hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -1879,7 +2389,10 @@ mod tests {
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::new(),
             dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
             corrections: &[],
+            hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -1893,6 +2406,270 @@ mod tests {
         assert_eq!(report.flight_hops_unknown_node, 2);
         let faction = dataset.taxi_nodes[&TaxiNodeId(21)].faction;
         assert_eq!(faction, Some(Faction::Horde));
+    }
+
+    /// Wailing Caverns (area 718) entered at (40%, 40%) of the 1000-yard zone, with a quest
+    /// sorted under it whose Deviate Ravager lives only inside, and a Deviate Coiler found both
+    /// inside and in the zone. With OpenMap, the entrance is its portal.
+    fn dungeon_inputs() -> (QuestieDb, ClientDump, BTreeMap<u16, Dungeon>) {
+        let (mut questie, dump) = inputs_fixture();
+        let mut quest = questie.quests[&7].clone();
+        quest.id = 8;
+        quest.name = "Deviate Eradication".to_owned();
+        quest.zone_or_sort = 718;
+        quest.pre_quest_group = Vec::new();
+        quest.objectives_text = vec!["Kill 7 Deviate Ravagers.".to_owned()];
+        quest.objectives = Objectives {
+            creatures: vec![
+                ObjectiveTarget {
+                    id: 30,
+                    text: None,
+                    icon: None,
+                },
+                ObjectiveTarget {
+                    id: 32,
+                    text: None,
+                    icon: None,
+                },
+            ],
+            ..Objectives::default()
+        };
+        questie.quests.insert(8, quest);
+        questie.npcs.insert(
+            30,
+            npc(30, "Deviate Ravager", 1, spawns(718, &[(-1.0, -1.0)])),
+        );
+        let mut coiler = spawns(718, &[(-1.0, -1.0)]);
+        coiler.extend(spawns(12, &[(12.0, 22.0)]));
+        questie
+            .npcs
+            .insert(31, npc(31, "Deviate Coiler", 1, coiler));
+        // No spawns at all, as QuestieDB has Lady Anacondra.
+        questie
+            .npcs
+            .insert(32, npc(32, "Lady Anacondra", 1, ZoneSpawns::new()));
+        // Imported only as a quest's target.
+        if let Some(quest) = questie.quests.get_mut(&7) {
+            quest.objectives.creatures.push(ObjectiveTarget {
+                id: 31,
+                text: None,
+                icon: None,
+            });
+        }
+        let dungeons = BTreeMap::from([(
+            718,
+            Dungeon {
+                area: 718,
+                name: "Wailing Caverns".to_owned(),
+                alt_areas: Vec::new(),
+                parent_zone: 12,
+                entrances: vec![(12, 40.0, 40.0)],
+            },
+        )]);
+        (questie, dump, dungeons)
+    }
+
+    #[test]
+    fn dungeons_get_their_portal_quests_and_what_is_found_inside() {
+        use crate::openmap::OpenMapInstance;
+        use crate::openmap::OpenMapWing;
+
+        let (questie, dump, dungeons) = dungeon_inputs();
+        let openmap = OpenMapData {
+            instances: vec![OpenMapInstance {
+                at: OpenMapSpot::World(0, 450.0, 420.0),
+                wings: vec![OpenMapWing {
+                    map: 43,
+                    name: "Wailing Caverns".to_owned(),
+                    raid: false,
+                    min_level: 15,
+                    max_level: 24,
+                }],
+            }],
+            ..OpenMapData::default()
+        };
+        let run = model::DungeonRun {
+            kills: 150,
+            mob_levels: LevelRange::new(17, 21),
+            source: Source::Manual,
+            note: String::new(),
+        };
+        let runs = [
+            model::DungeonCorrection {
+                id: DungeonId(718),
+                name: "Wailing Caverns".to_owned(),
+                run: run.clone(),
+                wing_of: None,
+            },
+            model::DungeonCorrection {
+                id: DungeonId(999),
+                name: "Nowhere".to_owned(),
+                run: run.clone(),
+                wing_of: None,
+            },
+        ];
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &dungeons,
+            instance_areas: &BTreeMap::from([(43, 718)]),
+            dungeon_runs: &runs,
+            corrections: &[],
+            hidden: &BTreeSet::new(),
+            dump: &dump,
+            openmap: Some(&openmap),
+        });
+        let portal = Position::new(MapId(0), 450.0, 420.0);
+        let caverns = &dataset.dungeons[&DungeonId(718)];
+        assert_eq!(caverns.entrances, vec![portal]);
+        assert_eq!(caverns.levels, Some(LevelRange::new(15, 24)));
+        assert!(!caverns.raid);
+        assert_eq!(caverns.quests, vec![QuestId(8)]);
+        assert_eq!(caverns.npcs, vec![NpcId(30), NpcId(31), NpcId(32)]);
+        assert_eq!(report.dungeon_spawnless, 1);
+        assert_eq!(caverns.run, Some(run));
+        assert!(dataset.quests[&QuestId(8)].has_tag(QuestTag::Dungeon));
+        // Spawns inside stand at the portal, the coiler's outside ones where they are.
+        assert_eq!(dataset.npcs[&NpcId(30)].spawns, vec![portal]);
+        assert_eq!(
+            dataset.npcs[&NpcId(31)].spawns,
+            vec![Position::new(MapId(0), 120.0, 220.0), portal]
+        );
+        assert!(caverns.is_inside(&portal));
+        assert_eq!(report.dungeon_portals, 1);
+        assert_eq!(report.dungeon_runs, 1);
+        assert_eq!(report.dungeon_runs_unmatched, vec!["Nowhere (dungeon 999)"]);
+    }
+
+    #[test]
+    fn a_dungeon_run_a_wing_at_a_time_is_a_dungeon_each() {
+        use crate::openmap::OpenMapInstance;
+        use crate::openmap::OpenMapWing;
+
+        let (mut questie, dump, dungeons) = dungeon_inputs();
+        // Quest 8 kills the ravagers (lower wing) and Lady Anacondra (upper); 9 only coilers,
+        // found all over; 10 only ravagers.
+        for (id, creatures) in [(9, vec![31]), (10, vec![30])] {
+            let mut quest = questie.quests[&8].clone();
+            quest.id = id;
+            quest.objectives.creatures = creatures
+                .into_iter()
+                .map(|id| ObjectiveTarget {
+                    id,
+                    text: None,
+                    icon: None,
+                })
+                .collect();
+            questie.quests.insert(id, quest);
+        }
+        let wing = |name: &str, min_level, max_level| OpenMapWing {
+            map: 43,
+            name: name.to_owned(),
+            raid: false,
+            min_level,
+            max_level,
+        };
+        let openmap = OpenMapData {
+            instances: vec![OpenMapInstance {
+                at: OpenMapSpot::World(0, 450.0, 420.0),
+                wings: vec![
+                    wing("Wailing Caverns - Upper", 15, 20),
+                    wing("Wailing Caverns - Lower", 20, 24),
+                ],
+            }],
+            ..OpenMapData::default()
+        };
+        let run = model::DungeonRun {
+            kills: 70,
+            mob_levels: LevelRange::new(17, 21),
+            source: Source::Manual,
+            note: String::new(),
+        };
+        let of = |npcs: Vec<u32>| {
+            Some(model::WingOf {
+                dungeon: DungeonId(718),
+                name: "Wailing Caverns".to_owned(),
+                npcs: npcs.into_iter().map(NpcId).collect(),
+                objects: Vec::new(),
+            })
+        };
+        let runs = [
+            model::DungeonCorrection {
+                id: DungeonId(718),
+                name: "Wailing Caverns - Upper".to_owned(),
+                run: run.clone(),
+                wing_of: of(vec![32]),
+            },
+            model::DungeonCorrection {
+                id: DungeonId(10001),
+                name: "Wailing Caverns - Lower".to_owned(),
+                run: run.clone(),
+                wing_of: of(vec![30]),
+            },
+        ];
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &dungeons,
+            instance_areas: &BTreeMap::from([(43, 718)]),
+            dungeon_runs: &runs,
+            corrections: &[],
+            hidden: &BTreeSet::new(),
+            dump: &dump,
+            openmap: Some(&openmap),
+        });
+        assert_eq!(report.dungeon_wings, 2);
+        assert_eq!(report.dungeon_runs, 2);
+        assert!(report.dungeon_runs_unmatched.is_empty());
+        let portal = Position::new(MapId(0), 450.0, 420.0);
+        let upper = &dataset.dungeons[&DungeonId(718)];
+        let lower = &dataset.dungeons[&DungeonId(10001)];
+        assert_eq!(upper.name, "Wailing Caverns - Upper");
+        assert_eq!(upper.levels, Some(LevelRange::new(15, 20)));
+        assert_eq!(lower.levels, Some(LevelRange::new(20, 24)));
+        for wing in [upper, lower] {
+            assert_eq!(wing.entrances, vec![portal]);
+            assert_eq!(wing.run, Some(run.clone()));
+        }
+        // Each its own boss, and the coilers listed for neither in both.
+        assert_eq!(upper.npcs, vec![NpcId(31), NpcId(32)]);
+        assert_eq!(lower.npcs, vec![NpcId(30), NpcId(31)]);
+        // A quest on both wings' bosses in both, one on the coilers in both, one on the
+        // ravagers in the lower alone.
+        assert_eq!(upper.quests, vec![QuestId(8), QuestId(9)]);
+        assert_eq!(lower.quests, vec![QuestId(8), QuestId(9), QuestId(10)]);
+    }
+
+    #[test]
+    fn without_openmap_a_dungeon_is_entered_where_questie_says() {
+        let (questie, dump, dungeons) = dungeon_inputs();
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &dungeons,
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
+            corrections: &[],
+            hidden: &BTreeSet::new(),
+            dump: &dump,
+            openmap: None,
+        });
+        let caverns = &dataset.dungeons[&DungeonId(718)];
+        let entrance = Position::new(MapId(0), 400.0, 400.0);
+        assert_eq!(caverns.entrances, vec![entrance]);
+        assert_eq!(caverns.levels, None);
+        assert_eq!(caverns.run, None);
+        assert_eq!(dataset.npcs[&NpcId(30)].spawns, vec![entrance]);
+        assert_eq!(report.dungeon_portals, 0);
     }
 
     #[test]
@@ -1930,6 +2707,7 @@ mod tests {
         let openmap = OpenMapData {
             nodes: BTreeMap::from([(21, node("Kargath", 0.0)), (75, node("Thorium", 900.0))]),
             paths: vec![path(75, 21, 2100.0), path(21, 75, 2000.0)],
+            instances: Vec::new(),
             transports: vec![OpenMapTransport {
                 kind: "zeppelin".to_owned(),
                 route: "Grom'gol - Orgrimmar".to_owned(),
@@ -1946,7 +2724,10 @@ mod tests {
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::new(),
             dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
             corrections: &[],
+            hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: Some(&openmap),
         });
@@ -1976,6 +2757,47 @@ mod tests {
     }
 
     #[test]
+    fn a_quest_without_races_is_for_the_side_whose_reputation_it_gives() {
+        let (mut questie, dump) = inputs_fixture();
+        // In Search of Thaelrid: no race mask, an Argent Dawn giver friendly to both, and
+        // Argent Dawn and Darnassus reputation. Only the Alliance can earn Darnassus's.
+        questie.quests.get_mut(&7).expect("quest").reputation_reward = vec![(529, 150), (69, 150)];
+        let mut horde = questie.quests[&7].clone();
+        horde.id = 8;
+        horde.reputation_reward = vec![(530, 25), (2787, 100)];
+        let mut both = questie.quests[&7].clone();
+        both.id = 9;
+        both.reputation_reward = vec![(529, 150)];
+        questie.quests.extend([(8, horde), (9, both)]);
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
+            corrections: &[],
+            hidden: &BTreeSet::new(),
+            dump: &dump,
+            openmap: None,
+        });
+        let races = |id| dataset.quests[&QuestId(id)].requirements.races.clone();
+        assert!(
+            !races(7).is_empty()
+                && races(7)
+                    .iter()
+                    .all(|race| race.faction() == Faction::Alliance)
+        );
+        assert!(
+            !races(8).is_empty() && races(8).iter().all(|race| race.faction() == Faction::Horde)
+        );
+        assert!(races(9).is_empty(), "Argent Dawn alone: anyone");
+        assert_eq!(report.factions_from_reputation, 2);
+    }
+
+    #[test]
     fn friendly_targets_the_text_asks_to_kill_stay_kills() {
         let (mut questie, dump) = inputs_fixture();
         questie.quests.get_mut(&7).expect("quest").required_races = 1;
@@ -1988,7 +2810,10 @@ mod tests {
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
             dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
             corrections: &[],
+            hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2025,7 +2850,10 @@ mod tests {
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
             dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
             corrections: &[],
+            hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2086,7 +2914,10 @@ mod tests {
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
             dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
             corrections: &[],
+            hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2095,6 +2926,53 @@ mod tests {
             [QuestId(7)]
         );
         assert_eq!(report.skipped_events, 4);
+    }
+
+    #[test]
+    fn quests_questie_hides_and_their_follow_ups_are_left_out() {
+        let (mut questie, dump) = inputs_fixture();
+        let base = questie.quests[&7].clone();
+        // A Season of Discovery mission Questie hides on Forever, a quest after it, and one
+        // that needs it or another quest.
+        let quest = |id: u32, name: &str, after: Vec<u32>| QuestieQuest {
+            id,
+            name: name.to_owned(),
+            pre_quest_group: after,
+            ..base.clone()
+        };
+        let mut either = quest(8, "Either Way", Vec::new());
+        either.pre_quest_single = vec![81730, 7];
+        for quest in [
+            quest(81730, "Duskwood Mission I: Defeat Worgen", Vec::new()),
+            quest(81731, "Duskwood Mission II: Defeat Ogres", vec![81730]),
+            quest(7, "Kobold Camp Cleanup", Vec::new()),
+            either,
+        ] {
+            questie.quests.insert(quest.id, quest);
+        }
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
+            corrections: &[],
+            hidden: &BTreeSet::from([81730]),
+            dump: &dump,
+            openmap: None,
+        });
+        assert_eq!(
+            dataset.quests.keys().copied().collect::<Vec<_>>(),
+            [QuestId(7), QuestId(8)]
+        );
+        assert_eq!(
+            dataset.quests[&QuestId(8)].prerequisites.any_of,
+            [QuestId(7)]
+        );
+        assert_eq!(report.skipped_hidden, 2);
     }
 
     #[test]
@@ -2120,7 +2998,10 @@ mod tests {
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
             dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
             corrections: &[],
+            hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });

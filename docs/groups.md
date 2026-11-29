@@ -5,12 +5,12 @@ next. Plans for a fixed group of
 different characters leveling together, the way a multiboxer plays two accounts. The first pair
 to plan for is a Tauren Druid and an Orc Rogue.
 
-## What's wrong with group size today
+## What was wrong with group size
 
-`group_size` treats the group as copies of one character: same race, class, level and quests.
-Kill time is divided by size × 0.85, kill XP is split evenly, and drop quests need size × the
-items. That fits a friend on the same route, not two different characters. Characters in a
-static group differ in:
+`group_size` (gone now) treated the group as copies of one character: same race, class, level
+and quests. Kill time was divided by size × 0.85, kill XP was split evenly, and drop quests
+needed size × the items. That fit a friend on the same route, not two different characters.
+Characters in a static group differ in:
 
 - **class:** trainers, class quests, kill speed;
 - **race:** race quests;
@@ -27,7 +27,8 @@ static group differ in:
   [Starting apart](#starting-apart).
 - **Always together.** The group has one position and one clock. A step only one character
   needs, like its trainer or its class quest, is done with the others along, helping with kills.
-- **A guide per character.** Each client runs RestedXP with its own guide, in the same order.
+- **One guide for the group.** Each client runs the same RestedXP guide, each character seeing
+  its own steps; a guide per character when RestedXP can't tell two apart.
 - **The main comes first.** The first character is the one played from: the group starts where
   it is, and its guide leads.
 - One faction, up to 5 characters (a party).
@@ -40,10 +41,11 @@ baseline must not move. `group_size` goes away; copies are a group of identical 
 
 | Shared | Per character |
 |---|---|
-| Time, position, spawns cleared | Level, XP, rested XP, quest log, completed quests, trained level, professions and skills, known flight points, hearthstone bind and cooldown |
+| Time, position, spawns cleared, who is off alone (`away`) | Level, XP, rested XP, quest log, completed quests, trained level, professions and skills, known flight points, hearthstone bind and cooldown, dungeons run |
 
-`Settings` gets `members`, each with a name, race, class, start level, rested XP, professions,
-materials on hand and flight access. The start position stays shared.
+`Settings` gets `members`, each with a race, class, start level, rested XP, professions,
+materials on hand and flight access. The start position and how dungeons are run
+(`dungeon_runs`) stay shared.
 
 ## Steps apply to whoever they can
 
@@ -62,6 +64,8 @@ who that was. A step that applies to no one is an error, like any impossible ste
 | Hearth | Everyone. Needs one shared bind and every hearthstone ready |
 | Go to | The group |
 | Abandon | Everyone with it in their log |
+| Dungeon | Everyone: the group runs it together |
+| Alone | The one character it names; the others wait until everyone hearths |
 
 ## Rules
 
@@ -146,14 +150,23 @@ were, byte for byte.
 - **The Markdown guide** lists every step once, with who does it in front when not everyone
   does ("Rogue: Turn in **Report to Sen'jin Village**"), and everyone's level at the end. The
   web page's step list reads the same.
-- **RestedXP:** both accounts load the same AddOns folder, so `Guide.lua` registers every
-  character's guide, shown only for its class (`<< Horde Rogue`) when no one else in the group
-  has it **(verify in game)**. Each is named short for RestedXP's header, the character first
-  and its own levels: "Rogue & Druid 14-19 v1", " (1/2)" after it for a part; a split group's
-  guide alone is "Rogue alone 1-6 v1". The plan's own name is in the Markdown guide and the
-  files. Each character gets its own guide
-  strings: `wgm plan --restedxp` writes `guide-string-druid.txt` and `guide-string-rogue.txt`
-  (`-1`, `-2`, ... for parts), and the web page a copy button each ("Copy Rogue's guide").
+- **RestedXP, one guide for the group** (`Guide::group_parts`), when RestedXP can tell each
+  character apart by class, or race and class ("Undead Mage"; Skyborne's race name isn't
+  known): a step the same in every character's guide is written once (its predicted level the
+  main's), and a step that differs once per character, shown only to it (`step << Rogue`, which
+  RestedXP leaves out when loading the guide for anyone else): the rogue's training for the
+  rogue, its `+Rogue:` wait for the druid. The guide shows for all of them (`<< Horde
+  Druid/Horde Rogue`), named with the main first: "Druid & Rogue 14-19 v1", or for a dungeon
+  alone "Paladin & Mage: Wailing Caverns now v1" (`Guide::title`). One string to import in
+  every character's game: `wgm plan --restedxp` writes `guide-string.txt` (`-1`, `-2`, ... for
+  parts) and the web page one copy button, saying so **(verify in game)**.
+- **RestedXP, a guide each**, when two can't be told apart (two Orc Rogues) or for a split
+  group: `Guide.lua` registers every character's guide, shown only for its class (`<< Horde
+  Rogue`) when no one else in the group has it. Each is named short for RestedXP's header, the
+  character first and its own levels: "Rogue & Druid 14-19 v1", " (1/2)" after it for a part; a
+  split group's guide alone is "Rogue alone 1-6 v1". The plan's own name is in the Markdown
+  guide and the files. Each character gets its own guide strings: `guide-string-rogue-1.txt`
+  and so on, and the web page a copy button each ("Copy Rogue 1's guide").
 
 ## Starting conditions
 
@@ -183,16 +196,15 @@ were, byte for byte.
   string, Remove, and Add a character. Pasted characters start as they are, new ones at level
   1, all where the main is (`sim::group_settings_from` and `restore_group` take an optional
   snapshot per character). Professions are the first character's. The guide is named for
-  everyone ("Tauren Hunter and Tauren Warrior 1-20"), and each character gets its own copy
-  button.
+  everyone ("Tauren Hunter and Tauren Warrior 1-20"), with one copy button for the group's
+  guide, or one per character when RestedXP can't tell them apart (see Guides).
 
 ## Hard cases, for later
 
-- **Route quality for mixed pairs.** The 6-12 pair takes 5:14. Each trains at its own class's
-  trainers, now with trips when overdue (planner.md, class training): the druid in Bloodhoof
-  (8) and Thunder Bluff (10), the rogue at Razor Hill (6, 10) and on Zephras Isle (9). The
-  route goes back and forth between Durotar and Mulgore, and visits Zephras Isle for its
-  quests. Before training trips it took 4:39, but the druid never trained, and nothing counted
+- **Route quality for mixed pairs.** The 6-12 pair takes 4:54:44 (the baseline, without
+  navigation graphs), training at 6, 8, 9 and 12 between them. Each trains at its own class's
+  trainers, now with trips when overdue (planner.md, class training). The route goes back and
+  forth between Durotar and Mulgore, and visits Zephras Isle for its quests. Before training trips it took 4:39, but the druid never trained, and nothing counted
   what that costs. Some of the rest is real (the druid hasn't done the Valley of Trials chain,
   they share no flight point, their hearthstones differ until they bind), some is the greedy
   planner taking another road.
@@ -224,6 +236,8 @@ anyway.
   training due at its class's trainer, its quests to hand in there or whose objectives are all
   there, and quests to take there that go on from one just handed in or are done there. It
   goes when that trains, does a pinned quest (a class quest), or its XP beats the threshold.
+  While a dungeon block is on, only the block's quests: a dungeon now has no others (the mage
+  went off to Orgrimmar for Meal Appeal in the middle of Blackfathom Deeps).
 - **Hearthing for them:** with such errands waiting, the group also hearths when that costs
   the next step at most a minute (`DETOUR_HEARTH_SECONDS`), not only when it saves three.
 - **Alone too:** a solo druid stops in Moonglade before hearthing, and a mage in a city.
@@ -254,15 +268,15 @@ Valley of Trials.
   character's time alone; meeting late keeps the runs safe.
 - **Danger** **(verify)**: mobs 5 or more levels above a runner (red to it), within 20 yards of
   its way, not friendly to the faction, with no services and giving or taking no quests. A
-  way past 10 such spawns is too dangerous (`DANGER_SPAWNS`): a few strays can be steered
+  way past 10 or more such spawns is too dangerous (`DANGER_SPAWNS`): a few strays can be steered
   around, a road lined with them can't. The planner takes the quickest safe meeting, or the
   least dangerous when none is safe. Spawns have no height, so mobs in a cave under the way
   count: Wailing Caverns' outer cave lies under the Lushwater Oasis.
 - **Guides:** the Markdown guide has a "Where to meet" table (every meeting tried, its times and
   the mobs that make it dangerous), then each character alone ("Druid alone, from Mulgore
   44.5, 77.6", its last step "Run to meet the **Rogue**"), then the group ("Together, from
-  Durotar 39.7, 29.2"). Each character's RestedXP guide is its part alone ("... v1 (Druid,
-  alone)", shown for its class, ending ">>Meet the Rogue here") going on to its part together
+  Durotar 39.7, 29.2"). Each character's RestedXP guide is its part alone ("Druid alone 1-10
+  v1", shown for its class, ending ">>Meet the Rogue here") going on to its part together
   (`#next`); `guide-string-druid-1.txt` is the part alone. Predictions are written for both:
   `predictions-druid-alone.ron` and `predictions-druid.ron`. `wgm plan --out` and `--compare`
   refuse a split plan, which has more than one route.
@@ -271,11 +285,13 @@ Valley of Trials.
   table, one list numbered on from section to section (each character alone, then together)
   and one map of it all; each character's copy buttons say which part is alone ("Copy Druid's
   part 1 of 2: alone, levels 1–10"). The progress bar counts the meetings tried.
-- **Effect:** the Tauren Druid and Orc Rogue 1-12 take 8:04 in all: the druid 2:43 and the
-  rogue 2:40 alone to level 10, the druid's 10-minute run to the rogue in Durotar, then 2:32
-  together. By the quick plans that meeting takes 8:18, and meeting at once 7:38 (the druid
-  running to the Valley of Trials at level 1), but past 48 red mobs in the Barrens; at 6, 22.
-  Planned in 15 s on the dataset without navigation graphs, 1:45 with them.
+- **Effect:** the Tauren Druid and Orc Rogue 1-12 take 8:15:33 in all on the dataset without
+  navigation graphs (the baseline), meeting at level 10 in Durotar, the druid running to the
+  rogue. Over the graphs (2026-11-29) they meet at level 8 in Thunder Bluff instead, the rogue
+  running there, 7:29:41 in all: the druid's run to Durotar had been a straight line over the
+  mountains, timed far too short, until routes searched the graph as far as it takes. Planned
+  in 3¾ minutes over the graphs. When first built, meeting at once (the druid running to the
+  Valley of Trials at level 1) went past 48 red mobs in the Barrens.
 
 ## Build order
 

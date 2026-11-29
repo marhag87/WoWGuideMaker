@@ -83,10 +83,23 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
   effort and the Scourge Invasion are one-off world events that aren't running on Forever:
   left out too, by category (one of them, Message from the Supreme Magister, is a Forever
   quest). 210 quests in the current build (327 with the repeatable ones).
-- **Rewards.** Not in Questie. Empty for now.
+- **Quests not in Forever** are left out too. QuestieDB's Forever data still has quests from
+  Season of Discovery (the Nightmare Incursion missions, "Duskwood Mission I: Defeat Worgen",
+  and its own profession quests), duplicates, quests never finished ("<NYI>") and ones Forever
+  replaced (the Khan quests in Desolace). The Questie addon, not QuestieDB, keeps the list of
+  quests it hides: `Database/Corrections/QuestieQuestBlacklist.lua`, read from the `Questie`
+  folder next to QuestieDB's (or `--questie-addon`). Each entry is a condition on the client
+  (`[81730] = not Questie.IsSoD`); `questie::blacklist` evaluates them as Questie does on
+  Forever (its own project with Era's content: not Classic, not any season), without running
+  anything. `true` hides the quest; `HIDE_ON_MAP` only keeps its start off the map, so those
+  quests stay. Quests that need a hidden one first go too, and any entry it can't evaluate is
+  kept and named in the import report. 156 quests in the current build (233 counting
+  repeatable and unplayable ones). Without the file the import warns, and keeps them all.
+- **Rewards.** Not in Questie, apart from reputation (read only to tell a quest's faction, see
+  below). Empty for now, but for the profession books in the quest corrections.
 - **Elite and dungeon tags.** Not stored as such:
   - Elite: a kill target has elite rank. Such quests get `suggested_group: 2`.
-  - Dungeon: the quest's zone is a dungeon area.
+  - Dungeon: the quest's zone is a dungeon area. The dungeon lists it in its `quests`.
 
 ### Timed quests
 
@@ -112,6 +125,13 @@ dungeons.
 - **Classes:** Classic `classKeys` bits.
 - **Unplayable quests:** quests whose masks match no playable race or class (e.g. TBC-only
   races) are skipped.
+- **No race mask, one side's reputation:** QuestieDB gives some of one faction's quests no race
+  mask. In Search of Thaelrid, from an Argent Dawn NPC in Darnassus who is friendly to both,
+  sent a Horde group there. A quest without a mask that gives reputation only one side can earn
+  (Stormwind, Ironforge, Darnassus, Gnomeregan Exiles, Wildhammer Clan and the Alliance's
+  battleground sides; Orgrimmar, Thunder Bluff, Undercity, Darkspear Trolls and the Horde's;
+  `reputationReward`, key 26) is that side's races. The import report counts them: 11 in the
+  current build (Winds in the Desert and Securing the Lines among them, for the Horde).
 
 ## QuestieDB support files
 
@@ -126,6 +146,7 @@ built on `full_moon`). It never runs code.
 | `DropTables/itemDropCorrections.lua` | Manual drop % corrections |
 | `Zones/areaIdToUiMapId.lua` | Questie zone (AreaTable id) → UiMap id |
 | `Zones/dungeons.lua` | Dungeon areas and entrance locations |
+| `Zones/instanceIdToAreaId.lua` | Instance map id → area id (zone names from `src/corrections/enum/zones.lua`), to match OpenMap's dungeon entrances |
 
 - **Drop priority:** manual correction, then Wowhead, then cmangos.
 - **Drops without a rate:** Questie lists the NPC as a dropper but has no rate.
@@ -154,8 +175,41 @@ The addon is in `addon/WoWGuideMakerDump`; see its README. It records three thin
   - Path lengths are straight-line distances (`Heuristic`) until flight times are measured.
 
 Spawns inside dungeons (Questie's `{-1, -1}`) are placed at the dungeon's entrance. That is
-what travel time depends on. Spawns listed twice at exactly the same spot are kept once (421 in
-the current build, mostly herbs and ores).
+what travel time depends on. The dungeon lists those NPCs and objects as found inside: the
+simulator kills, loots and uses them only on a run (see simulation.md), never at the entrance.
+Spawns listed twice at exactly the same spot are kept once (421 in the current build, mostly
+herbs and ores).
+
+### Dungeons
+
+A dungeon per entry of QuestieDB's `Zones/dungeons.lua` (by area id, with its wings' areas):
+
+- **Entrance:** OpenMap's instance entrance (`Places.lua`, from the client's tables: the spot
+  by the portal a ghost returns to), matched by instance map id through QuestieDB's
+  `Zones/instanceIdToAreaId.lua` (its zone names from `src/corrections/enum/zones.lua`).
+  Without OpenMap, QuestieDB's entrances, which are often the way in from the zone (Wailing
+  Caverns' cave mouth on the mound).
+- **Levels and raids:** from OpenMap's wings (the group finder's levels; several wings share
+  one dungeon's area, like Scarlet Monastery's four).
+- **Quests:** QuestieDB's quests sorted under the dungeon's areas.
+- **Inside:** NPCs and objects with spawns in its areas, and its quests' targets that have no
+  spawns anywhere (Lady Anacondra; the import report counts them).
+- **Run:** hand-made in `data/forever/dungeons.ron`: how many mobs a full clear by a group of
+  five kills, and their levels. All rough guesses (`Heuristic`) for now. How long a run takes
+  isn't data: it's the player's setting, an hour unless set (the player: "assume all dungeons
+  take 1 hour by default, make it an input field"). The name there must match QuestieDB's; the
+  import report lists runs that match no dungeon.
+- **Wings run on their own** (Scarlet Monastery): QuestieDB has one dungeon, with everything
+  inside in its one area (the bosses' spawns are all `[796] = {{-1, -1}}`), but the wings are
+  far apart in level. `dungeons.ron` has an entry per wing, `wing_of` the dungeon, listing what
+  is in that wing only, by hand: the bosses, Vorrel Sengutz and the Library's books. The import
+  makes each wing a dungeon: the Graveyard keeps QuestieDB's id (796), the Library, Armory and
+  Cathedral take the ids QuestieDB gives them in `subZoneToParentZone.lua` (10008, 10009,
+  10010); the names are OpenMap's, for each wing's levels; the entrance is the dungeon's; the
+  NPCs and objects inside listed for no wing (Scarlet trash) are in every wing; and the
+  dungeon's quests go with each wing whose listed NPCs and objects they are done on, given by or
+  handed in to, or with every wing when none are listed (Hearts of Zeal drops from every
+  wing's bosses and trash). The import report counts the wings.
 
 Deprecated client nodes (named `zzOLD…`) are dropped.
 
@@ -168,7 +222,7 @@ replace the dump's partial flight network.
 | File | Gives |
 |---|---|
 | `Data/Forever/FlightData.lua` | Every flight node and every direct path, with its length along the actual flight curve (`Source::OpenMap`) |
-| `Data/Forever/Places.lua` | Boats, zeppelins and airships, dock to dock, with a faction when one-sided. Also dungeon entrances with level ranges (not imported yet). Docks have no height: where a zeppelin or airship is boarded comes from the client's geometry (`wgm terrain docks`, see pathfinding.md) |
+| `Data/Forever/Places.lua` | Boats, zeppelins and airships, dock to dock, with a faction when one-sided. Docks have no height: where a zeppelin or airship is boarded comes from the client's geometry (`wgm terrain docks`, see pathfinding.md). Also dungeon entrances with their wings and level ranges (see [Dungeons](#dungeons)) |
 | `SavedVariables/OpenMap.lua` (`--openmap-saved`) | Flight times OpenMap measured for direct legs you flew, keyed by node names |
 
 - **Cross-check:** the dump's recorded hops must all appear in OpenMap's network. The report

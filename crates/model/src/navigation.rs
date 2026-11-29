@@ -278,8 +278,8 @@ pub struct Pruned {
 /// What routing over the graph has worked out, kept for the next query.
 #[derive(Default)]
 pub struct NavMemo {
-    /// Lengths and seconds riding (links) by pair of sample spots (`None`: no way).
-    pub lengths: HashMap<(u64, u64), Option<(f32, f32)>>,
+    /// Ways searched, by pair of sample spots.
+    pub ways: HashMap<(u64, u64), SpotWay>,
     /// Per node, which island of the graph it's on (nodes joined by edges either way).
     pub islands: Option<Vec<u32>>,
     /// Per node, whether a main part of the graph reaches it, and whether it reaches one
@@ -287,6 +287,55 @@ pub struct NavMemo {
     pub main: Option<(Vec<bool>, Vec<bool>)>,
     /// Per node, whether it's a portal of an open cluster ([`NavCluster::open`]).
     pub open: Option<Vec<bool>>,
+    /// Landmarks for searches' estimates, worked out on first use ([`Landmarks`]).
+    pub landmarks: Option<Rc<Landmarks>>,
+}
+
+/// Nodes far apart, and the cost from each to every node and from every node to each, so a
+/// search can tell how much at least is left (`travel`'s searches, "ALT": A*, landmarks,
+/// triangle inequality). Costs are whole yards, rounded; [`Landmarks::UNKNOWN`] where there is
+/// no way or it doesn't fit.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Landmarks {
+    /// The landmark nodes.
+    pub nodes: Vec<u32>,
+    /// `from[node * nodes.len() + landmark]`: from the landmark to the node.
+    pub from: Vec<u16>,
+    /// `to[node * nodes.len() + landmark]`: from the node to the landmark.
+    pub to: Vec<u16>,
+}
+
+impl Landmarks {
+    pub const UNKNOWN: u16 = u16::MAX;
+
+    /// The cost from landmark `landmark` to `node`, if known.
+    pub fn from(&self, node: u32, landmark: usize) -> Option<f32> {
+        self.at(&self.from, node, landmark)
+    }
+
+    /// The cost from `node` to landmark `landmark`, if known.
+    pub fn to(&self, node: u32, landmark: usize) -> Option<f32> {
+        self.at(&self.to, node, landmark)
+    }
+
+    fn at(&self, table: &[u16], node: u32, landmark: usize) -> Option<f32> {
+        let cost = *table.get(node as usize * self.nodes.len() + landmark)?;
+        (cost != Self::UNKNOWN).then(|| f32::from(cost))
+    }
+}
+
+/// The way between two sample spots, as searched ([`NavMemo::ways`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpotWay {
+    /// Its length, the seconds it rides (links), and the portals it turns at: good for any
+    /// search limit.
+    Found {
+        length: f32,
+        riding: f32,
+        turns: Rc<[u32]>,
+    },
+    /// None within this cost: a search with a higher limit may still find one.
+    NoneWithin(f32),
 }
 
 /// Shared by every network that routes over the graph.
@@ -295,7 +344,7 @@ pub struct NavCache(pub Rc<RefCell<NavMemo>>);
 
 impl fmt::Debug for NavCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "NavCache({} lengths)", self.0.borrow().lengths.len())
+        write!(f, "NavCache({} ways)", self.0.borrow().ways.len())
     }
 }
 

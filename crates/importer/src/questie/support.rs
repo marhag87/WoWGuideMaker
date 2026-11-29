@@ -168,6 +168,53 @@ pub fn area_to_ui_map(source: &str) -> Result<BTreeMap<u16, u32>, LuaError> {
     Ok(base)
 }
 
+/// Reads `Zones/instanceIdToAreaId.lua`: instance map id → AreaTable id, for matching
+/// OpenMap's dungeon entrances (by instance) to QuestieDB's dungeons (by area). The table names
+/// most areas `ZoneDB.zoneIDs.NAME`; their numbers come from `src/corrections/enum/zones.lua`
+/// (`constants.zoneIDs = { NAME = id, ... }`) and replace the names before reading.
+pub fn instance_areas(instances: &str, zone_ids: &str) -> Result<BTreeMap<u16, u16>, LuaError> {
+    let small = |value: &Value| lua::int(value).and_then(|id| u16::try_from(id).ok());
+    let mut names = BTreeMap::new();
+    for assignment in lua_literal::assignments(zone_ids)? {
+        if assignment.target != "constants.zoneIDs" {
+            continue;
+        }
+        for (name, id) in lua::pairs(&assignment.value) {
+            if let (Some(name), Some(id)) = (lua::text(&name), small(id)) {
+                names.insert(name.into_owned(), id);
+            }
+        }
+    }
+    const NAMED: &str = "ZoneDB.zoneIDs.";
+    let mut source = String::with_capacity(instances.len());
+    let mut rest = instances;
+    while let Some(at) = rest.find(NAMED) {
+        source.push_str(&rest[..at]);
+        let after = &rest[at + NAMED.len()..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        match names.get(&after[..end]) {
+            Some(id) => source.push_str(&id.to_string()),
+            None => source.push_str("nil"),
+        }
+        rest = &after[end..];
+    }
+    source.push_str(rest);
+    let mut found = BTreeMap::new();
+    for assignment in lua_literal::assignments(&source)? {
+        if assignment.target != "ZoneDB.instanceIdToAreaId" {
+            continue;
+        }
+        for (instance, area) in lua::pairs(&assignment.value) {
+            if let (Some(instance), Some(area)) = (small(&instance), small(area)) {
+                found.insert(instance, area);
+            }
+        }
+    }
+    Ok(found)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dungeon {
     /// AreaTable id of the dungeon.
@@ -250,6 +297,31 @@ mod tests {
         assert_eq!(found[&209].alt_areas, vec![10014, 10015]);
         assert_eq!(found[&209].entrances, vec![(130, 44.8, 67.8)]);
         assert!(found[&717].alt_areas.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reads_instance_areas_by_their_zone_names() -> TestResult {
+        let zones = r#"
+            local _, LibQuestieDB = ...
+            local constants = LibQuestieDB.Enum
+            constants.zoneIDs = {
+              WAILING_CAVERNS = 718,
+              WAILING_CAVERNS_ENTRANCE = 6511,
+              SHADOWFANG_KEEP = 209,
+            }
+        "#;
+        let instances = r#"
+            local ZoneDB = QuestieLoader:ImportModule("ZoneDB")
+            ZoneDB.instanceIdToAreaId = {
+                [33] = ZoneDB.zoneIDs.SHADOWFANG_KEEP,
+                [43] = ZoneDB.zoneIDs.WAILING_CAVERNS,
+                [44] = ZoneDB.zoneIDs.UNKNOWN_PLACE,
+                [2959] = 16544, -- City of Dalaran
+            }
+        "#;
+        let found = instance_areas(instances, zones)?;
+        assert_eq!(found, BTreeMap::from([(33, 209), (43, 718), (2959, 16544)]));
         Ok(())
     }
 

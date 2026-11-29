@@ -1,0 +1,225 @@
+// Dungeon runs: what a full clear kills, for a group of five at the dungeon's level, clearing it
+// for every quest inside. `wgm import` adds these to the dungeons QuestieDB lists (by area id;
+// the name must match QuestieDB's). Dungeons without a run here aren't planned. How long a run
+// takes is the player's setting, the same for every dungeon: an hour unless set
+// (`sim::DungeonRuns`, the web page's "Minutes at a dungeon").
+//
+// All rough guesses (Heuristic) to start with: replace them with the kills of real runs. Dungeon
+// mobs are elites; `mob_levels` is the trash and bosses together.
+[
+    (
+        id: 2437,
+        name: "Ragefire Chasm",
+        run: (
+            kills: 70,
+            mob_levels: (min: 13, max: 16),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear.",
+        ),
+    ),
+    (
+        id: 718,
+        name: "Wailing Caverns",
+        run: (
+            kills: 150,
+            mob_levels: (min: 17, max: 21),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear, the four Fanglords, Verdan and Mutanus.",
+        ),
+    ),
+    (
+        id: 1581,
+        name: "The Deadmines",
+        run: (
+            kills: 160,
+            mob_levels: (min: 16, max: 21),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Edwin VanCleef.",
+        ),
+    ),
+    (
+        id: 209,
+        name: "Shadowfang Keep",
+        run: (
+            kills: 120,
+            mob_levels: (min: 18, max: 26),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Archmage Arugal.",
+        ),
+    ),
+    (
+        id: 719,
+        name: "Blackfathom Deeps",
+        run: (
+            kills: 120,
+            mob_levels: (min: 20, max: 27),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Aku'mai.",
+        ),
+    ),
+    (
+        id: 717,
+        name: "The Stockade",
+        run: (
+            kills: 90,
+            mob_levels: (min: 22, max: 26),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear.",
+        ),
+    ),
+    (
+        id: 721,
+        name: "Gnomeregan",
+        run: (
+            kills: 200,
+            mob_levels: (min: 24, max: 32),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Mekgineer Thermaplugg.",
+        ),
+    ),
+    (
+        id: 491,
+        name: "Razorfen Kraul",
+        run: (
+            kills: 150,
+            mob_levels: (min: 24, max: 30),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Charlga Razorflank.",
+        ),
+    ),
+    // Scarlet Monastery a wing at a time: QuestieDB has it as one dungeon, everything inside in
+    // one area, but its wings are far apart in level and its quests span them (the player: "very
+    // spread out in level range but have quests that span all wings"). Each wing is a dungeon of
+    // its own: the Graveyard keeps QuestieDB's id, the others take QuestieDB's ids for them
+    // (`subZoneToParentZone.lua`); the names are OpenMap's, for their levels. `npcs` and
+    // `objects` are what is in that wing only, by hand: the bosses, Vorrel Sengutz and the
+    // Library's books. The rest inside (Scarlet trash) is in every wing.
+    (
+        id: 796,
+        name: "Scarlet Monastery - Graveyard",
+        run: (
+            kills: 90,
+            mob_levels: (min: 26, max: 36),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Bloodmage Thalnos.",
+        ),
+        wing_of: Some((
+            dungeon: 796,
+            name: "Scarlet Monastery",
+            // Interrogator Vishas, Bloodmage Thalnos, Vorrel Sengutz, Fallen Champion,
+            // Ironspine, Azshir the Sleepless.
+            npcs: [3983, 4543, 3981, 6488, 6489, 6490],
+        )),
+    ),
+    (
+        id: 10008,
+        name: "Scarlet Monastery - Library",
+        run: (
+            kills: 80,
+            mob_levels: (min: 33, max: 37),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Arcanist Doan.",
+        ),
+        wing_of: Some((
+            dungeon: 796,
+            name: "Scarlet Monastery",
+            // Houndmaster Loksey, Arcanist Doan.
+            npcs: [3974, 6487],
+            // Compendium of the Fallen, Mythology of the Titans, Beginnings of the Undead
+            // Threat, Rituals of Power.
+            objects: [19283, 19284, 20726, 103664],
+        )),
+    ),
+    (
+        id: 10009,
+        name: "Scarlet Monastery - Armory",
+        run: (
+            kills: 80,
+            mob_levels: (min: 34, max: 40),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Herod.",
+        ),
+        wing_of: Some((
+            dungeon: 796,
+            name: "Scarlet Monastery",
+            // Herod.
+            npcs: [3975],
+        )),
+    ),
+    (
+        id: 10010,
+        name: "Scarlet Monastery - Cathedral",
+        run: (
+            kills: 90,
+            mob_levels: (min: 35, max: 42),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to High Inquisitor Whitemane.",
+        ),
+        wing_of: Some((
+            dungeon: 796,
+            name: "Scarlet Monastery",
+            // Scarlet Commander Mograine, High Inquisitor Whitemane.
+            npcs: [3976, 3977],
+        )),
+    ),
+    (
+        id: 722,
+        name: "Razorfen Downs",
+        run: (
+            kills: 150,
+            mob_levels: (min: 33, max: 40),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Amnennar the Coldbringer.",
+        ),
+    ),
+    (
+        id: 1337,
+        name: "Uldaman",
+        run: (
+            kills: 180,
+            mob_levels: (min: 37, max: 47),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Archaedas.",
+        ),
+    ),
+    (
+        id: 1176,
+        name: "Zul'Farrak",
+        run: (
+            kills: 180,
+            mob_levels: (min: 42, max: 48),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear.",
+        ),
+    ),
+    (
+        id: 2100,
+        name: "Maraudon",
+        run: (
+            kills: 200,
+            mob_levels: (min: 42, max: 52),
+            source: Heuristic,
+            note: "Guess: the kills of all three wings to Princess Theradras.",
+        ),
+    ),
+    (
+        id: 1477,
+        name: "The Temple of Atal'Hakkar",
+        run: (
+            kills: 180,
+            mob_levels: (min: 47, max: 55),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear.",
+        ),
+    ),
+    (
+        id: 1584,
+        name: "Blackrock Depths",
+        run: (
+            kills: 300,
+            mob_levels: (min: 48, max: 58),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear.",
+        ),
+    ),
+]

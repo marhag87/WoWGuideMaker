@@ -10,7 +10,7 @@
 | [planner.md](planner.md) | Splitting the route into level segments, plus search and improvement |
 | [pathfinding.md](pathfinding.md) | Routes over the real terrain: navigation data from the client, touch-ups, logged movement |
 | [replanning.md](replanning.md) | Re-planning mid-route from a character snapshot, with adjustments (a core goal) |
-| [groups.md](groups.md) | Static groups of different characters, as a multiboxer plays them (planned) |
+| [groups.md](groups.md) | Static groups of different characters, as a multiboxer plays them |
 | [roadmap.md](roadmap.md) | Milestones and open questions |
 
 Values marked **(verify)** are assumptions from Classic Era. Check them against Forever, using

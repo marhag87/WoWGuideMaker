@@ -115,11 +115,12 @@ pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
                     .collect(),
             )?,
             start: request.settings.start,
+            dungeon_runs: request.settings.dungeon_runs,
         }
     };
 
     let started = Instant::now();
-    let plan = planner::plan(&simulator, start, &request.options);
+    let plan = planner::plan(&simulator, start.clone(), &request.options);
     let elapsed = started.elapsed();
 
     let outputs = Outputs {
@@ -130,12 +131,14 @@ pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
     write_outputs(
         &dataset,
         &request.name,
+        now_title(&dataset, &request.options).as_deref(),
         &settings,
         &plan,
         elapsed,
         &outputs,
         None,
     )?;
+    print_dungeons(&simulator, &start, &request.options, &plan.reports);
     if let Some(path) = &args.compare {
         let reference: Reference = ron::from_str(&read_to_string(path)?)?;
         print_comparison(
@@ -161,6 +164,73 @@ pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// For each planned dungeon: the run, and each of its quests with the chain before it, the XP
+/// of it all and what it took in the plan, as XP an hour; then the dungeon as a whole.
+pub fn print_dungeons(
+    simulator: &Simulator<'_>,
+    start: &sim::State,
+    options: &planner::PlanOptions,
+    reports: &[sim::StepReport],
+) {
+    let data = simulator.world().data;
+    let quest_name = |id: model::QuestId| data.quest(id).map_or(id.to_string(), |q| q.name.clone());
+    let per_hour = |spent: &planner::dungeon::Spent| {
+        spent
+            .xp_per_hour()
+            .map_or(String::new(), |rate| format!(", {rate:.0} XP/h"))
+    };
+    for choices in planner::dungeon::choices(simulator, start, &options.dungeons, &options.skip) {
+        let name = data
+            .dungeon(choices.dungeon)
+            .map_or(choices.dungeon.to_string(), |dungeon| dungeon.name.clone());
+        let when = match choices.level {
+            0 => "now".to_owned(),
+            level => format!("run at level {level}"),
+        };
+        println!("{name}, {when} (quest XP at level {}):", choices.xp_level);
+        let times = planner::dungeon::times(reports, &choices);
+        match times.run {
+            Some(run) => println!(
+                "  the run: {} XP, {}{}",
+                run.xp,
+                simulate::clock(run.seconds),
+                per_hour(&run)
+            ),
+            None => println!("  no run planned"),
+        }
+        for choice in &choices.quests {
+            let mut line = format!("  {}", quest_name(choice.quest));
+            if !choice.chain.is_empty() {
+                let chain: Vec<String> = choice.chain.iter().map(|id| quest_name(*id)).collect();
+                line.push_str(&format!(", after {}", chain.join(", ")));
+            }
+            if !choice.follow_ups.is_empty() {
+                let next: Vec<String> =
+                    choice.follow_ups.iter().map(|id| quest_name(*id)).collect();
+                line.push_str(&format!(", then {}", next.join(", ")));
+            }
+            line.push_str(&format!(": {} XP", choice.xp));
+            match times.quests.iter().find(|(id, _)| *id == choice.quest) {
+                Some((_, spent)) => line.push_str(&format!(
+                    "; planned {} XP in {}{}",
+                    spent.xp,
+                    simulate::clock(spent.seconds),
+                    per_hour(spent)
+                )),
+                None if options.skip.contains(&choice.quest) => line.push_str("; skipped"),
+                None => line.push_str("; not planned"),
+            }
+            println!("{line}");
+        }
+        println!(
+            "  all of it: {} XP in {}{}",
+            times.total.xp,
+            simulate::clock(times.total.seconds),
+            per_hour(&times.total)
+        );
+    }
+}
+
 /// Print reference times to each level beside the `what` times (planned, or yours).
 pub fn print_comparison(reference: &Reference, what: &str, rows: &[Compared]) {
     println!("compared with {} ({})", reference.name, reference.source);
@@ -183,10 +253,52 @@ pub struct Outputs {
     pub quiet: bool,
 }
 
-/// Print a plan and write its Markdown and RestedXP guides.
+/// What a guide for a dungeon alone is for: "Wailing Caverns now" (`Guide::title`).
+pub fn now_title(dataset: &model::Dataset, options: &planner::PlanOptions) -> Option<String> {
+    let plan = options.dungeons.iter().find(|plan| plan.alone)?;
+    let dungeon = dataset.dungeon(plan.dungeon)?;
+    Some(format!("{} now", dungeon.name))
+}
+
+/// Runs in a straight line where the map has a navigation graph (`StepReport::straight`), a
+/// bug wherever they show (the player: "There should never be straight paths, if there is I
+/// would consider it a bug"): each with its step, ends and length.
+pub fn print_straight(dataset: &model::Dataset, reports: &[sim::StepReport]) {
+    let place = |at: &model::Position| match dataset.zone_at(at) {
+        Some((zone, x, y)) => format!("{} {x:.1}, {y:.1} ({:.0}, {:.0})", zone.name, at.x, at.y),
+        None => format!("({:.0}, {:.0})", at.x, at.y),
+    };
+    let straight: Vec<(usize, &(model::Position, model::Position))> = reports
+        .iter()
+        .enumerate()
+        .flat_map(|(index, report)| report.straight.iter().map(move |piece| (index, piece)))
+        .collect();
+    if straight.is_empty() {
+        return;
+    }
+    println!(
+        "warning: {} runs in a straight line, no way over the navigation graph:",
+        straight.len()
+    );
+    for (index, (from, to)) in straight {
+        println!(
+            "  step {} ({}): {} to {}, {:.0} yards",
+            index + 1,
+            simulate::describe(dataset, &reports[index].step),
+            place(from),
+            place(to),
+            from.distance(to).unwrap_or_default()
+        );
+    }
+}
+
+/// Print a plan and write its Markdown and RestedXP guides; `title` for a guide that isn't
+/// leveling (see [`now_title`]).
+#[allow(clippy::too_many_arguments)]
 pub fn write_outputs(
     dataset: &model::Dataset,
     name: &str,
+    title: Option<&str>,
     settings: &Settings,
     plan: &planner::Plan,
     elapsed: std::time::Duration,
@@ -215,6 +327,7 @@ pub fn write_outputs(
         Some(saved) => println!("improvement pass saved {}", simulate::clock(saved)),
         None => println!("greedy route (improvement pass off, or its route didn't replay)"),
     }
+    print_straight(dataset, &plan.reports);
     // Number guide versions: one more than the guide already in the addon folder, unless
     // nothing changed.
     let previous = outputs
@@ -232,6 +345,7 @@ pub fn write_outputs(
             .unwrap_or(1),
         label: None,
         member: 0,
+        title,
     };
     if previous
         .as_deref()
@@ -251,9 +365,12 @@ pub fn write_outputs(
             .ok_or("--restedxp needs a folder name")?;
         create_dir_all(folder)?;
         write(folder.join("Guide.lua"), guide.restedxp())?;
-        write_guide_strings(folder, settings, &|member| {
-            guide.for_member(member).game_strings()
-        })?;
+        match guide.group_game_strings() {
+            Some(strings) => write_group_strings(folder, &strings)?,
+            None => write_guide_strings(folder, settings, &|member| {
+                guide.for_member(member).game_strings()
+            })?,
+        }
         write(
             folder.join(format!("{addon}.toc")),
             export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),
@@ -282,14 +399,8 @@ fn write_predictions(path: &Path, predictions: &sim::Predictions) -> Result<(), 
     Ok(())
 }
 
-/// Each character's guide strings for the addon's Import guide box (/wgm): one, or one per
-/// part of a long guide (guide-string-1.txt, ...), a group's characters each their own
-/// (guide-string-rogue.txt). Strings from an earlier guide go.
-fn write_guide_strings(
-    folder: &Path,
-    settings: &Settings,
-    strings: &dyn Fn(usize) -> Vec<String>,
-) -> Result<(), Box<dyn Error>> {
+/// Strings from an earlier guide go: guide-string*.txt.
+fn remove_guide_strings(folder: &Path) -> Result<(), Box<dyn Error>> {
     for entry in read_dir(folder)? {
         let path = entry?.path();
         let stale = path
@@ -300,6 +411,41 @@ fn write_guide_strings(
             remove_file(&path)?;
         }
     }
+    Ok(())
+}
+
+/// A group's one guide (`Guide::group_parts`) as strings for every character's Import guide
+/// box: guide-string.txt, or guide-string-N.txt for a guide in parts.
+fn write_group_strings(folder: &Path, strings: &[String]) -> Result<(), Box<dyn Error>> {
+    remove_guide_strings(folder)?;
+    if let [only] = strings {
+        write(folder.join("guide-string.txt"), only)?;
+        println!("the group's one guide: import guide-string.txt in every character's game");
+    } else {
+        for (index, string) in strings.iter().enumerate() {
+            write(
+                folder.join(format!("guide-string-{}.txt", index + 1)),
+                string,
+            )?;
+        }
+        println!(
+            "the group's one guide, in {} parts: import each guide-string-N.txt in every \
+             character's game, in order",
+            strings.len()
+        );
+    }
+    Ok(())
+}
+
+/// Each character's guide strings for the addon's Import guide box (/wgm): one, or one per
+/// part of a long guide (guide-string-1.txt, ...), a group's characters each their own
+/// (guide-string-rogue.txt). Strings from an earlier guide go.
+fn write_guide_strings(
+    folder: &Path,
+    settings: &Settings,
+    strings: &dyn Fn(usize) -> Vec<String>,
+) -> Result<(), Box<dyn Error>> {
+    remove_guide_strings(folder)?;
     let size = settings.members.len();
     for member in 0..size {
         let label = export::member_label(settings, member);
@@ -368,6 +514,7 @@ fn journey(
         version,
         label: None,
         member: 0,
+        title: None,
     };
     let (together_settings, together) = &journey.together;
     let build = |version: u32| {
@@ -428,6 +575,7 @@ fn journey(
             planned.state.main().level,
             planned.state.main().completed.len(),
         );
+        print_straight(dataset, &planned.reports);
     }
     println!("\n{}", guides.together_title());
     if !outputs.quiet {
@@ -441,6 +589,7 @@ fn journey(
         planner_level(&together.state),
         together.state.main().completed.len(),
     );
+    print_straight(dataset, &together.reports);
     println!("\n{}", guides.summary());
     println!(
         "stopped: {:?}; planned in {:.1} s",

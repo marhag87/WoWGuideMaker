@@ -3,7 +3,7 @@
 ## Milestones
 
 1. **Workspace and model.** ✅ Done. Cargo workspace, the `model` crate with validation, and
-   the hand-made Thornvale fixture (25 quests). See [data-model.md](data-model.md).
+   the hand-made Thornvale fixture (34 quests now). See [data-model.md](data-model.md).
 2. **Importer.** Mostly done; see [data-sources.md](data-sources.md).
    - ✅ QuestieDB (Forever) TOC store and support files: quest XP, drop rates, zones,
      dungeons.
@@ -25,7 +25,7 @@
    - `sim`: XP rules, time model, hotspots, and a deterministic step simulator with shared
      kill credit, group drop splitting and respawn limits.
    - `wgm simulate` and the Northshire reference route: 42:26 to Goldshire at level 5,
-     which is plausible. Dungeons and grinding are still open; flight point discovery is
+     which is plausible. Grinding is still open (dungeons are planned: milestone 5); flight point discovery is
      done (flight paths are learned at flight masters as the route passes them).
 4. **First planner and CLI.** ✅ Done; see [planner.md](planner.md).
    - Greedy planner: pick up, work and turn in nearby, else move on to the best action
@@ -34,14 +34,21 @@
      coordinates from the dump.
    - Human Warrior 1–10: 2:29:47, 40 quests, planned in 0.2 s at the time. Current numbers
      are in `plans/baseline.ron`.
-   - The RestedXP output is untested in game.
+   - The RestedXP output loads in game; guides of more than 250 steps go in parts.
 5. **Better planner.** Started: an improvement pass that moves steps and blocks
    ([planner.md](planner.md#improvement-pass)). Still to do: boundary value function,
    overlapping windows, beam over end states, ALNS.
    - ✅ The hearthstone: hearth back when it saves 3 minutes or more, set it at hubs on the way
      ([planner.md](planner.md#the-hearthstone)).
-   - ⏳ Dungeons, one at a time, "at some point" or "now", with the quests to do picked from
-     their chain XP and XP per hour ([planner.md](planner.md#planned-dungeons)).
+   - ✅ Dungeons "now" (a guide for one dungeon alone) and along the way (its quests and chains
+     picked up in passing, the run at the level of its quests): every quest for a dungeon and
+     the chains leading there, then the run, then the hand-ins
+     ([planner.md](planner.md#dungeons)). The web page has "Dungeon now", a box per dungeon,
+     the minutes at a dungeon (an hour by default) and Boosted (no kill XP).
+   - ✅ Picking which quests to do, each with its chain's XP and, once planned, its time and
+     XP an hour; warnings for quests far from your level in "now".
+   - ✅ Scarlet Monastery a wing at a time: each wing a dungeon of its own, a quest spanning
+     wings carried from run to run.
 6. **Snapshots, re-planning, logging and calibration.** In progress; see
    [replanning.md](replanning.md).
    - ✅ `addon/WoWGuideMaker`: per-character snapshot, hearthstone position, known flight
@@ -60,7 +67,8 @@
 7. **Web app.** In progress; see [crates/web/README.md](../crates/web/README.md).
    - ✅ Yew app built with Trunk: settings form, planning in the browser, route view with
      predicted level and time, Markdown and RestedXP (zip) downloads.
-   - ✅ `wgm web-data`: the dataset as CBOR (7.4 MB, 1.6 MB gzipped).
+   - ✅ `wgm web-data`: the dataset as CBOR (6.8 MB, about 1.4 MB gzipped, without the
+     navigation graphs; 82.3 MB with them).
    - ✅ Copy and paste with the game: the character string from the addon re-plans in the
      page; the guide string goes into the addon, which hands it to RestedXP.
    - ✅ Browser tests (`crates/e2e`, headless Chrome).
@@ -72,7 +80,7 @@
    - ✅ 1-60 plans, with a progress bar while planning and a step list that stays quick. The
      suggested target is 20, or 10 levels above the character when that's higher.
    - ⏳ Shareable settings URLs, static hosting.
-8. **Pathfinding.** Next, top priority; see [pathfinding.md](pathfinding.md). Navigation
+8. **Pathfinding.** In progress, top priority; see [pathfinding.md](pathfinding.md). Navigation
    data built from the client's own terrain, water and buildings (read locally, never
    committed), with hand-made touch-ups and logged movement as backups. Guides get markers
    for detours, swims and cave entrances.
@@ -85,8 +93,10 @@
    - ✅ Travel graph: navigation graphs for Kalimdor, the Eastern Kingdoms and Zephras Isle
      in the dataset, used by `travel` for runs, drawn on the web map; plans run over the real
      terrain.
-   - ⏳ Guide markers, WMOs (caves, floors, elevators), movement logging, touch-ups, and
-     smaller graphs for the web (52.9 MB of web data with all three).
+   - ✅ WMOs, floors under the terrain and elevators; guide steps at elevators and zone
+     borders; no straight runs, and landmarks for long searches.
+   - ⏳ Cave entrance and swim markers, movement logging, touch-ups, and smaller graphs for
+     the web (82.3 MB of web data with all three).
 9. **Static groups.** Built; see [groups.md](groups.md). Different characters leveling
    together, as a multiboxer plays them: one route, a guide per character, each starting from
    its own state. First pair: a Tauren Druid and an Orc Rogue.
@@ -96,11 +106,12 @@
    - ✅ Planning for a group: everyone to the target, XP weighed per character, training per
      class, plan files starting after solo plans. Tauren Druid and Orc Rogue 6-12 in the
      baseline.
-   - ✅ Guides per character: names in the Markdown guide, a RestedXP guide each with the
-     others' steps as waypoints, guide strings each.
+   - ✅ Guides for a group: names in the Markdown guide; one RestedXP guide for the group,
+     each character seeing its own steps (a guide each when two can't be told apart, and
+     for a split group's parts alone), guide strings to match.
    - ✅ Snapshots per character: `wgm replan --snapshot` per account, calibration from every
      character's log.
-   - ✅ The web app's list of characters, a guide string each.
+   - ✅ The web app's list of characters, and copy buttons for the guide strings.
    - ✅ Training trips once someone's training is overdue, and untrained characters killing
      slower in the simulator.
    - ✅ Class travel spells: mage teleports and portals, Teleport: Moonglade (hand-made data).
@@ -118,6 +129,7 @@
 
 - **License:** GPL-3.0 ([LICENSE.md](../LICENSE.md)).
 - **Web UI:** Yew, kept lightweight.
+- **Guide format:** RestedXP's own, registered by our addon (`RXPGuides.RegisterGuide`).
 
 ## Open questions
 
@@ -134,8 +146,6 @@
   planner, or CLI only. Decide after milestone 7.
 - **Wowhead tooltip coverage.** Does the tooltip JSON include quest XP and drop data for Forever?
   This decides how much of the saved-page workflow we need.
-- **Guide format.** Emit RestedXP's guide format directly, or our own format with a small
-  display addon? Check how RestedXP loads third-party guides.
 - **Forever rule changes.** Mount level and cost, XP formulas, quest XP falloff, group bonus.
   Verify all of them from the wiki and logs.
 - **Navmesh.** Decided: real pathfinding over the client's terrain, see

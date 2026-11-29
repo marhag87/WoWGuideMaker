@@ -12,6 +12,12 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::BinaryHeap;
+use std::hash::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use model::MapId;
 use model::navigation::NavCache;
@@ -29,10 +35,13 @@ use crate::grid::CELLS_PER_TILE;
 use crate::grid::Cell;
 use crate::grid::GRID_SIDE;
 use crate::grid::Grids;
+use crate::grid::Loaded;
 use crate::grid::TileGrid;
 use crate::grid::WalkRules;
 use crate::grid::cell_at;
 use crate::grid::cell_centre;
+use crate::grid::corner_band;
+use crate::grid::corner_of;
 use crate::grid::step_cost;
 
 /// Cells per cluster side: half a tile (~267 yards).
@@ -133,13 +142,15 @@ pub fn build<F: FnMut(TileId) -> Option<TileGrid>>(
         min_part,
         true,
         &[],
+        1,
         progress,
     )
 }
 
 /// [`build`], choosing whether open ground is found (`open_ground`) or every cluster searched
-/// (to compare the two), with `rides` (elevators) linked. A ride whose ends don't both land
-/// on a floor of these tiles ([`ride_end`]) is left out.
+/// (to compare the two), with `rides` (elevators) linked, and the clusters of each row
+/// worked on by `threads` threads at once. A ride whose ends don't both land on a floor of
+/// these tiles ([`ride_end`]) is left out. The graph is the same whatever `threads`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_with<F: FnMut(TileId) -> Option<TileGrid>>(
     grids: &mut Grids<F>,
@@ -150,10 +161,15 @@ pub fn build_with<F: FnMut(TileId) -> Option<TileGrid>>(
     min_part: u32,
     open_ground: bool,
     rides: &[Ride],
+    threads: usize,
     mut progress: impl FnMut(u32, u32),
 ) -> NavGraph {
     let per_tile = CELLS_PER_TILE as u32 / CLUSTER_CELLS;
     let side = GRID_SIDE / CLUSTER_CELLS;
+    let tile_of = |cx: u32, cy: u32| TileId {
+        x: (cx / per_tile) as u8,
+        y: (cy / per_tile) as u8,
+    };
     let has_tile = |cx: u32, cy: u32| {
         tiles.contains(&TileId {
             x: (cx / per_tile) as u8,
@@ -184,7 +200,10 @@ pub fn build_with<F: FnMut(TileId) -> Option<TileGrid>>(
             if !has_tile(cx, cy) {
                 break;
             }
-            ends.push((nodes.get(Portal { gx, gy, layer }, grids), cy * side + cx));
+            ends.push((
+                nodes.get(Portal { gx, gy, layer }, &grids.view()),
+                cy * side + cx,
+            ));
         }
         let [(a, a_cluster), (b, b_cluster)] = ends[..] else {
             tracing::warn!("{}: no floor at both ends", ride.name);
@@ -207,76 +226,100 @@ pub fn build_with<F: FnMut(TileId) -> Option<TileGrid>>(
     links.sort_by_key(|link| (link.from, link.to));
     for (done, &cy) in rows.iter().enumerate() {
         progress(done as u32, rows.len() as u32);
-        // Openings to the east and south of every cluster in the row.
-        for cx in 0..side {
-            if !has_tile(cx, cy) {
-                continue;
-            }
-            for (east, neighbour) in [(true, (cx + 1, cy)), (false, (cx, cy + 1))] {
-                if neighbour.0 >= side || neighbour.1 >= side || !has_tile(neighbour.0, neighbour.1)
-                {
-                    continue;
-                }
-                let a_cluster = cy * side + cx;
-                let b_cluster = neighbour.1 * side + neighbour.0;
-                for (index, (x, y)) in [(a_cluster, (cx, cy)), (b_cluster, neighbour)] {
-                    parts.entry(index).or_insert_with(|| {
-                        border_parts(grids, x, y, rules, min_part).unwrap_or_default()
-                    });
-                }
-                let (a_side, b_side) = if east {
-                    (&parts[&a_cluster].east, &parts[&b_cluster].west)
-                } else {
-                    (&parts[&a_cluster].south, &parts[&b_cluster].north)
-                };
-                let small = (&parts[&a_cluster].small, &parts[&b_cluster].small);
-                let found = openings(
-                    grids,
-                    cx,
-                    cy,
-                    east,
-                    (a_side, b_side),
-                    small,
-                    rules,
-                    max_opening,
-                );
-                for (a, b, forward, backward) in found {
-                    let from = nodes.get(a, grids);
-                    let to = nodes.get(b, grids);
-                    for (start, end, step) in [(from, to, forward), (to, from, backward)] {
-                        if let Some((cost, length)) = step {
-                            edges.push((
-                                start,
-                                NavEdge {
-                                    to: end,
-                                    cost,
-                                    length,
-                                },
-                                Vec::new(),
-                            ));
-                        }
-                    }
-                    portals.entry(a_cluster).or_default().push(from);
-                    portals.entry(b_cluster).or_default().push(to);
+        // This row's tiles and the next's, loaded first for the threads to share.
+        for y in [cy, cy + 1] {
+            for cx in 0..side {
+                if y < side && has_tile(cx, y) {
+                    grids.tile(tile_of(cx, y));
                 }
             }
         }
-        // Then each cluster of the row: every border is known now.
-        for cx in 0..side {
-            if !has_tile(cx, cy) {
-                continue;
+        let tiles = grids.view();
+        // The connected parts along the borders of this row's clusters and the next row's,
+        // where not known yet.
+        let needed: Vec<(u32, u32, u32)> = [cy, cy + 1]
+            .into_iter()
+            .filter(|y| *y < side)
+            .flat_map(|y| (0..side).map(move |x| (x, y)))
+            .filter(|(x, y)| has_tile(*x, *y) && !parts.contains_key(&(y * side + x)))
+            .map(|(x, y)| (y * side + x, x, y))
+            .collect();
+        let found = parallel_map(&needed, threads, |(_, x, y)| {
+            tiles
+                .tile(tile_of(*x, *y))
+                .map(|grid| border_parts(grid, *x, *y, rules, min_part))
+                .unwrap_or_default()
+        });
+        for ((index, ..), found) in needed.iter().zip(found) {
+            parts.insert(*index, found);
+        }
+        // Openings to the east and south of every cluster in the row.
+        let borders: Vec<(u32, bool, (u32, u32))> = (0..side)
+            .filter(|cx| has_tile(*cx, cy))
+            .flat_map(|cx| [(cx, true, (cx + 1, cy)), (cx, false, (cx, cy + 1))])
+            .filter(|(_, _, (x, y))| *x < side && *y < side && has_tile(*x, *y))
+            .collect();
+        let found = parallel_map(&borders, threads, |(cx, east, (x, y))| {
+            let (a, b) = (&parts[&(cy * side + cx)], &parts[&(y * side + x)]);
+            let (a_side, b_side) = if *east {
+                (&a.east, &b.west)
+            } else {
+                (&a.south, &b.north)
+            };
+            openings(
+                &tiles,
+                *cx,
+                cy,
+                *east,
+                (a_side, b_side),
+                (&a.small, &b.small),
+                rules,
+                max_opening,
+            )
+        });
+        for ((cx, _, (x, y)), found) in borders.iter().zip(found) {
+            let (a_cluster, b_cluster) = (cy * side + cx, y * side + x);
+            for (a, b, forward, backward) in found {
+                let from = nodes.get(a, &tiles);
+                let to = nodes.get(b, &tiles);
+                for (start, end, step) in [(from, to, forward), (to, from, backward)] {
+                    if let Some((cost, length)) = step {
+                        edges.push((
+                            start,
+                            NavEdge {
+                                to: end,
+                                cost,
+                                length,
+                            },
+                            Vec::new(),
+                        ));
+                    }
+                }
+                portals.entry(a_cluster).or_default().push(from);
+                portals.entry(b_cluster).or_default().push(to);
             }
-            let index = cy * side + cx;
-            let mut own: Vec<u32> = portals.remove(&index).unwrap_or_default();
-            own.sort_unstable();
-            own.dedup();
-            let cells: Vec<Portal> = own.iter().map(|id| nodes.portals[*id as usize]).collect();
-            let find_open = open_ground && !ridden.contains(&index);
-            if let Some((cluster, inner)) =
-                cluster(grids, cx, cy, &own, &cells, rules, find_open, None)
-            {
+        }
+        // Then each cluster of the row: every border is known now.
+        let row: Vec<ClusterWork> = (0..side)
+            .filter(|cx| has_tile(*cx, cy))
+            .map(|cx| {
+                let index = cy * side + cx;
+                let mut own: Vec<u32> = portals.remove(&index).unwrap_or_default();
+                own.sort_unstable();
+                own.dedup();
+                let cells: Vec<Portal> = own.iter().map(|id| nodes.portals[*id as usize]).collect();
+                let find_open = open_ground && !ridden.contains(&index);
+                (index, cx, own, cells, find_open)
+            })
+            .collect();
+        let built = parallel_map(&row, threads, |(_, cx, own, cells, find_open)| {
+            let grid = tiles.tile(tile_of(*cx, cy))?;
+            cluster(grid, *cx, cy, own, cells, rules, *find_open, None)
+        });
+        for ((index, ..), built) in row.iter().zip(built) {
+            if let Some((cluster, inner)) = built {
                 edges.extend(inner);
-                clusters.insert(index, cluster);
+                clusters.insert(*index, cluster);
             }
         }
         parts.retain(|index, _| *index >= (cy + 1) * side);
@@ -285,12 +328,32 @@ pub fn build_with<F: FnMut(TileId) -> Option<TileGrid>>(
         grids.unload(|id| u32::from(id.y) < done_tiles);
     }
     progress(rows.len() as u32, rows.len() as u32);
-    edges.sort_by_key(|(from, edge, _)| (*from, edge.to));
     let Nodes {
         nodes,
         portals: portal_cells,
         ..
     } = nodes;
+    let mut graph = assemble(map, nodes, edges, clusters, links);
+    // Spots on the walkable network: a block whose spot is in a void (under Orgrimmar's
+    // streets) moves onto a floor on it, where the block has one.
+    let moved = respot(grids, &mut graph, &portal_cells, rules, threads, None);
+    tracing::info!("{moved} spots moved onto the walkable network");
+    // Open clusters' ways and costs, as reading the graph back fills them.
+    graph.fill_open();
+    graph
+}
+
+/// The graph from its nodes, edges (each from a node, with its shape), clusters and links:
+/// edges in order of where they start and end, their shapes alongside.
+fn assemble(
+    map: MapId,
+    nodes: Vec<NavNode>,
+    mut edges: Vec<Edge>,
+    clusters: BTreeMap<u32, NavCluster>,
+    mut links: Vec<NavLink>,
+) -> NavGraph {
+    edges.sort_by_key(|(from, edge, _)| (*from, edge.to));
+    links.sort_by_key(|link| (link.from, link.to));
     let mut edge_start = vec![0u32; nodes.len() + 1];
     for (from, ..) in &edges {
         edge_start[*from as usize + 1] += 1;
@@ -305,10 +368,10 @@ pub fn build_with<F: FnMut(TileId) -> Option<TileGrid>>(
     for index in 1..edge_start.len() {
         edge_start[index] += edge_start[index - 1];
     }
-    let mut graph = NavGraph {
+    NavGraph {
         map,
         cluster_size: CLUSTER_CELLS as f32 * CELL_SIZE,
-        clusters_per_side: side,
+        clusters_per_side: GRID_SIDE / CLUSTER_CELLS,
         samples_per_side: SAMPLES,
         nodes,
         edge_start,
@@ -318,14 +381,503 @@ pub fn build_with<F: FnMut(TileId) -> Option<TileGrid>>(
         shape_points,
         links,
         cache: NavCache::default(),
+    }
+}
+
+/// A graph's parts as hashes that don't depend on how its nodes are numbered: nodes by
+/// place, edges and links by their ends' places, and each cluster with its portals' places
+/// and every spot's costs by portal place. Two graphs built differently (a full build, an
+/// area rebuilt into one) are the same when their fingerprints are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fingerprint {
+    /// Sorted.
+    pub nodes: Vec<u64>,
+    pub edges: Vec<u64>,
+    pub links: Vec<u64>,
+    /// By cluster index.
+    pub clusters: BTreeMap<u32, u64>,
+}
+
+/// The graph's [`Fingerprint`].
+pub fn fingerprint(graph: &NavGraph) -> Fingerprint {
+    fn hash_of<T: Hash>(value: &T) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+    let key = |node: u32| {
+        let found = graph.nodes[node as usize];
+        (found.x.to_bits(), found.y.to_bits(), found.z.to_bits())
     };
-    // Spots on the walkable network: a block whose spot is in a void (under Orgrimmar's
-    // streets) moves onto a floor on it, where the block has one.
-    let moved = respot(grids, &mut graph, &portal_cells, rules);
-    tracing::info!("{moved} spots moved onto the walkable network");
-    // Open clusters' ways and costs, as reading the graph back fills them.
+    let sorted = |mut values: Vec<u64>| {
+        values.sort_unstable();
+        values
+    };
+    let nodes = sorted(
+        (0..graph.nodes.len() as u32)
+            .map(|node| hash_of(&key(node)))
+            .collect(),
+    );
+    let edges = sorted(
+        (0..graph.nodes.len() as u32)
+            .flat_map(|from| {
+                graph.edge_range(from).map(move |edge| {
+                    let found = graph.edges[edge];
+                    let shape: Vec<_> = graph
+                        .shape(edge)
+                        .iter()
+                        .map(|[x, y]| (x.to_bits(), y.to_bits()))
+                        .collect();
+                    let cost = (found.cost.to_bits(), found.length.to_bits());
+                    hash_of(&(key(from), key(found.to), cost, shape))
+                })
+            })
+            .collect(),
+    );
+    let links = sorted(
+        graph
+            .links
+            .iter()
+            .map(|link| hash_of(&(key(link.from), key(link.to), link.seconds.to_bits())))
+            .collect(),
+    );
+    let clusters = graph
+        .clusters
+        .iter()
+        .map(|(index, cluster)| {
+            let portals: Vec<_> = cluster.portals.iter().map(|node| key(*node)).collect();
+            let spots: Vec<_> = cluster
+                .samples
+                .iter()
+                .map(|spot| {
+                    let bits = |cost: Option<f32>| cost.map(f32::to_bits);
+                    let mut costs: Vec<_> = portals
+                        .iter()
+                        .enumerate()
+                        .map(|(place, portal)| {
+                            let to = bits(spot.to_portal(place));
+                            (*portal, to, bits(spot.from_portal(place)))
+                        })
+                        .collect();
+                    costs.sort_unstable();
+                    let place = (spot.x.to_bits(), spot.y.to_bits());
+                    (place, spot.component, spot.cut_off(), costs)
+                })
+                .collect();
+            let mut places = portals.clone();
+            places.sort_unstable();
+            let open = cluster.open.map(|ground| (ground.length, ground.cost));
+            let anchors: Vec<_> = cluster
+                .anchors
+                .iter()
+                .map(|[x, y]| (x.to_bits(), y.to_bits()))
+                .collect();
+            (*index, hash_of(&(places, open, anchors, spots)))
+        })
+        .collect();
+    Fingerprint {
+        nodes,
+        edges,
+        links,
+        clusters,
+    }
+}
+
+/// What [`rebuild_area`] did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rebuilt {
+    /// Clusters of the area searched again, and clusters bordering it.
+    pub area: usize,
+    pub ring: usize,
+    /// Nodes the graph had there, and has now.
+    pub nodes_before: usize,
+    pub nodes_after: usize,
+    /// The places of the anchors (zeppelin and airship docks) the rebuilt clusters had: to
+    /// anchor again ([`anchor_boarding`]) once the graph is pruned.
+    pub anchors: Vec<(f32, f32)>,
+}
+
+/// Rebuilds the part of a graph over `area` (tiles of its map) from the walk grid as it is
+/// now, keeping the rest: a fix tried in one place in a minute, against the whole map's graph,
+/// rather than building the map again. The area's clusters and the ones bordering it (the
+/// ring) are searched again, with every border of theirs crossed again: the ring's borders
+/// with the rest join the nodes already there. So where the grid and the code haven't changed
+/// the graph comes out as a full build's ([`build_with`], then pruned) would. Rides (`rides`,
+/// elevators) with both ends in rebuilt clusters are placed again; other links stay.
+///
+/// The rebuilt part comes back unpruned, its spots moved onto the network ([`respot`]); the
+/// caller prunes the graph ([`NavGraph::prune`]) and anchors [`Rebuilt::anchors`] again.
+#[allow(clippy::too_many_arguments)]
+pub fn rebuild_area<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    graph: &mut NavGraph,
+    area: &[TileId],
+    rules: &WalkRules,
+    max_opening: u32,
+    min_part: u32,
+    open_ground: bool,
+    rides: &[Ride],
+    threads: usize,
+) -> Result<Rebuilt, String> {
+    let per_tile = CELLS_PER_TILE as u32 / CLUSTER_CELLS;
+    let side = GRID_SIDE / CLUSTER_CELLS;
+    if graph.clusters_per_side != side || graph.samples_per_side != SAMPLES {
+        return Err(format!(
+            "the graph has {} clusters a side and {}² spots each; this build makes {side} and \
+             {SAMPLES}²: build it again whole",
+            graph.clusters_per_side, graph.samples_per_side
+        ));
+    }
+    let tile_of = |index: u32| TileId {
+        x: (index % side / per_tile) as u8,
+        y: (index / side / per_tile) as u8,
+    };
+    let neighbours = |index: u32| {
+        let (cx, cy) = (index % side, index / side);
+        [
+            (cy > 0).then(|| index - side),
+            (cy + 1 < side).then(|| index + side),
+            (cx > 0).then(|| index - 1),
+            (cx + 1 < side).then(|| index + 1),
+        ]
+    };
+    // The area's clusters, the ring round them, and the clusters across the ring's outer
+    // borders (whose parts and nodes the ring's crossings need).
+    let mut inside = BTreeSet::new();
+    for tile in area {
+        if grids.tile(*tile).is_none() {
+            continue;
+        }
+        for dy in 0..per_tile {
+            for dx in 0..per_tile {
+                let (cx, cy) = (
+                    u32::from(tile.x) * per_tile + dx,
+                    u32::from(tile.y) * per_tile + dy,
+                );
+                inside.insert(cy * side + cx);
+            }
+        }
+    }
+    let mut around = |of: &BTreeSet<u32>, not: &BTreeSet<u32>| {
+        let mut found = BTreeSet::new();
+        for index in of {
+            for next in neighbours(*index).into_iter().flatten() {
+                if !not.contains(&next) && grids.tile(tile_of(next)).is_some() {
+                    found.insert(next);
+                }
+            }
+        }
+        found
+    };
+    let ring = around(&inside, &inside);
+    let rebuilt: BTreeSet<u32> = inside.union(&ring).copied().collect();
+    let beyond = around(&ring, &rebuilt);
+    let cluster_of = |gx: u32, gy: u32| (gy / CLUSTER_CELLS) * side + gx / CLUSTER_CELLS;
+    let homes: Vec<u32> = graph
+        .nodes
+        .iter()
+        .map(|node| cell_at(node.x, node.y).map_or(u32::MAX, |(gx, gy)| cluster_of(gx, gy)))
+        .collect();
+    let count = graph.nodes.len();
+    let in_rebuilt = |node: u32| rebuilt.contains(&homes[node as usize]);
+    // Nodes already there that crossings and rides may land on: kept links' ends in rebuilt
+    // clusters, and the nodes of the clusters beyond. Each at its surface on the grid as it
+    // is now: its height exactly, else the nearest within a yard.
+    let tiles = grids.view();
+    let surface = |node: &NavNode| -> Option<Portal> {
+        let (gx, gy) = cell_at(node.x, node.y)?;
+        let (mut exact, mut near): (Option<usize>, Option<(f32, usize)>) = (None, None);
+        for layer in 0..tiles.layers(gx, gy) {
+            let Some(cell) = tiles.cell(gx, gy, layer) else {
+                continue;
+            };
+            let off = (cell.ground - node.z).abs();
+            if off == 0.0 && exact.is_none() {
+                exact = Some(layer);
+            } else if off <= 1.0 && near.is_none_or(|(known, _)| off < known) {
+                near = Some((off, layer));
+            }
+        }
+        let layer = exact.or(near.map(|(_, layer)| layer))?;
+        Some(Portal { gx, gy, layer })
+    };
+    let mut nodes = Nodes {
+        nodes: graph.nodes.clone(),
+        portals: vec![
+            Portal {
+                gx: 0,
+                gy: 0,
+                layer: usize::MAX,
+            };
+            count
+        ],
+        ids: BTreeMap::new(),
+    };
+    // Links with an end outside the rebuilt clusters stay, on their nodes; the others are
+    // placed again from `rides`.
+    let mut links = Vec::new();
+    let mut portals: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut ridden = BTreeSet::new();
+    for link in &graph.links {
+        if in_rebuilt(link.from) && in_rebuilt(link.to) {
+            continue;
+        }
+        let ends = [link.from, link.to];
+        let placed: Vec<Option<Portal>> = ends
+            .iter()
+            .map(|node| {
+                if in_rebuilt(*node) {
+                    surface(&graph.nodes[*node as usize])
+                } else {
+                    Some(nodes.portals[*node as usize])
+                }
+            })
+            .collect();
+        if placed.iter().any(Option::is_none) {
+            tracing::warn!("a ride's end isn't on the grid any more: left out");
+            continue;
+        }
+        for (node, portal) in ends.iter().zip(placed.into_iter().flatten()) {
+            if in_rebuilt(*node) {
+                nodes.portals[*node as usize] = portal;
+                nodes.ids.insert(portal, *node);
+                portals
+                    .entry(homes[*node as usize])
+                    .or_default()
+                    .push(*node);
+                ridden.insert(homes[*node as usize]);
+            }
+        }
+        links.push(*link);
+    }
+    for (node, home) in homes.iter().enumerate() {
+        if beyond.contains(home)
+            && let Some(portal) = surface(&graph.nodes[node])
+        {
+            nodes.portals[node] = portal;
+            nodes.ids.entry(portal).or_insert(node as u32);
+        }
+    }
+    let kept_link: BTreeSet<(u32, u32)> = links.iter().map(|link| (link.from, link.to)).collect();
+    // Every node outside the rebuilt clusters stays, and kept links' ends in them; every edge
+    // between those, but the ones in or out of a rebuilt cluster (crossed and searched again).
+    let keep: Vec<bool> = (0..count as u32)
+        .map(|node| !in_rebuilt(node) || nodes.portals[node as usize].layer != usize::MAX)
+        .collect();
+    let mut edges: Vec<Edge> = Vec::new();
+    for from in 0..count as u32 {
+        if !keep[from as usize] {
+            continue;
+        }
+        for edge in graph.edge_range(from) {
+            let found = graph.edges[edge];
+            if !keep[found.to as usize] {
+                continue;
+            }
+            let touches = in_rebuilt(from) || in_rebuilt(found.to);
+            if touches && !kept_link.contains(&(from, found.to)) {
+                continue;
+            }
+            edges.push((from, found, graph.shape(edge).to_vec()));
+        }
+    }
+    let nodes_before = (0..count as u32).filter(|node| in_rebuilt(*node)).count();
+    // Rides with both ends in rebuilt clusters.
+    for ride in rides {
+        let mut ends = Vec::new();
+        for end in ride.ends {
+            let Some((gx, gy, layer, _)) = ride_end(grids, end, rules) else {
+                break;
+            };
+            let cluster = cluster_of(gx, gy);
+            if !rebuilt.contains(&cluster) {
+                break;
+            }
+            ends.push((nodes.get(Portal { gx, gy, layer }, &grids.view()), cluster));
+        }
+        let [(a, a_cluster), (b, b_cluster)] = ends[..] else {
+            continue;
+        };
+        for (node, cluster) in [(a, a_cluster), (b, b_cluster)] {
+            portals.entry(cluster).or_default().push(node);
+            ridden.insert(cluster);
+        }
+        for (from, to) in [(a, b), (b, a)] {
+            let link = NavLink {
+                from,
+                to,
+                seconds: ride.seconds,
+            };
+            edges.push((from, link.edge(), Vec::new()));
+            links.push(link);
+        }
+    }
+    let tiles = grids.view();
+    // The parts along the borders of the rebuilt clusters and those beyond.
+    let parted: Vec<u32> = rebuilt.union(&beyond).copied().collect();
+    let found = parallel_map(&parted, threads, |index| {
+        tiles
+            .tile(tile_of(*index))
+            .map(|grid| border_parts(grid, index % side, index / side, rules, min_part))
+            .unwrap_or_default()
+    });
+    let parts: BTreeMap<u32, BorderParts> = parted.iter().copied().zip(found).collect();
+    // Every border of a rebuilt cluster, as (west or north cluster, east or south one, east).
+    let mut borders = BTreeSet::new();
+    for index in &rebuilt {
+        let [north, south, west, east] = neighbours(*index);
+        for (next, eastward, after) in [
+            (east, true, true),
+            (south, false, true),
+            (west, true, false),
+            (north, false, false),
+        ] {
+            let Some(next) = next.filter(|next| parts.contains_key(next)) else {
+                continue;
+            };
+            borders.insert(if after {
+                (*index, next, eastward)
+            } else {
+                (next, *index, eastward)
+            });
+        }
+    }
+    let borders: Vec<(u32, u32, bool)> = borders.into_iter().collect();
+    let found = parallel_map(&borders, threads, |(a, b, east)| {
+        let (a_parts, b_parts) = (&parts[a], &parts[b]);
+        let (a_side, b_side) = if *east {
+            (&a_parts.east, &b_parts.west)
+        } else {
+            (&a_parts.south, &b_parts.north)
+        };
+        openings(
+            &tiles,
+            a % side,
+            a / side,
+            *east,
+            (a_side, b_side),
+            (&a_parts.small, &b_parts.small),
+            rules,
+            max_opening,
+        )
+    });
+    for ((a_cluster, b_cluster, _), found) in borders.iter().zip(found) {
+        for (a, b, forward, backward) in found {
+            // A node across in a cluster beyond is one already there; where there's none
+            // (pruned), the crossing joins nothing, but its rebuilt side stays a portal, as
+            // in a full build until pruning.
+            let node = |nodes: &mut Nodes, cluster: u32, portal: Portal| {
+                if rebuilt.contains(&cluster) {
+                    Some(nodes.get(portal, &tiles))
+                } else {
+                    nodes.ids.get(&portal).copied()
+                }
+            };
+            let from = node(&mut nodes, *a_cluster, a);
+            let to = node(&mut nodes, *b_cluster, b);
+            if let (Some(from), Some(to)) = (from, to) {
+                for (start, end, step) in [(from, to, forward), (to, from, backward)] {
+                    if let Some((cost, length)) = step {
+                        edges.push((
+                            start,
+                            NavEdge {
+                                to: end,
+                                cost,
+                                length,
+                            },
+                            Vec::new(),
+                        ));
+                    }
+                }
+            }
+            for (cluster, node) in [(*a_cluster, from), (*b_cluster, to)] {
+                if let (true, Some(node)) = (rebuilt.contains(&cluster), node) {
+                    portals.entry(cluster).or_default().push(node);
+                }
+            }
+        }
+    }
+    // Each rebuilt cluster searched again.
+    let work: Vec<ClusterWork> = rebuilt
+        .iter()
+        .map(|index| {
+            let mut own = portals.remove(index).unwrap_or_default();
+            own.sort_unstable();
+            own.dedup();
+            let cells: Vec<Portal> = own.iter().map(|id| nodes.portals[*id as usize]).collect();
+            let find_open = open_ground && !ridden.contains(index);
+            (*index, index % side, own, cells, find_open)
+        })
+        .collect();
+    let built = parallel_map(&work, threads, |(index, cx, own, cells, find_open)| {
+        let grid = tiles.tile(tile_of(*index))?;
+        cluster(grid, *cx, index / side, own, cells, rules, *find_open, None)
+    });
+    let mut anchors = Vec::new();
+    let mut clusters = std::mem::take(&mut graph.clusters);
+    for ((index, ..), built) in work.iter().zip(built) {
+        if let Some(old) = clusters.remove(index) {
+            anchors.extend(old.anchors.iter().map(|[x, y]| (*x, *y)));
+        }
+        if let Some((cluster, inner)) = built {
+            edges.extend(inner);
+            clusters.insert(*index, cluster);
+        }
+    }
+    // The nodes kept and added, numbered again: the kept ones in their order, then the new.
+    let total = nodes.nodes.len();
+    let mut renumber = vec![u32::MAX; total];
+    let mut kept = Vec::with_capacity(total);
+    let mut cells = Vec::with_capacity(total);
+    for node in 0..total {
+        if node >= count || keep[node] {
+            renumber[node] = kept.len() as u32;
+            kept.push(nodes.nodes[node]);
+            cells.push(nodes.portals[node]);
+        }
+    }
+    let edges: Vec<Edge> = edges
+        .into_iter()
+        .filter(|(from, edge, _)| {
+            renumber[*from as usize] != u32::MAX && renumber[edge.to as usize] != u32::MAX
+        })
+        .map(|(from, edge, shape)| {
+            (
+                renumber[from as usize],
+                NavEdge {
+                    to: renumber[edge.to as usize],
+                    ..edge
+                },
+                shape,
+            )
+        })
+        .collect();
+    for cluster in clusters.values_mut() {
+        for node in &mut cluster.portals {
+            *node = renumber[*node as usize];
+        }
+    }
+    for link in &mut links {
+        link.from = renumber[link.from as usize];
+        link.to = renumber[link.to as usize];
+    }
+    let nodes_after = kept
+        .iter()
+        .filter(|node| {
+            cell_at(node.x, node.y).is_some_and(|(gx, gy)| rebuilt.contains(&cluster_of(gx, gy)))
+        })
+        .count();
+    *graph = assemble(graph.map, kept, edges, clusters, links);
     graph.fill_open();
-    graph
+    let moved = respot(grids, graph, &cells, rules, threads, Some(&rebuilt));
+    tracing::info!("{moved} spots moved onto the walkable network");
+    Ok(Rebuilt {
+        area: inside.len(),
+        ring: ring.len(),
+        nodes_before,
+        nodes_after,
+        anchors,
+    })
 }
 
 /// Moves sample spots onto the graph's walkable network (its largest part, reached and
@@ -333,12 +885,15 @@ pub fn build_with<F: FnMut(TileId) -> Option<TileGrid>>(
 /// is whole, as the lowest floor joined to its cluster's portals, and that can be a void a
 /// building's floors cover (the terrain under Orgrimmar's streets, a part of its own) while
 /// the streets over it are on the network. A cluster with a spot off the network is searched
-/// again, with floors on the network first; returns how many spots moved.
+/// again, with floors on the network first; returns how many spots moved. `only` limits it to
+/// some clusters (those [`rebuild_area`] searched again).
 fn respot<F: FnMut(TileId) -> Option<TileGrid>>(
     grids: &mut Grids<F>,
     graph: &mut NavGraph,
     cells: &[Portal],
     rules: &WalkRules,
+    threads: usize,
+    only: Option<&BTreeSet<u32>>,
 ) -> usize {
     let (reached, leads) = graph.largest_reach();
     let on_network = |node: u32| reached[node as usize] && leads[node as usize];
@@ -348,8 +903,11 @@ fn respot<F: FnMut(TileId) -> Option<TileGrid>>(
     let off: Vec<u32> = graph
         .clusters
         .iter()
-        .filter(|(_, cluster)| {
+        .filter(|(index, cluster)| {
             let on = |portal: usize| on_network(cluster.portals[portal]);
+            if only.is_some_and(|only| !only.contains(index)) {
+                return false;
+            }
             let count = cluster.portals.len();
             cluster.open.is_none()
                 && (0..count).any(on)
@@ -362,24 +920,53 @@ fn respot<F: FnMut(TileId) -> Option<TileGrid>>(
         .map(|(index, _)| *index)
         .collect();
     let mut moved = 0;
+    // A row of tiles at a time (the clusters come in order), its tiles loaded first.
+    let mut rows: Vec<Vec<u32>> = Vec::new();
     for index in off {
-        let (cx, cy) = (index % side, index / side);
-        grids.unload(|id| u32::from(id.y) < cy / per_tile);
-        let portals = graph.clusters[&index].portals.clone();
-        let portal_cells: Vec<Portal> = portals.iter().map(|node| cells[*node as usize]).collect();
-        let Some((found, _)) = cluster(
-            grids,
-            cx,
-            cy,
-            &portals,
-            &portal_cells,
-            rules,
-            false,
-            Some(&on_network),
-        ) else {
-            continue;
+        let tile_row = index / side / per_tile;
+        match rows.last_mut() {
+            Some(row) if row[0] / side / per_tile == tile_row => row.push(index),
+            _ => rows.push(vec![index]),
+        }
+    }
+    for row in rows {
+        let tile_row = row[0] / side / per_tile;
+        grids.unload(|id| u32::from(id.y) < tile_row);
+        let tile_of = |index: u32| TileId {
+            x: (index % side / per_tile) as u8,
+            y: tile_row as u8,
         };
-        if let Some(current) = graph.clusters.get_mut(&index) {
+        for index in &row {
+            grids.tile(tile_of(*index));
+        }
+        let tiles = grids.view();
+        let work: Vec<(u32, Vec<u32>, Vec<Portal>)> = row
+            .iter()
+            .map(|index| {
+                let portals = graph.clusters[index].portals.clone();
+                let portal_cells = portals.iter().map(|node| cells[*node as usize]).collect();
+                (*index, portals, portal_cells)
+            })
+            .collect();
+        let found = parallel_map(&work, threads, |(index, portals, portal_cells)| {
+            let grid = tiles.tile(tile_of(*index))?;
+            let (cx, cy) = (index % side, index / side);
+            cluster(
+                grid,
+                cx,
+                cy,
+                portals,
+                portal_cells,
+                rules,
+                false,
+                Some(&on_network),
+            )
+            .map(|(found, _)| found)
+        });
+        for ((index, ..), found) in work.iter().zip(found) {
+            let (Some(found), Some(current)) = (found, graph.clusters.get_mut(index)) else {
+                continue;
+            };
             for (old, new) in current.samples.iter_mut().zip(found.samples) {
                 if (old.x, old.y, old.component) != (new.x, new.y, new.component) {
                     moved += 1;
@@ -389,6 +976,40 @@ fn respot<F: FnMut(TileId) -> Option<TileGrid>>(
         }
     }
     moved
+}
+
+/// `work` on each of `items`, by `threads` threads at once (each taking the next item left),
+/// the results in the items' order.
+fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if threads <= 1 || items.len() <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(items.len()) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else {
+                        break;
+                    };
+                    let result = work(item);
+                    if let Ok(mut slot) = results[index].lock() {
+                        *slot = Some(result);
+                    }
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().ok().flatten())
+        .collect()
 }
 
 /// More of a cluster's cells than this blocking, and it isn't open ground (a dense wood, a hill
@@ -571,16 +1192,12 @@ struct Nodes {
 }
 
 impl Nodes {
-    fn get<F: FnMut(TileId) -> Option<TileGrid>>(
-        &mut self,
-        portal: Portal,
-        grids: &mut Grids<F>,
-    ) -> u32 {
+    fn get(&mut self, portal: Portal, tiles: &Loaded<'_>) -> u32 {
         if let Some(id) = self.ids.get(&portal) {
             return *id;
         }
         let (x, y) = cell_centre(portal.gx, portal.gy);
-        let z = grids
+        let z = tiles
             .cell(portal.gx, portal.gy, portal.layer)
             .map_or(0.0, |cell| cell.ground);
         let id = self.nodes.len() as u32;
@@ -630,19 +1247,14 @@ struct BorderParts {
     small: BTreeSet<u16>,
 }
 
-fn border_parts<F: FnMut(TileId) -> Option<TileGrid>>(
-    grids: &mut Grids<F>,
+fn border_parts(
+    grid: &TileGrid,
     cx: u32,
     cy: u32,
     rules: &WalkRules,
     min_part: u32,
-) -> Option<BorderParts> {
+) -> BorderParts {
     let per_tile = CELLS_PER_TILE as u32 / CLUSTER_CELLS;
-    let id = TileId {
-        x: (cx / per_tile) as u8,
-        y: (cy / per_tile) as u8,
-    };
-    let grid = grids.tile(id)?;
     let area = Area {
         grid,
         row0: ((cy % per_tile) * CLUSTER_CELLS) as usize,
@@ -670,13 +1282,13 @@ fn border_parts<F: FnMut(TileId) -> Option<TileGrid>>(
             })
             .collect()
     };
-    Some(BorderParts {
+    BorderParts {
         north: side(&|k| (0, k)),
         south: side(&|k| (last, k)),
         west: side(&|k| (k, 0)),
         east: side(&|k| (k, last)),
         small,
-    })
+    }
 }
 
 /// The openings on cluster `(cx, cy)`'s east (or south) border: per opening, the portal on
@@ -684,8 +1296,8 @@ fn border_parts<F: FnMut(TileId) -> Option<TileGrid>>(
 /// and `b_parts` are the connected parts along the border on this side and across, and
 /// `a_small` and `b_small` the small ones ([`MIN_PART`]).
 #[allow(clippy::too_many_arguments)]
-fn openings<F: FnMut(TileId) -> Option<TileGrid>>(
-    grids: &mut Grids<F>,
+fn openings(
+    tiles: &Loaded<'_>,
     cx: u32,
     cy: u32,
     east: bool,
@@ -728,9 +1340,9 @@ fn openings<F: FnMut(TileId) -> Option<TileGrid>>(
         let ((ax, ay), (bx, by)) = across(k);
         // This cell's crossings, by pair of parts, with the height on this side.
         let mut here: BTreeMap<(u16, u16), Vec<(Crossing, f32)>> = BTreeMap::new();
-        for la in 0..grids.layers(ax, ay) {
-            for lb in 0..grids.layers(bx, by) {
-                let (Some(a), Some(b)) = (grids.cell(ax, ay, la), grids.cell(bx, by, lb)) else {
+        for la in 0..tiles.layers(ax, ay) {
+            for lb in 0..tiles.layers(bx, by) {
+                let (Some(a), Some(b)) = (tiles.cell(ax, ay, la), tiles.cell(bx, by, lb)) else {
                     continue;
                 };
                 let step = |from: &Cell, to: &Cell| {
@@ -943,7 +1555,8 @@ impl Area<'_> {
     }
 
     /// The cost (seconds) to move between two neighbouring cells' surfaces, with the search's
-    /// rule against squeezing diagonally between two blocked cells.
+    /// rule against squeezing diagonally past a corner something solid comes near
+    /// ([`Grids::diagonal_open`]).
     fn step(
         &self,
         from: (usize, usize, usize),
@@ -954,12 +1567,23 @@ impl Area<'_> {
         let there = self.cell(to.0, to.1, to.2)?;
         let diagonal = from.0 != to.0 && from.1 != to.1;
         if diagonal {
+            let (low, high) = corner_band(&here, rules);
+            // In the cluster's cells: columns east, rows south.
+            let start = (from.1 as u32, from.0 as u32);
+            let step = (
+                i32::from(to.1 > from.1) - i32::from(to.1 < from.1),
+                i32::from(to.0 > from.0) - i32::from(to.0 < from.0),
+            );
             for (row, column) in [(from.0, to.1), (to.0, from.1)] {
                 let open = (0..self.layers(row, column)).any(|layer| {
                     self.cell(row, column, layer)
                         .is_some_and(|side| step_cost(&here, &side, CELL_SIZE, rules).is_some())
                 });
-                if !open {
+                let corner = corner_of((column as u32, row as u32), start, step);
+                let clear = self
+                    .grid
+                    .corner_clear(self.index(row, column), corner, low, high);
+                if !open && !clear {
                     return None;
                 }
             }
@@ -1265,6 +1889,10 @@ fn simplify(points: &[[f32; 2]], tolerance: f32) -> Vec<[f32; 2]> {
 /// An edge from a node, with the points its way turns at.
 type Edge = (u32, NavEdge, Vec<[f32; 2]>);
 
+/// A cluster to build: its index and column, its portals and their cells, and whether it may be
+/// open ground.
+type ClusterWork = (u32, u32, Vec<u32>, Vec<Portal>, bool);
+
 /// A move: from, to, cost and length in yards.
 type Move = (u32, u32, f32, f32);
 
@@ -1429,22 +2057,17 @@ impl Moves {
 /// One cluster: its portals' edges among themselves, and its sample spots, on ground on the
 /// walkable `network` (per node) where a block has any, once the graph is built.
 #[allow(clippy::too_many_arguments)]
-fn cluster<F: FnMut(TileId) -> Option<TileGrid>>(
-    grids: &mut Grids<F>,
+fn cluster(
+    grid: &TileGrid,
     cx: u32,
     cy: u32,
     portals: &[u32],
     cells: &[Portal],
     rules: &WalkRules,
     find_open: bool,
-    network: Option<&dyn Fn(u32) -> bool>,
+    network: Option<&(dyn Fn(u32) -> bool + Sync)>,
 ) -> Option<(NavCluster, Vec<Edge>)> {
     let per_tile = CELLS_PER_TILE as u32 / CLUSTER_CELLS;
-    let id = TileId {
-        x: (cx / per_tile) as u8,
-        y: (cy / per_tile) as u8,
-    };
-    let grid = grids.tile(id)?;
     let area = Area {
         grid,
         row0: ((cy % per_tile) * CLUSTER_CELLS) as usize,
@@ -1607,6 +2230,8 @@ fn cluster<F: FnMut(TileId) -> Option<TileGrid>>(
 mod tests {
     use testresult::TestResult;
 
+    use model::navigation::NavGraph;
+
     use super::CLUSTER_CELLS;
     use super::build;
     use crate::coords::TileId;
@@ -1698,11 +2323,13 @@ mod tests {
     fn south_portals(grids: &mut Grids<impl FnMut(TileId) -> Option<TileGrid>>) -> Vec<u32> {
         let rules = WalkRules::default();
         let (cx, cy) = (u32::from(TILE.x) * 2, u32::from(TILE.y) * 2);
-        let north = super::border_parts(grids, cx, cy, &rules, super::MIN_PART).unwrap_or_default();
-        let south =
-            super::border_parts(grids, cx, cy + 1, &rules, super::MIN_PART).unwrap_or_default();
+        grids.tile(TILE);
+        let tiles = grids.view();
+        let grid = tiles.tile(TILE).expect("the test tile");
+        let north = super::border_parts(grid, cx, cy, &rules, super::MIN_PART);
+        let south = super::border_parts(grid, cx, cy + 1, &rules, super::MIN_PART);
         super::openings(
-            grids,
+            &tiles,
             cx,
             cy,
             false,
@@ -1714,6 +2341,154 @@ mod tests {
         .iter()
         .map(|(portal, ..)| portal.gx - cx * CLUSTER_CELLS)
         .collect()
+    }
+
+    #[test]
+    fn threads_build_the_same_graph() {
+        // The deck over the ground (as below) across the north clusters' border, built by one
+        // thread and by four: byte for byte the same.
+        let grids = || {
+            Grids::new(|id| {
+                (id == TILE).then(|| {
+                    TileGrid::from_fn(id, |row, column| Cell {
+                        ceiling: if (100..120).contains(&row) && (200..300).contains(&column) {
+                            20.0
+                        } else {
+                            f32::INFINITY
+                        },
+                        hole: column == 300 && !(400..410).contains(&row),
+                        ..Cell::ground(0.0)
+                    })
+                })
+            })
+        };
+        let rules = WalkRules::default();
+        let built = |threads: usize| {
+            super::build_with(
+                &mut grids(),
+                model::MapId(1),
+                &[TILE],
+                &rules,
+                super::MAX_OPENING,
+                super::MIN_PART,
+                true,
+                &[],
+                threads,
+                |_, _| {},
+            )
+            .encode()
+        };
+        let one = built(1);
+        assert_eq!(built(4), one);
+        assert!(NavGraph::decode(&one).is_ok_and(|graph| !graph.nodes.is_empty()));
+    }
+
+    /// Two tiles side by side (the test tile and the next east), columns counted across both,
+    /// everything in the two north clusters either side of their border (the rest is open
+    /// ground): a wall of holes down column 300 to row 256, open in rows 40..50 (and 200..240
+    /// with `gap`); a deck 21 yards up across the tiles' border (rows 100..120, columns
+    /// 480..600) with a ramp down its east end; and a roof nobody reaches across the border
+    /// too (pruned).
+    fn pair(gap: bool) -> Grids<impl FnMut(TileId) -> Option<TileGrid>> {
+        let east = TileId {
+            x: TILE.x + 1,
+            y: TILE.y,
+        };
+        Grids::new(move |id| {
+            (id == TILE || id == east).then(|| {
+                TileGrid::from_fn(id, |row, column| {
+                    let column = column + if id == east { CELLS_PER_TILE } else { 0 };
+                    let across = (100..120).contains(&row);
+                    let ceiling = if across && (480..600).contains(&column) {
+                        20.0
+                    } else if across && (600..619).contains(&column) {
+                        (619 - column) as f32
+                    } else if (160..180).contains(&row) && (490..540).contains(&column) {
+                        30.0
+                    } else {
+                        f32::INFINITY
+                    };
+                    let open = (40..50).contains(&row) || (gap && (200..240).contains(&row));
+                    Cell {
+                        ceiling,
+                        hole: column == 300 && row < 256 && !open,
+                        ..Cell::ground(0.0)
+                    }
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn rebuilding_an_area_gives_what_a_full_build_would() -> TestResult {
+        let rules = WalkRules::default();
+        let east = TileId {
+            x: TILE.x + 1,
+            y: TILE.y,
+        };
+        let cell = |row: u32, column: u32| {
+            crate::grid::cell_centre(
+                u32::from(TILE.x) * CELLS_PER_TILE as u32 + column,
+                u32::from(TILE.y) * CELLS_PER_TILE as u32 + row,
+            )
+        };
+        // An elevator from the ground up onto the deck, in the west tile.
+        let (bottom, top) = (cell(110, 470), cell(110, 485));
+        let rides = [super::Ride {
+            name: "test".to_owned(),
+            ends: [(bottom.0, bottom.1, 0.0), (top.0, top.1, 21.0)],
+            seconds: 15.0,
+        }];
+        let full = |gap: bool| {
+            let mut graph = super::build_with(
+                &mut pair(gap),
+                model::MapId(1),
+                &[TILE, east],
+                &rules,
+                super::MAX_OPENING,
+                super::MIN_PART,
+                true,
+                &rides,
+                2,
+                |_, _| {},
+            );
+            graph.prune();
+            NavGraph::decode(&graph.encode())
+        };
+        let before = full(false)?;
+        let after = full(true)?;
+        assert!(!before.links.is_empty());
+        // The gap shows: the graph changed.
+        assert_ne!(super::fingerprint(&before), super::fingerprint(&after));
+        for (gap, built) in [(false, &before), (true, &after)] {
+            // The west tile rebuilt into the graph built before, with the grid as it was
+            // and with a gap in its wall: as the full build of either.
+            let mut graph = NavGraph::decode(&before.encode())?;
+            let rebuilt = super::rebuild_area(
+                &mut pair(gap),
+                &mut graph,
+                &[TILE],
+                &rules,
+                super::MAX_OPENING,
+                super::MIN_PART,
+                true,
+                &rides,
+                2,
+            )?;
+            assert_eq!((rebuilt.area, rebuilt.ring), (4, 2), "{rebuilt:?}");
+            graph.prune();
+            let spliced = super::fingerprint(&NavGraph::decode(&graph.encode())?);
+            let expected = super::fingerprint(built);
+            let differ: Vec<_> = expected
+                .clusters
+                .iter()
+                .filter(|(index, hash)| spliced.clusters.get(index) != Some(hash))
+                .map(|(index, _)| index)
+                .collect();
+            assert!(differ.is_empty(), "gap {gap}: clusters {differ:?} differ");
+            assert_eq!(spliced, expected, "gap {gap}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1795,6 +2570,7 @@ mod tests {
             super::MIN_PART,
             true,
             &[ride],
+            4,
             |_, _| {},
         );
         // A link each way, between a node on the ground and one on the platform.

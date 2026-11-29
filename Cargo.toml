@@ -43,3 +43,8 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
+
+# The terrain crate's tests build and search whole tiles' walk grids: unoptimized, they take
+# minutes.
+[profile.dev.package.terrain]
+opt-level = 2

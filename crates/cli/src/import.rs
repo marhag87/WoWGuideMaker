@@ -18,6 +18,11 @@ pub struct ImportArgs {
     /// The QuestieDB addon folder (`Interface/AddOns/QuestieDB`).
     #[arg(long)]
     questie: PathBuf,
+    /// The Questie addon folder (`Interface/AddOns/Questie`), for its quest blacklist: quests
+    /// QuestieDB has that aren't in Forever (Season of Discovery's). By default the `Questie`
+    /// folder next to QuestieDB's, if there is one.
+    #[arg(long)]
+    questie_addon: Option<PathBuf>,
     /// The dump addon's SavedVariables file
     /// (`WTF/Account/<account>/SavedVariables/WoWGuideMakerDump.lua`).
     #[arg(long)]
@@ -48,6 +53,9 @@ pub struct ImportArgs {
     /// Objective counts the game reported (`wgm replan --save-counts` adds to it).
     #[arg(long, default_value = "data/forever/objective_counts.ron")]
     counts: PathBuf,
+    /// Hand-made dungeon runs: how long a full run takes and what it kills.
+    #[arg(long, default_value = "data/forever/dungeons.ron")]
+    dungeons: PathBuf,
 }
 
 pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
@@ -60,8 +68,24 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         }),
         None => None,
     };
+    let questie_addon = args.questie_addon.clone().or_else(|| {
+        let beside = args.questie.parent()?.join("Questie");
+        beside
+            .join(files::QUESTIE_BLACKLIST)
+            .is_file()
+            .then_some(beside)
+    });
+    let quest_blacklist = match &questie_addon {
+        Some(folder) => {
+            let path = folder.join(files::QUESTIE_BLACKLIST);
+            println!("Questie's quest blacklist: {}", path.display());
+            Some(read_file(&path)?)
+        }
+        None => None,
+    };
     let sources = Sources {
         openmap,
+        quest_blacklist,
         toc: read(files::TOC)?,
         xp_classic: read(files::XP_CLASSIC)?,
         xp_traces: read(files::XP_TRACES)?,
@@ -69,12 +93,15 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         drop_corrections: read(files::DROP_CORRECTIONS)?,
         area_to_ui_map: read(files::AREA_TO_UI_MAP)?,
         dungeons: read(files::DUNGEONS)?,
+        instance_areas: read(files::INSTANCE_AREAS)?,
+        zone_ids: read(files::ZONE_IDS)?,
         dump: read_file(&args.dump)?,
         enclosures: ron::from_str(&read_file(&args.enclosures)?)?,
         travel_spells: ron::from_str(&read_file(&args.travel_spells)?)?,
         corrections: ron::from_str(&read_file(&args.corrections)?)?,
         transport_factions: ron::from_str(&read_file(&args.transport_factions)?)?,
         counts: ron::from_str(&read_file(&args.counts)?)?,
+        dungeon_runs: ron::from_str(&read_file(&args.dungeons)?)?,
     };
     let imported = pipeline::import(&sources)?;
     let dataset = &imported.dataset;
@@ -92,6 +119,16 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
     print!("{}", imported.report);
     println!("enclosures: {}", dataset.enclosures.len());
     println!("travel spells: {}", dataset.travel_spells.len());
+    let runs = dataset
+        .dungeons
+        .values()
+        .filter(|d| d.run.is_some())
+        .count();
+    println!(
+        "dungeons: {}, {} with a run to plan",
+        dataset.dungeons.len(),
+        runs
+    );
     print!("{}", IssueSummary(&imported.issues));
     if let Some(out) = args.out {
         write(&out, ron::ser::to_string(dataset)?)?;

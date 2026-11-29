@@ -4,9 +4,12 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use model::navigation::LINK_PACE;
+use model::navigation::Landmarks;
 use model::navigation::NavGraph;
+use model::navigation::SpotWay;
 
 /// Within the same connected part of one cluster, the way is taken as this much longer than
 /// the straight line (rocks, slopes).
@@ -213,8 +216,8 @@ pub fn describe(graph: &NavGraph, x: f32, y: f32) -> String {
 pub fn length(graph: &NavGraph, from: (f32, f32), to: (f32, f32), limit: f32) -> Option<Walk> {
     let start = end(graph, from.0, from.1)?;
     let goal = end(graph, to.0, to.1)?;
-    let through = spot_length(graph, &start, &goal, limit)
-        .map(|spots| spots.between(start.offset, goal.offset));
+    let through = spot_way(graph, &start, &goal, limit)
+        .map(|(spots, _)| spots.between(start.offset, goal.offset));
     cheaper(direct(graph, &start, &goal, from, to), through)
 }
 
@@ -229,7 +232,7 @@ pub fn way(
 ) -> Option<(Walk, Vec<(f32, f32)>)> {
     let start = end(graph, from.0, from.1)?;
     let goal = end(graph, to.0, to.1)?;
-    let through = search(graph, &start, &goal, limit).map(|(spots, nodes)| {
+    let through = spot_way(graph, &start, &goal, limit).map(|(spots, nodes)| {
         // Each turn, and whether it's a ride's end.
         let mut turns: Vec<((f32, f32), bool)> = Vec::new();
         for (index, node) in nodes.iter().enumerate() {
@@ -358,23 +361,40 @@ fn pull(graph: &NavGraph, points: &[(f32, f32)], along: &[f32], open: &[bool]) -
     (length, kept)
 }
 
-/// The way between the two ends' sample spots, cached.
-fn spot_length(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<Walk> {
+/// The way between the two ends' sample spots, and the portals it turns at ([`search`]),
+/// cached: a way found holds for any limit, none found only up to the limit searched.
+fn spot_way(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk, Rc<[u32]>)> {
     // A cluster's anchors come after its block samples: the cluster in the high bits.
     let key = (
         (u64::from(start.cluster) << 32) | start.sample as u64,
         (u64::from(goal.cluster) << 32) | goal.sample as u64,
     );
-    if let Some(known) = graph.cache.0.borrow().lengths.get(&key) {
-        return known.map(|(length, riding)| Walk { length, riding });
+    match graph.cache.0.borrow().ways.get(&key) {
+        Some(SpotWay::Found {
+            length,
+            riding,
+            turns,
+        }) => {
+            let walk = Walk {
+                length: *length,
+                riding: *riding,
+            };
+            return Some((walk, turns.clone()));
+        }
+        Some(SpotWay::NoneWithin(searched)) if limit <= *searched => return None,
+        _ => {}
     }
-    let found = search(graph, start, goal, limit).map(|(walk, _)| walk);
-    graph
-        .cache
-        .0
-        .borrow_mut()
-        .lengths
-        .insert(key, found.map(|walk| (walk.length, walk.riding)));
+    let found =
+        search(graph, start, goal, limit).map(|(walk, turns, _)| (walk, Rc::<[u32]>::from(turns)));
+    let known = match &found {
+        Some((walk, turns)) => SpotWay::Found {
+            length: walk.length,
+            riding: walk.riding,
+            turns: turns.clone(),
+        },
+        None => SpotWay::NoneWithin(limit),
+    };
+    graph.cache.0.borrow_mut().ways.insert(key, known);
     found
 }
 
@@ -382,7 +402,7 @@ fn spot_length(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<
 /// when both spots are in the same part of one cluster, whichever costs less. Returns the
 /// plain length of the cheapest way with the seconds it rides (links), and the portals it goes
 /// through (none straight across).
-fn search(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk, Vec<u32>)> {
+fn search(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk, Vec<u32>, f32)> {
     let from_cluster = graph.clusters.get(&start.cluster)?;
     let to_cluster = graph.clusters.get(&goal.cluster)?;
     let from_spot = &from_cluster.samples[start.sample];
@@ -406,13 +426,14 @@ fn search(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk
     let from_island = island(from_cluster, &|index| from_spot.to_portal(index).is_some());
     let to_island = island(to_cluster, &|index| to_spot.from_portal(index).is_some());
     if from_island.is_none() || from_island != to_island {
-        return best.map(|(_, length, ..)| {
+        return best.map(|(cost, length, ..)| {
             (
                 Walk {
                     length,
                     riding: 0.0,
                 },
                 Vec::new(),
+                cost,
             )
         });
     }
@@ -423,9 +444,43 @@ fn search(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk
         .enumerate()
         .filter_map(|(index, node)| Some((*node, to_spot.from_portal(index)?)))
         .collect();
+    // What is left from a node is at least the straight line to the goal spot, and, by each
+    // landmark, the difference between the costs from it to the goal and to the node, and
+    // between those from the node and from the goal to it: a way round a mountain range costs
+    // the way round, which the straight line under it knows nothing of.
+    let marks = landmarks(graph);
+    let count = marks.nodes.len();
+    let mut to_goal = vec![f32::INFINITY; count];
+    let mut from_goal = vec![f32::INFINITY; count];
+    for (index, node) in to_cluster.portals.iter().enumerate() {
+        for landmark in 0..count {
+            if let (Some(last), Some(cost)) =
+                (to_spot.from_portal(index), marks.from(*node, landmark))
+            {
+                to_goal[landmark] = to_goal[landmark].min(cost + last);
+            }
+            if let (Some(first), Some(cost)) = (to_spot.to_portal(index), marks.to(*node, landmark))
+            {
+                from_goal[landmark] = from_goal[landmark].min(first + cost);
+            }
+        }
+    }
     let estimate = |node: u32| {
         let at = graph.nodes[node as usize];
-        (at.x - to_spot.x).hypot(at.y - to_spot.y)
+        let mut least = (at.x - to_spot.x).hypot(at.y - to_spot.y);
+        for landmark in 0..count {
+            if let Some(cost) = marks.from(node, landmark)
+                && to_goal[landmark].is_finite()
+            {
+                least = least.max(to_goal[landmark] - cost - LANDMARK_SLACK);
+            }
+            if let Some(cost) = marks.to(node, landmark)
+                && from_goal[landmark].is_finite()
+            {
+                least = least.max(cost - from_goal[landmark] - LANDMARK_SLACK);
+            }
+        }
+        least
     };
     // Lengths through portals are scaled back (THROUGH_PORTALS), but not on open ground.
     open_nodes(graph);
@@ -484,7 +539,7 @@ fn search(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk
             }
         }
     }
-    let (_, length, riding, last) = best?;
+    let (cost, length, riding, last) = best?;
     let mut nodes = Vec::new();
     let mut at = last;
     while let Some(node) = at {
@@ -493,7 +548,7 @@ fn search(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk
     }
     nodes.reverse();
     if nodes.is_empty() {
-        return Some((Walk { length, riding }, nodes));
+        return Some((Walk { length, riding }, nodes, cost));
     }
     // Pulled straight across open ground.
     let spot = |sample: &model::navigation::NavSample| (sample.x, sample.y);
@@ -522,7 +577,16 @@ fn search(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk
             riding,
         },
         turns,
+        cost,
     ))
+}
+
+/// The cost of the cheapest way between two points' sample spots (yards with the players'
+/// preferences, what searches go by), searched afresh: for checking searches against each other.
+pub fn way_cost(graph: &NavGraph, from: (f32, f32), to: (f32, f32)) -> Option<f32> {
+    let start = end(graph, from.0, from.1)?;
+    let goal = end(graph, to.0, to.1)?;
+    search(graph, &start, &goal, f32::INFINITY).map(|(.., cost)| cost)
 }
 
 /// What can be walked to from some points (entries: a start, a dock, a flight master) over
@@ -662,10 +726,159 @@ fn island_of(graph: &NavGraph, node: u32) -> u32 {
     found
 }
 
+/// Landmarks per graph: each takes two searches over the whole graph to set up (about a
+/// second for a continent), and gives the estimate one more bound per node searched.
+const LANDMARKS: usize = 8;
+
+/// Yards taken off a landmark's bound: stored costs are rounded to whole yards, and a portal's
+/// costs to and from a spot are worked out apart from its edges (quarter yards each).
+const LANDMARK_SLACK: f32 = 2.0;
+
+/// The graph's landmarks ([`Landmarks`]), worked out on first use and kept in its cache.
+fn landmarks(graph: &NavGraph) -> Rc<Landmarks> {
+    if let Some(found) = &graph.cache.0.borrow().landmarks {
+        return found.clone();
+    }
+    let built = Rc::new(build_landmarks(graph));
+    graph.cache.0.borrow_mut().landmarks = Some(built.clone());
+    built
+}
+
+/// Up to [`LANDMARKS`] nodes of the graph's largest island, each as far by the graph as can be
+/// from those before (the first, from the island's first node), with the cost from each to
+/// every node and back. Far apart, they bound ways in every direction: a way round a mountain
+/// is at least the difference of its ends' costs from a landmark beyond it.
+fn build_landmarks(graph: &NavGraph) -> Landmarks {
+    let count = graph.nodes.len();
+    if count == 0 {
+        return Landmarks::default();
+    }
+    island_of(graph, 0);
+    let islands = graph.cache.0.borrow().islands.clone().unwrap_or_default();
+    let mut sizes: HashMap<u32, usize> = HashMap::new();
+    for island in &islands {
+        *sizes.entry(*island).or_default() += 1;
+    }
+    let Some(main) = sizes
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(island, _)| *island)
+    else {
+        return Landmarks::default();
+    };
+    // The edges reversed, as lists by node: for the costs from every node to a landmark.
+    let mut into_start = vec![0usize; count + 1];
+    for edge in &graph.edges {
+        into_start[edge.to as usize + 1] += 1;
+    }
+    for index in 1..into_start.len() {
+        into_start[index] += into_start[index - 1];
+    }
+    let mut into = vec![(0u32, 0.0f32); graph.edges.len()];
+    let mut fill = into_start.clone();
+    for from in 0..count as u32 {
+        for edge in graph.edges_of(from) {
+            into[fill[edge.to as usize]] = (from, edge.cost);
+            fill[edge.to as usize] += 1;
+        }
+    }
+    let forward = |start: u32| {
+        costs(count, start, &|node, visit| {
+            for edge in graph.edges_of(node) {
+                visit(edge.to, edge.cost);
+            }
+        })
+    };
+    let backward = |start: u32| {
+        costs(count, start, &|node, visit| {
+            for &(from, cost) in &into[into_start[node as usize]..into_start[node as usize + 1]] {
+                visit(from, cost);
+            }
+        })
+    };
+    // The farthest node of the island by `nearest` (the least cost from any landmark yet).
+    let farthest = |nearest: &[f32], taken: &[u32]| {
+        (0..count as u32)
+            .filter(|node| islands[*node as usize] == main && !taken.contains(node))
+            .filter(|node| nearest[*node as usize].is_finite())
+            .max_by(|a, b| {
+                nearest[*a as usize]
+                    .total_cmp(&nearest[*b as usize])
+                    .then(b.cmp(a))
+            })
+            .filter(|node| nearest[*node as usize] > 0.0)
+    };
+    let mut nodes = Vec::new();
+    let mut tables: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+    // The first from the island's first node that walks anywhere (a dead end leads nowhere).
+    let mut next = (0..count as u32)
+        .filter(|node| islands[*node as usize] == main)
+        .take(64)
+        .find_map(|seed| farthest(&forward(seed), &nodes));
+    let mut nearest = vec![f32::INFINITY; count];
+    while let Some(landmark) = next {
+        let (from, to) = (forward(landmark), backward(landmark));
+        for (least, cost) in nearest.iter_mut().zip(&from) {
+            *least = least.min(*cost);
+        }
+        nodes.push(landmark);
+        tables.push((from, to));
+        if nodes.len() == LANDMARKS {
+            break;
+        }
+        next = farthest(&nearest, &nodes);
+    }
+    let stored = |cost: f32| {
+        if cost.is_finite() && cost.round() < f32::from(Landmarks::UNKNOWN) {
+            cost.round() as u16
+        } else {
+            Landmarks::UNKNOWN
+        }
+    };
+    let mut from = Vec::with_capacity(count * nodes.len());
+    let mut to = Vec::with_capacity(count * nodes.len());
+    for node in 0..count {
+        for (forward, backward) in &tables {
+            from.push(stored(forward[node]));
+            to.push(stored(backward[node]));
+        }
+    }
+    Landmarks { nodes, from, to }
+}
+
+/// Calls back with each neighbour of a node and the cost to it.
+type Neighbours<'a> = dyn Fn(u32, &mut dyn FnMut(u32, f32)) + 'a;
+
+/// The least cost from `start` to every node (infinite where there is no way), by Dijkstra
+/// over `edges`.
+fn costs(count: usize, start: u32, edges: &Neighbours<'_>) -> Vec<f32> {
+    let mut cost = vec![f32::INFINITY; count];
+    let mut open = BinaryHeap::new();
+    cost[start as usize] = 0.0;
+    open.push(Reverse((0.0f32.to_bits(), start)));
+    while let Some(Reverse((bits, node))) = open.pop() {
+        let at = f32::from_bits(bits);
+        if at > cost[node as usize] {
+            continue;
+        }
+        edges(node, &mut |next, step| {
+            let through = at + step;
+            if through < cost[next as usize] {
+                cost[next as usize] = through;
+                open.push(Reverse((through.to_bits(), next)));
+            }
+        });
+    }
+    cost
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::rc::Rc;
+
     use model::MapId;
     use model::navigation::HALF_MAP;
+    use model::navigation::Landmarks;
     use model::navigation::NavCluster;
     use model::navigation::NavEdge;
     use model::navigation::NavGraph;
@@ -675,15 +888,21 @@ pub(crate) mod tests {
     use testresult::TestResult;
 
     use super::length;
+    use super::way;
 
     /// Two clusters of 100 yards side by side (columns 0 and 1), 2 × 2 samples each. A wall
     /// runs down the middle of cluster 0: its west samples are a different part, reaching the
     /// portal on the east edge only by going round, 150 yards.
     pub(crate) fn graph() -> NavGraph {
+        graph_scaled(1.0)
+    }
+
+    /// [`graph`] with every distance and cost times `scale`: 30 makes its clusters 3000 yards.
+    pub(crate) fn graph_scaled(scale: f32) -> NavGraph {
         let spot = |row: usize, column: usize, cluster: f32| {
             (
-                HALF_MAP - (25.0 + 50.0 * row as f32),
-                HALF_MAP - (cluster * 100.0 + 25.0 + 50.0 * column as f32),
+                HALF_MAP - (25.0 + 50.0 * row as f32) * scale,
+                HALF_MAP - (cluster * 100.0 + 25.0 + 50.0 * column as f32) * scale,
             )
         };
         let mut clusters = std::collections::BTreeMap::new();
@@ -692,6 +911,7 @@ pub(crate) mod tests {
                 let (row, column) = (index / 2, index % 2);
                 let (x, y) = spot(row, column, 0.0);
                 let (part, cost) = if column == 0 { (0, 150.0) } else { (1, 30.0) };
+                let cost = cost * scale;
                 NavSample::new(x, y, part, &[Some(cost)], &[Some(cost)])
             })
             .collect();
@@ -708,7 +928,7 @@ pub(crate) mod tests {
             .map(|index| {
                 let (row, column) = (index / 2, index % 2);
                 let (x, y) = spot(row, column, 1.0);
-                NavSample::new(x, y, 0, &[Some(30.0)], &[Some(30.0)])
+                NavSample::new(x, y, 0, &[Some(30.0 * scale)], &[Some(30.0 * scale)])
             })
             .collect();
         clusters.insert(
@@ -722,18 +942,18 @@ pub(crate) mod tests {
         );
         NavGraph {
             map: MapId(1),
-            cluster_size: 100.0,
+            cluster_size: 100.0 * scale,
             clusters_per_side: 4,
             samples_per_side: 2,
             nodes: vec![
                 NavNode {
-                    x: HALF_MAP - 50.0,
-                    y: HALF_MAP - 99.0,
+                    x: HALF_MAP - 50.0 * scale,
+                    y: HALF_MAP - 99.0 * scale,
                     z: 0.0,
                 },
                 NavNode {
-                    x: HALF_MAP - 50.0,
-                    y: HALF_MAP - 101.0,
+                    x: HALF_MAP - 50.0 * scale,
+                    y: HALF_MAP - 101.0 * scale,
                     z: 0.0,
                 },
             ],
@@ -741,13 +961,13 @@ pub(crate) mod tests {
             edges: vec![
                 NavEdge {
                     to: 1,
-                    cost: 2.0,
-                    length: 2.0,
+                    cost: 2.0 * scale,
+                    length: 2.0 * scale,
                 },
                 NavEdge {
                     to: 0,
-                    cost: 2.0,
-                    length: 2.0,
+                    cost: 2.0 * scale,
+                    length: 2.0 * scale,
                 },
             ],
             clusters,
@@ -1098,7 +1318,73 @@ pub(crate) mod tests {
         let fresh = super::tests::graph();
         assert_eq!(length(&fresh, at(25.0, 25.0), at(25.0, 125.0), 100.0), None);
         // Asked again, the answer comes from the cache.
-        assert!(!graph.cache.0.borrow().lengths.is_empty());
+        assert!(!graph.cache.0.borrow().ways.is_empty());
+        // None within a low limit is no answer for a higher one.
+        assert!(length(&fresh, at(25.0, 25.0), at(25.0, 125.0), 10_000.0).is_some());
+        Ok(())
+    }
+
+    /// The test graphs: plain, with an elevator, and 30 times over.
+    fn graphs() -> TestResult<Vec<NavGraph>> {
+        Ok(vec![graph(), with_elevator()?, graph_scaled(30.0)])
+    }
+
+    #[test]
+    fn landmarks_never_bound_a_way_above_its_cost() -> TestResult {
+        for graph in graphs()? {
+            let marks = super::landmarks(&graph);
+            assert!(!marks.nodes.is_empty());
+            let count = graph.nodes.len() as u32;
+            for a in 0..count {
+                let truth = super::costs(graph.nodes.len(), a, &|node, visit| {
+                    for edge in graph.edges_of(node) {
+                        visit(edge.to, edge.cost);
+                    }
+                });
+                for b in 0..count {
+                    let real = truth[b as usize];
+                    for landmark in 0..marks.nodes.len() {
+                        // From the landmark: to b at most to a, then a to b.
+                        if let (Some(to_a), Some(to_b)) =
+                            (marks.from(a, landmark), marks.from(b, landmark))
+                        {
+                            assert!(to_b - to_a - 1.0 <= real, "{a} to {b}: {to_b} - {to_a}");
+                        }
+                        // To the landmark: from a at most a to b, then b on to it.
+                        if let (Some(from_a), Some(from_b)) =
+                            (marks.to(a, landmark), marks.to(b, landmark))
+                        {
+                            assert!(from_a - from_b - 1.0 <= real, "{a} to {b}");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn landmarks_find_the_same_ways() -> TestResult {
+        for graph in graphs()? {
+            // Without landmarks: an empty set, so the straight line alone estimates.
+            let mut plain = graph.clone();
+            plain.cache = Default::default();
+            plain.cache.0.borrow_mut().landmarks = Some(Rc::new(Landmarks::default()));
+            let scale = graph.cluster_size / 100.0;
+            let points: Vec<(f32, f32)> = [(25.0, 25.0), (25.0, 75.0), (75.0, 25.0), (75.0, 125.0)]
+                .into_iter()
+                .map(|(south, east)| at(south * scale, east * scale))
+                .collect();
+            for from in &points {
+                for to in &points {
+                    let ways = |graph: &NavGraph| {
+                        way(graph, *from, *to, f32::INFINITY)
+                            .map(|(walk, turns)| (walk.length, walk.riding, turns))
+                    };
+                    assert_eq!(ways(&graph), ways(&plain), "{from:?} to {to:?}");
+                }
+            }
+        }
         Ok(())
     }
 }

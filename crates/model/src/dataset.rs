@@ -4,10 +4,12 @@ use std::rc::Rc;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::dungeon::Dungeon;
 use crate::enclosure::Enclosure;
 use crate::entity::GameObject;
 use crate::entity::Item;
 use crate::entity::Npc;
+use crate::ids::DungeonId;
 use crate::ids::ItemId;
 use crate::ids::NpcId;
 use crate::ids::ObjectId;
@@ -61,6 +63,9 @@ pub struct Dataset {
     /// How to get around on foot, per map, built from the game client's terrain.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub navigation: Vec<Rc<NavGraph>>,
+    /// Instances, with their quests and what is found inside.
+    #[serde(default, with = "keyed_seq")]
+    pub dungeons: BTreeMap<DungeonId, Dungeon>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +99,10 @@ impl Dataset {
 
     pub fn taxi_node(&self, id: TaxiNodeId) -> Option<&TaxiNode> {
         self.taxi_nodes.get(&id)
+    }
+
+    pub fn dungeon(&self, id: DungeonId) -> Option<&Dungeon> {
+        self.dungeons.get(&id)
     }
 
     /// The zone a position is in, with its map coordinates (0–100).
@@ -147,6 +156,7 @@ keyed!(GameObject, ObjectId);
 keyed!(Item, ItemId);
 keyed!(TaxiNode, TaxiNodeId);
 keyed!(Zone, UiMapId);
+keyed!(Dungeon, DungeonId);
 
 /// Serde adapter: `BTreeMap<K, T>` as a list of `T`, keyed by `T::key()`.
 mod keyed_seq {

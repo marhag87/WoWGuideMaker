@@ -73,7 +73,9 @@ Stonetalon and Ashenvale on the way to 20.
   higher ones until it has caught up.
 - Quests 10 or more levels below the character are left out: they give half XP on Forever,
   in a zone the character has left behind.
-- No dungeon or raid quests yet (see [Planned: dungeons](#planned-dungeons)).
+- Dungeon quests only for a planned dungeon (see [Dungeons](#dungeons)): its block's quests,
+  and before the block its quests and their chains within the level window; raid quests
+  never.
 - Group quests (elite ones) are planned for groups of 2 or more; `group_quests` turns them
   on alone too (`Some(true)`) or off for a group (`Some(false)`). The web page's "Group
   quests" box follows the group's size until it's clicked.
@@ -147,10 +149,11 @@ instead, and the planner trains by rule:
   and trained 12 minutes later at the Bulwark.
 - **A trip when overdue** (`train_trip_ranks`, 2): once someone has two ranks due, the route
   hasn't passed a trainer of their class for a whole rank. Once local work is done, it goes
-  to the nearest one, hearthing first when that's quicker. 0 turns trips off. Until
+  to the nearest one, hearthing first when that saves at least 3 minutes
+  (`hearth_min_saving_seconds`). 0 turns trips off. Until
   2026-11-28 training was never a trip; a Tauren Druid levelling in Durotar with an Orc Rogue
   never trained.
-- **Effect:** the 1-10 plans move by a minute or two and train at the rank levels (4, 6, 8);
+- **Effect:** the 1-10 plans move by a minute or two and train as ranks come due;
   the Night Elf Hunter 1-60: 113:23 becomes 114:38 (+1%), training 20 times instead of 14, at least every 4 levels (the longest trip 10½ minutes).
 - `train: false` turns it off.
 
@@ -164,7 +167,8 @@ the way it trains, and as an errand too, since a flight path pays off later:
 - **Right here:** after every step, a flight master within `here_seconds`.
 - **Errand:** once local work is done, a flight master within `flight_detour_seconds` (60 s).
 
-Errands on the way (training and flight paths) are done in the order the path passes them.
+Errands on the way (training, flight paths and binding the hearthstone at hubs) are done in
+the order the path passes them.
 The improvement pass keeps the flight paths got before the target, as it keeps training.
 `flights: All` (every flight point known from the start) and `None` are still there.
 
@@ -178,14 +182,14 @@ Trainers are filtered by faction using QuestieDB's `friendlyToFaction`, stored o
 - **Speed:** a 1–10 route plans in 2 to 4 s natively, most of it the improvement pass; 1-60
   in about 3 minutes.
 - **Quality** is recorded in `plans/baseline.ron` and checked by
-  `crates/planner/tests/real_plans.rs` (see CLAUDE.md). Today:
-  - Human Warrior: 2:22:54 with 41 quests, Northshire through Elwynn Forest (a few steps in
-    Stormwind and Westfall), training at 4, 7 and 8.
-  - Tauren Hunter: 2:51:05 with 30 quests, through Mulgore and Thunder Bluff, training at 5
-    and 6: after that its route passes no Hunter trainer before level 10, and training never
-    makes a trip of its own.
-  - Night Elf Priest: 2:17:10 with 34 quests, Shadowglen through Dolanaar, training at 5, 6
-    and 9.
+  `crates/planner/tests/real_plans.rs` (see CLAUDE.md). The baseline now (on the dataset
+  without navigation graphs):
+  - Human Warrior: 2:21:55 with 39 quests, Northshire through Elwynn Forest (a few steps in
+    Stormwind and Westfall), training at 4, 6 and 8.
+  - Tauren Hunter: 2:57:55 with 30 quests, through Mulgore and Thunder Bluff, training at 4
+    and 6.
+  - Night Elf Priest: 2:37:42 with 36 quests, Shadowglen through Dolanaar, training at 5, 7
+    and 8.
   - All are slower than players manage (the Northshire reference route is too); the time
     model's defaults are still **(verify)**.
 
@@ -249,7 +253,7 @@ move" operator from the design below):
 - Repeat for up to `improve_passes` (3) passes.
 
 It fixes things like walking to the next village and back for turn-ins that could have been
-done before leaving. It saves 12 to 18 minutes on the 1–10 routes, and 10¾ hours on the
+done before leaving. It saves 12 to 42 minutes on the 1–10 routes, and 10¾ hours on the
 Night Elf Hunter 1-60. Kept moves replay only from the moved step on.
 
 **Late pickups, measured (Night Elf Hunter 1-60):** of the accepts the route could have taken
@@ -287,7 +291,8 @@ Expect more of these. Check any quest that looks too good.
 ### Plan files and commands
 
 A plan file (`plans/*.ron`) gives the name, the simulator `Settings` (the characters, the main
-first, and where they start) and `PlanOptions`:
+first, where they start, and how dungeons are run: `dungeon_runs`, minutes at a dungeon and
+`boosted`) and `PlanOptions`:
 
 ```ron
 settings: (
@@ -356,8 +361,8 @@ whether planned times are plausible, not what they should be:
 - `kungen-nightelf-warrior.ron`: KungenTV's Night Elf Warrior, 111 hours to 60 with RestedXP
   and dungeons. Only the total so far: a sane time to aim for.
 
-The planned Night Elf Hunter 1-60 (`plans/long/nightelf-hunter-1-60.ron`) reaches 60 in
-113:24, 1.33 times the speedrun: 1.5 to 1.8 times it through the 10s and 20s, about 1.4 in
+The planned Night Elf Hunter 1-60 (`plans/long/nightelf-hunter-1-60.ron`) reached 60 in
+113:24 before training trips (114:38 with them), 1.33 times the speedrun: 1.5 to 1.8 times it through the 10s and 20s, about 1.4 in
 the 50s. The first levels in Shadowglen are 3 to 4 times slower (level 4 at about 30
 minutes, the speedrun at 9), though a real Night Elf Priest test run, at a normal pace, was
 about as fast as predicted there. It plans in 3 to 5 minutes, with 2,490 steps and 925
@@ -410,30 +415,156 @@ Not yet: improvement moves that add or drop a hearth (it moves like any step), c
 the next trips with hearthing counted (only the chosen trip is tried with it), and grinding
 while it comes off cooldown (some guides say so), which needs grinding steps.
 
-## Planned: dungeons
+## Dungeons
 
-Dungeons are chosen one at a time, in one of two ways:
+Dungeons are chosen one at a time, in one of two ways. The player: "I want a "NOW" mode that
+is just the guide for the dungeon and one mode that picks them up and does the instance along
+the way at a level appropriate time".
 
-- **"At some point":** pick up the dungeon's quests, and the chains leading to them, while
-  doing other things, carrying them until the dungeon is run (at a level the planner picks, or
-  the player sets).
-- **"Now":** go straight to it: do every pre-quest chain first, ignoring everything else, then
-  run the dungeon and hand everything in.
+- **"Now"**: a guide for that dungeon alone, from where the group is: every quest for it, every
+  pre-quest chain first, then the run and every hand-in, and no other quest; the guide ends
+  there, whatever the target level. The player's words: "I want a guide for all the dungeon
+  quests, including doing the pre-quest chains", "a guide for nothing but Wailing Caverns. It
+  should ignore all other quests".
+- **Along the way**: inside a leveling guide, the dungeon's quests and the chains leading to
+  them are picked up when the route passes them ("pick up quests while we do other stuff"),
+  within the usual level window, and carried. The run comes at the level of the dungeon's
+  quests, or the one the player sets; what is still missing then is done first, as a block,
+  then the run and the hand-ins, then on with leveling to the target.
 
-For each dungeon the player picks which quests to do, from a list showing each chain's total
-XP and, with a dungeon's run time, its expected XP per hour. Needed:
+### The dungeon block
 
-- **Data:** which quests belong to a dungeon (`QuestTag::Dungeon`, from QuestieDB's zone or
-  sort) and their chains (prerequisites); where the entrance is (spawns placed at dungeon
-  entrances already); how long a run takes, by dungeon and group: not in any data we have. To
-  start with, a hand-made estimate per dungeon, then times from the addon's logs.
-- **Simulator:** a step for running a dungeon (its time, its kills crediting the quests, the
-  trip to the entrance).
-- **Planner:** "now" as a block of steps of its own (the chains, the trip, the run, the
-  turn-ins) placed where the player chose; "at some point" as wanted quests picked up on the
-  way, with the run scheduled when the carried quests and the level make it worth it.
-- **Web app:** a list of dungeons with their quests, chain XP and XP per hour, each with
-  "at some point" or "now".
+`PlanOptions::dungeons` lists `DungeonPlan`s: a dungeon, the level the block starts at (the
+lowest in the group), and `alone` for "now". By default the block's level is that of the
+dungeon's own quests the group can take, those started inside left out: their middle level,
+so most are at the group's level and none grey, kept within the lower half of the group
+finder's levels (later, its mobs give little), and at least the highest level any can be taken
+at. Wailing Caverns for the Horde (quests of levels 16 to 22): 18. Scarlet Monastery's Armory
+for an Undead, whose only quest is Into the Scarlet Monastery (42): 40, half way up its 36 to
+44.
+
+A quest that can't be finished with the dungeons planned is left out of the block, and of the
+list to pick from: one with an objective left that only a dungeon not planned does (Into the
+Scarlet Monastery, with the Cathedral planned alone, still needs the Armory's Herod), or whose
+chain has such a quest (Hearts of Zeal, after Razorfen Kraul's Going, Going, Guano!). Objectives
+already done (in the log, from a snapshot) don't count.
+
+With one alone, only those are planned: from the start, whatever the level, in one
+segment with no target level, without class training ("Skip training spells in these as
+well"), and the plan stops when they are done (`StopReason::DungeonsDone`). Its guide is named
+for the dungeon: "Paladin & Mage: Wailing Caverns now". The web page has "Dungeon now" (one dungeon, or none for a
+leveling guide; it greys out the target level) and, without one, a box per dungeon to run while
+leveling. The block (`planner::dungeon`) takes over once the level is reached:
+
+1. **Before the run:** every one of its quests goes in the log, each after its chain (every
+   `all_of`, the first `any_of` someone can take). Wailing Caverns for a Horde pair at 19: The
+   Forgotten Pools, The Stagnant Oasis, Altered Beings, Hamuul Runetotem and Nara Wildmane
+   before Leaders of the Fang; Raptor Horns before Smart Drinks; Serpentbloom, Trouble at the
+   Docks, Deviate Hides and Deviate Eradication. Objectives done inside aren't worked outside,
+   even those that can be (the Deviate creatures of the outer cave): the run does them. Others
+   are done when near (Mad Magglish is in the outer cave). A quest whose chain goes through the
+   run itself waits for it (In Nightmares).
+2. **The run** (`Step::Dungeon`), at the entrance: the plan's minutes at a dungeon
+   (`Settings::dungeon_runs`, an hour unless set; the player: "assume all dungeons take 1
+   hour by default, make it an input field"), and the kills of a full clear, which give no XP
+   when `boosted` ("Boosted characters don't get any kill exp, only quests"). The guide says
+   "Find a group of five and run **Wailing Caverns** all the way (about 60 minutes)", or "Get
+   boosted through …". It comes once nothing is left to take, with quests for it or not:
+   "If a dungeon is ticked, it means the user wants to run it. It should be run even without
+   quests". Once: each character's state records the dungeons run (`MemberState::ran`), so a
+   plan in segments doesn't run it again. A snapshot doesn't say, so a route re-planned from
+   one reads it off the quests (`run_shown`): one of the dungeon's quests is in the log, and it
+   was started by a drop inside or has an objective only the run does finished, or one like
+   that has been handed in (In Nightmares in the log, The Glowing Shard handed in). With its
+   quests all handed in nothing shows it, and a dungeon ticked again is run again. A second run
+   only while something in the log still has objectives inside. The quests the run's drops start
+   are taken on it (The Glowing Shard). A dungeon with no quest for the group runs at the
+   lowest level of the group finder's.
+3. **After it:** everything of the dungeon's in the log is finished and handed in, and the
+   quests that follow straight on from its quests are taken and done too (In Nightmares, after
+   The Glowing Shard, a Barrens quest).
+
+**Before the block's level (along the way):** the quests the block would gather
+(`Block::gather`: each of its quests someone is missing, and the chain before it) are taken
+whenever their giver is nearby or next to the path, elite or dungeon-tagged as they may be, as
+long as they are within the level window. Those with objectives inside are carried: they don't
+count among the unfinished quests that stop pick-ups, and nothing is done for them outside.
+Chain quests are worked and handed in when near, or when worth a trip on their own XP; the
+block does the rest. On the test world, from level 6 with the run at 8: the Warden's Word at the
+abbey with the first quests there, Ghoul Dust and Into the Barrow when near at 7, the run at 8.
+
+**From the block's level:** the block's quests count as worth doing whatever their XP, level or
+tags (elite, dungeon). The planner takes the block's nearest step each time (accept, objectives or hand-in), with the
+hearthstone rules as usual; class training and errands (professions, flight paths, training
+trips, right here or on the way) still happen; nothing else is picked up, even on the way. A block carries on past the target level, so a run that ends a
+segment still gets its hand-ins (the next segment's planner takes over from the state). What
+comes next is worked out from the state every time, so re-planning from a snapshot halfway
+carries on where it was. Quests nothing can be done for from where the block is (out of reach,
+a level too high) are left out, and the block goes on without them.
+
+The improvement pass keeps every quest the run was planned with in the log at the run: a move
+may not leave one out, since its hand-in may come after the target level, where moves aren't
+checked. While leveling, it may still bring other quests' steps into the block when that is
+quicker overall; "now" has no other quests to bring. When the plan reaches its target before
+the block is done (a run late in a segment), the block is finished from where the route ends.
+
+For the Undead pair from 19, Wailing Caverns now was 34 steps, about 2:57 (over the terrain),
+one guide for both, when a run took 70 minutes (before the player's run time setting).
+Too low for its chains ("now" at level 1), nothing can be done: the web page says so.
+
+### Picking quests
+
+The player: "It should be possible to select which quests to do, preferably with a sum of the
+exp you'd gain for the chain, maybe even expected exp/time". `dungeon::choices` lists each
+planned dungeon's quests the group can still do, from where it is: each with its chain (the
+quests before it still to do, earliest first), the quests that follow straight on from it, and
+the main's XP for all of it, at its own level for "now" and the run's along the way. A quest in
+another's chain is listed with that one (Hamuul Runetotem and Nara Wildmane, sorted under
+Wailing Caverns too, are on the way to Leaders of the Fang). A quest not wanted goes in the
+plan's `skip`, like any other: the block leaves it and its chain out, and the list still shows
+it. After planning, `dungeon::times` adds what the route spent on each chain (its accepts,
+objectives and hand-ins with the way to each; a step two chains share counts for both) and on
+the run, as XP an hour, and the dungeon as a whole. A quest done inside costs only its accept
+and hand-in: the run happens anyway.
+
+`wgm plan` and `wgm replan` print it after the summary; a Tauren Hunter at 16, Wailing Caverns
+now:
+
+```
+Wailing Caverns, now (quest XP at level 16):
+  the run: 12000 XP, 1:02:58, 11434 XP/h
+  Leaders of the Fang, after The Forgotten Pools, ..., Nara Wildmane: 5585 XP; planned 6892 XP in 20:18, 20372 XP/h
+  Smart Drinks, after Raptor Horns: 2700 XP; planned 5221 XP in 15:57, 19636 XP/h
+  ...
+  all of it: 35425 XP in 1:57:53, 18030 XP/h
+```
+
+The web page shows the list under the dungeon choices ("Wailing Caverns quests"), a box each,
+ticked unless skipped; unticking one skips it without re-planning. For a dungeon now it warns
+about quests far from the main's level, "For now it should ignore level, but warn if some quests
+are high/low": 3 or more levels above ("3 levels above you"), or low enough to give less XP
+("80% XP"), in the list and in the guide's summary. The page's worker works the list out
+(`Request::choices_only`) whenever the dungeons or the characters change.
+
+### Scarlet Monastery, a wing at a time
+
+The player: "Scarlet monastery is a special case, as they are very spread out it level range but
+have quests that span all wings". Each wing is a dungeon of its own (see
+[data-sources.md](data-sources.md#dungeons)), chosen, planned and run on its own, now or along
+the way: Graveyard, Library, Armory and Cathedral. A quest done on several wings (Into the
+Scarlet Monastery: Houndmaster Loksey in the Library, Herod in the Armory, Mograine and
+Whitemane in the Cathedral) is in each of their blocks. It is carried from run to run: after a
+run, a block hands in only what no other planned run still has objectives for
+(`View::elsewhere`), so the quest is handed in after the last wing it needs. Hearts of Zeal,
+dropped all over, is done on the first.
+
+An Undead Mage from 30 to 42 with all four along the way: the Graveyard at 33, with Vorrel's
+Revenge (given inside, taken at the door), Into the Scarlet Monastery taken at 36, the Library
+at 36, the Armory at 40, the Cathedral at 42, then the hand-in. Hearts of Zeal is left out: its
+chain goes through Razorfen Kraul, not planned.
+
+Quests given inside a dungeon are taken at the entrance, as nothing says where inside they are
+("Quests inside is fine, we have no map access inside").
 
 ## Approach: level segments, not zones (milestone 5)
 
@@ -528,14 +659,15 @@ guide without the game.
   guide crashed the game when RestedXP loaded it, and pasting its 88 KB guide string froze
   the game for 10 to 20 seconds; RestedXP's own guides are a few hundred steps each. Each
   part has its own guide string (`Guide::game_strings`); `wgm plan` writes
-  `guide-string-1.txt`, ... for them (or `guide-string.txt` for a guide in one part). A
-  group's characters each get their own guide and strings (`guide-string-rogue.txt`); see
-  [groups.md](groups.md#guides);
+  `guide-string-1.txt`, ... for them (or `guide-string.txt` for a guide in one part). A group
+  gets one guide when RestedXP can tell its characters apart, else a guide and strings each
+  (`guide-string-rogue.txt`); see [groups.md](groups.md#guides);
 - headers `#classic`, `#forever`, `<< Alliance` or `<< Horde`, `#group WoWGuideMaker`,
   `#name`, `#next` (parts), `#version`;
 - one `step` per route step, with `.goto Zone,x,y` and then `.accept id`, `.complete id,index`
   (one per objective), `.turnin id`, `.home`, `.hs`, `.trainer`, `.fp Crossroads` (a flight
-  path, named without its zone) or `.abandon id`;
+  path, named without its zone) or `.abandon id`; a dungeon run says how to run it (`>>Find a
+  group of five and run …`) with the `.complete` lines the run does;
 - objectives the importer adds, which the game's quest log doesn't have, get their own checks:
   `.skill fishing,20` for a skill-up and `.collect item,count` for its materials;
 - an item-started quest (a dropped map, a letter) says where the item comes from: `.collect
@@ -545,15 +677,20 @@ guide without the game.
   one) become steps before it: `.goto` the flight master and `.fly Thunder Bluff >>Fly from
   Crossroads to Thunder Bluff`, or `.goto` the dock and `.zone Durotar >>Take the zeppelin
   …`. Markdown and the web page show "Getting there: …" under the step;
-- a walk that winds (at least 120 yards and 1.4 times the straight line) or takes an elevator
-  gets steps of its own before the step or ride it leads to: `.goto …,8 >>Take the elevator`
-  where one is boarded (`StepReport::elevators`, from `travel::Network::ride`), and
-  `.goto …,20 >>This way` at the way's main turns (the trail simplified to 25 yards, at most
-  6; "This way to Tirisfal Glades" when the walk leaves the zone it starts in), each done on
-  arrival. For a step at a camp, only the way there.
+- a walk gets steps of its own before the step or ride it leads to where it passes from one
+  place to another, each done on arrival: `.goto …,8 >>Take the elevator` where one is
+  boarded (`StepReport::elevators`, from `travel::Network::ride`), and `.goto …,20 >>Out of
+  Undercity into Tirisfal Glades` where it crosses into another zone (a city's gate, a pass)
+  and stays there for 60 yards, as `Dataset::zone_at` tells zones from spawns every 10 yards
+  along the trail (a way along a border wavers). A border within 40 yards of the walk's ends
+  or of an elevator gets none. Before a flight only the elevators: "Flying with flight master
+  already has one" (the flight's own `.goto`). For a step at a camp, only the way there.
   The arrow alone points straight at the step, through walls: "I landed in undercity and was
   supposed to run to Brill, but since I just get an arrow … I didn't understand I should
-  leave undercity";
+  leave undercity". Not every turn: "We were a bit overzealous with the travel waypoints. It
+  would be enough with "take elevator", "take zeppelin", "enter city", "exit city", "enter
+  cave", "exit cave" etc." (a step at each of a winding walk's main turns was too many). Caves
+  and buildings aren't told yet: the navigation graph doesn't know what is indoors;
 - kills on the way become a step before it, as in RestedXP's own guides:
   `#sticky`, `#completewith wgmN` (the step's `#label`), `>>Kill Plainstrider (x7) en route`
   and the `.complete` lines they count for. When those kills finish a kill objective by the end
@@ -575,7 +712,6 @@ its objectives are done either way, so only the text shown next to each objectiv
 
 Still to come:
 
-- splitting long routes into several guides with `#next`;
 - notes like "you should be level 23 here", so the player can see whether they're ahead of
   or behind the plan.
 

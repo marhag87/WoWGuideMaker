@@ -179,6 +179,7 @@ fn groups_kill_faster_but_need_more_drops() -> TestResult {
             Settings {
                 members: Members::copies(member(2), group_size),
                 start: ABBEY,
+                dungeon_runs: Default::default(),
             },
         );
         let mut state = sim.start();
@@ -1136,6 +1137,7 @@ fn a_mixed_pair_takes_its_own_class_quests_and_shares_kills_by_level() -> TestRe
         Settings {
             members: Members::new(vec![member(5), mage])?,
             start: ABBEY,
+            dungeon_runs: Default::default(),
         },
     );
     let mut state = sim.start();
@@ -1183,6 +1185,7 @@ fn pair(start: Position, level: u8) -> Settings {
     Settings {
         members: Members::copies(member(level), 2),
         start,
+        dungeon_runs: Default::default(),
     }
 }
 
@@ -1248,6 +1251,7 @@ fn each_character_uses_its_own_quest_object() -> TestResult {
             Settings {
                 members: Members::new(vec![mage.clone(), second])?,
                 start: ABBEY,
+                dungeon_runs: Default::default(),
             },
         );
         let mut state = sim.start();
@@ -1282,6 +1286,7 @@ fn each_character_casts_its_own_spells() -> TestResult {
         Settings {
             members: Members::copies(elf, 2),
             start: ABBEY,
+            dungeon_runs: Default::default(),
         },
     );
     let rite = QuestId(90026);
@@ -1315,6 +1320,7 @@ fn a_group_restores_from_a_snapshot_each() -> TestResult {
             },
         ])?,
         start: ABBEY,
+        dungeon_runs: Default::default(),
     };
     let warrior = Snapshot {
         character: "Brannoc".to_owned(),
@@ -1385,6 +1391,7 @@ fn predictions_are_each_characters_own() -> TestResult {
                 },
             ])?,
             start: ABBEY,
+            dungeon_runs: Default::default(),
         },
     );
     let (_, reports) = sim
@@ -1435,6 +1442,7 @@ fn mages_teleport_and_open_portals_for_the_group() -> TestResult {
             Settings {
                 members: Members::new(members)?,
                 start: BROOKMERE,
+                dungeon_runs: Default::default(),
             },
         );
         let mut state = sim.start();
@@ -1489,6 +1497,7 @@ fn one_goes_off_alone_until_everyone_hearths() -> TestResult {
         Settings {
             members: Members::new(vec![warrior, mage.clone()])?,
             start: BROOKMERE,
+            dungeon_runs: Default::default(),
         },
     );
     let highport = Position::new(MapId(0), 6000.0, 2000.0);
@@ -1531,5 +1540,116 @@ fn one_goes_off_alone_until_everyone_hearths() -> TestResult {
     solo.step(&mut state, &Step::Alone(0, Box::new(Step::GoTo(highport))))?;
     assert_eq!(state.position, highport);
     assert_eq!(state.away, None);
+    Ok(())
+}
+
+const BARROW: Position = Position::new(MapId(0), 200.0, 800.0);
+
+#[test]
+fn a_dungeon_run_does_whats_inside_and_takes_the_quests_its_drops_start() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, pair(ABBEY, 6));
+    let mut state = sim.start();
+    for step in [
+        Step::Accept(q(90029)),
+        Step::TurnIn(q(90029)),
+        Step::Accept(q(90030)),
+        Step::Accept(q(90031)),
+    ] {
+        sim.step(&mut state, &step)?;
+    }
+    let before = state.clone();
+    let report = sim.step(&mut state, &Step::Dungeon(model::DungeonId(9101)))?;
+    // The way there and an hour at the dungeon.
+    assert!(report.seconds > 3600.0, "{}", report.seconds);
+    assert!(report.seconds < 3900.0, "{}", report.seconds);
+    assert_eq!(state.position, BARROW);
+    assert_eq!(report.kills, 40);
+    // 40 elites of level 6 to 8, shared by five: about 44 XP each a kill at level 6.
+    for member in &report.members {
+        assert!(
+            (1400..2200).contains(&member.xp_gained),
+            "{}",
+            member.xp_gained
+        );
+    }
+    for character in &state.members {
+        assert!(character.xp > before.main().xp);
+        // The boss's locket starts its quest, taken inside.
+        assert!(character.has(q(90032)));
+    }
+    assert!(sim.is_complete(&state, q(90030)));
+    assert!(sim.is_complete(&state, q(90031)));
+    assert_eq!(report.done_inside, [(q(90030), 0), (q(90031), 0)]);
+    assert_eq!(report.started, [q(90032)]);
+    for step in [
+        Step::TurnIn(q(90030)),
+        Step::TurnIn(q(90031)),
+        Step::TurnIn(q(90032)),
+        Step::Accept(q(90033)),
+        Step::TurnIn(q(90033)),
+    ] {
+        sim.step(&mut state, &step)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_boosted_run_gives_the_quests_but_no_kill_xp() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let boosted = Settings {
+        dungeon_runs: crate::DungeonRuns {
+            minutes: 25.0,
+            boosted: true,
+        },
+        ..pair(ABBEY, 6)
+    };
+    let sim = simulator(&world, boosted);
+    let mut state = sim.start();
+    for step in [
+        Step::Accept(q(90029)),
+        Step::TurnIn(q(90029)),
+        Step::Accept(q(90030)),
+    ] {
+        sim.step(&mut state, &step)?;
+    }
+    let report = sim.step(&mut state, &Step::Dungeon(model::DungeonId(9101)))?;
+    // The way there and the 25 minutes set.
+    assert!(report.seconds > 1500.0, "{}", report.seconds);
+    assert!(report.seconds < 1800.0, "{}", report.seconds);
+    assert_eq!(report.kills, 0);
+    assert!(report.members.iter().all(|member| member.xp_gained == 0));
+    assert!(
+        sim.is_complete(&state, q(90030)),
+        "the boss's kill still counts"
+    );
+    Ok(())
+}
+
+#[test]
+fn whats_only_inside_a_dungeon_is_done_on_a_run_not_at_its_entrance() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 6));
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::Accept(q(90031)))?;
+    // The ghouls' spawns stand for ones inside: no camp outside to kill them at.
+    assert!(matches!(
+        sim.step(&mut state.clone(), &Step::Complete(q(90031))),
+        Err(StepError::Unreachable(_))
+    ));
+    // Nor is the boss's locket to be had outside.
+    assert!(matches!(
+        sim.step(&mut state.clone(), &Step::Accept(q(90032))),
+        Err(StepError::Unreachable(_))
+    ));
+    assert!(world.only_inside(NpcId(90131)));
+    assert!(!world.only_inside(NpcId(90128)), "the warden is outside");
+    assert_eq!(
+        sim.step(&mut state, &Step::Dungeon(model::DungeonId(1))),
+        Err(StepError::UnknownDungeon(model::DungeonId(1)))
+    );
     Ok(())
 }

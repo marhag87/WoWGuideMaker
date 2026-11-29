@@ -73,9 +73,10 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         "the page froze for {delay} ms while planning"
     );
     // Meanwhile the worker reports how far it has got: the levels, what it is doing, a bar.
+    // Planning before the improvement pass takes over 10 s over the terrain graphs: a minute.
     let seen = page.eval(
         "(async () => {
-            for (let i = 0; i < 1000; i++) {
+            for (let i = 0; i < 6000; i++) {
                 const text = document.querySelector('.progress')?.textContent ?? '';
                 const bar = document.querySelector('.progress progress')?.value ?? 0;
                 if (text.includes('improving the route') && bar > 0) return text;
@@ -442,9 +443,150 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     page.wait_for("() => document.querySelector('.character-summary') === null")?;
     assert_eq!(page.value("Target level")?, "20");
 
+    // Dungeons with a run to plan, lowest first: a box each to run along the way, and "Dungeon
+    // now" for a guide of one alone. A level 19 at the Crossroads gets Wailing Caverns' chains,
+    // its quests, the run and the hand-ins, and no other quest (quick: no improvement pass).
+    let dungeons = page.options("Dungeons along the way")?;
+    assert_eq!(
+        dungeons.first().map(String::as_str),
+        Some("Ragefire Chasm (13–18)"),
+        "{dungeons:?}"
+    );
+    assert!(
+        dungeons
+            .iter()
+            .any(|name| name == "Wailing Caverns (15–24)"),
+        "{dungeons:?}"
+    );
+    // Scarlet Monastery a wing at a time.
+    for wing in [
+        "Scarlet Monastery - Graveyard (30–38)",
+        "Scarlet Monastery - Library (33–41)",
+        "Scarlet Monastery - Armory (36–44)",
+        "Scarlet Monastery - Cathedral (38–46)",
+    ] {
+        assert!(
+            dungeons.iter().any(|name| name == wing),
+            "{wing}: {dungeons:?}"
+        );
+    }
+    page.improve(false)?;
+    page.paste_character(&character_at(19, 21300, (-441.0, -2596.0)))?;
+    page.wait_for("() => document.querySelector('.character-summary') !== null")?;
+    page.select("Dungeon now", "718")?;
+    page.wait_for("() => document.querySelector('fieldset.dungeons') === null")?;
+    assert!(
+        page.eval("document.querySelector('.form input[type=number]').disabled")?
+            .as_bool()
+            .unwrap_or(false),
+        "no target level for a dungeon alone"
+    );
+    // How dungeons are run, once one is planned: an hour each unless set, and boosted (no
+    // kill XP, only quests) when ticked.
+    assert_eq!(page.value("Minutes at a dungeon")?, "60");
+    page.check("Dungeon runs", "Boosted: no kill XP, only quests")?;
+    let caverns = page.plan()?;
+    assert!(
+        caverns.title.contains("Wailing Caverns"),
+        "{}",
+        caverns.title
+    );
+    let run = caverns
+        .steps
+        .iter()
+        .position(|step| step.text.contains("Wailing Caverns all the way"))
+        .ok_or_else(|| format!("no run in {:#?}", caverns.steps))?;
+    assert!(
+        caverns.steps[run]
+            .text
+            .contains("Get boosted through Wailing Caverns all the way (about 60 minutes)"),
+        "{:?}",
+        caverns.steps[run]
+    );
+    page.check("Dungeon runs", "Boosted: no kill XP, only quests")?;
+    let at = |name: &str| {
+        caverns
+            .steps
+            .iter()
+            .position(|step| step.text.contains(name))
+            .ok_or_else(|| format!("{name} missing"))
+    };
+    assert!(at("Accept Leaders of the Fang")? < run);
+    assert!(at("Turn in Leaders of the Fang")? > run);
+    // Wailing Caverns' quests, the chains to them and In Nightmares after: nothing else.
+    let chains = [
+        865, 870, 877, 880, 914, 959, 962, 1486, 1487, 1489, 1490, 1491, 3369, 6981,
+    ];
+    let others: Vec<&e2e::Step> = caverns
+        .steps
+        .iter()
+        .filter(|step| step.quest.is_some_and(|quest| !chains.contains(&quest)))
+        .collect();
+    assert!(others.is_empty(), "{others:#?}");
+    // Its quests to pick from, each with the chain before it, the XP and, for a dungeon now,
+    // how far it is from the character's level; once planned, what each took.
+    let quests = "fieldset.dungeon-quests[data-dungeon='718']";
+    let list = page.text(quests)?;
+    for part in [
+        "Leaders of the Fang (22) · after The Forgotten Pools",
+        "3 levels above you",
+        "Smart Drinks (18) · after Raptor Horns",
+        "The Glowing Shard (26) · then In Nightmares · starts inside",
+        "XP/h",
+        "All of it:",
+    ] {
+        assert!(list.contains(part), "{part} missing from {list}");
+    }
+    // Unticked: not planned, nor the chain before it (Raptor Horns), and kept as skipped.
+    let smart_drinks =
+        format!("document.querySelector(\"{quests} input[data-quest='1491']\").click()");
+    page.eval(&smart_drinks)?;
+    let without = page.plan()?;
+    assert!(
+        without
+            .steps
+            .iter()
+            .all(|step| !matches!(step.quest, Some(1491 | 865))),
+        "{:#?}",
+        without.steps
+    );
+    assert_eq!(page.skipped()?, vec![1491]);
+    page.eval(&smart_drinks)?;
+    assert!(page.skipped()?.is_empty());
+    page.select("Dungeon now", "")?;
+    page.wait_for("() => document.querySelector('fieldset.dungeons') !== null")?;
+
+    // Along the way, from 16 at the Crossroads: Wailing Caverns' quests and the chains to them
+    // are taken as the route passes, among other quests, and the run comes at 18.
+    page.paste_character(&character_at(16, 14000, (-441.0, -2596.0)))?;
+    page.wait_for("() => document.querySelector('.character-summary') !== null")?;
+    page.fill("Target level", "19")?;
+    page.check("Dungeons along the way", "Wailing Caverns (15–24)")?;
+    let along = page.plan()?;
+    let run = along
+        .steps
+        .iter()
+        .position(|step| step.text.contains("Wailing Caverns all the way"))
+        .ok_or_else(|| format!("no run in {:#?}", along.steps))?;
+    let first = along
+        .steps
+        .iter()
+        .position(|step| step.quest.is_some_and(|quest| chains.contains(&quest)))
+        .ok_or("no Wailing Caverns quest")?;
+    assert!(first < run);
+    assert!(
+        along.steps[first..run]
+            .iter()
+            .any(|step| step.quest.is_some_and(|quest| !chains.contains(&quest))),
+        "other quests along the way: {:#?}",
+        &along.steps[first..run]
+    );
+    page.check("Dungeons along the way", "Wailing Caverns (15–24)")?;
+    page.paste_character("")?;
+    page.wait_for("() => document.querySelector('.character-summary') === null")?;
+
     // A guide of over 250 steps goes to RestedXP in parts, each leading to the next: a copy
     // button and a string per part (quick: no improvement pass).
-    page.improve(false)?;
     page.fill("Target level", "25")?;
     let long = page.plan()?;
     assert!(
@@ -479,8 +621,8 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         "{text:.300}"
     );
 
-    // A group: the others are added under Group, of the main's faction, and each character
-    // gets a guide string of its own (quick: to level 3).
+    // A group: the others are added under Group, of the main's faction. Two of a kind each get
+    // a guide string of their own; others one for all (quick: to level 3).
     let group_quests = || -> Result<bool, Error> {
         Ok(page
             .eval("document.querySelector('.form > label.group-quests input').checked")?
@@ -547,9 +689,21 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         pair.title
     );
     assert!(pair.summary.contains("Hunter level") && pair.summary.contains("Warrior level"));
-    assert_eq!(
-        copy_buttons()?,
-        ["Copy Hunter's guide", "Copy Warrior's guide"]
+    // RestedXP tells a Hunter from a Warrior: one guide for both, each seeing its own steps.
+    assert!(copy_buttons()?.is_empty(), "one guide, not one each");
+    let shared = page.eval("document.getElementById('game-string').value")?;
+    let text =
+        export::decode_game_string(export::GUIDE_PREFIX, shared.as_str().unwrap_or_default())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .ok_or("the group's string decodes")?;
+    assert!(
+        text.contains("<< Horde Hunter/Horde Warrior\n")
+            && text.contains("\n#name Hunter & Warrior 1-"),
+        "{text:.300}"
+    );
+    assert!(
+        page.text(".game")?
+            .contains("One guide for the whole group")
     );
     // Starting apart: an Orc Warrior from the Valley of Trials and the Tauren Hunter from Camp
     // Narache, each alone first, meeting where the planner finds best (tried at levels 1 and 2,
@@ -647,6 +801,12 @@ fn a_failed_load_can_be_retried() -> Result<(), Error> {
 /// A level 5 Tauren Hunter in Bloodhoof who has done the Camp Narache quests, as the addon's
 /// string.
 fn character() -> String {
+    character_at(5, 2800, (-2337.5, -372.25))
+}
+
+/// A Tauren Hunter's character string at this level (with the XP it needs for the next) and
+/// spot in Kalimdor (world x, y), with Camp Narache's first quests done.
+fn character_at(level: i64, xp_max: i64, (x, y): (f64, f64)) -> String {
     use ciborium::Value;
 
     let key = |name: &str| Value::Bytes(name.as_bytes().to_vec());
@@ -654,15 +814,15 @@ fn character() -> String {
     let snapshot = Value::Map(vec![
         (key("race"), key("Tauren")),
         (key("class"), key("HUNTER")),
-        (key("level"), int(5)),
+        (key("level"), int(level)),
         (key("xp"), int(900)),
-        (key("xpMax"), int(2800)),
+        (key("xpMax"), int(xp_max)),
         (
             key("position"),
             Value::Map(vec![
                 (key("instance"), int(1)),
-                (key("x"), Value::Float(-2337.5)),
-                (key("y"), Value::Float(-372.25)),
+                (key("x"), Value::Float(x)),
+                (key("y"), Value::Float(y)),
             ]),
         ),
         (

@@ -65,6 +65,11 @@ id_type!(
     UiMapId(u32),
     "ui map"
 );
+id_type!(
+    /// Dungeon id: QuestieDB's area id for it (718 for Wailing Caverns).
+    DungeonId(u16),
+    "dungeon"
+);
 
 #[cfg(test)]
 mod tests {

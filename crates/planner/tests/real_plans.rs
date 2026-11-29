@@ -8,6 +8,14 @@
 //! ```text
 //! WGM_DATASET=out/dataset.ron cargo test --release -p planner --test real_plans -- --ignored
 //! ```
+//!
+//! With a dataset that has navigation graphs (`wgm terrain attach`), `plans_never_run_straight`
+//! checks that no plan runs in a straight line where a graph is ("There should never be
+//! straight paths, if there is I would consider it a bug"):
+//!
+//! ```text
+//! WGM_DATASET=out/dataset-nav.ron cargo test --release -p planner --test real_plans plans_never_run_straight -- --ignored
+//! ```
 
 use std::fs::read_dir;
 use std::fs::read_to_string;
@@ -42,6 +50,9 @@ struct Quality {
     /// A split group's meeting: the level, and whose place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     meeting: Option<(u8, usize)>,
+    /// Runs in a straight line where the map has a navigation graph, described: none wanted.
+    #[serde(skip)]
+    straight: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,7 +100,30 @@ fn quality(world: &World<'_>, name: &str, request: &PlanFile) -> TestResult<Qual
         trained: trained(&plan.reports),
         improved_by: plan.improved_by,
         meeting: None,
+        straight: straight(&plan.reports),
     })
+}
+
+/// A plan's straight runs (`StepReport::straight`), described.
+fn straight(reports: &[sim::StepReport]) -> Vec<String> {
+    reports
+        .iter()
+        .enumerate()
+        .flat_map(|(index, report)| {
+            report.straight.iter().map(move |(from, to)| {
+                format!(
+                    "step {} ({:?}): ({:.0}, {:.0}) to ({:.0}, {:.0}), {:.0} yards",
+                    index + 1,
+                    report.step,
+                    from.x,
+                    from.y,
+                    to.x,
+                    to.y,
+                    from.distance(to).unwrap_or_default()
+                )
+            })
+        })
+        .collect()
 }
 
 /// The levels class training happened at, for whoever took part.
@@ -149,7 +183,57 @@ fn journey_quality(
             .collect(),
         improved_by: together.improved_by,
         meeting: Some((journey.meeting.level, journey.meeting.host)),
+        straight: journey
+            .alone
+            .iter()
+            .flat_map(|(_, planned)| straight(&planned.reports))
+            .chain(straight(&together.reports))
+            .collect(),
     })
+}
+
+#[test]
+#[ignore = "needs WGM_DATASET (a real dataset with navigation graphs); run with --ignored"]
+fn plans_never_run_straight() -> TestResult {
+    let data = dataset()?;
+    if data.navigation.is_empty() {
+        eprintln!("note: the dataset has no navigation graphs, nothing to check");
+        return Ok(());
+    }
+    let world = World::new(&data);
+    let mut found = Vec::new();
+    for name in plan_names()? {
+        let request: PlanFile = ron::from_str(&read_to_string(root().join("plans").join(&name))?)?;
+        let result = quality(&world, &name, &request)?;
+        eprintln!("{name}: {} straight", result.straight.len());
+        found.extend(
+            result
+                .straight
+                .iter()
+                .map(|piece| format!("{name}: {piece}")),
+        );
+    }
+    assert!(
+        found.is_empty(),
+        "runs in a straight line, no way over the graph:
+{}",
+        found.join(
+            "
+"
+        )
+    );
+    Ok(())
+}
+
+/// The plan files in `plans/`, by name.
+fn plan_names() -> TestResult<Vec<String>> {
+    let mut names: Vec<String> = read_dir(root().join("plans"))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".ron") && name != "baseline.ron")
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 #[test]
@@ -157,12 +241,7 @@ fn journey_quality(
 fn plans_match_the_baseline() -> TestResult {
     let data = dataset()?;
     let world = World::new(&data);
-    let mut names: Vec<String> = read_dir(root().join("plans"))?
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".ron") && name != "baseline.ron")
-        .collect();
-    names.sort();
+    let names = plan_names()?;
     let mut measured = Vec::new();
     for name in &names {
         let request: PlanFile = ron::from_str(&read_to_string(root().join("plans").join(name))?)?;

@@ -6,6 +6,7 @@ use std::fmt;
 
 use crate::dataset::Dataset;
 use crate::entity::ItemSource;
+use crate::ids::DungeonId;
 use crate::ids::ItemId;
 use crate::ids::NpcId;
 use crate::ids::ObjectId;
@@ -24,6 +25,7 @@ pub enum Ref {
     Object(ObjectId),
     Item(ItemId),
     TaxiNode(TaxiNodeId),
+    Dungeon(DungeonId),
 }
 
 impl fmt::Display for Ref {
@@ -34,6 +36,7 @@ impl fmt::Display for Ref {
             Ref::Object(id) => id.fmt(f),
             Ref::Item(id) => id.fmt(f),
             Ref::TaxiNode(id) => id.fmt(f),
+            Ref::Dungeon(id) => id.fmt(f),
         }
     }
 }
@@ -74,6 +77,8 @@ pub enum Issue {
     UnknownEnclosureZone { name: String, zone: UiMapId },
     #[error("travel spell {name} lands in unknown {zone}: it would be ignored")]
     UnknownTravelSpellZone { name: String, zone: UiMapId },
+    #[error("{dungeon} has no entrance")]
+    NoEntrance { dungeon: DungeonId },
 }
 
 impl Issue {
@@ -95,6 +100,7 @@ impl Issue {
             Issue::PrerequisiteCycle { .. } => "prerequisite cycle",
             Issue::UnknownEnclosureZone { .. } => "unknown enclosure zone",
             Issue::UnknownTravelSpellZone { .. } => "unknown travel spell zone",
+            Issue::NoEntrance { .. } => "no entrance",
         }
     }
 }
@@ -184,8 +190,42 @@ impl Dataset {
                 });
             }
         }
+        for dungeon in self.dungeons.values() {
+            self.validate_dungeon(dungeon, &mut issues);
+        }
         issues.extend(self.prerequisite_cycles());
         issues
+    }
+
+    fn validate_dungeon(&self, dungeon: &crate::dungeon::Dungeon, issues: &mut Vec<Issue>) {
+        let from = Ref::Dungeon(dungeon.id);
+        if dungeon.entrances.is_empty() {
+            issues.push(Issue::NoEntrance {
+                dungeon: dungeon.id,
+            });
+        }
+        let unknown = dungeon
+            .quests
+            .iter()
+            .filter(|id| self.quest(**id).is_none())
+            .map(|id| Ref::Quest(*id))
+            .chain(
+                dungeon
+                    .npcs
+                    .iter()
+                    .filter(|id| self.npc(**id).is_none())
+                    .map(|id| Ref::Npc(*id)),
+            )
+            .chain(
+                dungeon
+                    .objects
+                    .iter()
+                    .filter(|id| self.object(**id).is_none())
+                    .map(|id| Ref::Object(*id)),
+            );
+        for to in unknown {
+            issues.push(Issue::UnknownReference { from, to });
+        }
     }
 
     fn validate_quest(&self, quest: &Quest, issues: &mut Vec<Issue>) {

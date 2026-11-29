@@ -355,18 +355,9 @@ pub fn find_path<F: FnMut(TileId) -> Option<TileGrid>>(
                 continue;
             };
             let diagonal = dx != 0 && dy != 0;
-            if diagonal {
-                // No squeezing between two blocked cells.
-                let blocked = [(nx, gy), (gx, ny)].iter().any(|&(sx, sy)| {
-                    (0..grids.layers(sx, sy)).all(|side| {
-                        grids
-                            .cell(sx, sy, side)
-                            .is_none_or(|side| step_cost(&cell, &side, CELL_SIZE, rules).is_none())
-                    })
-                });
-                if blocked {
-                    continue;
-                }
+            // No squeezing past a corner something solid comes near.
+            if diagonal && !grids.diagonal_open((gx, gy), &cell, (dx, dy), rules) {
+                continue;
             }
             let distance = if diagonal {
                 CELL_SIZE * std::f32::consts::SQRT_2
@@ -454,18 +445,13 @@ fn move_cost<F: FnMut(TileId) -> Option<TileGrid>>(
     let here = grids.cell(from.gx, from.gy, from.layer)?;
     let there = grids.cell(to.gx, to.gy, to.layer)?;
     let diagonal = from.gx != to.gx && from.gy != to.gy;
-    if diagonal {
-        // No squeezing between two blocked cells, as in the search.
-        for (sx, sy) in [(to.gx, from.gy), (from.gx, to.gy)] {
-            let open = (0..grids.layers(sx, sy)).any(|side| {
-                grids
-                    .cell(sx, sy, side)
-                    .is_some_and(|side| step_cost(&here, &side, CELL_SIZE, rules).is_some())
-            });
-            if !open {
-                return None;
-            }
-        }
+    // No squeezing past a corner something solid comes near, as in the search.
+    let step = (
+        i32::from(to.gx > from.gx) - i32::from(to.gx < from.gx),
+        i32::from(to.gy > from.gy) - i32::from(to.gy < from.gy),
+    );
+    if diagonal && !grids.diagonal_open((from.gx, from.gy), &here, step, rules) {
+        return None;
     }
     let distance = if diagonal {
         CELL_SIZE * std::f32::consts::SQRT_2
@@ -681,6 +667,51 @@ mod tests {
 
     fn land(ground: f32) -> Cell {
         Cell::ground(ground)
+    }
+
+    #[test]
+    fn walks_through_a_doorway_at_an_angle_and_not_through_a_wall() -> TestResult {
+        // Flat ground at 10, cut by a wall 3 yards high at 45° to the grid, its cells only
+        // corner to corner (row - column = 100.3), with a doorway `gap` yards wide at row 300.
+        let built = |gap: f32| {
+            let tile = crate::adt::Tile::flat(TILE, 10.0, None, false);
+            let (north, west) = (TILE.north(), TILE.west());
+            let point = |t: f32, z: f32| {
+                let (row, column) = (t, t - 100.3);
+                [north - row * CELL_SIZE, west - column * CELL_SIZE, z]
+            };
+            let half = gap / 2.0 / (std::f32::consts::SQRT_2 * CELL_SIZE);
+            let pieces = [(100.3, 300.0 - half), (300.0 + half, 512.0)];
+            let walls: Vec<crate::models::Mesh> = pieces
+                .iter()
+                .map(|(from, to)| crate::models::Mesh {
+                    vertices: vec![
+                        point(*from, 9.0),
+                        point(*to, 9.0),
+                        point(*to, 13.0),
+                        point(*from, 13.0),
+                    ],
+                    triangles: vec![[0, 1, 2], [0, 2, 3]],
+                })
+                .collect();
+            let grid = tile
+                .map(|tile| TileGrid::build(&tile, &walls, &WalkRules::default()))
+                .ok();
+            Grids::new(move |id| (id == TILE).then(|| grid.clone()).flatten())
+        };
+        let rules = WalkRules::default();
+        // From south-west of the wall to north-east of it.
+        let (from, to) = (at(320, 100), at(100, 320));
+        let through = find_path(&mut built(2.0), from, to, &rules, 2_000_000)?;
+        assert!(through.length < 400.0, "{}", through.length);
+        for gap in [0.0, 0.5] {
+            let found = find_path(&mut built(gap), from, to, &rules, 2_000_000);
+            assert!(
+                matches!(found, Err(PathError::NoPath { .. })),
+                "a {gap}-yard gap: {found:?}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

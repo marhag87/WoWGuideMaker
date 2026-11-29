@@ -13,8 +13,8 @@ Pre-made guides assume one setup. WoWGuideMaker builds a route for *yours*:
 It uses quest XP, quest locations, mob XP, drop rates and travel times to search for the
 fastest route to your target level. The result is a guide you can load in game.
 
-**Status:** early, working end to end for levels 1 to 10: the importer, simulator, planner,
-CLI, web app and both addons run, and guides load in RestedXP **(untested in game)**. See
+**Status:** early, working end to end from level 1 to 60: the importer, simulator, planner,
+CLI, web app and the addons run, and guides load in RestedXP (in-game testing goes on). See
 [docs/roadmap.md](docs/roadmap.md) for what's done and next, and [docs/](docs/README.md) for
 the design.
 
@@ -24,8 +24,9 @@ the design.
 - A downloadable standalone application. How it is packaged will be decided once we know how
   heavy the planner gets.
 
-Everything is written in Rust except the two small in-game Lua addons: one records the
-character (and hands guides to RestedXP), the other dumps map data for the importer.
+Everything is written in Rust except three small in-game Lua addons: one records the
+character (and hands guides to RestedXP), one dumps map data for the importer, and one walks
+test paths for checking the pathfinding.
 
 ## Credits
 

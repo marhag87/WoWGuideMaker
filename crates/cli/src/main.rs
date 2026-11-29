@@ -8,6 +8,7 @@ mod terrain_graph;
 mod terrain_path;
 mod terrain_survey;
 mod terrain_track;
+mod tile_loader;
 mod web_data;
 
 use std::error::Error;

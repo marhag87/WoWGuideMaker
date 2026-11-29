@@ -136,5 +136,11 @@ pub fn describe(dataset: &Dataset, step: &Step) -> String {
                 .npc(*npc)
                 .map_or(npc.to_string(), |npc| npc.name.clone())
         ),
+        Step::Dungeon(id) => format!(
+            "run {}",
+            dataset
+                .dungeon(*id)
+                .map_or(id.to_string(), |dungeon| dungeon.name.clone())
+        ),
     }
 }

@@ -1,7 +1,7 @@
 # Simulation
 
 The simulator (`crates/sim`) plays out a route step by step and predicts time, level and XP.
-The planner will use it as its scoring function. It is pure and deterministic: everything is
+The planner uses it as its scoring function. It is pure and deterministic: everything is
 an expected value, and nothing is rolled at random. A 25% drop simply costs 4 kills per item.
 
 It builds on the travel network (`crates/travel`). Both build for the web (WASM).
@@ -19,17 +19,22 @@ time between every pair with Floyd–Warshall (60 to 90 hubs with the full fligh
 
 | Link | Time |
 |---|---|
-| Running (same map) | distance × `winding` ÷ speed. Speed is `run_speed`, plus `mount_bonus` when mounted |
+| Running (same map) | over the dataset's navigation graph where it covers both ends (see [pathfinding.md](pathfinding.md)), else distance × `winding` through the enclosures' exits; ÷ speed. Speed is `run_speed`, plus `mount_bonus` when mounted |
 | Flight | the fastest chain of flight paths, connections included: measured times, or length ÷ `flight_speed`, plus `flight_overhead` once per flight (not per hop) |
 | Boat / zeppelin / airship | `transport_wait` + distance ÷ `transport_speed`, or `transport_crossing` between maps |
 
 A query from A to B takes the best of two options:
 
-- run straight there;
-- run to one of the 6 nearest hubs, take the best hub-to-hub connection, then run from one of
-  the 6 hubs nearest B.
+- run all the way;
+- run to one of the nearest hubs (or cast a usable teleport), take the best hub-to-hub
+  connection, then run from one of the hubs nearest B.
 
-`route()` also returns the legs (run, fly, transport), for guide output later.
+Runs over 2,500 yards in a straight line first count at a floor (0.8 of the straight line at
+full speed), and only the best way so far is worked out over the graph, until it is all real
+(`Network::best`). `route()` returns the legs (run, fly, transport, teleport) that guides and
+the map use, and `straight`: pieces run in a straight line on a map that has a graph, a bug
+wherever it shows. Steps report them (`StepReport::straight`), and `wgm plan` and `replan`
+print them as warnings.
 
 **Enclosures** (`Dataset::enclosures`) are areas that can only be entered or left through their
 exits, like Red Cloud Mesa around Camp Narache with its one ramp. A run into or out of one goes
@@ -49,15 +54,16 @@ would have predicted about 1:05.
 The simulator keeps networks for walking and riding, and switches when the character reaches
 `mount_level`.
 
-**Flight points:** the state holds the flight points the character knows (`State::flights`),
+**Flight points:** the state holds the flight points each character knows
+(`MemberState::flights`),
 and flights only connect those. With `FlightAccess::All` that is every flight point of the
 faction from the start; with `None`, none; with `Known(set)` the set plus the race's home
 city's (`Race::home_flight_point`: Stormwind, Ironforge for dwarves and gnomes, Rut'theran
 Village **(verify)**, Undercity, Thunder Bluff, Orgrimmar for orcs and trolls; none yet for
 Skyborne), and
 `Step::FlightPath(npc)` goes to a flight master and learns its flight point (the accept time,
-4 s). Networks are built when first needed, one per set of known flight points, walking and
-riding, and kept for the simulator's lifetime.
+4 s). Networks are built when first needed, one per set of known flight points and usable
+travel spells, walking and riding, and kept for the simulator's lifetime.
 
 ## World (`sim::World`)
 
@@ -83,6 +89,7 @@ struct State {
     position: Position,         // the group stays together
     cleared: Vec<Cleared>,      // spawns killed (on the way or at a camp), until they respawn
     members: Vec<MemberState>,  // one per character, the main first
+    away: Option<Away>,         // a character off alone (Step::Alone) until everyone hearths
 }
 
 struct MemberState {
@@ -97,12 +104,14 @@ struct MemberState {
     professions: BTreeSet<Profession>,      // learned
     skills: BTreeMap<Profession, u16>,      // skill levels the route has raised
     flights: BTreeSet<TaxiNodeId>,          // flight points known
+    ran: BTreeSet<DungeonId>,               // dungeons run on this route (not in snapshots)
 }
 ```
 
 `Settings` give the characters (`members`, the main first; solo is a group of one) and where
-the group starts. Each `Member` has a race, class, flight access, start level, starting rested
-XP, professions and materials on hand. Each step applies to every character it can; see
+the group starts, and how it runs dungeons (`dungeon_runs`: minutes at each, an hour unless
+set, and whether boosted). Each `Member` has a race, class, flight access, start level,
+starting rested XP, professions and materials on hand. Each step applies to every character it can; see
 [groups.md](groups.md).
 
 ## Steps
@@ -121,7 +130,9 @@ see `routes/`.
 | `Abandon(q)` | Drops the quest from the log; it can be accepted again |
 | `Train(npc)` | Travels to a class trainer for the character's class and faction, trains (`train_seconds`) |
 | `Learn(npc)` | Travels to a profession trainer and learns the chosen professions it teaches (`train_seconds`) |
+| `FlightPath(npc)` | Travels to a flight master and learns its flight point (`accept_seconds`) |
 | `Alone(character, step)` | That character does the step by itself, the others waiting; it stays away (`State::away`) until everyone hearths, and nothing else goes on meanwhile |
+| `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless set, the same for every dungeon; the player: "assume all dungeons take 1 hour by default, make it an input field"), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level; boosted (`dungeon_runs.boosted`: carried through by a much higher character), none ("Boosted characters don't get any kill exp, only quests"). Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. Quests started by an item dropped inside (The Glowing Shard, from Mutanus) are taken, by everyone who can. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
 
 `Accept` checks, in this order:
 
@@ -206,6 +217,9 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
   step's own work was done (each camp's center and radius, explore spots), for guide maps.
   `StepReport::members` says, for each character of a group, whether the step was theirs, the
   XP they gained and their level after it; the report's own level and XP are the main's.
+  `trail` is every point the runs turned at (for the map and the guide's walk steps),
+  `elevators` the ones ridden, and `straight` the runs drawn in a straight line where a graph
+  is.
 
 ## Time model (`sim::TimeModel`)
 
@@ -284,15 +298,17 @@ cargo run --release -p cli -- simulate --dataset out/dataset.ron --route routes/
 
 ## Not modelled yet
 
-- Bag space, gear effects of reward items, and the effect of trained skills. Training is a
-  planner rule (see [planner.md](planner.md#class-training)); it costs time but changes
-  nothing else. Its gold cost isn't modelled either.
-- Dungeons as steps, and grinding steps.
-- Hearthstone use by the planner (the simulator supports it).
+- Bag space, and gear effects of reward items. Training is a planner rule (see
+  [planner.md](planner.md#class-training)); it costs time, and skipping it slows kills
+  (untrained ranks); its gold cost isn't modelled.
+- Grinding steps. Dungeon runs are a hand-made kill count each and the player's time setting
+  (see data-sources.md), not simulated pull by pull, and drop chances inside aren't used: a
+  full run is taken to get every objective.
 - Mounts: there's no gold cost; the character simply rides from `mount_level`.
 - Deaths, and competition from other players.
 - Performance: states clone `Vec`s and `BTreeSet`s, about 1–5% of a step's cost. Travel
-  queries are most of it (5–7 µs each), and need work before the planner's search loop.
+  queries are most of it (5–7 µs each without navigation graphs; over the graphs, long ways
+  are searched with landmarks, see pathfinding.md).
 
 ## Valuing class quests and gear (planned)
 

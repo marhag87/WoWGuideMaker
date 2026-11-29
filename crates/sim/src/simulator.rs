@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use model::DungeonId;
 use model::Endpoint;
 use model::Faction;
 use model::ItemId;
@@ -40,6 +41,8 @@ use crate::world::World;
 use crate::xp;
 
 pub const QUEST_LOG_SIZE: usize = 40;
+/// A dungeon is run by a group of five: the characters planned for and others found for it.
+pub const DUNGEON_GROUP: u8 = 5;
 /// Progress this close to the target counts as done (expected values are fractional).
 const DONE_EPSILON: f32 = 1e-3;
 /// Yards between mobs assumed for the grinding baseline.
@@ -54,6 +57,9 @@ pub struct Settings {
     pub members: Members,
     /// Where the group starts.
     pub start: Position,
+    /// How the group runs dungeons.
+    #[serde(default, skip_serializing_if = "DungeonRuns::is_default")]
+    pub dungeon_runs: DungeonRuns,
 }
 
 impl Settings {
@@ -62,12 +68,44 @@ impl Settings {
         Self {
             members: Members::solo(member),
             start,
+            dungeon_runs: DungeonRuns::default(),
         }
     }
 
     /// The main character: the one played from.
     pub fn main(&self) -> &Member {
         self.members.main()
+    }
+}
+
+/// How the group runs dungeons ([`Step::Dungeon`]): the same for every dungeon.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DungeonRuns {
+    /// Minutes at a dungeon, from reaching its entrance to coming out: getting a group
+    /// together and the run. The player: "assume all dungeons take 1 hour by default, make it
+    /// an input field".
+    pub minutes: f32,
+    /// Boosted through by a much higher character: the kills give no XP, only the quests do
+    /// ("Boosted characters don't get any kill exp, only quests").
+    pub boosted: bool,
+}
+
+impl DungeonRuns {
+    /// An hour at the dungeon, run with a group of five.
+    pub const DEFAULT_MINUTES: f32 = 60.0;
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for DungeonRuns {
+    fn default() -> Self {
+        Self {
+            minutes: Self::DEFAULT_MINUTES,
+            boosted: false,
+        }
     }
 }
 
@@ -133,6 +171,9 @@ pub struct MemberState {
     /// Flight points known: flights only connect these. Learned from flight masters
     /// (`Step::FlightPath`), unless the settings know them all (`FlightAccess::All`).
     pub flights: BTreeSet<TaxiNodeId>,
+    /// Dungeons run (`Step::Dungeon`) on this route: a dungeon planned is run once, quests
+    /// for it or not. A snapshot doesn't say; the planner reads it off the quests then.
+    pub ran: BTreeSet<DungeonId>,
 }
 
 impl MemberState {
@@ -179,6 +220,10 @@ pub enum Step {
     /// others wait; it stays away until everyone hearths. A druid's Moonglade errands, by its
     /// teleport, right before the group hearths. Alone, the step as it is.
     Alone(usize, Box<Step>),
+    /// Go to the dungeon's entrance, find a group of five and run it once, all the way: its
+    /// kills' XP, every objective in the log found inside done, and the quests its drops
+    /// start taken.
+    Dungeon(DungeonId),
 }
 
 impl Step {
@@ -195,6 +240,8 @@ impl Step {
 pub enum StepError {
     #[error("{0} is not in the dataset")]
     UnknownQuest(QuestId),
+    #[error("{0} is not in the dataset, or has no run to plan")]
+    UnknownDungeon(DungeonId),
     #[error("{0} is already turned in")]
     AlreadyDone(QuestId),
     #[error("{0} is already in the quest log")]
@@ -280,6 +327,11 @@ pub struct StepReport {
     /// `trail` (Undercity's, Thunder Bluff's). For guides to say "take the elevator".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elevators: Vec<(Position, Position)>,
+    /// Runs on the way in a straight line where the map has a navigation graph
+    /// (`travel::Route::straight`): from and to, both points of `trail`. A bug to fix
+    /// wherever it shows ("There should never be straight paths").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub straight: Vec<(Position, Position)>,
     /// Flights and boat or zeppelin rides taken during the step, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rides: Vec<Ride>,
@@ -291,6 +343,12 @@ pub struct StepReport {
     /// guides to say what to do when it's on cooldown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_instead_seconds: Option<f32>,
+    /// A dungeon run: the objectives it did (quest, index in its objectives), in log order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done_inside: Vec<(QuestId, usize)>,
+    /// A dungeon run: the quests its drops started, taken inside.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub started: Vec<QuestId>,
     /// What the step did for each character, in the settings' order. `xp_gained`, `level` and
     /// `xp` above are the main character's.
     #[serde(default)]
@@ -388,9 +446,12 @@ struct Tally {
     waypoints: Vec<Position>,
     trail: Vec<(u32, Position)>,
     elevators: Vec<(Position, Position)>,
+    straight: Vec<(Position, Position)>,
     rides: Vec<Ride>,
     areas: Vec<WorkArea>,
     run_instead_seconds: Option<f32>,
+    done_inside: Vec<(QuestId, usize)>,
+    started: Vec<QuestId>,
 }
 
 /// How many characters still need each item and each object to use: see
@@ -500,6 +561,7 @@ impl<'w> Simulator<'w> {
                     professions: BTreeSet::new(),
                     skills: BTreeMap::new(),
                     flights: self.starting_flights(member),
+                    ran: BTreeSet::new(),
                 })
                 .collect(),
         }
@@ -556,6 +618,7 @@ impl<'w> Simulator<'w> {
             Step::Train(npc) => self.train(&mut next, *npc, &mut tally)?,
             Step::Learn(npc) => self.learn(&mut next, *npc, &mut tally)?,
             Step::FlightPath(npc) => self.flight_path(&mut next, *npc, &mut tally)?,
+            Step::Dungeon(id) => self.run_dungeon(&mut next, *id, &mut tally)?,
             // Handled above.
             Step::Alone(..) => {}
             Step::Abandon(id) => {
@@ -613,9 +676,12 @@ impl<'w> Simulator<'w> {
             waypoints: tally.waypoints,
             trail: tally.trail,
             elevators: tally.elevators,
+            straight: tally.straight,
             rides: tally.rides,
             areas: tally.areas,
             run_instead_seconds: tally.run_instead_seconds,
+            done_inside: tally.done_inside,
+            started: tally.started,
             members,
         })
     }
@@ -697,7 +763,10 @@ impl<'w> Simulator<'w> {
             .or_insert_with(|| {
                 Rc::new(Simulator::new(
                     self.world,
-                    Settings::solo(self.settings.members[member].clone(), self.settings.start),
+                    Settings {
+                        dungeon_runs: self.settings.dungeon_runs,
+                        ..Settings::solo(self.settings.members[member].clone(), self.settings.start)
+                    },
                     self.model.clone(),
                 ))
             })
@@ -940,6 +1009,9 @@ impl<'w> Simulator<'w> {
                     if network.ride(&from, end).is_some() {
                         tally.elevators.push((from, *end));
                     }
+                    if route.straight.contains(&(from, *end)) {
+                        tally.straight.push((from, *end));
+                    }
                     self.kill_along(state, from, *end, tally);
                     from = *end;
                     flying = false;
@@ -1007,6 +1079,10 @@ impl<'w> Simulator<'w> {
                 continue;
             }
             for (index, spawn) in npc.spawns.iter().enumerate() {
+                // Inside a dungeon, not by its entrance.
+                if self.world.inside_spawn(npc.id, spawn) {
+                    continue;
+                }
                 let cleared = state
                     .cleared
                     .iter()
@@ -1840,6 +1916,10 @@ impl<'w> Simulator<'w> {
                 Ok(())
             }
             Objective::Talk { npc } => {
+                // Someone found only inside a dungeon is talked to on a run.
+                if self.world.only_inside(*npc) {
+                    return Err(StepError::Unreachable(npc.to_string()));
+                }
                 let spawns = self.world.data.npc(*npc).map(|npc| npc.spawns.clone());
                 let (position, _) = spawns
                     .and_then(|spawns| self.nearest(state, &spawns))
@@ -2448,6 +2528,106 @@ impl<'w> Simulator<'w> {
                 *progress = (*progress + gained * weight).min(f32::from(objective.count()));
             }
         }
+    }
+
+    /// A dungeon run: to the entrance, then the settings' time there ([`DungeonRuns`]). Its
+    /// kills give XP as shared by a group of five, at the group's highest level (the others
+    /// found for it taken to be that level), or none when boosted; every objective of quests in
+    /// the log found inside is done (a full run gets them all); and the quests its drops start
+    /// are taken, by everyone who can. The run ends back at the entrance.
+    fn run_dungeon(
+        &self,
+        state: &mut State,
+        id: DungeonId,
+        tally: &mut Tally,
+    ) -> Result<(), StepError> {
+        let dungeon = self
+            .world
+            .data
+            .dungeon(id)
+            .filter(|dungeon| !dungeon.raid)
+            .ok_or(StepError::UnknownDungeon(id))?;
+        let run = dungeon.run.as_ref().ok_or(StepError::UnknownDungeon(id))?;
+        let (entrance, _) = self
+            .nearest(state, &dungeon.entrances)
+            .ok_or_else(|| StepError::Unreachable(dungeon.name.clone()))?;
+        self.go(state, entrance, tally)?;
+        let runs = self.settings.dungeon_runs;
+        state.time += runs.minutes.max(0.0) * 60.0;
+        let others = DUNGEON_GROUP.saturating_sub(u8::try_from(state.members.len()).unwrap_or(0));
+        // Boosted, the booster's kills give the group nothing.
+        let kills = if runs.boosted { 0 } else { run.kills };
+        for _ in 0..kills {
+            let highest = state
+                .members
+                .iter()
+                .map(|character| character.level)
+                .max()
+                .unwrap_or(1);
+            let level_sum: u32 = state
+                .members
+                .iter()
+                .map(|character| u32::from(character.level))
+                .sum::<u32>()
+                + u32::from(others) * u32::from(highest);
+            let expected =
+                xp::mob_xp_expected(highest, run.mob_levels.min, run.mob_levels.max, true);
+            for (index, character) in state.members.iter_mut().enumerate() {
+                let share =
+                    xp::group_share_expected(expected, DUNGEON_GROUP, character.level, level_sum);
+                let base = share.round() as u32;
+                let rested = base.min(character.rested);
+                character.rested -= rested;
+                gain_xp(character, base + rested);
+                tally.xp[index] += base + rested;
+            }
+        }
+        tally.kills += f32::from(kills);
+        for character in &mut state.members {
+            for active in &mut character.log {
+                let Some(quest) = self.world.data.quest(active.id) else {
+                    continue;
+                };
+                let objectives = quest.objectives.iter().zip(&mut active.progress);
+                for (index, (objective, progress)) in objectives.enumerate() {
+                    let count = f32::from(objective.count());
+                    if *progress < count && self.world.done_inside(dungeon, objective) {
+                        *progress = count;
+                        if !tally.done_inside.contains(&(active.id, index)) {
+                            tally.done_inside.push((active.id, index));
+                        }
+                    }
+                }
+            }
+        }
+        for &quest in self.world.dungeon_starts(id) {
+            for index in 0..state.members.len() {
+                let member = &self.settings.members[index];
+                if self
+                    .member_can_accept(member, &state.members[index], quest)
+                    .is_ok()
+                {
+                    let objectives = self
+                        .world
+                        .data
+                        .quest(quest)
+                        .map_or(0, |q| q.objectives.len());
+                    state.members[index].log.push(ActiveQuest {
+                        id: quest,
+                        accepted_at: state.time,
+                        progress: vec![0.0; objectives],
+                    });
+                    if !tally.started.contains(&quest) {
+                        tally.started.push(quest);
+                    }
+                }
+            }
+        }
+        for character in &mut state.members {
+            character.ran.insert(id);
+        }
+        state.position = entrance;
+        Ok(())
     }
 
     /// Everyone who has done the quest hands it in; the others keep it.

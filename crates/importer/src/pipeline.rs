@@ -15,6 +15,8 @@ use crate::openmap;
 use crate::questie::QuestieDb;
 use crate::questie::QuestieError;
 use crate::questie::RawQuestieDb;
+use crate::questie::blacklist;
+use crate::questie::blacklist::BlacklistError;
 use crate::questie::support;
 
 /// Paths of the QuestieDB files the import reads, relative to the QuestieDB addon folder.
@@ -26,6 +28,11 @@ pub mod files {
     pub const DROP_CORRECTIONS: &str = "support/Forever/DropTables/itemDropCorrections.lua";
     pub const AREA_TO_UI_MAP: &str = "support/Forever/Zones/areaIdToUiMapId.lua";
     pub const DUNGEONS: &str = "support/Forever/Zones/dungeons.lua";
+    pub const INSTANCE_AREAS: &str = "support/Forever/Zones/instanceIdToAreaId.lua";
+    pub const ZONE_IDS: &str = "src/corrections/enum/zones.lua";
+
+    /// Relative to the Questie addon folder.
+    pub const QUESTIE_BLACKLIST: &str = "Database/Corrections/QuestieQuestBlacklist.lua";
 
     /// Relative to the OpenMap addon folder.
     pub const OPENMAP_FLIGHTS: &str = "Data/Forever/FlightData.lua";
@@ -52,6 +59,11 @@ pub struct Sources {
     pub drop_corrections: String,
     pub area_to_ui_map: String,
     pub dungeons: String,
+    pub instance_areas: String,
+    pub zone_ids: String,
+    /// Optional: Questie's quest blacklist, for the quests not in Forever that QuestieDB still
+    /// has (Season of Discovery's). Without it, every QuestieDB quest may be planned.
+    pub quest_blacklist: Option<String>,
     /// `WTF/Account/<account>/SavedVariables/WoWGuideMakerDump.lua`.
     pub dump: String,
     /// Hand-made enclosures (mesas and similar), from `data/forever/enclosures.ron`.
@@ -66,6 +78,8 @@ pub struct Sources {
     pub transport_factions: Vec<model::TransportFaction>,
     /// Objective counts the game reported, from `data/forever/objective_counts.ron`.
     pub counts: Vec<model::ObservedCount>,
+    /// Hand-made dungeon runs (time, kills), from `data/forever/dungeons.ron`.
+    pub dungeon_runs: Vec<model::DungeonCorrection>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -81,6 +95,8 @@ pub enum ImportError {
     Dump(#[from] DumpError),
     #[error("OpenMap: {0}")]
     OpenMap(LuaError),
+    #[error("Questie's quest blacklist: {0}")]
+    Blacklist(#[from] BlacklistError),
 }
 
 pub struct Imported {
@@ -125,7 +141,14 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
     let area_to_ui_map = support::area_to_ui_map(&sources.area_to_ui_map)
         .map_err(support_error(files::AREA_TO_UI_MAP))?;
     let dungeons = support::dungeons(&sources.dungeons).map_err(support_error(files::DUNGEONS))?;
+    let instance_areas = support::instance_areas(&sources.instance_areas, &sources.zone_ids)
+        .map_err(support_error(files::INSTANCE_AREAS))?;
     let dump = dump::parse(&sources.dump)?;
+    let blacklist = sources
+        .quest_blacklist
+        .as_deref()
+        .map(blacklist::forever)
+        .transpose()?;
     let openmap = sources
         .openmap
         .as_ref()
@@ -147,11 +170,21 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
         drops: &drops,
         area_to_ui_map: &area_to_ui_map,
         dungeons: &dungeons,
+        instance_areas: &instance_areas,
+        dungeon_runs: &sources.dungeon_runs,
         dump: &dump,
         corrections: &sources.corrections,
+        hidden: &blacklist
+            .as_ref()
+            .map(|blacklist| blacklist.hidden.clone())
+            .unwrap_or_default(),
     });
     let mut dataset = dataset;
     let mut report = report;
+    if let Some(blacklist) = blacklist {
+        report.blacklist_read = true;
+        report.blacklist_not_understood = blacklist.not_understood;
+    }
     dataset.enclosures.clone_from(&sources.enclosures);
     dataset.travel_spells.clone_from(&sources.travel_spells);
     report.unknown_transport_routes =

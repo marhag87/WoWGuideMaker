@@ -227,7 +227,7 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
     }
 
     let started = Instant::now();
-    let plan = planner::plan(&simulator, restored.state, &options);
+    let plan = planner::plan(&simulator, restored.state.clone(), &options);
     let elapsed = started.elapsed();
     let levels: Vec<String> = characters
         .iter()
@@ -245,12 +245,15 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
     write_outputs(
         &dataset,
         &name,
+        crate::plan::now_title(&dataset, &request.options).as_deref(),
         &settings,
         &plan,
         elapsed,
         &outputs,
         Some(main.time),
-    )
+    )?;
+    crate::plan::print_dungeons(&simulator, &restored.state, &options, &plan.reports);
+    Ok(())
 }
 
 /// A character's snapshot from the addon's SavedVariables file or a copied character string:
