@@ -542,8 +542,6 @@ mod tests {
             flights: FlightAccess::All,
             start_level: 1,
             rested: 0,
-            professions: Default::default(),
-            materials_on_hand: Default::default(),
         }
     }
 

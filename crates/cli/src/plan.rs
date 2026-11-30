@@ -437,6 +437,56 @@ fn write_group_strings(folder: &Path, strings: &[String]) -> Result<(), Box<dyn 
     Ok(())
 }
 
+/// A split group's guide strings: each character's alone (guide-string-druid-alone.txt, or
+/// -alone-1.txt and on in parts), then one guide together for everyone
+/// (guide-string-together.txt, or -together-1.txt and on) when RestedXP can tell them apart;
+/// else each character's own, alone and together, as a group's guides each.
+fn write_journey_strings(
+    folder: &Path,
+    settings: &Settings,
+    parts: &export::JourneyParts,
+) -> Result<(), Box<dyn Error>> {
+    let export::Together::Shared(shared) = &parts.together else {
+        return write_guide_strings(folder, settings, &|member| {
+            parts
+                .of(member)
+                .iter()
+                .map(export::GuidePart::game_string)
+                .collect()
+        });
+    };
+    remove_guide_strings(folder)?;
+    // One file, or one per part: the names given, for saying which to import.
+    let numbered = |stem: &str, parts: &[export::GuidePart]| -> Result<String, Box<dyn Error>> {
+        if let [only] = parts {
+            write(folder.join(format!("{stem}.txt")), only.game_string())?;
+            return Ok(format!("{stem}.txt"));
+        }
+        for (index, part) in parts.iter().enumerate() {
+            write(
+                folder.join(format!("{stem}-{}.txt", index + 1)),
+                part.game_string(),
+            )?;
+        }
+        Ok(format!("each {stem}-N.txt, in order,"))
+    };
+    for (member, alone) in parts.alone.iter().enumerate() {
+        if alone.is_empty() {
+            continue;
+        }
+        let label = export::member_label(settings, member);
+        let stem = format!(
+            "{}-alone",
+            export::member_file(settings, member, "guide-string")
+        );
+        let files = numbered(&stem, alone)?;
+        println!("{label}: import {files} in that character's game");
+    }
+    let files = numbered("guide-string-together", shared)?;
+    println!("then the group's one guide together: import {files} in every character's game");
+    Ok(())
+}
+
 /// Each character's guide strings for the addon's Import guide box (/wgm): one, or one per
 /// part of a long guide (guide-string-1.txt, ...), a group's characters each their own
 /// (guide-string-rogue.txt). Strings from an earlier guide go.
@@ -608,9 +658,7 @@ fn journey(
             .ok_or("--restedxp needs a folder name")?;
         create_dir_all(folder)?;
         write(folder.join("Guide.lua"), guides.restedxp())?;
-        write_guide_strings(folder, together_settings, &|member| {
-            guides.game_strings(member)
-        })?;
+        write_journey_strings(folder, together_settings, &guides.all_parts())?;
         write(
             folder.join(format!("{addon}.toc")),
             export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),

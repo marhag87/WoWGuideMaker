@@ -86,7 +86,7 @@ pub fn group_settings_from(
 }
 
 /// A character as its snapshot has it: race, class, level, rested XP and known flight points,
-/// the rest as planned.
+/// as planned where the snapshot doesn't say.
 fn member_from(snapshot: &Snapshot, planned: &Member) -> Member {
     Member {
         race: snapshot.race.unwrap_or(planned.race),
@@ -98,7 +98,6 @@ fn member_from(snapshot: &Snapshot, planned: &Member) -> Member {
         } else {
             FlightAccess::Known(snapshot.flights.clone())
         },
-        ..planned.clone()
     }
 }
 
@@ -253,8 +252,6 @@ impl Simulator<'_> {
         character.completed = snapshot.completed.clone();
         // Class spells: assume trained up to the current level.
         character.trained_level = character.level;
-        character.professions = snapshot.professions.keys().copied().collect();
-        character.skills = snapshot.professions.clone();
         character
     }
 }
@@ -375,7 +372,7 @@ fn target_names(simulator: &Simulator<'_>, objective: &Objective) -> Vec<String>
             .collect(),
         // The event's own line, as the quest log shows it ("Erland must reach Rane Yorick").
         Objective::Escort { text, .. } => text.iter().cloned().collect(),
-        Objective::Explore { .. } | Objective::Skill { .. } | Objective::Cast { .. } => Vec::new(),
+        Objective::Explore { .. } | Objective::Cast { .. } => Vec::new(),
     }
 }
 
@@ -477,7 +474,6 @@ mod tests {
         let collect = Objective::Collect {
             item: model::ItemId(1),
             count: model::Sourced::new(5, model::Source::Fixture),
-            materials_for: None,
         };
         assert!(kind_fits(&kill, "monster"));
         assert!(!kind_fits(&kill, "item"));

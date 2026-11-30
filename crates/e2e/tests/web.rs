@@ -17,22 +17,33 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     let url = e2e::serve(e2e::dist())?;
     let page = Page::open(&url)?;
 
-    // The dataset is fetched with its content hash, so caches can't mix versions.
+    // The page loads its light dataset (the worker the full one, with the navigation graphs),
+    // fetched with its content hash, so caches can't mix versions.
     let fetched = page.eval(
-        "performance.getEntriesByType('resource').map(entry => entry.name).filter(name => name.includes('dataset.cbor'))",
+        "performance.getEntriesByType('resource').map(entry => entry.name).filter(name => name.includes('.cbor'))",
     )?;
     let hashed = fetched.as_array().is_some_and(|names| {
         names
             .iter()
             .filter_map(serde_json::Value::as_str)
             .any(|name| {
-                name.rsplit_once("dataset.cbor?v=")
-                    .is_some_and(|(_, hash)| {
-                        hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit())
-                    })
+                name.rsplit_once("page.cbor?v=").is_some_and(|(_, hash)| {
+                    hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit())
+                })
             })
     });
-    assert!(hashed, "dataset.cbor?v=<hash>: {fetched}");
+    assert!(hashed, "page.cbor?v=<hash>: {fetched}");
+    assert!(
+        !fetched.to_string().contains("dataset.cbor"),
+        "the page leaves the full dataset to the worker: {fetched}"
+    );
+    let light = page.eval(
+        "performance.getEntriesByType('resource').find(entry => entry.name.includes('page.cbor')).decodedBodySize",
+    )?;
+    assert!(
+        light.as_f64().is_some_and(|bytes| bytes < 20_000_000.0),
+        "no navigation graphs in the page's dataset: {light} bytes"
+    );
 
     // OpenMap's licence is shipped and linked from the footer.
     let licence = page.eval("fetch('OpenMap-MIT.txt').then(response => response.text())")?;
@@ -44,19 +55,38 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     );
     assert!(page.text("footer")?.contains("OpenMap"));
 
+    // The settings as redesigned: a card for the main, no professions and no improvement toggle
+    // (the player: "it should always be on").
+    assert_eq!(page.count(".card")?, 1);
+    assert_eq!(page.text(".card.main .badge")?, "Main");
+    assert_eq!(page.text(".card.main .new")?, "New character");
+    let settings = page.text(".form")?;
+    assert!(
+        !settings.contains("Professions") && !settings.contains("Improve"),
+        "{settings}"
+    );
+    assert_eq!(page.text("button.plan")?, "Plan");
+    // The page's tabs: Plan, then the Guide and Steps & map once something is planned.
+    assert_eq!(page.current_tab()?, "Plan");
+    assert_eq!(
+        page.count(".tabs button:disabled")?,
+        2,
+        "nothing to show before a plan"
+    );
+
     // A new character plans 1-20 by default. The rest plans 1-10 to stay quick: a target set
     // by hand stays, also for a pasted character (the defaults are checked at the end).
-    assert_eq!(page.value("Target level")?, "20");
-    page.fill("Target level", "10")?;
-    page.wait_for("() => document.querySelector('.form input[type=number]').value === '10'")?;
+    assert_eq!(page.value("To level")?, "20");
+    page.fill("To level", "10")?;
+    page.wait_for("() => document.querySelector('label.to-level input').value === '10'")?;
 
     // A plan with the improvement pass runs in the worker: the page keeps responding while it
     // plans.
     let busy = page.eval(
         "(async () => {
-            document.querySelector('.form > button').click();
+            document.querySelector('button.plan').click();
             await new Promise(resolve => setTimeout(resolve, 100));
-            const planning = document.querySelector('.form > button').textContent === 'Planning…';
+            const planning = document.querySelector('button.plan').textContent === 'Planning…';
             const started = performance.now();
             await new Promise(resolve => setTimeout(resolve, 50));
             return { planning, delay: performance.now() - started };
@@ -80,7 +110,7 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
                 const text = document.querySelector('.progress')?.textContent ?? '';
                 const bar = document.querySelector('.progress progress')?.value ?? 0;
                 if (text.includes('improving the route') && bar > 0) return text;
-                if (document.querySelector('.form > button').textContent !== 'Planning…') {
+                if (document.querySelector('button.plan').textContent !== 'Planning…') {
                     return 'finished before improving showed: ' + text;
                 }
                 await new Promise(resolve => setTimeout(resolve, 10));
@@ -93,17 +123,24 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
             .is_some_and(|text| text.starts_with("Levels 1–10: improving the route, pass ")),
         "{seen}"
     );
-    page.wait_for("() => document.querySelector('.guide') !== null")?;
-    page.wait_for("() => document.querySelector('.form > button').textContent !== 'Planning…'")?;
+    page.wait_for("() => Number(document.querySelector('main').dataset.plan) > 0")?;
+    page.wait_for("() => document.querySelector('button.plan').textContent !== 'Planning…'")?;
     assert!(
         !page.exists(".progress")?,
         "progress goes once the guide is planned"
     );
+    // Planned, the page shows the guide (the player: "a tab thing for the steps/map view").
+    assert_eq!(page.current_tab()?, "Guide");
+    assert_eq!(page.count(".tabs button:disabled")?, 0);
+    // Steps & map is built only once opened (a long guide has thousands of steps).
+    assert!(!page.exists(".steps-view")?, "built before it was opened");
 
-    // A Tauren Hunter from Camp Narache, quick plan (no improvement pass).
+    // The rest plans without the improvement pass, to stay quick: `?quick` in the address, for
+    // the tests alone. A Tauren Hunter from Camp Narache.
+    page.navigate(&format!("{url}?quick"))?;
+    page.fill("To level", "10")?;
     page.select("Race", "Tauren")?;
     page.select("Class", "Hunter")?;
-    page.improve(false)?;
     let tauren = page.plan()?;
     assert_eq!(tauren.title, "Tauren Hunter 1-10");
     assert!(
@@ -129,6 +166,55 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         "Thunder Bluff's flight path got again"
     );
 
+    // The Guide tab: the plan's figures, and its guide string, a copy icon that ticks once
+    // copied.
+    assert_eq!(tauren.opened, "Guide", "a plan opens the Guide");
+    // The header stays put from tab to tab (the player: "The header changes position between
+    // the tab. Make it static").
+    let header = || {
+        page.eval(
+            "[...document.querySelectorAll('main > header h1, .tabs, .about')].map(element => {
+                const box = element.getBoundingClientRect();
+                return [box.left, box.top, box.right];
+            })",
+        )
+    };
+    let on_plan = header()?;
+    page.tab("Guide")?;
+    assert_eq!(header()?, on_plan, "the header moved on the Guide tab");
+    assert_eq!(page.text(".tile.levels .tile-value")?, "1 → 10");
+    assert_eq!(
+        page.text(".tile.steps .tile-value")?,
+        tauren.steps.len().to_string()
+    );
+    assert!(page.text(".tile.predicted .tile-value")?.contains(':'));
+    let quests = page.text(".tile.quests .tile-value")?;
+    assert!(
+        quests.parse::<u32>().is_ok_and(|quests| quests > 10),
+        "{quests}"
+    );
+    assert_eq!(page.text(".guide-card tbody th.who")?, "Tauren Hunter");
+    assert!(!page.exists(".guide-card button.copy.copied")?);
+    let strings = page.guide_strings()?;
+    assert_eq!(strings.len(), 1, "{strings:?}");
+    assert_eq!(strings[0].0, "Copy the guide");
+    page.wait_for("() => document.querySelector('.guide-card button.copy.copied') !== null")?;
+    assert!(!page.exists(".where-to-meet")?, "alone: nowhere to meet");
+    // Opened once (reading the steps), Steps & map stays in the page, hidden on other tabs.
+    assert!(page.exists(".steps-view.away")?);
+    page.tab("Steps & map")?;
+    assert_eq!(header()?, on_plan, "the header moved on Steps & map");
+    // The view takes the keyboard when it opens, so the tab's button doesn't light up when the
+    // keys step (the player: "Using arrow keys / home / end directly after pressing the Steps &
+    // map button gives it a border").
+    let keys_to_view = || -> Result<bool, Error> {
+        Ok(page
+            .eval("document.activeElement?.classList.contains('steps-view') ?? false")?
+            .as_bool()
+            == Some(true))
+    };
+    assert!(keys_to_view()?, "the view has the keyboard");
+
     // The map follows the list: the first step and the 10 after it.
     page.wait_for("() => document.querySelector('li.step.selected[data-step=\"1\"]') !== null")?;
     assert_eq!(page.count(".map svg g.step")?, 11);
@@ -143,6 +229,10 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     ))?;
     assert_eq!(page.text("button.show-all")?, "Follow the list");
     assert!(page.count(".map svg .leg")? > 10);
+    // A way is a line per stretch of one kind, not one per leg (the player: "Pressing 'Show all
+    // steps' on a large guide slowdowns the browser to near unusability").
+    assert_eq!(page.count(".map svg line.leg")?, 0);
+    assert!(page.count(".map svg polyline.leg")? > 10);
     assert!(page.count(".map svg .area")? > 3);
     // Mulgore is named: by its outline's label, or by its art.
     assert!(
@@ -185,20 +275,40 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     page.wait_for("() => document.querySelector('li.step.selected[data-step=\"6\"]') !== null")?;
     assert!(page.exists(".map g.step.focus[data-step=\"6\"] text.callout")?);
 
-    // Back to following: scrolling a step to the scroll line selects it, and the map shows it
-    // and the next 10.
+    // Back to following. Steps & map takes the window and the page never scrolls: a step picked
+    // goes to a line a quarter down the list, and the map shows it and the next 10.
     page.click("button.show-all")?;
     page.wait_for("() => document.querySelectorAll('.map svg g.step').length === 11")?;
-    page.eval(
-        "(() => {
-            const row = document.querySelector('li.step[data-step=\"15\"]');
-            window.scrollBy(0, row.getBoundingClientRect().top - 96 + 2);
-        })()",
-    )?;
-    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"15\"]') !== null")?;
+    assert_eq!(
+        page.eval("document.documentElement.scrollHeight <= window.innerHeight")?,
+        serde_json::Value::Bool(true),
+        "the page scrolls"
+    );
+    let selected = |number: usize| {
+        page.wait_for(&format!(
+            "() => document.querySelector('li.step.selected[data-step=\"{number}\"]') !== null"
+        ))
+    };
+    let on_line = |number: usize| {
+        page.wait_for(&format!(
+            "() => {{
+                const list = document.querySelector('.steps-list');
+                const row = list.querySelector('li.step[data-step=\"{number}\"]');
+                const top = row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+                return Math.abs(top - list.clientHeight / 4) < 4;
+            }}"
+        ))
+    };
+    page.click("li.step[data-step=\"15\"]")?;
+    selected(15)?;
+    on_line(15)?;
     page.wait_for("() => document.querySelector('.map g.step.focus[data-step=\"15\"]') !== null")?;
     assert!(page.exists(".map g.step[data-step=\"25\"]")?);
     assert!(!page.exists(".map g.step[data-step=\"14\"]")?);
+    assert_eq!(
+        page.text(".step-count")?,
+        format!("15 of {}", tauren.steps.len())
+    );
     // Once the view has glided there, the current step is in the middle.
     page.eval("new Promise(resolve => setTimeout(resolve, 800))")?;
     let off_center = page.eval(
@@ -228,61 +338,161 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         serde_json::Value::Bool(true),
         "current zone on top"
     );
-    // At the zoom following starts with: 1800 yards across.
-    let span = page.eval(
-        "Math.min(...document.querySelector('.map svg').getAttribute('viewBox').split(' ').slice(2).map(Number))",
-    )?;
-    assert!(
-        span.as_f64()
-            .is_some_and(|span| (1799.0..=1801.0).contains(&span)),
-        "view {span}"
-    );
+    // At the zoom following starts with: about a zone, 5500 yards across the map, whatever its
+    // shape (the player: "The default zoom level regressed", when the map became much wider
+    // than tall and a square view showed far more across).
+    const ACROSS: &str = "(() => {
+        const svg = document.querySelector('.map svg');
+        const [, , width, height] = svg.getAttribute('viewBox').split(' ').map(Number);
+        const box = svg.getBoundingClientRect();
+        return Math.max(width, height * box.width / box.height);
+    })()";
+    let span = || -> Result<f64, Error> { Ok(page.eval(ACROSS)?.as_f64().unwrap_or(0.0)) };
+    let start_span = span()?;
+    assert!((5499.0..=5501.0).contains(&start_span), "view {start_span}");
     // The current step is above the map, with its callout on the map; ▶ moves on.
     assert!(page.text(".now .now-number")? == "15");
     assert!(page.exists(".map g.step.focus[data-step=\"15\"] text.callout")?);
     page.click(".now .step-next")?;
-    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"16\"]') !== null")?;
+    selected(16)?;
     assert_eq!(page.text(".now .now-number")?, "16");
-    // The arrow keys step too.
+    // A key after a button had the keyboard (▶ clicked) takes it back to the view.
+    page.eval("document.querySelector('.now .step-next').focus()")?;
+    // The keys step too: the arrows one, Page Down and Page Up ten, Home and End to the ends.
     let key = |key: &str| {
         page.eval(&format!(
             "window.dispatchEvent(new KeyboardEvent('keydown', {{ key: '{key}', bubbles: true, cancelable: true }}))"
         ))
     };
     key("ArrowRight")?;
-    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"17\"]') !== null")?;
+    selected(17)?;
+    assert!(keys_to_view()?, "the button kept the keyboard");
     key("ArrowLeft")?;
-    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"16\"]') !== null")?;
-    // Over the list, the wheel goes one step a notch, however far the notch would scroll.
-    page.eval("new Promise(resolve => setTimeout(resolve, 900))")?;
-    page.eval(
-        "document.querySelector('.guide-body > ol').dispatchEvent(
-            new WheelEvent('wheel', { deltaY: 250, bubbles: true, cancelable: true }))",
-    )?;
-    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"17\"]') !== null")?;
-    page.eval("new Promise(resolve => setTimeout(resolve, 900))")?;
+    selected(16)?;
+    key("PageDown")?;
+    selected(26)?;
+    on_line(26)?;
+    key("PageUp")?;
+    selected(16)?;
+    // The wheel steps, one step a notch however far the notch would scroll, over the list and
+    // the map alike (the player: "make scroll always step").
+    let wheel = |selector: &str, delta: i32, ctrl: bool| {
+        page.eval(&format!(
+            "document.querySelector({selector:?}).dispatchEvent(new WheelEvent('wheel',
+                {{ deltaY: {delta}, ctrlKey: {ctrl}, bubbles: true, cancelable: true }}))"
+        ))
+    };
+    let pause = || page.eval("new Promise(resolve => setTimeout(resolve, 400))");
+    pause()?;
+    wheel(".steps-list", 250, false)?;
+    selected(17)?;
+    pause()?;
     assert!(
         page.exists("li.step.selected[data-step=\"17\"]")?,
         "one step, not two"
     );
-    // Clicking a step on the map picks it and scrolls its row to the line.
-    page.click(".map g.step[data-step=\"18\"]")?;
-    page.wait_for("() => document.querySelector('li.step.selected[data-step=\"18\"]') !== null")?;
-    page.wait_for(
-        "() => Math.abs(document.querySelector('li.step[data-step=\"18\"]').getBoundingClientRect().top - 96) < 4",
-    )?;
+    wheel(".map svg", 100, false)?;
+    selected(18)?;
+    pause()?;
+    wheel(".map svg", -100, false)?;
+    selected(17)?;
+    on_line(17)?;
+    // Ctrl + wheel zooms the map instead, and the step stays.
+    pause()?;
+    let before_zoom = span()?;
+    wheel(".map svg", -100, true)?;
+    page.wait_for(&format!("() => {ACROSS} < {before_zoom} - 1"))?;
+    pause()?;
     assert!(
-        page.exists("li.step.selected[data-step=\"18\"]")?,
-        "still 18 after scrolling"
+        page.exists("li.step.selected[data-step=\"17\"]")?,
+        "Ctrl + wheel stepped"
     );
-    // The last step can reach the scroll line too.
+    // Clicking a step on the map picks it and puts its row on the line.
+    page.click(".map g.step[data-step=\"20\"]")?;
+    selected(20)?;
+    on_line(20)?;
+    // Markers keep their size on screen whatever the zoom (CSS, by the map's `--unit`): the
+    // current one 16 px across, the others 9.
+    let marker = |selector: &str| -> Result<f64, Error> {
+        Ok(page
+            .eval(&format!(
+                "document.querySelector({selector:?}).getBoundingClientRect().width"
+            ))?
+            .as_f64()
+            .unwrap_or(0.0))
+    };
+    let current = marker(".map g.step.focus circle.mark")?;
+    assert!(
+        (14.0..=18.0).contains(&current),
+        "current marker {current} px"
+    );
+    let other = marker(".map g.step:not(.focus) circle.mark")?;
+    assert!((7.5..=10.5).contains(&other), "marker {other} px");
+    // The last step can reach the line too.
     let last = tauren.steps.len();
-    page.click(&format!("li.step[data-step=\"{last}\"]"))?;
-    page.wait_for(&format!(
-        "() => Math.abs(document.querySelector('li.step[data-step=\"{last}\"]').getBoundingClientRect().top - 96) < 4"
+    key("End")?;
+    selected(last)?;
+    on_line(last)?;
+    // On another tab the view stays in the page, hidden, so coming back is instant (the player:
+    // "There is a notable delay when you swap to Steps & map"); its keys are off meanwhile.
+    page.tab("Guide")?;
+    assert!(page.exists(".steps-view.away")?, "kept, hidden");
+    assert_eq!(
+        page.eval("getComputedStyle(document.querySelector('.steps-view')).visibility")?,
+        serde_json::json!("hidden")
+    );
+    key("Home")?;
+    pause()?;
+    assert!(
+        page.exists(&format!("li.step.selected[data-step=\"{last}\"]"))?,
+        "a key stepped the hidden view"
+    );
+    // Opened again on a step far down, the list starts there rather than racing down to it
+    // (the player: "Make it start there without scrolling"): on the line at the first frame.
+    let off = page.eval(&format!(
+        "(async () => {{
+            [...document.querySelectorAll('.tabs button')]
+                .find(button => button.textContent === 'Steps & map').click();
+            await new Promise(resolve => requestAnimationFrame(() => resolve()));
+            const list = document.querySelector('.steps-list');
+            const row = list.querySelector('li.step[data-step=\"{last}\"]');
+            const top = row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+            return Math.abs(top - list.clientHeight / 4);
+        }})()"
     ))?;
-    assert!(page.exists(&format!("li.step.selected[data-step=\"{last}\"]"))?);
-    page.eval("window.scrollTo(0, 0)")?;
+    assert!(
+        off.as_f64().is_some_and(|off| off < 4.0),
+        "opened {off} px off the line"
+    );
+    selected(last)?;
+    key("Home")?;
+    selected(1)?;
+    // Zooming while following sets the zoom it keeps, after showing the whole route too (the
+    // player: "The zoom level resets when you change continent, make it stay"); the browser
+    // keeps it for the next plan.
+    page.eval("new Promise(resolve => setTimeout(resolve, 800))")?;
+    let before_zoom = span()?;
+    page.click(".map button.zoom[title^='Zoom out']")?;
+    let zoomed = span()?;
+    assert!(
+        (zoomed - before_zoom * 1.5).abs() < 1.0,
+        "zoomed out from {before_zoom} to {zoomed}"
+    );
+    page.click("button.show-all")?;
+    page.wait_for("() => document.querySelector('.guide-body.following') === null")?;
+    page.click("button.show-all")?;
+    page.wait_for("() => document.querySelector('.guide-body.following') !== null")?;
+    page.eval("new Promise(resolve => setTimeout(resolve, 800))")?;
+    let kept = span()?;
+    assert!((kept - zoomed).abs() < 1.0, "following again at {kept}");
+    let stored = page.eval("localStorage.getItem('wowguidemaker.map-across')")?;
+    assert!(
+        stored
+            .as_str()
+            .and_then(|stored| stored.parse::<f64>().ok())
+            .is_some_and(|across| (across - zoomed).abs() < 1.0),
+        "kept in the browser, in yards across: {stored}"
+    );
 
     // A step's notes (getting there, kills on the way) sit one under the other.
     let overlapping = page.eval(
@@ -297,11 +507,15 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert_eq!(overlapping, serde_json::json!([]), "overlapping notes");
 
     // The target set by hand stays.
-    assert_eq!(page.value("Target level")?, "10");
+    page.tab("Plan")?;
+    assert_eq!(page.value("To level")?, "10");
 
     // Quests up to 2 levels above, put off strongly.
     page.select("Highest quest level", "2")?;
-    page.select("Prefer quests at your level", "Strong")?;
+    page.press(".prefer", "Strong")?;
+    page.wait_for(
+        "() => document.querySelector('.prefer button[aria-pressed=\"true\"]').textContent === 'Strong'",
+    )?;
     let at_level = page.plan()?;
     assert!(
         at_level.summary.contains("to level 10"),
@@ -309,18 +523,10 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         at_level.summary
     );
     page.select("Highest quest level", "0")?;
-    page.select("Prefer quests at your level", "Mild")?;
+    page.press(".prefer", "Mild")?;
 
-    // Camping recipes list only the professions chosen.
-    assert!(page.options("Camping 101 recipes")?.is_empty());
-    page.check("Professions", "Fishing")?;
-    page.check("Professions", "First Aid")?;
-    assert_eq!(
-        page.options("Camping 101 recipes")?,
-        vec!["First Aid", "Fishing"]
-    );
-
-    // Downloads: the RestedXP addon zip and the Markdown guide.
+    // Downloads, on the Guide tab: the RestedXP addon zip and the Markdown guide.
+    page.tab("Guide")?;
     let files = page.downloads()?;
     let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
@@ -342,15 +548,18 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     );
 
     // The guide as a string for the addon.
-    let game = page.text("#game-string")?;
-    let text = export::decode_game_string(export::GUIDE_PREFIX, &game)
+    let strings = page.guide_strings()?;
+    let game = strings
+        .first()
+        .map(|(_, game)| game.as_str())
+        .unwrap_or_default();
+    let text = export::decode_game_string(export::GUIDE_PREFIX, game)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .ok_or("the guide string decodes")?;
     assert!(text.contains("#name Tauren Hunter 1-10 "), "{text:.120}");
     // Stamped with the page's version, which the page shows.
-    let version = page.text(".version")?;
-    let build = version.strip_prefix("Version ").ok_or("a version line")?;
-    assert!(!build.is_empty() && build != "unknown", "{version}");
+    let build = page.text(".version")?;
+    assert!(!build.is_empty() && build != "unknown", "{build}");
     assert!(
         text.contains(&format!(
             "#name Tauren Hunter 1-10 {build}\n#version 1\n-- WoWGuideMaker web app {build}\n"
@@ -358,22 +567,23 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         "{text:.200}"
     );
 
-    // A character pasted from the addon: plan from where it is.
-    page.paste_character("not a character")?;
+    // A character pasted from the addon into the main's card: plan from where it is. Its full
+    // name shows (Forever's characters have surnames), and its race and class are its own.
+    page.tab("Plan")?;
+    page.paste(0, "not a character")?;
     assert!(
-        page.text(".character .error")?
+        page.text(".card.main .error")?
             .contains("not a character string"),
         "{}",
-        page.text(".character")?
+        page.text(".card.main")?
     );
-    page.paste_character(&character())?;
-    let summary = page.text(".character-summary")?;
-    assert!(
-        summary.starts_with("Tester: Tauren Hunter level 5"),
-        "{summary}"
-    );
+    page.paste(0, &character())?;
+    page.wait_for("() => document.querySelector('.card.main .name') !== null")?;
+    assert_eq!(page.text(".card.main .name")?, "Tester Greenfall");
+    assert_eq!(page.text(".card.main .level")?, "level 5");
+    assert!(page.exists(".card.main select:disabled")?);
     // The target set by hand stays (a new page's defaults are checked at the end).
-    assert_eq!(page.value("Target level")?, "10");
+    assert_eq!(page.value("To level")?, "10");
     let replanned = page.plan()?;
     assert_eq!(replanned.title, "Tauren Hunter 1-10 (from level 5)");
     assert!(
@@ -383,23 +593,28 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
             .all(|step| !step.text.contains("The Hunt Begins")),
         "done quests aren't planned again"
     );
-    let game = page.text("#game-string")?;
-    let text = export::decode_game_string(export::GUIDE_PREFIX, &game)
+    let strings = page.guide_strings()?;
+    let game = strings
+        .first()
+        .map(|(_, game)| game.as_str())
+        .unwrap_or_default();
+    let text = export::decode_game_string(export::GUIDE_PREFIX, game)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .ok_or("the re-planned guide string decodes")?;
     assert!(text.contains("#name Tauren Hunter 1-10 (from level 5) "));
-    page.paste_character("")?;
-    page.wait_for("() => document.querySelector('.form input[type=number]').value === '10'")?;
+    page.paste(0, "")?;
+    page.wait_for("() => document.querySelector('.card.main .name') === null")?;
+    assert_eq!(page.value("To level")?, "10");
 
     // A target set by hand stays, all the way to 60, and setting it moves nothing: the Plan
     // button stays where it was (a warning that appeared there once made you miss it).
-    let button = "document.querySelector('.form > button').getBoundingClientRect().top";
+    let button = "document.querySelector('button.plan').getBoundingClientRect().top";
     let before = page.eval(button)?;
-    page.fill("Target level", "60")?;
-    page.wait_for("() => document.querySelector('.form input[type=number]').value === '60'")?;
+    page.fill("To level", "60")?;
+    page.wait_for("() => document.querySelector('label.to-level input').value === '60'")?;
     assert_eq!(page.eval(button)?, before, "the Plan button moved");
-    page.fill("Target level", "10")?;
-    page.wait_for("() => document.querySelector('.form input[type=number]').value === '10'")?;
+    page.fill("To level", "10")?;
+    page.wait_for("() => document.querySelector('label.to-level input').value === '10'")?;
 
     // Another race starts elsewhere.
     page.select("Race", "Human")?;
@@ -425,6 +640,7 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         without.steps.iter().all(|step| step.quest != Some(quest)),
         "skipped quest {quest} is still planned"
     );
+    assert_eq!(without.opened, "Steps & map", "a skip re-plans in place");
     assert_eq!(page.skipped()?, vec![quest]);
     page.reload()?;
     assert_eq!(page.skipped()?, vec![quest], "kept across visits");
@@ -435,18 +651,39 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
 
     // A new page's suggested target: 20 for a new character, and for the pasted level 5 one
     // too (10 levels on only when that's higher).
-    assert_eq!(page.value("Target level")?, "20");
-    page.paste_character(&character())?;
-    page.wait_for("() => document.querySelector('.character-summary') !== null")?;
-    assert_eq!(page.value("Target level")?, "20");
-    page.paste_character("")?;
-    page.wait_for("() => document.querySelector('.character-summary') === null")?;
-    assert_eq!(page.value("Target level")?, "20");
+    assert_eq!(page.value("To level")?, "20");
+    page.paste(0, &character())?;
+    page.wait_for("() => document.querySelector('.card.main .name') !== null")?;
+    assert_eq!(page.value("To level")?, "20");
+    page.paste(0, "")?;
+    page.wait_for("() => document.querySelector('.card.main .name') === null")?;
+    assert_eq!(page.value("To level")?, "20");
 
-    // Dungeons with a run to plan, lowest first: a box each to run along the way, and "Dungeon
-    // now" for a guide of one alone. A level 19 at the Crossroads gets Wailing Caverns' chains,
-    // its quests, the run and the hand-ins, and no other quest (quick: no improvement pass).
-    let dungeons = page.options("Dungeons along the way")?;
+    // Dungeons with a run to plan, lowest first, in level bands, all of them whatever the target
+    // (the player: "I don't like the page changing height when you change target level"). The
+    // Dungeons goal is a guide for one alone. A level 19 at the Crossroads gets Wailing Caverns'
+    // chains, its quests, the run and the hand-ins, and no other quest.
+    let dungeons = page.dungeons()?;
+    // A level range never wraps (the player: "make sure the level ranges in the dungeons view
+    // never wrap"): each is one line high, a long name wrapping instead.
+    let wrapped = page.eval(
+        "(() => {
+            const ranges = [...document.querySelectorAll('.dungeon-levels')];
+            const line = Math.min(...ranges.map(range => range.getBoundingClientRect().height));
+            return ranges
+                .filter(range => range.getBoundingClientRect().height > line + 1)
+                .map(range => range.closest('label').textContent);
+        })()",
+    )?;
+    assert_eq!(wrapped, serde_json::json!([]), "level ranges wrapped");
+    let height = "document.querySelector('section.dungeons').getBoundingClientRect().height";
+    let at_20 = page.eval(height)?;
+    page.fill("To level", "60")?;
+    page.wait_for("() => document.querySelector('label.to-level input').value === '60'")?;
+    assert_eq!(page.dungeons()?, dungeons, "the same dungeons at 60");
+    assert_eq!(page.eval(height)?, at_20, "the dungeons keep their height");
+    page.fill("To level", "20")?;
+    page.wait_for("() => document.querySelector('label.to-level input').value === '20'")?;
     assert_eq!(
         dungeons.first().map(String::as_str),
         Some("Ragefire Chasm (13–18)"),
@@ -470,40 +707,52 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
             "{wing}: {dungeons:?}"
         );
     }
-    page.improve(false)?;
-    page.paste_character(&character_at(19, 21300, (-441.0, -2596.0)))?;
-    page.wait_for("() => document.querySelector('.character-summary') !== null")?;
-    page.select("Dungeon now", "718")?;
-    page.wait_for("() => document.querySelector('fieldset.dungeons') === null")?;
+    // Dire Maul, Blackrock Spire and Stratholme a wing at a time too, and Forever's own
+    // dungeons, which QuestieDB lacks (from the group finder's list).
+    for dungeon in [
+        "Dire Maul - North (56–60)",
+        "Lower Blackrock Spire (55–60)",
+        "Upper Blackrock Spire (59–60)",
+        "Stratholme - Undead (58–60)",
+        "The Drowned City (35–42)",
+        "Krol'dok Stronghold (40–47)",
+    ] {
+        assert!(
+            dungeons.iter().any(|name| name == dungeon),
+            "{dungeon}: {dungeons:?}"
+        );
+    }
+    page.paste(0, &character_at(19, 21300, (-441.0, -2596.0)))?;
+    page.wait_for("() => document.querySelector('.card.main .name') !== null")?;
+    page.press(".goal-mode", "Dungeons")?;
+    page.wait_for("() => document.querySelector('label.dungeon select') !== null")?;
+    page.select("Dungeon", "718")?;
     assert!(
-        page.eval("document.querySelector('.form input[type=number]').disabled")?
-            .as_bool()
-            .unwrap_or(false),
-        "no target level for a dungeon alone"
+        !page.exists("section.dungeons")?
+            && !page.exists("label.to-level")?
+            && !page.exists("section.quest-settings")?,
+        "no target level, quest settings or dungeons along the way for a dungeon alone"
     );
-    // How dungeons are run, once one is planned: an hour each unless set, and boosted (no
-    // kill XP, only quests) when ticked.
-    assert_eq!(page.value("Minutes at a dungeon")?, "60");
-    page.check("Dungeon runs", "Boosted: no kill XP, only quests")?;
     let caverns = page.plan()?;
     assert!(
         caverns.title.contains("Wailing Caverns"),
         "{}",
         caverns.title
     );
+    // A run takes an hour (the run's minutes and Boosted are gone: the player, "The exp you
+    // get for a dungeon is low enough to be noise").
     let run = caverns
         .steps
         .iter()
         .position(|step| step.text.contains("Wailing Caverns all the way"))
         .ok_or_else(|| format!("no run in {:#?}", caverns.steps))?;
     assert!(
-        caverns.steps[run]
-            .text
-            .contains("Get boosted through Wailing Caverns all the way (about 60 minutes)"),
+        caverns.steps[run].text.contains(
+            "Find a group of five and run Wailing Caverns all the way (about 60 minutes)"
+        ),
         "{:?}",
         caverns.steps[run]
     );
-    page.check("Dungeon runs", "Boosted: no kill XP, only quests")?;
     let at = |name: &str| {
         caverns
             .steps
@@ -523,20 +772,58 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         .filter(|step| step.quest.is_some_and(|quest| !chains.contains(&quest)))
         .collect();
     assert!(others.is_empty(), "{others:#?}");
-    // Its quests to pick from, each with the chain before it, the XP and, for a dungeon now,
-    // how far it is from the character's level; once planned, what each took.
-    let quests = "fieldset.dungeon-quests[data-dungeon='718']";
-    let list = page.text(quests)?;
-    for part in [
-        "Leaders of the Fang (22) · after The Forgotten Pools",
-        "3 levels above you",
-        "Smart Drinks (18) · after Raptor Horns",
-        "The Glowing Shard (26) · then In Nightmares · starts inside",
-        "XP/h",
-        "All of it:",
-    ] {
-        assert!(list.contains(part), "{part} missing from {list}");
-    }
+    // Its quests to pick from: its level, whether a chain comes first, starts inside or has
+    // follow-ups (their names on hover), the XP and, for a dungeon now, how far it is from the
+    // character's level; once planned, what it all took.
+    let quests = ".dungeon-quests[data-dungeon='718']";
+    let row = |name: &str| -> Result<serde_json::Value, Error> {
+        page.eval(&format!(
+            "(() => {{
+                const row = [...document.querySelectorAll(\"{quests} label.quest-choice\")]
+                    .find(row => row.querySelector('strong').textContent === {name:?});
+                return {{
+                    text: row.textContent,
+                    chain: row.querySelector('.chain')?.title ?? '',
+                    follow: row.querySelector('.follow-ups')?.title ?? '',
+                }};
+            }})()"
+        ))
+    };
+    let leaders = row("Leaders of the Fang")?;
+    assert!(
+        leaders["text"].as_str().is_some_and(|text| text
+            .starts_with("Leaders of the Fang 22 · chain first")
+            && text.contains("3 levels above you")),
+        "{leaders}"
+    );
+    assert!(
+        leaders["chain"]
+            .as_str()
+            .is_some_and(|chain| chain.starts_with("After The Forgotten Pools")),
+        "{leaders}"
+    );
+    let drinks = row("Smart Drinks")?;
+    assert!(
+        drinks["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Smart Drinks 18 · chain first"))
+            && drinks["chain"]
+                .as_str()
+                .is_some_and(|chain| chain.starts_with("After Raptor Horns")),
+        "{drinks}"
+    );
+    let shard = row("The Glowing Shard")?;
+    assert!(
+        shard["text"].as_str().is_some_and(
+            |text| text.starts_with("The Glowing Shard 26 · starts inside · follow-ups")
+        ) && shard["follow"].as_str() == Some("Then In Nightmares"),
+        "{shard}"
+    );
+    let head = page.text(&format!("{quests} .panel-head"))?;
+    assert!(
+        head.contains(" of ") && head.contains("planned ") && head.contains("XP/h"),
+        "{head}"
+    );
     // Unticked: not planned, nor the chain before it (Raptor Horns), and kept as skipped.
     let smart_drinks =
         format!("document.querySelector(\"{quests} input[data-quest='1491']\").click()");
@@ -553,16 +840,25 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert_eq!(page.skipped()?, vec![1491]);
     page.eval(&smart_drinks)?;
     assert!(page.skipped()?.is_empty());
-    page.select("Dungeon now", "")?;
-    page.wait_for("() => document.querySelector('fieldset.dungeons') !== null")?;
+    page.press(".goal-mode", "Level up")?;
+    page.wait_for("() => document.querySelector('section.dungeons') !== null")?;
 
     // Along the way, from 16 at the Crossroads: Wailing Caverns' quests and the chains to them
     // are taken as the route passes, among other quests, and the run comes at 18.
-    page.paste_character(&character_at(16, 14000, (-441.0, -2596.0)))?;
-    page.wait_for("() => document.querySelector('.character-summary') !== null")?;
-    page.fill("Target level", "19")?;
-    page.check("Dungeons along the way", "Wailing Caverns (15–24)")?;
+    page.paste(0, &character_at(16, 14000, (-441.0, -2596.0)))?;
+    page.wait_for("() => document.querySelector('.card.main .name') !== null")?;
+    page.fill("To level", "19")?;
+    page.tick_dungeon(718)?;
+    page.wait_for(
+        "() => document.querySelector('details.dungeon-quests[data-dungeon=\"718\"]') !== null",
+    )?;
+    assert_eq!(page.text("section.dungeons .count")?, "1");
     let along = page.plan()?;
+    let summary = page.text("details.dungeon-quests[data-dungeon='718'] summary")?;
+    assert!(
+        summary.contains(" of ") && summary.contains("run at "),
+        "{summary}"
+    );
     let run = along
         .steps
         .iter()
@@ -581,39 +877,34 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         "other quests along the way: {:#?}",
         &along.steps[first..run]
     );
-    page.check("Dungeons along the way", "Wailing Caverns (15–24)")?;
-    page.paste_character("")?;
-    page.wait_for("() => document.querySelector('.character-summary') === null")?;
+    page.tick_dungeon(718)?;
+    page.paste(0, "")?;
+    page.wait_for("() => document.querySelector('.card.main .name') === null")?;
 
     // A guide of over 250 steps goes to RestedXP in parts, each leading to the next: a copy
-    // button and a string per part (quick: no improvement pass).
-    page.fill("Target level", "25")?;
+    // button and a string per part.
+    page.fill("To level", "25")?;
     let long = page.plan()?;
     assert!(
         long.steps.len() > export::PART_STEPS,
         "{} steps",
         long.steps.len()
     );
-    let buttons = page.eval(
-        "[...document.querySelectorAll('.game-parts li button')].map(button => button.textContent)",
-    )?;
-    let buttons: Vec<&str> = buttons
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|button| button.as_str())
-        .collect();
-    assert!(buttons.len() >= 2, "{buttons:?}");
+    let strings = page.guide_strings()?;
+    let labels: Vec<&str> = strings.iter().map(|(label, _)| label.as_str()).collect();
+    assert!(labels.len() >= 2, "{labels:?}");
     assert!(
-        buttons[0].starts_with(&format!("Copy part 1 of {}: levels 1–", buttons.len())),
-        "{buttons:?}"
+        labels[0].starts_with(&format!("Copy part 1 of {}: levels 1–", labels.len())),
+        "{labels:?}"
     );
-    assert!(
-        !page.exists("#game-string")?,
-        "no single string for a guide in parts"
+    // One row in the Guide's grid, a column per part headed by its levels.
+    assert_eq!(page.count(".guide-card tbody tr")?, 1);
+    assert_eq!(
+        page.count(".guide-card tr.levels th")?,
+        labels.len() + 1,
+        "a column each, after whose"
     );
-    let first = page.eval("document.getElementById('game-string-1').value")?;
-    let text = export::decode_game_string(export::GUIDE_PREFIX, first.as_str().unwrap_or_default())
+    let text = export::decode_game_string(export::GUIDE_PREFIX, &strings[0].1)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .ok_or("part 1's string decodes")?;
     assert!(
@@ -621,21 +912,21 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         "{text:.300}"
     );
 
-    // A group: the others are added under Group, of the main's faction. Two of a kind each get
-    // a guide string of their own; others one for all (quick: to level 3).
+    // A group: the others are added as cards, of the main's faction. Two of a kind each get a
+    // guide string of their own; others one for all (to level 3, to stay quick).
     let group_quests = || -> Result<bool, Error> {
         Ok(page
-            .eval("document.querySelector('.form > label.group-quests input').checked")?
+            .eval("document.querySelector('label.group-quests input').checked")?
             .as_bool()
             .unwrap_or(false))
     };
     assert!(!group_quests()?, "alone: no group quests by default");
-    page.fill("Target level", "3")?;
-    page.click(".group button.add")?;
-    page.wait_for("() => document.querySelector('.companion') !== null")?;
-    page.wait_for("() => document.querySelector('.form > label.group-quests input').checked")?;
+    page.fill("To level", "3")?;
+    page.click("button.add")?;
+    page.wait_for("() => document.querySelector('.card.companion') !== null")?;
+    page.wait_for("() => document.querySelector('label.group-quests input').checked")?;
     let races = page.eval(
-        "[...document.querySelector('.companion select').options].map(option => option.value)",
+        "[...document.querySelector('.card.companion select').options].map(option => option.value)",
     )?;
     let races: Vec<&str> = races
         .as_array()
@@ -648,27 +939,24 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         "the main's faction only: {races:?}"
     );
     page.plan()?;
-    let copy_buttons = || -> Result<Vec<String>, Error> {
-        let buttons = page.eval(
-            "[...document.querySelectorAll('.game-parts li button')].map(button => button.textContent)",
-        )?;
-        Ok(buttons
-            .as_array()
+    let copy_labels = || -> Result<Vec<String>, Error> {
+        Ok(page
+            .guide_strings()?
             .into_iter()
-            .flatten()
-            .filter_map(|button| button.as_str().map(str::to_owned))
+            .map(|(label, _)| label)
             .collect())
     };
+    let strings = page.guide_strings()?;
+    let labels: Vec<&str> = strings.iter().map(|(label, _)| label.as_str()).collect();
     assert_eq!(
-        copy_buttons()?,
+        labels,
         ["Copy Hunter 1's guide", "Copy Hunter 2's guide"],
         "a guide each for two of a kind"
     );
-    let second = page.eval("document.getElementById('game-string-2').value")?;
-    let text =
-        export::decode_game_string(export::GUIDE_PREFIX, second.as_str().unwrap_or_default())
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .ok_or("the second character's string decodes")?;
+    assert_eq!(page.count(".guide-card tbody tr")?, 2, "a row each");
+    let text = export::decode_game_string(export::GUIDE_PREFIX, &strings[1].1)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .ok_or("the second character's string decodes")?;
     // Named short for RestedXP's header, the character first.
     assert!(
         text.contains("\n#name Hunter 2 & Hunter 1 1-"),
@@ -677,7 +965,7 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     // The other one a Warrior instead: named for its class, in the guide's name too.
     page.eval(
         "(() => {
-            const select = document.querySelectorAll('.companion select')[1];
+            const select = document.querySelectorAll('.card.companion select')[1];
             select.value = 'Warrior';
             select.dispatchEvent(new Event('change', { bubbles: true }));
         })()",
@@ -690,33 +978,83 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     );
     assert!(pair.summary.contains("Hunter level") && pair.summary.contains("Warrior level"));
     // RestedXP tells a Hunter from a Warrior: one guide for both, each seeing its own steps.
-    assert!(copy_buttons()?.is_empty(), "one guide, not one each");
-    let shared = page.eval("document.getElementById('game-string').value")?;
-    let text =
-        export::decode_game_string(export::GUIDE_PREFIX, shared.as_str().unwrap_or_default())
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .ok_or("the group's string decodes")?;
+    let strings = page.guide_strings()?;
+    assert_eq!(strings.len(), 1, "one guide, not one each");
+    assert_eq!(strings[0].0, "Copy the guide");
+    let text = export::decode_game_string(export::GUIDE_PREFIX, &strings[0].1)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .ok_or("the group's string decodes")?;
     assert!(
         text.contains("<< Horde Hunter/Horde Warrior\n")
             && text.contains("\n#name Hunter & Warrior 1-"),
         "{text:.300}"
     );
+    let row = page.text(".guide-card tbody th.who")?;
     assert!(
-        page.text(".game")?
-            .contains("One guide for the whole group")
+        row.starts_with("Everyone") && row.contains("Tauren Warrior"),
+        "{row}"
     );
+    // The steps of one character alone (the player: "can I toggle which character is shown in
+    // the web steps/map view?"): the list and the map leave the other's own steps out.
+    page.tab("Steps & map")?;
+    let shown_for = page.eval(
+        "[...document.querySelectorAll('label.show-for option')].map(option => option.textContent)",
+    )?;
+    let shown_for: Vec<&str> = shown_for
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str())
+        .collect();
+    assert_eq!(shown_for, ["Everyone", "Hunter", "Warrior"]);
+    let show = |value: &str| {
+        page.eval(&format!(
+            "(() => {{
+                const select = document.querySelector('label.show-for select');
+                select.value = {value:?};
+                select.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            }})()"
+        ))
+    };
+    let own = |name: &str| -> Result<usize, Error> {
+        Ok(page
+            .eval(&format!(
+                "[...document.querySelectorAll('li.step .text')]
+                    .filter(text => text.textContent.startsWith({name:?})).length"
+            ))?
+            .as_u64()
+            .unwrap_or(0) as usize)
+    };
+    let everyone = page.count("li.step")?;
+    let hunters_own = own("Hunter")?;
+    assert!(hunters_own > 0, "the Hunter's class letter is its own");
+    show("1")?;
+    page.wait_for(
+        "() => [...document.querySelectorAll('li.step .text')]
+            .every(text => !text.textContent.startsWith('Hunter'))",
+    )?;
+    assert_eq!(page.count("li.step")?, everyone - hunters_own);
+    // The map too: all its steps, the Warrior's.
+    page.click("button.show-all")?;
+    page.wait_for("() => document.querySelector('.guide-body.following') === null")?;
+    assert_eq!(page.count(".map g.step")?, page.count("li.step")?);
+    page.click("button.show-all")?;
+    show("")?;
+    page.wait_for(&format!(
+        "() => document.querySelectorAll('li.step').length === {everyone}"
+    ))?;
     // Starting apart: an Orc Warrior from the Valley of Trials and the Tauren Hunter from Camp
-    // Narache, each alone first, meeting where the planner finds best (tried at levels 1 and 2,
-    // below the target, either one the host).
+    // Narache, each alone first (you can't do another race's first quests, so new characters
+    // from different starts always do), meeting where the planner finds best (tried at levels 1
+    // and 2, below the target, either one the host).
+    page.tab("Plan")?;
     page.eval(
         "(() => {
-            const select = document.querySelectorAll('.companion select')[0];
+            const select = document.querySelectorAll('.card.companion select')[0];
             select.value = 'Orc';
             select.dispatchEvent(new Event('change', { bubbles: true }));
         })()",
     )?;
-    page.wait_for("() => document.querySelector('.group label.apart input') !== null")?;
-    page.eval("document.querySelector('.group label.apart input').click()")?;
     let apart = page.plan()?;
     assert!(
         apart.title.contains("Tauren Hunter and Orc Warrior 1-3"),
@@ -728,8 +1066,62 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         "{}",
         apart.summary
     );
-    assert_eq!(page.count(".meetings tbody tr")?, 4, "2 levels, 2 hosts");
-    assert_eq!(page.count(".meetings tr.chosen")?, 1);
+    // The Guide tab says where they meet; its grid's first parts are each alone.
+    page.tab("Guide")?;
+    let place = page.text(".where-to-meet .meet-place")?;
+    assert!(
+        place.starts_with("Level ") && place.contains(": "),
+        "{place}"
+    );
+    assert!(
+        page.text(".guide-card tr.levels")?.contains("Alone"),
+        "{}",
+        page.text(".guide-card tr.levels")?
+    );
+    // A Hunter and a Warrior: RestedXP tells them apart, so after a guide each alone comes one
+    // guide together for both, one cell across both rows (the player: "Note the need of
+    // merging guides for split starters"). A host with no steps alone has only that.
+    assert_eq!(page.count(".guide-card tbody tr")?, 2, "a row each");
+    assert_eq!(page.count(".guide-card td.shared")?, 1);
+    assert_eq!(
+        page.eval("document.querySelector('.guide-card td.shared').rowSpan")?
+            .as_u64(),
+        Some(2)
+    );
+    let note = page.text(".guide-card p")?;
+    assert!(
+        note.starts_with("A guide each alone, then one for everyone"),
+        "{note}"
+    );
+    let strings = page.guide_strings()?;
+    let (together_label, together) = strings.last().ok_or("a guide together")?;
+    assert_eq!(together_label, "Copy the guide together, levels 1–3");
+    let decode = |string: &str| {
+        export::decode_game_string(export::GUIDE_PREFIX, string)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .ok_or("a guide string that decodes")
+    };
+    let together = decode(together)?;
+    assert!(
+        together.contains("<< Horde Hunter/Horde Warrior\n")
+            && together.contains("\n#name Hunter & Warrior 1-3 "),
+        "{together:.300}"
+    );
+    let alone = &strings[..strings.len() - 1];
+    assert!(!alone.is_empty(), "{strings:?}");
+    for (label, string) in alone {
+        assert!(
+            (label.starts_with("Copy Hunter's ") || label.starts_with("Copy Warrior's "))
+                && label.contains(" alone"),
+            "{label}"
+        );
+        let text = decode(string)?;
+        assert!(
+            text.contains("\n#next Hunter & Warrior 1-3 "),
+            "{text:.300}"
+        );
+    }
+    page.tab("Steps & map")?;
     let sections =
         page.eval("[...document.querySelectorAll('li.section')].map(s => s.textContent)")?;
     let sections: Vec<&str> = sections
@@ -757,33 +1149,42 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         .filter_map(serde_json::Value::as_u64)
         .collect();
     assert_eq!(numbers, (1..=numbers.len() as u64).collect::<Vec<_>>());
-    let buttons = copy_buttons()?;
-    assert!(
-        buttons
-            .iter()
-            .any(|button| button.starts_with("Copy Hunter's"))
-            && buttons
-                .iter()
-                .any(|button| button.starts_with("Copy Warrior's")),
-        "{buttons:?}"
-    );
-    page.eval("document.querySelector('.group label.apart input').click()")?;
+    // A full party: five cards in a row, and no more to add.
+    page.tab("Plan")?;
+    for more in 3..=5 {
+        page.click("button.add")?;
+        page.wait_for(&format!(
+            "() => document.querySelectorAll('.card').length === {more}"
+        ))?;
+    }
+    assert!(!page.exists("button.add")?, "five at most");
+    assert!(page.text("section.characters")?.contains("A full party"));
+    let row = page.eval(
+        "new Set([...document.querySelectorAll('.card')].map(card => Math.round(card.getBoundingClientRect().top))).size",
+    )?;
+    assert_eq!(row.as_u64(), Some(1), "the five in one row");
+    for fewer in (2..=4).rev() {
+        page.click(".card.companion:last-child button.remove")?;
+        page.wait_for(&format!(
+            "() => document.querySelectorAll('.card').length === {fewer}"
+        ))?;
+    }
     // Group quests turned off stay off, with others or alone.
-    page.eval("document.querySelector('.form > label.group-quests input').click()")?;
-    page.wait_for("() => !document.querySelector('.form > label.group-quests input').checked")?;
+    page.eval("document.querySelector('label.group-quests input').click()")?;
+    page.wait_for("() => !document.querySelector('label.group-quests input').checked")?;
     // Removed again: alone, one string.
-    page.click(".companion button.remove")?;
-    page.wait_for("() => document.querySelector('.companion') === null")?;
+    page.click(".card.companion button.remove")?;
+    page.wait_for("() => document.querySelector('.card.companion') === null")?;
     assert!(!group_quests()?, "the choice is kept");
     page.plan()?;
-    assert!(page.exists("#game-string")?, "one guide again");
+    assert_eq!(copy_labels()?, ["Copy the guide"], "one guide again");
     Ok(())
 }
 
 #[test]
 #[ignore = "needs the built site (trunk build --release in crates/web); run with --ignored"]
 fn a_failed_load_can_be_retried() -> Result<(), Error> {
-    let url = e2e::serve_failing_once(e2e::dist(), Some("dataset.cbor"))?;
+    let url = e2e::serve_failing_once(e2e::dist(), Some("page.cbor"))?;
     let page = Page::open_loading(&url)?;
     page.wait_for("() => document.querySelector('.status.error .retry') !== null")?;
     assert!(
@@ -792,9 +1193,7 @@ fn a_failed_load_can_be_retried() -> Result<(), Error> {
         page.text(".status")?
     );
     page.eval("document.querySelector('.status .retry').click()")?;
-    page.wait_for(
-        "() => document.querySelector('.status')?.textContent.startsWith('Quest data:')",
-    )?;
+    page.wait_for("() => document.querySelector('.status.ready') !== null")?;
     Ok(())
 }
 
@@ -836,7 +1235,7 @@ fn character_at(level: i64, xp_max: i64, (x, y): (f64, f64)) -> String {
         ),
     ]);
     exchange::snapshot::to_string(&Value::Map(vec![
-        (key("character"), key("Tester")),
+        (key("character"), key("Tester Greenfall")),
         (key("snapshot"), snapshot),
         (key("events"), Value::Array(Vec::new())),
     ]))

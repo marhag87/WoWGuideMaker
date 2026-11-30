@@ -122,10 +122,14 @@ impl Page {
     /// Open the app in headless Chrome and wait for the quest data to load.
     pub fn open(url: &str) -> Result<Self, Error> {
         let page = Self::open_loading(url)?;
-        page.wait_for(
-            "() => document.querySelector('.status')?.textContent.startsWith('Quest data:')",
-        )?;
+        page.wait_for("() => document.querySelector('.status.ready') !== null")?;
         Ok(page)
+    }
+
+    /// Go to another address (the app with `?quick`, say) and wait for the quest data.
+    pub fn navigate(&self, url: &str) -> Result<(), Error> {
+        self.tab.navigate_to(url)?.wait_until_navigated()?;
+        self.wait_for("() => document.querySelector('.status.ready') !== null")
     }
 
     /// Open the app without waiting for the quest data.
@@ -197,27 +201,21 @@ impl Page {
         Ok(())
     }
 
-    /// Tick the checkbox labelled `label` inside the fieldset with legend `legend`.
-    pub fn check(&self, legend: &str, label: &str) -> Result<(), Error> {
+    /// Press the button reading `text` in the choices `selector` (`.goal-mode`, `.prefer`).
+    pub fn press(&self, selector: &str, text: &str) -> Result<(), Error> {
         self.eval(&format!(
-            "(() => {{
-                const set = [...document.querySelectorAll('fieldset')]
-                    .find(f => f.querySelector('legend').textContent === {legend:?});
-                const box = [...set.querySelectorAll('label.check')]
-                    .find(l => l.textContent.trim() === {label:?}).querySelector('input');
-                box.click();
-            }})()"
+            "[...document.querySelectorAll({selector:?} + ' button')]
+                .find(button => button.textContent.trim() === {text:?}).click()"
         ))?;
         Ok(())
     }
 
-    /// Labels of the checkboxes in the fieldset with legend `legend`.
-    pub fn options(&self, legend: &str) -> Result<Vec<String>, Error> {
-        let value = self.eval(&format!(
-            "[...[...document.querySelectorAll('fieldset')]
-                .find(f => f.querySelector('legend').textContent === {legend:?})
-                .querySelectorAll('label.check')].map(l => l.textContent.trim())"
-        ))?;
+    /// Every dungeon offered along the way, as "Wailing Caverns (15–24)", lowest first.
+    pub fn dungeons(&self) -> Result<Vec<String>, Error> {
+        let value = self.eval(
+            "[...document.querySelectorAll('label.dungeon')].map(label =>
+                `${label.querySelector('.dungeon-name').textContent} (${label.querySelector('.dungeon-levels').textContent})`)",
+        )?;
         Ok(value
             .as_array()
             .map(|items| {
@@ -229,11 +227,36 @@ impl Page {
             .unwrap_or_default())
     }
 
-    /// Paste text into the character box.
-    pub fn paste_character(&self, text: &str) -> Result<(), Error> {
+    /// Tick or untick a dungeon along the way.
+    pub fn tick_dungeon(&self, id: u32) -> Result<(), Error> {
         self.eval(&format!(
-            "(() => {{
-                const area = document.querySelector('#character');
+            "document.querySelector('label.dungeon[data-dungeon=\"{id}\"] input').click()"
+        ))?;
+        Ok(())
+    }
+
+    /// Paste a character string into a character's card (0: the main), its paste box opened
+    /// with the card's button; empty text clears the card.
+    pub fn paste(&self, card: usize, text: &str) -> Result<(), Error> {
+        self.eval(&format!(
+            "(async () => {{
+                const card = () => document.querySelector('.card[data-index=\"{card}\"]');
+                const wait = async (done) => {{
+                    for (let i = 0; i < 500 && !done(); i++) {{
+                        await new Promise(resolve => setTimeout(resolve, 10));
+                    }}
+                }};
+                const clear = card().querySelector('button.clear');
+                if (clear) {{
+                    clear.click();
+                    await wait(() => !card().querySelector('button.clear'));
+                }}
+                if ({text:?} === '' && !card().querySelector('.paste-box')) return;
+                if (!card().querySelector('.paste-box')) {{
+                    card().querySelector('button.paste').click();
+                    await wait(() => card().querySelector('.paste-box'));
+                }}
+                const area = card().querySelector('.paste-box');
                 area.value = {text:?};
                 area.dispatchEvent(new InputEvent('input', {{ bubbles: true }}));
             }})()"
@@ -254,19 +277,6 @@ impl Page {
             }})()"
         ))?;
         Ok(value.as_str().unwrap_or_default().to_owned())
-    }
-
-    /// Set the improvement pass on or off.
-    pub fn improve(&self, on: bool) -> Result<(), Error> {
-        self.eval(&format!(
-            "(() => {{
-                const box = [...document.querySelectorAll('.form > label.check')]
-                    .find(l => l.textContent.trim().startsWith('Improve the route'))
-                    .querySelector('input');
-                if (box.checked !== {on}) box.click();
-            }})()"
-        ))?;
-        Ok(())
     }
 
     /// Type a value into the input labelled `label` and let the page see the change.
@@ -317,16 +327,71 @@ impl Page {
         Ok(())
     }
 
-    /// Press "Plan my guide" and wait for the new guide (the page numbers each plan).
+    /// Press Plan and wait for the new guide (the page numbers each plan).
     pub fn plan(&self) -> Result<Guide, Error> {
-        self.replanned_after("document.querySelector('.form > button').click()")
+        self.replanned_after("document.querySelector('button.plan').click()")
     }
 
-    /// Skip a quest with its Skip button in the guide, and return the re-planned guide.
+    /// Skip a quest with its Skip button in the steps, and return the re-planned guide.
     pub fn skip(&self, quest: u32) -> Result<Guide, Error> {
+        self.tab("Steps & map")?;
         self.replanned_after(&format!(
             "document.querySelector('button.skip[data-quest=\"{quest}\"]').click()"
         ))
+    }
+
+    /// Open a tab: "Plan", "Guide" or "Steps & map".
+    pub fn tab(&self, name: &str) -> Result<(), Error> {
+        self.eval(&format!(
+            "[...document.querySelectorAll('.tabs button')].find(b => b.textContent === {name:?}).click()"
+        ))?;
+        self.wait_for(&format!(
+            "() => document.querySelector('.tabs button[aria-current]')?.textContent === {name:?}"
+        ))?;
+        if name == "Steps & map" {
+            self.wait_for("() => document.querySelector('.steps-view') !== null")?;
+        }
+        Ok(())
+    }
+
+    /// The tab shown.
+    pub fn current_tab(&self) -> Result<String, Error> {
+        Ok(self
+            .eval("document.querySelector('.tabs button[aria-current]')?.textContent ?? ''")?
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    /// The guide strings for the game, as the Guide tab's copy buttons give them: (the button's
+    /// label, the string copied). The clipboard is caught in the page.
+    pub fn guide_strings(&self) -> Result<Vec<(String, String)>, Error> {
+        let value = self.eval(
+            "(async () => {
+                const caught = [];
+                const clipboard = navigator.clipboard;
+                const original = clipboard.writeText;
+                clipboard.writeText = text => { caught.push(text); return Promise.resolve(); };
+                const buttons = [...document.querySelectorAll('.guide-card button.copy')];
+                const labels = buttons.map(button => button.getAttribute('aria-label'));
+                buttons.forEach(button => button.click());
+                clipboard.writeText = original;
+                return labels.map((label, index) => [label, caught[index] ?? '']);
+            })()",
+        )?;
+        Ok(value
+            .as_array()
+            .map(|pairs| {
+                pairs
+                    .iter()
+                    .map(|pair| {
+                        let text =
+                            |index: usize| pair[index].as_str().unwrap_or_default().to_owned();
+                        (text(0), text(1))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     /// Take a quest off the skipped list. Re-plans only when a guide is showing.
@@ -355,25 +420,28 @@ impl Page {
     /// Load the page again (settings start over; the skipped list is kept by the browser).
     pub fn reload(&self) -> Result<(), Error> {
         self.tab.reload(false, None)?.wait_until_navigated()?;
-        self.wait_for(
-            "() => document.querySelector('.status')?.textContent.startsWith('Quest data:')",
-        )
+        self.wait_for("() => document.querySelector('.status.ready') !== null")
     }
 
-    /// Run `action` (JavaScript), wait for the next guide and read it.
+    /// Run `action` (JavaScript), wait for the next guide and read it: its name and summary
+    /// from the Guide tab, its steps from Steps & map (opened to read them), and the tab the
+    /// page opened for it; then back to the tab that was shown before.
     fn replanned_after(&self, action: &str) -> Result<Guide, Error> {
         let before = self
-            .eval("Number(document.querySelector('.guide')?.dataset.plan ?? 0)")?
+            .eval("Number(document.querySelector('main').dataset.plan ?? 0)")?
             .as_u64()
             .unwrap_or(0);
+        let shown = self.current_tab()?;
         self.eval(action)?;
         self.wait_for(&format!(
-            "() => Number(document.querySelector('.guide')?.dataset.plan ?? 0) > {before}"
+            "() => Number(document.querySelector('main').dataset.plan ?? 0) > {before}"
         ))?;
+        let opened = self.current_tab()?;
+        self.tab("Steps & map")?;
         let value = self.eval(
             "({
-                title: document.querySelector('.guide h2').textContent,
-                summary: document.querySelector('.guide p').textContent,
+                title: document.querySelector('.guide-tab .result-head h2').textContent,
+                summary: document.querySelector('.guide-tab').dataset.summary,
                 steps: [...document.querySelectorAll('li.step')].map(step => ({
                     text: step.querySelector('.text').textContent,
                     place: step.querySelector('.place').textContent,
@@ -382,9 +450,13 @@ impl Page {
                 })),
             })",
         )?;
+        if !shown.is_empty() && shown != "Steps & map" {
+            self.tab(&shown)?;
+        }
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         Ok(Guide {
             title: text(&value["title"]),
+            opened,
             summary: text(&value["summary"]),
             steps: value["steps"]
                 .as_array()
@@ -453,6 +525,8 @@ impl Page {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Guide {
     pub title: String,
+    /// The tab the page showed once it was planned.
+    pub opened: String,
     pub summary: String,
     pub steps: Vec<Step>,
 }

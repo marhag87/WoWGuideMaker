@@ -36,9 +36,10 @@ pub struct ReplanArgs {
     /// plan's order, the main first: each account has its own.
     #[arg(long, required = true)]
     snapshot: Vec<PathBuf>,
-    /// Which character in each `--snapshot` file, in the same order: its name, or
-    /// `Realm/Name` where the client reports a realm. Needed when a file holds several
-    /// characters with snapshots.
+    /// Which character in each `--snapshot` file, in the same order: its full name ("Bertram
+    /// Greenfall"), its first name when no other character there has it, or `Realm/Name
+    /// Surname` where the client reports a realm. Needed when a file holds several characters
+    /// with snapshots.
     #[arg(long)]
     character: Vec<String>,
     /// Adjustments (RON): quests to skip, slower camps. See `docs/replanning.md`.
@@ -271,17 +272,8 @@ fn load_snapshot(path: &Path, character: Option<&String>) -> Result<Snapshot, Bo
         importer::snapshot::parse(&source)?
     };
     let key = match character {
-        // Forever reports no realm: older snapshots are keyed "/Name".
-        Some(name) => [name.clone(), format!("/{name}")]
-            .into_iter()
-            .find(|key| snapshots.contains_key(key))
-            .ok_or_else(|| {
-                format!(
-                    "{}: no snapshot for {name}; the file has {:?}",
-                    path.display(),
-                    keys(&snapshots)
-                )
-            })?,
+        Some(name) => pick_character(&keys(&snapshots), name)
+            .map_err(|error| format!("{}: {error}", path.display()))?,
         None if snapshots.len() == 1 => snapshots.keys().next().cloned().ok_or("no snapshot")?,
         None => {
             return Err(format!(
@@ -348,9 +340,72 @@ fn keys(snapshots: &std::collections::BTreeMap<String, model::Snapshot>) -> Vec<
     snapshots.keys().map(String::as_str).collect()
 }
 
+/// The key of the character called `name`: its whole key ("Bertram Greenfall", or
+/// "Realm/Name Surname" where the client reports a realm), or its first name when no other
+/// character has it. Forever's characters have surnames and many share a first name; older
+/// snapshots are keyed by the first name alone, some "/Name".
+fn pick_character(keys: &[&str], name: &str) -> Result<String, String> {
+    if let Some(key) = [name.to_owned(), format!("/{name}")]
+        .into_iter()
+        .find(|key| keys.contains(&key.as_str()))
+    {
+        return Ok(key);
+    }
+    let first_name = |key: &&str| {
+        let full = key.rsplit_once('/').map_or(*key, |(_, full)| full);
+        full.split_whitespace().next() == Some(name)
+    };
+    match keys
+        .iter()
+        .copied()
+        .filter(first_name)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [key] => Ok((*key).to_owned()),
+        [] => Err(format!("no snapshot for {name}; the file has {keys:?}")),
+        several => Err(format!(
+            "several characters are called {name}, give the surname too: {several:?}"
+        )),
+    }
+}
+
 /// A quest's name, or its id when the dataset doesn't have it.
 fn quest_name(dataset: &model::Dataset, id: model::QuestId) -> String {
     dataset
         .quest(id)
         .map_or_else(|| id.to_string(), |quest| quest.name.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_character;
+
+    #[test]
+    fn characters_are_picked_by_full_name_or_a_unique_first_name() {
+        let keys = [
+            "Bertram Greenfall",
+            "Osteon Greenfall",
+            "Osteon Ashby",
+            "/Dalrin",
+        ];
+        assert_eq!(
+            pick_character(&keys, "Bertram Greenfall").as_deref(),
+            Ok("Bertram Greenfall")
+        );
+        assert_eq!(
+            pick_character(&keys, "Bertram").as_deref(),
+            Ok("Bertram Greenfall")
+        );
+        assert_eq!(pick_character(&keys, "Dalrin").as_deref(), Ok("/Dalrin"));
+        assert!(
+            pick_character(&keys, "Osteon").is_err_and(|error| error.contains("surname")),
+            "two Osteons"
+        );
+        assert_eq!(
+            pick_character(&keys, "Osteon Ashby").as_deref(),
+            Ok("Osteon Ashby")
+        );
+        assert!(pick_character(&keys, "Greenfall").is_err());
+    }
 }

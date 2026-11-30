@@ -4,8 +4,23 @@
     {
       "name": "web",
       "runtimeExecutable": "cmd",
-      "runtimeArgs": ["/c", "cd crates\\web && trunk serve --release --port 8080"],
+      "runtimeArgs": [
+        "/c",
+        "cd crates\\web && trunk serve --release --port 8080"
+      ],
       "port": 8080
+    },
+    {
+      "name": "dist",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8082",
+        "--directory",
+        "crates/web/dist"
+      ],
+      "port": 8082
     }
   ]
 }

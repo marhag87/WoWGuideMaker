@@ -56,6 +56,12 @@ pub struct PlanOptions {
     /// +1, ×0.64 at +2), so same-level and lower quests come first and higher ones wait until
     /// the character has caught up. 1 turns the preference off.
     pub above_level_factor: f32,
+    /// Quests with items still to collect (dropped or looted, not bought) count as worth this
+    /// much: below 1 prefers kill quests. The simulation already costs collecting for a group
+    /// (everyone needs their own items, while kill credit is shared); this is for what it can't
+    /// see: drop rates that are guesses (thousands are), bad luck, a contested camp. 1, the
+    /// default, leaves it to the simulation.
+    pub collect_factor: f32,
     /// Group quests (elite ones): by default (`None`) planned for groups of 2 or more;
     /// `Some(true)` plans them alone too, `Some(false)` never.
     pub group_quests: Option<bool>,
@@ -89,8 +95,6 @@ pub struct PlanOptions {
     /// hasn't passed a trainer of their class for that long. Before, it happens only when the
     /// route passes a trainer, or a step ends next to one. 0: never a trip.
     pub train_trip_ranks: u8,
-    /// Professions still to learn are learned as an errand when a trainer is this close.
-    pub train_detour_seconds: f32,
     /// Hearth first when that gets a trip done at least this much sooner (and the hearthstone
     /// is ready): a hearth used now may not be ready for a bigger saving later.
     pub hearth_min_saving_seconds: f32,
@@ -102,9 +106,6 @@ pub struct PlanOptions {
     /// (besides on the way and right here). Only when the character learns flight points as it
     /// goes (`FlightAccess::Known`).
     pub flight_detour_seconds: f32,
-    /// Professions whose Camping 101 quest to do for its recipe, skill-up included, even when
-    /// the XP isn't worth the time: such quests are always worth doing.
-    pub camping_recipes: BTreeSet<model::Profession>,
     /// Class quests (for one class only, like the druid's bear form chain) are always worth
     /// doing, for the abilities they teach rather than their XP.
     pub class_quests: bool,
@@ -130,6 +131,7 @@ impl Default for PlanOptions {
             target_level: 60,
             max_levels_above: 0,
             above_level_factor: 0.8,
+            collect_factor: 1.0,
             group_quests: None,
             skip: BTreeSet::new(),
             min_efficiency: 0.6,
@@ -143,11 +145,9 @@ impl Default for PlanOptions {
             max_steps: 20_000,
             train: true,
             train_trip_ranks: 2,
-            train_detour_seconds: 120.0,
             flight_detour_seconds: 60.0,
             hearth_min_saving_seconds: 180.0,
             bind_hub_quests: 2,
-            camping_recipes: BTreeSet::new(),
             class_quests: true,
             improve_passes: 3,
             improve_window: 12,
@@ -712,12 +712,10 @@ impl Planner<'_, '_> {
             let turned_in = self.turn_in_nearby();
             // One at a time: the next cycle works the new quest before walking off for another.
             let picked = self.pick_up(self.options.pickup_seconds, 1);
-            // Errands once local work is done: professions to learn and flight paths to get a
-            // short walk away.
+            // Errands once local work is done: flight paths to get a short walk away, and a
+            // training trip when one is due.
             let learned = !(here || worked || turned_in || picked)
-                && (self.learn_professions(self.options.train_detour_seconds)
-                    || self.get_flight_paths(self.options.flight_detour_seconds)
-                    || self.train_trip());
+                && (self.get_flight_paths(self.options.flight_detour_seconds) || self.train_trip());
             if self.dungeons.focus.is_some() {
                 if !(here || worked || turned_in || picked || learned) && !self.move_on_focus() {
                     // Nothing for the block can be done from here: leave those quests out.
@@ -904,9 +902,6 @@ impl Planner<'_, '_> {
                 // on the way to another step: that step may be the training itself.
                 if !training && !self.on_the_way && self.state.away.is_none() {
                     self.train();
-                    // Only trainers right here: a profession is learned as an errand once
-                    // local work is done, so quests that need the trainer come first.
-                    self.learn_professions(self.options.here_seconds);
                     self.get_flight_paths(self.options.here_seconds);
                     self.bind_here();
                 }
@@ -1161,40 +1156,6 @@ impl Planner<'_, '_> {
         let done = self.simulator.is_complete(&self.state, id) || self.apply(Step::Complete(id));
         if !(done && self.apply(Step::TurnIn(id))) {
             self.apply(Step::Abandon(id));
-        }
-    }
-
-    /// Learn the chosen professions still to learn whose trainer is within `reach_seconds`.
-    fn learn_professions(&mut self, reach_seconds: f32) -> bool {
-        let mut learned = false;
-        if self.simulator.timed_active(&self.state) {
-            return false;
-        }
-        loop {
-            // Only trainers a run of the detour could reach are worth a trial.
-            let params = self.simulator.model().travel;
-            let reach = reach_seconds * params.run_speed * 2.0;
-            let data = self.simulator.world().data;
-            let best = self
-                .simulator
-                .profession_trainers(&self.state, &self.wont_do())
-                .into_iter()
-                .filter(|npc| {
-                    data.npc(*npc).is_some_and(|npc| {
-                        npc.spawns.iter().any(|spawn| {
-                            spawn
-                                .distance(&self.state.position)
-                                .is_some_and(|distance| distance <= reach)
-                        })
-                    })
-                })
-                .filter_map(|npc| Some((npc, self.trial(&[Step::Learn(npc)])?.seconds)))
-                .filter(|(_, seconds)| *seconds <= reach_seconds)
-                .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-            match best {
-                Some((npc, _)) if self.apply(Step::Learn(npc)) => learned = true,
-                _ => return learned,
-            }
         }
     }
 
@@ -1477,7 +1438,7 @@ impl Planner<'_, '_> {
     }
 
     /// Whether every objective of a quest can be done where `near` says: its creatures,
-    /// objects, items' sources and places. Casts and skill-ups go anywhere.
+    /// objects, items' sources and places. Casts go anywhere.
     fn objectives_near(&self, quest: &model::Quest, near: &dyn Fn(&[Position]) -> bool) -> bool {
         let data = self.simulator.world().data;
         let npc_near = |npc: model::NpcId| data.npc(npc).is_some_and(|npc| near(&npc.spawns));
@@ -1501,7 +1462,7 @@ impl Planner<'_, '_> {
                     model::ItemSource::Object { object, .. } => object_near(*object),
                 })
             }),
-            model::Objective::Skill { .. } | model::Objective::Cast { .. } => true,
+            model::Objective::Cast { .. } => true,
         })
     }
 
@@ -1591,7 +1552,9 @@ impl Planner<'_, '_> {
     }
 
     /// The running segments of the trip a step makes (start and end of each run leg), or
-    /// `None` when it can't be simulated or flies (no stopping on a flight).
+    /// `None` when it can't be simulated. No stopping on a flight or a ride, but the runs to
+    /// the flight master and from where it lands are walked like any other: flying in for
+    /// Marukai's quest, Karang Amakkar is beside the way from Zoram'gar's flight master.
     fn run_segments(&self, step: &Step) -> Option<Vec<(Position, Position)>> {
         // Hearthing runs nowhere.
         if *step == Step::Hearth {
@@ -1600,6 +1563,7 @@ impl Planner<'_, '_> {
         let mut after = self.state.clone();
         let report = self.simulator.step(&mut after, step).ok()?;
         let route = self.simulator.route(&self.state, &report.position)?;
+        let data = self.simulator.world().data;
         let mut segments = Vec::new();
         let mut at = self.state.position;
         for leg in &route.legs {
@@ -1608,16 +1572,15 @@ impl Planner<'_, '_> {
                     segments.push((at, *to));
                     at = *to;
                 }
-                travel::Leg::Fly { .. } => return None,
+                travel::Leg::Fly { to, .. } => {
+                    if let Some(node) = data.taxi_node(*to) {
+                        at = node.position;
+                    }
+                }
                 travel::Leg::Transport { to, .. } | travel::Leg::Teleport { to, .. } => at = *to,
             }
         }
         Some(segments)
-    }
-
-    /// Quests the planner won't do: skipped, or failed to simulate.
-    fn wont_do(&self) -> BTreeSet<QuestId> {
-        self.options.skip.union(&self.unusable).copied().collect()
     }
 
     /// Quests must beat this XP per second: `min_efficiency` × grinding at the group's level.
@@ -1686,9 +1649,6 @@ impl Planner<'_, '_> {
                     && (!quest.has_tag(QuestTag::Elite)
                         || along.contains(&quest.id)
                         || self.options.group_quests.unwrap_or(group >= 2))
-                    && self.skill_up_needed(quest.id).is_none_or(|profession| {
-                        self.options.camping_recipes.contains(&profession)
-                    })
             })
             .filter(|quest| {
                 let difficulty = self.simulator.world().quest_difficulty(quest.id);
@@ -1719,54 +1679,11 @@ impl Planner<'_, '_> {
             .collect()
     }
 
-    /// The profession a quest still needs raised (a Camping 101 skill objective above the
-    /// current skill), if any.
-    /// Someone it is for has to raise.
-    fn skill_up_needed(&self, id: QuestId) -> Option<model::Profession> {
-        let quest = self.simulator.world().data.quest(id)?;
-        // Most quests have no skill objective: settle those before asking who takes it.
-        if !quest
-            .objectives
-            .iter()
-            .any(|objective| matches!(objective, model::Objective::Skill { .. }))
-        {
-            return None;
-        }
-        let mut takers = group::takers(self.simulator, &self.state, id);
-        if takers.is_empty() {
-            takers.push(0);
-        }
-        quest
-            .objectives
-            .iter()
-            .find_map(|objective| match objective {
-                model::Objective::Skill { profession, level }
-                    if takers.iter().any(|&index| {
-                        self.state.members[index]
-                            .skills
-                            .get(profession)
-                            .copied()
-                            .unwrap_or(0)
-                            < *level
-                    }) =>
-                {
-                    Some(*profession)
-                }
-                _ => None,
-            })
-    }
-
-    /// Quests in the log the player skipped, or that need a skill-up for a recipe they didn't
-    /// choose: abandon them, so the route doesn't work on them.
+    /// Quests in the log the player skipped: abandon them, so the route doesn't work on them.
     fn drop_unwanted(&mut self) {
         let unwanted: Vec<QuestId> = group::logged(&self.state)
             .into_iter()
-            .filter(|id| {
-                self.options.skip.contains(id)
-                    || self.skill_up_needed(*id).is_some_and(|profession| {
-                        !self.options.camping_recipes.contains(&profession)
-                    })
-            })
+            .filter(|id| self.options.skip.contains(id))
             .collect();
         for id in unwanted {
             if self.apply(Step::Abandon(id)) {
@@ -1775,19 +1692,14 @@ impl Planner<'_, '_> {
         }
     }
 
-    /// Quests the player wants regardless of XP: Camping 101 quests for recipes they chose, and
-    /// class quests (`class_quests`) for someone in the group.
+    /// Quests the player wants regardless of XP: class quests (`class_quests`) for someone in
+    /// the group.
     fn pinned(&self, id: QuestId) -> bool {
-        self.simulator.world().data.quest(id).is_some_and(|quest| {
-            let recipe = quest.objectives.iter().any(|objective| {
-                matches!(objective, model::Objective::Skill { profession, .. }
-                    if self.options.camping_recipes.contains(profession))
-            });
-            let class = self.options.class_quests
-                && matches!(quest.requirements.classes.as_slice(), [class]
-                    if self.simulator.settings().members.iter().any(|member| member.class == *class));
-            recipe || class
-        })
+        self.options.class_quests
+            && self.simulator.world().data.quest(id).is_some_and(|quest| {
+                matches!(quest.requirements.classes.as_slice(), [class]
+                    if self.simulator.settings().members.iter().any(|member| member.class == *class))
+            })
     }
 
     /// A quest's efficiency for planning: pinned quests always count as worth doing.
@@ -1803,12 +1715,49 @@ impl Planner<'_, '_> {
             .world()
             .quest_difficulty(id)
             .saturating_sub(group::quest_level(self.simulator, &self.state, id));
-        let weighed = efficiency * self.options.above_level_factor.powi(i32::from(above));
+        let mut weighed = efficiency * self.options.above_level_factor.powi(i32::from(above));
+        if self.options.collect_factor < 1.0 && self.collects(id) {
+            weighed *= self.options.collect_factor;
+        }
         if self.pinned(id) {
             weighed.max(self.threshold())
         } else {
             weighed
         }
+    }
+
+    /// Whether someone still has items to collect for a quest that can't be bought: dropped by
+    /// creatures or looted from objects (`collect_factor`). Those who haven't taken it yet have
+    /// all of its objectives to do.
+    fn collects(&self, id: QuestId) -> bool {
+        let data = self.simulator.world().data;
+        let Some(quest) = data.quest(id) else {
+            return false;
+        };
+        quest
+            .objectives
+            .iter()
+            .enumerate()
+            .any(|(index, objective)| {
+                let model::Objective::Collect { item, count } = objective else {
+                    return false;
+                };
+                let bought = data.item(*item).is_some_and(|item| {
+                    item.sources
+                        .iter()
+                        .any(|source| matches!(source, model::ItemSource::Vendor { .. }))
+                });
+                !bought
+                    && self.state.members.iter().any(|character| {
+                        match character.log.iter().find(|active| active.id == id) {
+                            Some(active) => active
+                                .progress
+                                .get(index)
+                                .is_some_and(|done| *done < f32::from(count.value)),
+                            None => !character.completed.contains(&id),
+                        }
+                    })
+            })
     }
 
     /// Quests in anyone's log with objectives left for someone, but those carried to a
@@ -2236,8 +2185,6 @@ mod tests {
             flights: FlightAccess::All,
             start_level: 1,
             rested: 0,
-            professions: Default::default(),
-            materials_on_hand: Default::default(),
         }
     }
 
@@ -3334,42 +3281,40 @@ mod tests {
     }
 
     #[test]
-    fn a_skipped_book_quest_leaves_its_profession_to_a_trainer() {
-        let mut data = model::fixture::thornvale();
-        // Brother Tomas teaches Mining, and Welcome to Thornvale rewards a Mining book.
-        if let Some(tomas) = data.npcs.get_mut(&model::NpcId(90105)) {
-            tomas.services.push(model::Service::ProfessionTrainer(
-                model::Profession::Mining.skill(),
-            ));
-        }
-        if let Some(welcome) = data.quests.get_mut(&QuestId(90001)) {
-            welcome.rewards.profession_books = vec![model::ProfessionBook {
-                item: model::ItemId(1),
-                name: "Mining for Dummies".to_owned(),
-                profession: model::Profession::Mining,
-            }];
-        }
+    fn quests_with_items_to_collect_can_count_for_less() {
+        let data = model::fixture::thornvale();
         let world = World::new(&data);
-        let simulator = Simulator::new(
-            &world,
-            Settings::solo(
-                Member {
-                    professions: [model::Profession::Mining].into(),
-                    ..member(Class::Warrior)
-                },
-                Position::new(MapId(0), 400.0, 400.0),
-            ),
-            TimeModel::default(),
-        );
-        let learns = |options: &PlanOptions| {
-            plan(&simulator, simulator.start(), options)
-                .steps
-                .contains(&Step::Learn(model::NpcId(90105)))
+        let simulator = Simulator::new(&world, settings(Class::Warrior), TimeModel::default());
+        let options = PlanOptions {
+            collect_factor: 0.7,
+            above_level_factor: 1.0,
+            ..options()
         };
-        assert!(!learns(&options()), "the book teaches Mining");
-        let mut skipping = options();
-        skipping.skip.insert(QuestId(90001));
-        assert!(learns(&skipping), "no book: learned at the trainer");
+        let start = simulator.start();
+        let mut planner = Planner {
+            simulator: &simulator,
+            options: &options,
+            state: start.clone(),
+            steps: Vec::new(),
+            reports: Vec::new(),
+            unusable: BTreeSet::new(),
+            on_the_way: false,
+            stretch: (0, 0),
+            on_level: None,
+            dungeons: Dungeons::new(&simulator, &options, &start),
+        };
+        // Pilfered Grain: six sacks to collect. Wolves at the Fence: kills only.
+        let grain = QuestId(90003);
+        let wolves = QuestId(90002);
+        assert!((planner.judged(grain, 1.0) - 0.7).abs() < 1e-6);
+        assert!((planner.judged(wolves, 1.0) - 1.0).abs() < 1e-6);
+        // Once everyone has the sacks, nothing is left to collect: it counts in full.
+        planner.state.members[0].log.push(sim::ActiveQuest {
+            id: grain,
+            progress: vec![6.0],
+            accepted_at: 0.0,
+        });
+        assert!((planner.judged(grain, 1.0) - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -3595,5 +3540,47 @@ mod tests {
             planner.steps
         );
         assert!(matches!(planner.steps.last(), Some(Step::GoTo(_))));
+    }
+
+    #[test]
+    fn quests_are_picked_up_on_the_way_from_where_a_flight_lands() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        let options = options();
+        let mut state = simulator.start();
+        // At Highport's flight master: the murlocs past Brookmere are a flight away.
+        state.position = Position::new(MapId(0), 5980.0, 2020.0);
+        let mut planner = Planner {
+            simulator: &simulator,
+            options: &options,
+            state,
+            steps: Vec::new(),
+            reports: Vec::new(),
+            unusable: BTreeSet::new(),
+            on_the_way: false,
+            stretch: (0, 0),
+            on_level: None,
+            dungeons: Dungeons::default(),
+        };
+        let murlocs = Step::GoTo(Position::new(MapId(0), 1600.0, 500.0));
+        let segments = planner.run_segments(&murlocs).expect("a trip");
+        assert!(
+            segments
+                .iter()
+                .any(|(from, _)| *from == Position::new(MapId(0), 1380.0, 280.0)),
+            "the run from where the flight lands at Brookmere: {segments:?}"
+        );
+        // Magistrate Corwin stands beside that run, 28 yards from the flight master.
+        assert!(planner.apply(murlocs.clone()));
+        let corwin = [90008, 90012, 90014, 90016, 90017, 90018, 90022, 90024].map(QuestId);
+        let at = planner.steps.iter().position(|step| *step == murlocs);
+        assert!(
+            planner.steps[..at.unwrap_or(0)]
+                .iter()
+                .any(|step| matches!(step, Step::Accept(id) if corwin.contains(id))),
+            "{:?}",
+            planner.steps
+        );
     }
 }

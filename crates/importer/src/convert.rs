@@ -26,7 +26,6 @@ use model::ObjectId;
 use model::Objective;
 use model::Position;
 use model::Prerequisites;
-use model::Profession;
 use model::Quest;
 use model::QuestId;
 use model::QuestTag;
@@ -55,6 +54,7 @@ use crate::openmap::OpenMapData;
 use crate::openmap::OpenMapSpot;
 use crate::questie::QuestieDb;
 use crate::questie::counts;
+use crate::questie::records::ICON_EVENT;
 use crate::questie::records::ICON_INTERACT;
 use crate::questie::records::QuestieNpc;
 use crate::questie::records::QuestieQuest;
@@ -96,8 +96,6 @@ pub struct Inputs<'a> {
     pub dump: &'a ClientDump,
     /// Flight network, transports and measured flight times; optional.
     pub openmap: Option<&'a OpenMapData>,
-    /// Hand-made quest data QuestieDB lacks (`data/forever/quest_corrections.ron`).
-    pub corrections: &'a [model::QuestCorrection],
     /// Quests Questie hides on Forever (its quest blacklist): not in the game.
     pub hidden: &'a BTreeSet<u32>,
 }
@@ -143,6 +141,9 @@ pub struct ImportReport {
     pub friendly_uses: usize,
     /// Creature objectives marked as interactions: use an item on it (tame it), not kill.
     pub use_on_objectives: usize,
+    /// Creature objectives marked as events at a hidden marker: a place to go, using the
+    /// quest's item there if it gives one (Valuable Vantages' vials), not a kill or a talk.
+    pub event_visits: usize,
     /// Quests not marked elite that need elite kills (every target, or every dropper of a
     /// needed item, is elite): marked elite, for groups of 2.
     pub elite_by_targets: usize,
@@ -166,6 +167,13 @@ pub struct ImportReport {
     pub dungeon_wings: usize,
     /// Hand-made runs whose dungeon is missing or named differently.
     pub dungeon_runs_unmatched: Vec<String>,
+    /// Areas `dungeons.lua` lists as dungeons of their own that are part of another (Dire
+    /// Maul's), folded into it.
+    pub dungeons_folded: usize,
+    /// Dungeons the group finder lists that QuestieDB lacks, added; and group-finder
+    /// instances whose area wasn't found.
+    pub dungeons_added: Vec<String>,
+    pub instances_unmatched: Vec<String>,
     /// Observed objective counts (`data/forever/objective_counts.ron`) applied.
     pub observed_counts_applied: usize,
     /// Observed counts that matched no objective that has a count: stale entries.
@@ -199,8 +207,8 @@ pub struct ImportReport {
     pub transports: usize,
     /// Hand-made transport factions whose route no transport has.
     pub unknown_transport_routes: Vec<String>,
-    /// NPCs that teach a profession.
-    pub profession_trainers: usize,
+    /// Hand-made portals left out: a zone map they name isn't in the dataset.
+    pub unknown_portal_zones: Vec<String>,
     /// Placed spawns whose QuestieDB zone has a zone map, and how many of them
     /// `Dataset::zone_at` puts back in that zone.
     pub zone_lookup_checked: usize,
@@ -263,12 +271,14 @@ impl fmt::Display for ImportReport {
         writeln!(
             f,
             "objectives: {} talk to a friendly NPC ({} friendly but to kill, {} friendly to use \
-             on several), {} use an item on a creature; counts (all heuristic): {} from name, {} \
-             from the only number, {} defaulted to 1; {} reputation/spell objectives skipped",
+             on several), {} use an item on a creature, {} visit a marker; counts (all \
+             heuristic): {} from name, {} from the only number, {} defaulted to 1; {} \
+             reputation/spell objectives skipped",
             self.talk_objectives,
             self.friendly_kills,
             self.friendly_uses,
             self.use_on_objectives,
+            self.event_visits,
             self.counts_from_name,
             self.counts_from_single_number,
             self.counts_defaulted,
@@ -313,6 +323,22 @@ impl fmt::Display for ImportReport {
                     "; runs matching no dungeon: {}",
                     self.dungeon_runs_unmatched.join(", ")
                 )
+            }
+        )?;
+        writeln!(
+            f,
+            "dungeons from QuestieDB's parts folded into their dungeon: {}; added from the group \
+             finder: {}; group-finder instances without an area: {}",
+            self.dungeons_folded,
+            if self.dungeons_added.is_empty() {
+                "none".to_owned()
+            } else {
+                self.dungeons_added.join(", ")
+            },
+            if self.instances_unmatched.is_empty() {
+                "none".to_owned()
+            } else {
+                self.instances_unmatched.join(", ")
             }
         )?;
         writeln!(
@@ -385,8 +411,8 @@ impl fmt::Display for ImportReport {
         )?;
         writeln!(
             f,
-            "flight masters: {} matched to nodes, {} unmatched; {} profession trainers",
-            self.flight_masters_matched, self.flight_masters_unmatched, self.profession_trainers
+            "flight masters: {} matched to nodes, {} unmatched",
+            self.flight_masters_matched, self.flight_masters_unmatched
         )?;
         if self.flights_from_openmap {
             let speed = self
@@ -533,7 +559,6 @@ impl<'a> Converter<'a> {
         self.report.quests_imported = dataset.quests.len();
         self.remove_dangling_references(&mut dataset);
 
-        self.apply_corrections(&mut dataset);
         let (npc_ids, object_ids, item_ids) = referenced(&dataset);
         let mut npc_ids = npc_ids;
         let mut object_ids = object_ids;
@@ -871,33 +896,6 @@ impl<'a> Converter<'a> {
         }
     }
 
-    /// Hand-made corrections, before items are gathered, so materials they add get sources.
-    fn apply_corrections(&mut self, dataset: &mut Dataset) {
-        for correction in self.inputs.corrections {
-            let Some(quest) = dataset.quests.get_mut(&correction.quest) else {
-                continue;
-            };
-            if !correction.profession_books.is_empty() {
-                quest
-                    .rewards
-                    .profession_books
-                    .clone_from(&correction.profession_books);
-            }
-            if let Some((profession, level)) = correction.raise_skill {
-                for &(item, count) in &correction.materials {
-                    quest.objectives.push(Objective::Collect {
-                        item,
-                        count: Sourced::new(count, correction.source),
-                        materials_for: Some(profession),
-                    });
-                }
-                quest
-                    .objectives
-                    .push(Objective::Skill { profession, level });
-            }
-        }
-    }
-
     fn quest(&mut self, quest: &QuestieQuest) -> Option<Quest> {
         if quest.is_repeatable() {
             self.report.skipped_repeatable += 1;
@@ -1096,6 +1094,13 @@ impl<'a> Converter<'a> {
                     .map(|object| object.name.as_str()),
             )
             .collect();
+        // Where each creature target marked as an event stands, for a visit there.
+        let event_spots: BTreeMap<u32, Position> = objectives
+            .creatures
+            .iter()
+            .filter(|target| target.icon == Some(ICON_EVENT))
+            .filter_map(|target| Some((target.id, self.npc_spot(target.id)?)))
+            .collect();
         // A "friendly" target the text asks for several of is a kill: nobody talks to 10
         // people for a quest. QuestieDB marks some hostile mobs friendly (Young Night Web
         // Spider), which would otherwise make them visits.
@@ -1145,6 +1150,23 @@ impl<'a> Converter<'a> {
 
         let mut converted = Vec::new();
         for target in &objectives.creatures {
+            // An event at a hidden marker: Valuable Vantages' three "Credit"s (hostile, so
+            // they were kills: "Kill Credit"), Andorhal's watchtowers (friendly, so they were
+            // talks) where the quest's torch is lit. A place to go, using the quest's item
+            // there. Real people with an event (Piznik, Gol'dir) stay talks, and several of
+            // something (free 6 scouts) stays a use or a kill.
+            if let Some(&position) = event_spots.get(&target.id)
+                && (!friendly(target.id) || quest.source_item.is_some())
+                && !several(npc_name(target.id))
+            {
+                self.report.event_visits += 1;
+                converted.push(Objective::Explore {
+                    position,
+                    radius: EXPLORE_RADIUS,
+                    item: quest.source_item.map(ItemId),
+                });
+                continue;
+            }
             // Before the friendly check: beasts to tame, like the Adult Plainstrider, can be
             // friendly to the quest's faction. Friendly NPCs with no item to use on them
             // (heal a guard, find a scholar) are visits, as below.
@@ -1216,7 +1238,6 @@ impl<'a> Converter<'a> {
                 .map(|item| item.name.as_str())
                 .unwrap_or("");
             converted.push(Objective::Collect {
-                materials_for: None,
                 item: ItemId(target.id),
                 count: count(name),
             });
@@ -1246,6 +1267,7 @@ impl<'a> Converter<'a> {
                 converted.push(Objective::Explore {
                     position,
                     radius: EXPLORE_RADIUS,
+                    item: None,
                 });
             }
         }
@@ -1408,12 +1430,6 @@ impl<'a> Converter<'a> {
             && let Some(class) = trainer_class(npc)
         {
             services.push(Service::ClassTrainer(class));
-        }
-        if npc.npc_flags & QuestieNpc::FLAG_TRAINER != 0
-            && let Some(profession) = trainer_profession(npc)
-        {
-            self.report.profession_trainers += 1;
-            services.push(Service::ProfessionTrainer(profession.skill()));
         }
         if npc.npc_flags & QuestieNpc::FLAG_FLIGHT_MASTER != 0 {
             match self.nearest_taxi_node(&spawns) {
@@ -1637,6 +1653,20 @@ impl<'a> Converter<'a> {
         (placed, inside)
     }
 
+    /// Where an NPC stands, for a visit to it: its first spawn outside instances.
+    fn npc_spot(&self, id: u32) -> Option<Position> {
+        let npc = self.inputs.questie.npcs.get(&id)?;
+        npc.spawns
+            .iter()
+            .filter(|(zone, _)| !self.dungeon_areas.contains_key(zone))
+            .find_map(|(&zone, points)| {
+                points
+                    .iter()
+                    .filter(|point| !point.is_instance())
+                    .find_map(|point| self.zone_position(zone, point.x, point.y))
+            })
+    }
+
     fn zone_position(&self, zone: u16, x: f32, y: f32) -> Option<Position> {
         let ui_map = self.inputs.area_to_ui_map.get(&zone)?;
         let placement = self.inputs.dump.maps.get(ui_map)?.placement?;
@@ -1774,10 +1804,7 @@ fn objective_targets(
                 }
             }
         }
-        Objective::Explore { .. }
-        | Objective::Escort { .. }
-        | Objective::Skill { .. }
-        | Objective::Cast { .. } => {}
+        Objective::Explore { .. } | Objective::Escort { .. } | Objective::Cast { .. } => {}
     }
 }
 
@@ -1922,10 +1949,7 @@ fn referenced(dataset: &Dataset) -> (BTreeSet<u32>, BTreeSet<u32>, BTreeSet<Item
                     npcs.insert(npc.0);
                     items.extend(*item);
                 }
-                Objective::Explore { .. }
-                | Objective::Escort { .. }
-                | Objective::Skill { .. }
-                | Objective::Cast { .. } => {}
+                Objective::Explore { .. } | Objective::Escort { .. } | Objective::Cast { .. } => {}
             }
         }
         items.extend(quest.provided_items.iter().copied());
@@ -1954,8 +1978,7 @@ fn is_service_npc(npc: &QuestieNpc) -> bool {
     let flags = QuestieNpc::FLAG_INNKEEPER | QuestieNpc::FLAG_FLIGHT_MASTER;
     !npc.spawns.is_empty()
         && (npc.npc_flags & flags != 0
-            || (npc.npc_flags & QuestieNpc::FLAG_TRAINER != 0
-                && (trainer_class(npc).is_some() || trainer_profession(npc).is_some())))
+            || (npc.npc_flags & QuestieNpc::FLAG_TRAINER != 0 && trainer_class(npc).is_some()))
 }
 
 /// Class trainers are named by their subtitle, e.g. "Warrior Trainer".
@@ -1964,48 +1987,6 @@ fn trainer_class(npc: &QuestieNpc) -> Option<Class> {
     Class::ALL
         .into_iter()
         .find(|class| sub_name == format!("{class:?} Trainer"))
-}
-
-/// The profession from a trainer's subName: "Mining Trainer", Forever's "Junior Mining
-/// Trainer", or Classic's titles ("Fisherman", "Cook", "Journeyman Engineer"). Rank prefixes
-/// are ignored: any trainer is assumed to teach the apprentice rank **(verify)**. Callers check
-/// the trainer flag, so a "Blacksmith" who only repairs isn't counted.
-fn trainer_profession(npc: &QuestieNpc) -> Option<Profession> {
-    let sub_name = npc.sub_name.as_deref()?;
-    let mut name = sub_name;
-    for prefix in [
-        "Junior ",
-        "Apprentice ",
-        "Journeyman ",
-        "Expert ",
-        "Artisan ",
-        "Grand Master ",
-        "Master ",
-    ] {
-        name = name.strip_prefix(prefix).unwrap_or(name);
-    }
-    let name = name.strip_suffix(" Trainer").unwrap_or(name);
-    Profession::ALL.into_iter().find(|profession| {
-        profession.name() == name || profession_titles(*profession).contains(&name)
-    })
-}
-
-/// What Classic calls a profession's trainers, without rank.
-fn profession_titles(profession: Profession) -> &'static [&'static str] {
-    match profession {
-        Profession::Alchemy => &["Alchemist"],
-        Profession::Blacksmithing => &["Blacksmith", "Armorsmith", "Weaponsmith"],
-        Profession::Enchanting => &["Enchanter"],
-        Profession::Engineering => &["Engineer"],
-        Profession::Herbalism => &["Herbalist"],
-        Profession::Leatherworking => &["Leatherworker"],
-        Profession::Mining => &["Miner"],
-        Profession::Skinning => &["Skinner"],
-        Profession::Tailoring => &["Tailor"],
-        Profession::Cooking => &["Cook", "Chef"],
-        Profession::FirstAid => &["Physician", "Doctor", "Medic"],
-        Profession::Fishing => &["Fisherman", "Fisherwoman", "Angler"],
-    }
 }
 
 /// cmangos rank: 0 normal, 1 elite, 2 rare elite, 3 boss, 4 rare.
@@ -2266,7 +2247,6 @@ mod tests {
             dungeons: &dungeons,
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
@@ -2347,7 +2327,6 @@ mod tests {
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
@@ -2391,7 +2370,6 @@ mod tests {
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
@@ -2517,7 +2495,6 @@ mod tests {
             dungeons: &dungeons,
             instance_areas: &BTreeMap::from([(43, 718)]),
             dungeon_runs: &runs,
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: Some(&openmap),
@@ -2619,7 +2596,6 @@ mod tests {
             dungeons: &dungeons,
             instance_areas: &BTreeMap::from([(43, 718)]),
             dungeon_runs: &runs,
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: Some(&openmap),
@@ -2658,7 +2634,6 @@ mod tests {
             dungeons: &dungeons,
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
@@ -2726,7 +2701,6 @@ mod tests {
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: Some(&openmap),
@@ -2778,7 +2752,6 @@ mod tests {
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
@@ -2812,7 +2785,6 @@ mod tests {
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
@@ -2824,6 +2796,94 @@ mod tests {
         );
         assert_eq!(report.friendly_kills, 1);
         assert_eq!(report.talk_objectives, 0);
+    }
+
+    /// Quest 7 with creature targets marked as events: hidden "Credit" markers (hostile),
+    /// Andorhal Tower One (friendly) and Marshal McBride (a real person, friendly), with or
+    /// without an item the quest gives.
+    fn event_objectives(source_item: Option<u32>) -> (Vec<Objective>, ImportReport) {
+        let (mut questie, dump) = inputs_fixture();
+        questie
+            .npcs
+            .insert(8, npc(8, "Credit", 0, spawns(12, &[(30.0, 40.0)])));
+        let mut tower = npc(9, "Andorhal Tower One", 0, spawns(12, &[(60.0, 70.0)]));
+        tower.friendly_to = Some("AH".to_owned());
+        questie.npcs.insert(9, tower);
+        questie.npcs.get_mut(&197).expect("npc").friendly_to = Some("AH".to_owned());
+        let quest = questie.quests.get_mut(&7).expect("quest");
+        quest.objectives_text = vec!["Place the vials on the peaks.".to_owned()];
+        quest.objectives.items.clear();
+        quest.objectives.creatures = [8, 9, 197]
+            .into_iter()
+            .map(|id| ObjectiveTarget {
+                id,
+                text: None,
+                icon: Some(ICON_EVENT),
+            })
+            .collect();
+        quest.source_item = source_item;
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
+            hidden: &BTreeSet::new(),
+            dump: &dump,
+            openmap: None,
+        });
+        (dataset.quests[&QuestId(7)].objectives.clone(), report)
+    }
+
+    #[test]
+    fn event_markers_are_places_to_visit() {
+        // Valuable Vantages: "Credit" markers on three peaks, the quest's vials placed at each.
+        // They were kills ("Kill Credit"), and Andorhal's towers talks.
+        let (objectives, report) = event_objectives(Some(4));
+        // Each NPC's spawn on the test map, which spans 1000 yards from (0, 0).
+        let spot = |npc: u32| match npc {
+            8 => Position::new(MapId(0), 300.0, 400.0),
+            9 => Position::new(MapId(0), 600.0, 700.0),
+            _ => Position::new(MapId(0), 500.0, 500.0),
+        };
+        assert_eq!(
+            objectives,
+            vec![
+                Objective::Explore {
+                    position: spot(8),
+                    radius: EXPLORE_RADIUS,
+                    item: Some(ItemId(4)),
+                },
+                Objective::Explore {
+                    position: spot(9),
+                    radius: EXPLORE_RADIUS,
+                    item: Some(ItemId(4)),
+                },
+                Objective::Explore {
+                    position: spot(197),
+                    radius: EXPLORE_RADIUS,
+                    item: Some(ItemId(4)),
+                },
+            ]
+        );
+        assert_eq!(report.event_visits, 3);
+        // Without an item: the hidden marker is still a place to go, but someone friendly
+        // with an event (Piznik, Gol'dir) is still someone to talk to.
+        let (objectives, report) = event_objectives(None);
+        assert_eq!(
+            objectives[0],
+            Objective::Explore {
+                position: spot(8),
+                radius: EXPLORE_RADIUS,
+                item: None,
+            }
+        );
+        assert_eq!(objectives[1], Objective::Talk { npc: NpcId(9) });
+        assert_eq!(objectives[2], Objective::Talk { npc: NpcId(197) });
+        assert_eq!(report.event_visits, 1);
     }
 
     #[test]
@@ -2852,7 +2912,6 @@ mod tests {
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
@@ -2916,7 +2975,6 @@ mod tests {
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
@@ -2959,7 +3017,6 @@ mod tests {
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
-            corrections: &[],
             hidden: &BTreeSet::from([81730]),
             dump: &dump,
             openmap: None,
@@ -3000,7 +3057,6 @@ mod tests {
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
-            corrections: &[],
             hidden: &BTreeSet::new(),
             dump: &dump,
             openmap: None,

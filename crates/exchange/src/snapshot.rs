@@ -8,7 +8,6 @@ use model::Faction;
 use model::GameEvent;
 use model::MapId;
 use model::Position;
-use model::Profession;
 use model::QuestId;
 use model::Race;
 use model::Snapshot;
@@ -148,24 +147,6 @@ fn character(name: &str, entry: &Value) -> Snapshot {
             .into_iter()
             .filter_map(|(_, quest)| log_quest(quest))
             .collect(),
-        professions: field(entry, "professions")
-            .map(lua::pairs)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(key, rank)| {
-                // Keyed by skill line id (Forever's C_SkillInfo) or by name (older clients).
-                let profession = match lua::int(&key) {
-                    Some(id) => Profession::from_skill(model::SkillId(u16::try_from(id).ok()?))?,
-                    None => {
-                        let name = lua::text(&key)?;
-                        Profession::ALL
-                            .into_iter()
-                            .find(|profession| profession.name() == name)?
-                    }
-                };
-                Some((profession, u16::try_from(lua::int(rank)?).ok()?))
-            })
-            .collect(),
         flights: field(entry, "flights")
             .map(lua::ids)
             .unwrap_or_default()
@@ -284,6 +265,7 @@ mod tests {
                 key("completed"),
                 Value::Array(vec![Value::Integer(747.into())]),
             ),
+            // Older addons sent professions; they're left alone.
             (
                 key("professions"),
                 Value::Map(vec![(
@@ -319,7 +301,6 @@ mod tests {
         assert_eq!((snapshot.level, snapshot.xp), (9, 4969));
         assert_eq!(snapshot.race, Some(Race::Tauren));
         assert!(snapshot.completed.contains(&QuestId(747)));
-        assert_eq!(snapshot.professions.get(&Profession::Fishing), Some(&20));
         assert_eq!(snapshot.events.len(), 1);
         assert_eq!(snapshot.log[0].time_left, Some(312.5));
         assert!(matches!(from_string("hello"), Err(StringError::NotAString)));

@@ -78,7 +78,10 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
   window (minimap button: left click copies, right click pastes; or `/wgm`) copies the character as a string
   (`WGM1S:`, CBOR of the snapshot and recent events, Deflate, base64 via `C_EncodingUtil`) and
   imports guide strings (`WGM1G:`, the RestedXP guide text, Deflate, base64), registering them
-  with RestedXP and keeping them across logins. The web app reads character strings
+  with RestedXP and keeping them across logins. Each guide text has a set line (`--
+  WoWGuideMaker set: ...`, `export::SET_PREFIX`) naming its guide and listing every part, so
+  the addon's window shows which parts are in and which comes next (see
+  `addon/WoWGuideMaker/README.md`). The web app reads character strings
   (`exchange::snapshot::from_string`) and re-plans from them in the browser; `wgm replan
   --snapshot` also accepts a file holding one. `wgm plan`/`replan --restedxp` also write
   `guide-string.txt`.
@@ -101,7 +104,7 @@ Questie uses all of them.
 | Hearthstone | `GetBindLocation()` for the inn's name; the position is recorded when the hearthstone is set (`HEARTHSTONE_BOUND`), and a bind set before the addon gets a note on import; cooldown from `GetItemCooldown(6948)` |
 | Known flight points | Only visible at a flight master: record the node states on `TAXIMAP_OPENED`, per character (the dump addon already hooks this event) |
 | Race, class, faction | `UnitRace`, `UnitClass`, `UnitFactionGroup` |
-| Gold, professions | `GetMoney()`, `GetSkillLineInfo` |
+| Gold | `GetMoney()` |
 
 The snapshot maps directly onto the simulator's `State`:
 
@@ -138,7 +141,7 @@ apply to every later re-plan, until removed.
 | Skip a quest | Never planned again; abandoned at the start when it's in the log. In the web app: the Skip button on any step re-plans at once, and the skipped list (kept in the browser) has Unskip. Showing what else a skip removes (follow-ups in the chain) is still to do |
 | Too slow here | A time multiplier for a quest's objectives, an NPC or a zone (e.g. ×2 for a crowded camp) |
 | Rarer than expected | An override for a drop chance, from what you've seen |
-| Settings changed | Group size, dungeons, professions, class quests: any planner setting |
+| Settings changed | Group size, dungeons, class quests: any planner setting |
 | Must do | Pin a quest you want regardless (e.g. a class quest reward) |
 
 Built (`planner::Adjustments`): skips (`PlanOptions::skip`) and time multipliers per NPC

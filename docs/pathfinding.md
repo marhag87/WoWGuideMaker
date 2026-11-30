@@ -398,6 +398,14 @@ play.
      (`Route::straight`, `StepReport::straight`); `wgm plan` and `replan` print them as
      warnings, and `plans_never_run_straight` (`crates/planner/tests/real_plans.rs`, with
      a dataset that has graphs) fails on any.
+     A real way always wins (2026-11-30): `Network::best` first looks only at runs the graph
+     has a way for (the direct run and those to and from the nearest hubs), and only when
+     nothing reaches that way at all does it take a straight line where a graph has no way
+     (a few quest givers still have none, see "Every quest giver reachable"). Before, the
+     line was priced like any run, so it won whenever it was shorter: with Rut'theran
+     Village's portal in the data (data-sources.md, "In-world portals"), the Night Elf Hunter
+     1-60 took Darnassus' portal down and ran a straight line up the trunk to Dolanaar,
+     1,019 yards, instead of walking out of Darnassus.
    - **Landmarks** (2026-11-29, ALT: A*, landmarks, triangle inequality). The straight line
      to the goal knows nothing of the mountains in between, so a long search fanned out over
      much of a continent first. Each graph now gets 8 landmarks the first time it is

@@ -7,28 +7,35 @@ actually are, and loads guides from the web app into RestedXP. See
 ## Copy and paste, no files
 
 Addons can't use the clipboard on Forever (`CopyToClipboard` is blocked, and reading it was
-never possible), so the addon gets as close as it can with the minimap button (a book on the
-minimap's edge; drag it to move it):
+never possible), so the addon gets as close as it can with one window, redesigned on the
+canvas with the player ("The addon, redesigned"): no buttons, and the how-to in hover text. The
+minimap button (a book on the minimap's edge; drag it to move it) opens it:
 
-- **Left click: copy my character.** Opens the window with your character as a string
-  (`WGM1S:…`), selected. Press Ctrl+C: it copies and the window closes. Paste it into the web
-  app, which plans from where you are.
-- **Right click: paste a guide.** Opens the window with an empty box. Press Ctrl+V with a
-  guide string from the web app (`WGM1G:…`, "Copy guide for the game") and it's imported at
-  once. The guide is handed to RestedXP through its public `RXPGuides.RegisterGuide`, appears
-  under the WoWGuideMaker group, and is kept: it loads again on every login until you import
-  another. (`/reload` if RestedXP doesn't list it straight away.) The box is cleared once the
-  string is read: a long text in it is slow to show.
-- **Long guides come in parts** ("…, part 3/11 (14-17)"), each a RestedXP guide that leads to
-  the next. Paste them one at a time; the window says how many of the parts are imported.
-  The parts of one guide are kept together, and importing a different guide replaces them.
+- **Your character** (left click): your full name, level, class and zone, how old the
+  snapshot is, and your character as a string (`WGM1S:…`) in a one-line box, selected. Press
+  Ctrl+C: it copies and the window closes. Paste it into the web app, which plans from where
+  you are. (The old window showed the whole string, a wall of text.)
+- **Guide** (right click: the keyboard is in its paste box): the current guide's name and the
+  web app version that made it ("Tauren Hunter 1-60 b9d50ff": compare it with the version on
+  the web page), a chip per part with its levels, ticked once imported, the next one in gold,
+  and a one-line box. Press Ctrl+V with a guide string from the web app's Guide tab (`WGM1G:…`)
+  and it's imported at once, the box cleared for the next. The guide is handed to RestedXP
+  through its public `RXPGuides.RegisterGuide`, appears under the WoWGuideMaker group, and is
+  kept: it loads again on every login until you import another. (`/reload` if RestedXP
+  doesn't list it straight away.) A character string pasted there, or anything else, is
+  turned away with a line saying what it was.
+- **Long guides come in parts**, each a RestedXP guide that leads to the next: paste them one
+  at a time, later parts when you get to them. **A group that started apart** has each
+  character's guide alone, then the guide together, chips "ALONE 1-10" and "TOGETHER 10-12".
+  Each guide's text has a set line (`-- WoWGuideMaker set: <guide> | <tag> | <this part> |
+  <every part>`, from `export::SET_PREFIX`), which names the guide and lists all its parts:
+  the window shows the parts from it, and keeps the parts of one guide together, a different
+  guide replacing them. (Before it, the addon grouped parts by a solo guide's ", part 3/11"
+  name, so a group's parts, "Paladin & Mage 14-17 v1 (3/11)", and a guide alone followed by
+  the guide together replaced each other. Guides from before still import, without chips.)
+- The minimap button's tooltip names the current guide and how many of its parts are in.
 
-The window names the current guide with the web app version that made it, in place of
-`v1`, e.g. "Tauren Hunter 1-14 (from level 11) b9d50ff": compare it with the version on the
-web page. (Older guides show it after the name: "… v1 (web app 5c3333b)".)
-
-`/wgm` opens the same window with buttons for both (Copy my character, Import guide).
-`/wgm minimap` hides or shows the button.
+`/wgm` opens the window too. `/wgm minimap` hides or shows the button.
 
 Both strings are base64 of Deflate-compressed data, made with the client's `C_EncodingUtil`;
 the character string holds CBOR of the snapshot and the last 500 logged events.
@@ -43,7 +50,7 @@ It keeps, per character:
   `/reload` (a logout reading, which the client reports empty, never replaces a good one):
   level, XP, rested XP, position,
   completed quests, the quest log with each objective's progress and the time left on timed
-  quests, professions, hearthstone and its cooldown, known flight points.
+  quests, hearthstone and its cooldown, known flight points.
 - **Where your hearthstone is set**, recorded when you set it at an innkeeper. Set it once
   with the addon running so re-plans know where hearthing takes you.
 - **Known flight points**, recorded each time you open a flight map.
@@ -72,7 +79,9 @@ New-Item -ItemType Junction -Path "D:\Games\World of Warcraft\_forever_\Interfac
    cargo run --release -p cli -- replan --dataset out\dataset.ron --plan plans\tauren-hunter-1-10.ron --snapshot "D:\Games\World of Warcraft\_forever_\WTF\Account\<ACCOUNT>\SavedVariables\WoWGuideMaker.lua" --guide out\replan.md --restedxp out\WoWGuideMaker_Guide
    ```
 
-   Add `--character Realm/Name` when the file holds several characters, and
+   Add `--character "Name Surname"` when the file holds several characters (the first name
+   alone does when no other character there has it; the addon keys characters by full name,
+   since many of Forever's share a first name), and
    `--adjustments <file>` for quests to skip or camps that are slower than predicted.
    Each re-plan compares your logged turn-ins with what the guide you were following predicted
    (its `predictions.ron`, in the `--restedxp` folder), and `--use-pace` plans with your own
@@ -82,4 +91,4 @@ New-Item -ItemType Junction -Path "D:\Games\World of Warcraft\_forever_\Interfac
 4. Copy the guide addon to `Interface\AddOns` and `/reload`.
 
 The addon only reads game state and does nothing in combat. Its only UI is the minimap button
-and the copy/paste window; it prints a line when it copies your character, and on errors.
+and the window; it prints a line when it copies your character, and on errors.

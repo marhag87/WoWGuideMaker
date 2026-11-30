@@ -8,7 +8,6 @@ use crate::character::Faction;
 use crate::ids::ItemId;
 use crate::ids::NpcId;
 use crate::ids::ObjectId;
-use crate::ids::SkillId;
 use crate::ids::TaxiNodeId;
 use crate::position::LevelRange;
 use crate::position::Position;
@@ -65,7 +64,6 @@ pub enum Service {
     Innkeeper,
     FlightMaster(TaxiNodeId),
     ClassTrainer(Class),
-    ProfessionTrainer(SkillId),
     Vendor,
 }
 

@@ -17,7 +17,7 @@ Characters in a static group differ in:
 - **level:** one can be a few levels ahead, which changes the XP split, which quests are open
   and how much they give;
 - **progress:** each has its own completed quests, quest log, known flight points,
-  hearthstone, rested XP and professions.
+  hearthstone and rested XP.
 
 ## Scope
 
@@ -41,10 +41,10 @@ baseline must not move. `group_size` goes away; copies are a group of identical 
 
 | Shared | Per character |
 |---|---|
-| Time, position, spawns cleared, who is off alone (`away`) | Level, XP, rested XP, quest log, completed quests, trained level, professions and skills, known flight points, hearthstone bind and cooldown, dungeons run |
+| Time, position, spawns cleared, who is off alone (`away`) | Level, XP, rested XP, quest log, completed quests, trained level, known flight points, hearthstone bind and cooldown, dungeons run |
 
-`Settings` gets `members`, each with a race, class, start level, rested XP, professions,
-materials on hand and flight access. The start position and how dungeons are run
+`Settings` gets `members`, each with a race, class, start level, rested XP and flight
+access. The start position and how dungeons are run
 (`dungeon_runs`) stay shared.
 
 ## Steps apply to whoever they can
@@ -58,14 +58,13 @@ who that was. A step that applies to no one is an error, like any impossible ste
 | Complete | Everyone with it in their log. The group works the objectives together |
 | Turn in | Everyone who has it complete |
 | Train | Characters of the trainer's class with ranks due |
-| Learn | Characters whose professions the trainer teaches |
 | Flight path | Everyone who doesn't know it yet |
 | Set hearth | Everyone |
-| Hearth | Everyone. Needs one shared bind and every hearthstone ready |
+| Hearth | Everyone. Needs one shared bind and every hearthstone ready. After one went off alone, only that one when the others wait no further from the inn than a hearth takes: they walk over and keep their hearthstones |
 | Go to | The group |
 | Abandon | Everyone with it in their log |
 | Dungeon | Everyone: the group runs it together |
-| Alone | The one character it names; the others wait until everyone hearths |
+| Alone | The one character it names; the others wait until everyone hearths (the one away hearths back; see Hearth: the player, a paladin told to hearth five yards from the inn, "It was a split with the mage, who should teleport and then hearth back") |
 
 ## Rules
 
@@ -82,15 +81,22 @@ side by side can check the XP split: both log the XP of each kill.
   unknown. Rested XP doubles a character's own share.
 - **Quest XP:** each character gets the full XP at its own level, with its own falloff.
 - **Kill credit:** shared. Every character with the objective gets the kill.
-- **Drops:** each character needs its own. Expected kills = the sum of what each still needs ÷
-  the drop chance. Assumed: quest items drop only for those who need them, and Forever spreads
-  drops evenly between them **(verify)**.
+- **Drops:** each quest item drops for one character (the player, on Forever: "Regular drop
+  quests are one only"). Expected kills = the sum of what each still needs ÷ the drop chance;
+  quest items drop only for those who need them, and Forever spreads them evenly between them
+  **(verify)**. An item a quest needs only one of (a rare's head, a key, a note) drops for
+  everyone who needs it ("Most rare (needing one) drop for both"), so one character's kills
+  do (`shared_item` in `sim::simulator`). An item that starts a quest mostly drops for everyone who can take
+  it ("A lot of quest starters drop for both, but it is not guaranteed"): a pair needs 1.25 on
+  average, not 2 (`TimeModel::starter_for_all`, 0.75 **(verify)**). Before this, a pair killed a
+  rare twice for its quest starter, waiting for the respawn: the Undead Paladin and Mage 24-34
+  spent 3.1 hours more on such drops than the Mage alone.
 - **Objects:** like drops, each character uses and loots its own **(verify)**: the uses add
   up, and each one counts for one character who still needs it. Uses on creatures (a Taming
   Rod) add up the same way. Exploring a place counts for everyone there.
 - **Talking, casting, buying, training:** one player drives both clients, so each character
   does its own, one after the other: accepts, turn-ins, Talk objectives, Cast objectives,
-  vendor buys, profession books, skill-ups, class and profession training, flight paths and
+  vendor buys, class training, flight paths and
   setting the hearthstone. Each character after the first adds `switch_seconds` (2 s,
   **(verify)**) for changing windows. Hearthing is one cast each, side by side.
 - **Travel:** at the slowest character's speed, so no riding until everyone has a mount.
@@ -149,7 +155,8 @@ were, byte for byte.
   character's own.
 - **The Markdown guide** lists every step once, with who does it in front when not everyone
   does ("Rogue: Turn in **Report to Sen'jin Village**"), and everyone's level at the end. The
-  web page's step list reads the same.
+  web page's step list reads the same; its "Steps for" shows one character's steps alone, on
+  the list and the map, with that character's levels.
 - **RestedXP, one guide for the group** (`Guide::group_parts`), when RestedXP can tell each
   character apart by class, or race and class ("Undead Mage"; Skyborne's race name isn't
   known): a step the same in every character's guide is written once (its predicted level the
@@ -159,14 +166,14 @@ were, byte for byte.
   Druid/Horde Rogue`), named with the main first: "Druid & Rogue 14-19 v1", or for a dungeon
   alone "Paladin & Mage: Wailing Caverns now v1" (`Guide::title`). One string to import in
   every character's game: `wgm plan --restedxp` writes `guide-string.txt` (`-1`, `-2`, ... for
-  parts) and the web page one copy button, saying so **(verify in game)**.
-- **RestedXP, a guide each**, when two can't be told apart (two Orc Rogues) or for a split
-  group: `Guide.lua` registers every character's guide, shown only for its class (`<< Horde
-  Rogue`) when no one else in the group has it. Each is named short for RestedXP's header, the
+  parts) and the web page one row, "Everyone", in its Guide tab **(verify in game)**.
+- **RestedXP, a guide each**, when two can't be told apart (two Orc Rogues), and for a split
+  group's parts alone: `Guide.lua` registers every character's guide, shown only for its class
+  (`<< Horde Rogue`) when no one else in the group has it. Each is named short for RestedXP's header, the
   character first and its own levels: "Rogue & Druid 14-19 v1", " (1/2)" after it for a part; a
   split group's guide alone is "Rogue alone 1-6 v1". The plan's own name is in the Markdown
   guide and the files. Each character gets its own guide strings: `guide-string-rogue-1.txt`
-  and so on, and the web page a copy button each ("Copy Rogue 1's guide").
+  and so on, and the web page a row each in its Guide tab ("Copy Rogue 1's guide").
 
 ## Starting conditions
 
@@ -174,7 +181,7 @@ were, byte for byte.
   `WTF\Account\<account>\SavedVariables\WoWGuideMaker.lua`, given with `wgm replan --snapshot`
   once per character, the main first (`--character` too, in the same order, when a file holds
   several). `sim::group_settings_from` and `Simulator::restore_group` take each character's
-  race, class, level, XP, quests, professions, flight points and hearthstone from its own
+  race, class, level, XP, quests, flight points and hearthstone from its own
   snapshot. The group starts at the main's position; the others are assumed to be there, with
   a note when one is over 100 yards away. Notes name the character they are about.
   Hearthstone binds can differ until the plan sets one for everyone.
@@ -191,11 +198,10 @@ were, byte for byte.
   `plans/tauren-druid-orc-rogue-6-12.ron` starts after `tauren-druid-1-6.ron` and
   `orc-rogue-1-6.ron`, meeting at Razor Hill's inn. `wgm plan --out` refuses such a plan, as
   `wgm simulate` replays routes from a fresh start.
-- **Web app:** the first character as before (race, class, or a pasted character string),
-  and under **Group** the others: race (the main's faction only), class, an optional pasted
-  string, Remove, and Add a character. Pasted characters start as they are, new ones at level
-  1, all where the main is (`sim::group_settings_from` and `restore_group` take an optional
-  snapshot per character). Professions are the first character's. The guide is named for
+- **Web app:** a card per character, the main first, up to five: race (the main's faction
+  only), class, an optional pasted string, remove, and Add a character. Pasted characters
+  start as they are, new ones at level 1, all where the main is (`sim::group_settings_from`
+  and `restore_group` take an optional snapshot per character). The guide is named for
   everyone ("Tauren Hunter and Tauren Warrior 1-20"), with one copy button for the group's
   guide, or one per character when RestedXP can't tell them apart (see Guides).
 
@@ -276,15 +282,31 @@ Valley of Trials.
   the mobs that make it dangerous), then each character alone ("Druid alone, from Mulgore
   44.5, 77.6", its last step "Run to meet the **Rogue**"), then the group ("Together, from
   Durotar 39.7, 29.2"). Each character's RestedXP guide is its part alone ("Druid alone 1-10
-  v1", shown for its class, ending ">>Meet the Rogue here") going on to its part together
-  (`#next`); `guide-string-druid-1.txt` is the part alone. Predictions are written for both:
+  v1", shown for its class, or its race and class when another shares the class, ending
+  ">>Meet the Rogue here") going on (`#next`) to the group's one guide together, the same for
+  everyone ("Druid & Rogue 10-12 v1", shown for both, a step that differs once per character
+  as for a group that starts together; `export::Journey::all_parts`, `Together::Shared`). The
+  player: "Note the need of merging guides for split starters". So each character imports its
+  guide alone, `guide-string-druid-alone.txt` (`-alone-1`, `-alone-2`, ... in parts), and
+  everyone the same `guide-string-together.txt` (`-together-1`, ...): five characters 1-60
+  import 18 strings, not 70. When RestedXP can't tell two apart (copies started apart by a plan
+  file), each goes on with its own guide together (`Together::Each`), its strings
+  `guide-string-warrior-1-1.txt` and on, alone then together **(verify the `#next` from each
+  guide alone to the shared one in game)**. Predictions are written for both:
   `predictions-druid-alone.ron` and `predictions-druid.ron`. `wgm plan --out` and `--compare`
   refuse a split plan, which has more than one route.
-- **Web app:** under Group, "Start in their own zones" (with nobody pasted: pasted characters
-  start where they are) plans each from its race's start. The page shows the "Where to meet"
-  table, one list numbered on from section to section (each character alone, then together)
-  and one map of it all; each character's copy buttons say which part is alone ("Copy Druid's
-  part 1 of 2: alone, levels 1–10"). The progress bar counts the meetings tried.
+- **Web app:** new characters from different starting areas always start apart, each from
+  its race's start (it was a choice, "Start in their own zones"; the player: "I don't think you
+  can do the first quests for another race, so remove the option with on as the default. If
+  someone wants to do it manually they can paste their characters when they're there").
+  Pasted characters start where they are, together. The Guide tab says where they meet
+  (the level, the host and the place, and how long each takes alone and together; the
+  meetings tried stay in the Markdown guide), and its grid has a row per character, its guides
+  alone in columns headed "Alone" ("Copy Druid's guide alone, levels 1–10"), then the guide
+  together as one cell across every row ("Copy the guide together, levels 10–12"); a host with
+  no steps alone has only that. Steps & map has one list numbered on from section to section
+  (each character alone, then together) and one map of it all. The progress bar counts the
+  meetings tried.
 - **Effect:** the Tauren Druid and Orc Rogue 1-12 take 8:15:33 in all on the dataset without
   navigation graphs (the baseline), meeting at level 10 in Durotar, the druid running to the
   rogue. Over the graphs (2026-11-29) they meet at level 8 in Thunder Bluff instead, the rogue
@@ -302,7 +324,7 @@ Each step ends with the tests, the baseline and the browser tests green.
    1-10 baseline plans and the 1-60 Night Elf Hunter, step for step). The web app's group size
    makes copies of the character.
    - Already in place for different characters: steps apply to whoever they can (accepts,
-     training by class, professions, flight paths, binds), damage adds up, kill XP is shared
+     training by class, flight paths, binds), damage adds up, kill XP is shared
      by level, flights use the flight points everyone knows, riding waits for everyone, and
      Plainsrunning only counts for a group of Tauren.
    - The planner and the guides look at the main character, and a snapshot fills in only the
@@ -329,7 +351,8 @@ Each step ends with the tests, the baseline and the browser tests green.
 7. ✅ **Going alone before a hearth**, training trips and class travel spells (see above and
    [planner.md](planner.md)).
 8. ✅ **Starting apart.** `split` plan files, meetings tried by level and host with the danger
-   rule, guides alone then together, `wgm plan` and the web page's "Start in their own zones".
+   rule, guides alone then together, `wgm plan` and the web page (new characters from
+   different starts).
    The Tauren Druid and Orc Rogue 1-12 is in the baseline. Fixture tests plan a Warrior at the
    abbey and a Mage in Brookmere.
 9. **Later:** other solo legs, leaving a character out of a quest, quest sharing.

@@ -38,6 +38,18 @@ same NPC) and **after finishing objectives** (quest starters found in camps).
 givers at most `on_the_way_yards` (40) off it are accepted on the way when worth it as a detour
 (the detour there and back, objectives, and the turn-in as a detour), or worth carrying. A Task
 Unfinished, from Antur Fallow at the bottom of the Camp Narache ramp, is picked up this way.
+A trip with a flight (or a boat, zeppelin or teleport) has its runs before and after it looked
+at the same way. Until 2026-11-30 a trip with a flight had nothing on the way: flying to
+Zoram'gar for Naga at the Zoram Strand, Muglash and Karang Amakkar, beside the way from the
+flight master up to Marukai, were left for later.
+
+A short walk still counts any giver within 40 yards of it as on the way, even one off to the
+side of a 3-yard walk or past its end, so it is fetched before the step: with quests one level
+above allowed, Muglash and Karang came before Mitsuwa, 3 yards from Marukai, and the route went
+down the stairs and back up. Counting only givers passed before the walk ends (no farther off
+the path than the trip still goes) was tried on 2026-11-30 and left out: it moved the
+baseline plans both ways by a lot (the Orc Rogue 1-6 from 43 to 70 minutes, the Tauren Druid
+and Orc Rogue 1-12 from 8.3 to 6.4 hours), from quests picked up or not as a result.
 
 When a cycle finds nothing nearby, the planner **moves on**. It takes the single most
 efficient action anywhere in the world: a new quest, an active quest's objectives, or a
@@ -71,6 +83,20 @@ Stonetalon and Ashenvale on the way to 20.
   efficiency is multiplied by `above_level_factor` (0.8) per level above, when picking them
   up and when doing them. So the planner prefers same-level and lower quests and leaves
   higher ones until it has caught up.
+- **Kill quests or collect quests.** The simulation already costs each for a group: kill
+  credit is shared, but everyone needs their own items, so a pair finishes 10 kills in about
+  half the time and 10 drops no sooner than alone. `collect_factor` (1 by default) weighs a
+  quest with items still to collect, dropped or looted (not bought), on top of that, for what
+  the simulation can't see: drop rates that are guesses (about 4,300 of them in the current
+  import), bad luck, a crowded camp. A quest counts in full once nobody has items left to
+  collect for it. It doesn't avoid such quests, though, so the web page doesn't offer it (it
+  had "Prefer kill quests", Default / Mild / Strong, for a day). The Night Elf Hunter 1-60
+  turned in about 45% quests with items to collect at 1, 0.85 and 0.7 alike, alone and with
+  a Warrior: with no grinding planned, the route needs nearly every quest worth doing to
+  reach 60, so a lower worth only moves them later. It moved the predicted time a few
+  percent either way (alone 132:17, 127:22, 125:57; the pair 164:35 at 1, 168:29 at 0.7):
+  the greedy route is sensitive to an early pick. Worth offering again once grinding is
+  planned, as the alternative to a quest.
 - Quests 10 or more levels below the character are left out: they give half XP on Forever,
   in a zone the character has left behind.
 - Dungeon quests only for a planned dungeon (see [Dungeons](#dungeons)): its block's quests,
@@ -93,33 +119,12 @@ otherwise, so a clock that runs out can't block the rest of the plan.
 
 ### Professions
 
-The character's professions are a setting (`professions` in the plan file). A chosen
-profession still to learn is learned:
-
-- after any step, when one of its trainers is right here (`here_seconds`, 20 s);
-- as an errand once nothing local is left, when a trainer is within `train_detour_seconds`
-  (120 s).
-
-Learning isn't eager, so quests that need the trainer come first: Camping 101: Cooking (no
-skill needed) is accepted at Kaga Wildhoof, then Cooking is learned and the quest handed in at
-Pyall Silentstride in one visit. Professions a quest in the log, or one that can be accepted now,
-gives as a book are left out: A Humble Task's Mining for Dummies saves the trip to a trainer.
-That doesn't count a book quest the planner won't do (skipped, or unusable): then the
-profession is learned at a trainer. Guides say which book to choose and `.use` it.
-
-### Camping 101 recipes
-
-Camping 101 quests teach a camp recipe, useful to level 60, but most need the profession
-raised first (Fishing 20 took 6 minutes in game), which the XP doesn't pay for.
-`camping_recipes` in the plan options lists the professions whose Camping 101 quest the player
-wants:
-
-- **Chosen:** the quest is always worth doing, skill-up and materials included.
-- **Not chosen:** a Camping 101 quest that still needs a skill-up isn't planned, and one
-  already in the log is abandoned at the start of the route ("Abandon Camping 101: First Aid
-  (needs First Aid 20, not chosen as a camping recipe)"), so the route doesn't farm cloth for
-  it.
-- **No skill-up needed** (Cooking): an ordinary quest.
+Professions aren't planned (the player, 2026-11-30: "they add barely any exp and can be
+completed as a side-thing that doesn't need a plan"). A quest that needs one (QuestieDB's
+skill requirement, as every Camping 101 quest but Cooking's has) is never taken, and the
+route never visits a profession trainer. The planner once learned chosen professions
+at trainers, picked starter books (A Humble Task's Mining for Dummies) and raised skills for
+Camping 101 recipes; that went in one change.
 
 ### Class quests
 
@@ -168,7 +173,7 @@ the way it trains, and as an errand too, since a flight path pays off later:
 - **Errand:** once local work is done, a flight master within `flight_detour_seconds` (60 s).
 
 Errands on the way (training, flight paths and binding the hearthstone at hubs) are done in
-the order the path passes them.
+the order the path passes them, including the runs before and after a flight.
 The improvement pass keeps the flight paths got before the target, as it keeps training.
 `flights: All` (every flight point known from the start) and `None` are still there.
 
@@ -234,15 +239,21 @@ move" operator from the design below):
   took The Decrepit Ferry at 16 from High Executor Hadrec, though it was on offer at 14 when
   they handed The Dead Fields in to him, and held Dalar's Analysis 23 minutes though Dalar
   stood a few yards from its giver. A replay back on the route (its quests in any order) is
-  done there: the rest plays out the same.
-- **Errands stay before the target.** Training, learning and abandoning give no XP, so the
-  time to the target alone would always push them past it, where they are cut. Moves that
-  leave one behind the target, or reach the target having trained or learned less than the
-  current route, are rejected. Training done right at the level-up that reaches the target
+  done there: the rest plays out the same. Within a stay, the step goes where the route is
+  fastest: before any of the stay's steps, or before the step that arrives, so the way in
+  passes the NPC first. Until 2026-11-30 it always went before the stay's first step, so
+  several moved to one stay came in the reverse of the order they were moved in, whatever the
+  walking: flying to Zoram'gar for Naga at the Zoram Strand, the pair's guide went to Marukai on
+  the platform, down the stairs to Karang Amakkar (passed on the way up), and back up to
+  Mitsuwa.
+- **Errands stay before the target.** Training, flight paths and abandoning give no XP, so
+  the time to the target alone would always push them past it, where they are cut. Moves that
+  leave one behind the target, or reach the target having trained or got fewer flight paths
+  than the current route, are rejected. Training done right at the level-up that reaches the target
   stays with the route.
 - After the moved steps, a candidate is dropped as soon as it is 30 s behind the current
   route at the same step, or as soon as it is back on the current route without being ahead:
-  the same place, level, XP, quests and progress, training, professions and flight points,
+  the same place, level, XP, quests and progress, training and flight points,
   whatever the time. The rest would play out the same, shifted. Killed spawns aren't compared,
   so this is an estimate, and it only ever rejects: a move that looks better replays to the
   end. Candidates replay about 15 steps on average. Inside the moved steps only the route's
@@ -291,8 +302,8 @@ Expect more of these. Check any quest that looks too good.
 ### Plan files and commands
 
 A plan file (`plans/*.ron`) gives the name, the simulator `Settings` (the characters, the main
-first, where they start, and how dungeons are run: `dungeon_runs`, minutes at a dungeon and
-`boosted`) and `PlanOptions`:
+first, where they start, and how dungeons are run: `dungeon_runs`, minutes at a dungeon) and
+`PlanOptions`:
 
 ```ron
 settings: (
@@ -452,9 +463,9 @@ already done (in the log, from a snapshot) don't count.
 With one alone, only those are planned: from the start, whatever the level, in one
 segment with no target level, without class training ("Skip training spells in these as
 well"), and the plan stops when they are done (`StopReason::DungeonsDone`). Its guide is named
-for the dungeon: "Paladin & Mage: Wailing Caverns now". The web page has "Dungeon now" (one dungeon, or none for a
-leveling guide; it greys out the target level) and, without one, a box per dungeon to run while
-leveling. The block (`planner::dungeon`) takes over once the level is reached:
+for the dungeon: "Paladin & Mage: Wailing Caverns now". The web page's goal is Level up or
+Dungeons (one dungeon now, no target level); leveling, it has a box per dungeon to run along
+the way. The block (`planner::dungeon`) takes over once the level is reached:
 
 1. **Before the run:** every one of its quests goes in the log, each after its chain (every
    `all_of`, the first `any_of` someone can take). Wailing Caverns for a Horde pair at 19: The
@@ -465,11 +476,10 @@ leveling. The block (`planner::dungeon`) takes over once the level is reached:
    are done when near (Mad Magglish is in the outer cave). A quest whose chain goes through the
    run itself waits for it (In Nightmares).
 2. **The run** (`Step::Dungeon`), at the entrance: the plan's minutes at a dungeon
-   (`Settings::dungeon_runs`, an hour unless set; the player: "assume all dungeons take 1
-   hour by default, make it an input field"), and the kills of a full clear, which give no XP
-   when `boosted` ("Boosted characters don't get any kill exp, only quests"). The guide says
-   "Find a group of five and run **Wailing Caverns** all the way (about 60 minutes)", or "Get
-   boosted through …". It comes once nothing is left to take, with quests for it or not:
+   (`Settings::dungeon_runs`, an hour unless a plan file sets it; the web page doesn't ask:
+   "If the exp you get differs from the plan we can just replan. The exp you get for a dungeon
+   is low enough to be noise"), and the kills of a full clear. The guide says "Find a group of
+   five and run **Wailing Caverns** all the way (about 60 minutes)". It comes once nothing is left to take, with quests for it or not:
    "If a dungeon is ticked, it means the user wants to run it. It should be run even without
    quests". Once: each character's state records the dungeons run (`MemberState::ran`), so a
    plan in segments doesn't run it again. A snapshot doesn't say, so a route re-planned from
@@ -495,8 +505,8 @@ abbey with the first quests there, Ghoul Dust and Into the Barrow when near at 7
 
 **From the block's level:** the block's quests count as worth doing whatever their XP, level or
 tags (elite, dungeon). The planner takes the block's nearest step each time (accept, objectives or hand-in), with the
-hearthstone rules as usual; class training and errands (professions, flight paths, training
-trips, right here or on the way) still happen; nothing else is picked up, even on the way. A block carries on past the target level, so a run that ends a
+hearthstone rules as usual; class training and errands (flight paths, training trips, right
+here or on the way) still happen; nothing else is picked up, even on the way. A block carries on past the target level, so a run that ends a
 segment still gets its hand-ins (the next segment's planner takes over from the state). What
 comes next is worked out from the state every time, so re-planning from a snapshot halfway
 carries on where it was. Quests nothing can be done for from where the block is (out of reach,
@@ -539,17 +549,20 @@ Wailing Caverns, now (quest XP at level 16):
   all of it: 35425 XP in 1:57:53, 18030 XP/h
 ```
 
-The web page shows the list under the dungeon choices ("Wailing Caverns quests"), a box each,
-ticked unless skipped; unticking one skips it without re-planning. For a dungeon now it warns
-about quests far from the main's level, "For now it should ignore level, but warn if some quests
+The web page shows the list under the dungeon choices ("Wailing Caverns quests", folded), a
+box each, ticked unless skipped; unticking one skips it without re-planning. A quest's chain
+and follow-ups say "chain first" and "follow-ups", their names on hover. For a dungeon now it
+warns about quests far from the main's level, "For now it should ignore level, but warn if some quests
 are high/low": 3 or more levels above ("3 levels above you"), or low enough to give less XP
-("80% XP"), in the list and in the guide's summary. The page's worker works the list out
+("80% XP"), in the list (its chain's and follow-ups' once, "chain far from your level",
+each on hover) and in the guide's summary. The page's worker works the list out
 (`Request::choices_only`) whenever the dungeons or the characters change.
 
 ### Scarlet Monastery, a wing at a time
 
 The player: "Scarlet monastery is a special case, as they are very spread out it level range but
-have quests that span all wings". Each wing is a dungeon of its own (see
+have quests that span all wings". Dire Maul (East, West, North), Blackrock Spire (Lower, Upper)
+and Stratholme (Living, Undead) are split the same way. Each wing is a dungeon of its own (see
 [data-sources.md](data-sources.md#dungeons)), chosen, planned and run on its own, now or along
 the way: Graveyard, Library, Armory and Cathedral. A quest done on several wings (Into the
 Scarlet Monastery: Houndmaster Loksey in the Library, Herod in the Armory, Mograine and
@@ -668,8 +681,16 @@ guide without the game.
   (one per objective), `.turnin id`, `.home`, `.hs`, `.trainer`, `.fp Crossroads` (a flight
   path, named without its zone) or `.abandon id`; a dungeon run says how to run it (`>>Find a
   group of five and run …`) with the `.complete` lines the run does;
-- objectives the importer adds, which the game's quest log doesn't have, get their own checks:
-  `.skill fishing,20` for a skill-up and `.collect item,count` for its materials;
+- the mobs to kill fill RestedXP's list beside the guide, as in its own guides: under each
+  `.complete` line, `.mob +Hillsbrad Farmhand` per mob, or `.unitscan +Farmer Ray` for a
+  named one (the one to kill, the one carrying the one item at least half the time, rare, or
+  at most two spawns), which also calls out when it is near. The `+` ties it to the objective, so it leaves the list once that is done. A kill
+  objective's own mobs (of a choice, those the route killed, else the first five); an
+  item's, the mobs the route killed for it (`StepReport::hunted` for the step's own work,
+  the simulator's chosen source, and kills on the way). Hidden markers the game counts by
+  ("Credit", "[DNT] …") stay out. The player: "I'm used to seeing a box with the mobs you
+  need to kill in a step in official RestedXP guides … It helps a lot when looking for named
+  mobs";
 - an item-started quest (a dropped map, a letter) says where the item comes from: `.collect
   item,1,quest >>Get Dirt-stained Map (from …)`, `.use item`, then `.accept`. The Markdown
   guide says "Get **Dirt-stained Map** (from …) and use it to accept …";
@@ -691,16 +712,23 @@ guide without the game.
   would be enough with "take elevator", "take zeppelin", "enter city", "exit city", "enter
   cave", "exit cave" etc." (a step at each of a winding walk's main turns was too many). Caves
   and buildings aren't told yet: the navigation graph doesn't know what is indoors;
-- kills on the way become a step before it, as in RestedXP's own guides:
-  `#sticky`, `#completewith wgmN` (the step's `#label`), `>>Kill Plainstrider (x7) en route`
-  and the `.complete` lines they count for. When those kills finish a kill objective by the end
-  of the step (counted from its quest's accept), every later step leaves that objective out,
-  so its sticky has no `#completewith` and says "on the way: no later step comes back for
-  these": it stays until the objective is done, not just until the step is. A sticky with
-  both kinds is two, one each: The Tarnished's drudges and zealots, finished on the way,
-  lost their reminder with Rudolph Gelhardt's head, which a later step fetched, and the
-  player had no step left for them. Markdown says "Finish **…** on the way" when nothing is
-  left for the step itself;
+- kills on the way (`StepReport::en_route`, each kill's spawn and run in `spots`) go one of
+  three ways, by the objectives they count for:
+  - the step's own quest's: the step lists them with the rest. A quest's step always lists
+    every objective, those killed on the way too, so it is where they get done if the way
+    didn't (Battle of Hillsbrad's farmhands on the way to its farmers: one step with all
+    four);
+  - those a later step does, its quest's own or more kills on the way: a reminder before it,
+    as in RestedXP's own guides: `#sticky`, `#completewith wgmN` (the step's `#label`),
+    `>>Kill Plainstrider (x7) en route` and the `.complete` lines they count for;
+  - those these kills finish, counted from the quest's accept, with nothing later coming
+    back for them (no step of their quest before its turn-in): a step of their own on the
+    walk, after its elevators and zone borders, before the ride or step it leads to, with
+    an arrow at where they were (a `#loop` when more than 30 yards apart) and
+    `>>Kill Rowdy Rose and Terrible Tulip`. The player, of the reminder that used to stay
+    up instead: "Why is this not its own step if we're not coming back?" When some were on
+    an earlier run, before a ride, a reminder from the walk's start ends with that step
+    (`#label wgmNk`);
 - a `-- predicted: level, time` comment on each step;
 - `.xp N >>Reach level N first` on an accept the route reaches only just in time (the quest's
   minimum level equals the predicted level). Predicted levels drift from real ones, so the

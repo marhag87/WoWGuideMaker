@@ -53,6 +53,10 @@ pub struct ObjectiveTarget {
 /// `Questie.ICON_TYPE_INTERACT`.
 pub const ICON_INTERACT: u32 = 17;
 
+/// `Questie.ICON_TYPE_EVENT`: something happens at the target's spot. On a creature it is
+/// often a hidden marker ("Credit", Andorhal Tower One) rather than anyone to kill or talk to.
+pub const ICON_EVENT: u32 = 3;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct KillCredit {
     /// Any of these NPCs gives credit.

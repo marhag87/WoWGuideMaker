@@ -9,7 +9,6 @@
                 class: Priest,
                 flights: Known([]),
                 start_level: 1,
-                professions: [],
             ),
         ],
         start: (map: 1, x: 10311.3, y: 832.46),

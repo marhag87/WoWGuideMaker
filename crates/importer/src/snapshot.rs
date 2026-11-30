@@ -27,7 +27,8 @@ pub enum SnapshotError {
 }
 
 /// Every character's snapshot in `SavedVariables/WoWGuideMaker.lua`, by character key (the
-/// name, or `Realm/Name` where the client reports a realm). Characters without a snapshot
+/// full name, "Bertram Greenfall", or `Realm/Name Surname` where the client reports a realm;
+/// the first name alone from before the addon kept surnames). Characters without a snapshot
 /// yet are left out.
 pub fn parse(source: &str) -> Result<BTreeMap<String, Snapshot>, SnapshotError> {
     let root = lua_literal::assignments(source)?
@@ -65,7 +66,6 @@ mod tests {
     use model::EventKind;
     use model::MapId;
     use model::Position;
-    use model::Profession;
     use model::QuestId;
     use model::Race;
     use model::TaxiNodeId;
@@ -170,13 +170,6 @@ WoWGuideMakerDB = {
         assert_eq!(snapshot.log.len(), 1);
         let pelts = &snapshot.log[0].objectives[0];
         assert_eq!((pelts.fulfilled, pelts.required), (Some(4), Some(10)));
-        assert_eq!(snapshot.professions.get(&Profession::Mining), Some(&1));
-        assert_eq!(
-            snapshot.professions.get(&Profession::Cooking),
-            Some(&12),
-            "by skill line id"
-        );
-        assert_eq!(snapshot.professions.len(), 2, "weapon skills are ignored");
         assert!(snapshot.flights.contains(&TaxiNodeId(23)));
         assert_eq!(snapshot.events.len(), 2);
         assert_eq!(snapshot.events[0].kind, EventKind::TurnIn(QuestId(747)));

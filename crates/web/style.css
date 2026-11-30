@@ -1,4 +1,6 @@
 :root {
+  /* The page's header, which Steps & map sits under. */
+  --header-height: 58px;
   --bg: #f7f5f0;
   --panel: #ffffff;
   --text: #22201c;
@@ -43,6 +45,12 @@
   box-sizing: border-box;
 }
 
+/* Room for the scrollbar always, so nothing moves between a tab that scrolls and one that
+   doesn't. */
+html {
+  scrollbar-gutter: stable;
+}
+
 body {
   margin: 0;
   background: var(--bg);
@@ -53,7 +61,11 @@ body {
 main {
   max-width: 1320px;
   margin: 0 auto;
-  padding: 24px 16px 48px;
+  padding: 0 16px 48px;
+}
+
+[hidden] {
+  display: none !important;
 }
 
 h1 {
@@ -65,11 +77,17 @@ h2 {
   margin: 0 0 4px;
 }
 
-.lede,
 .hint,
 .status,
 footer {
   color: var(--muted);
+}
+
+/* Links in the text's own colour, underlined (the player: "These links are too eye-catching.
+   An underline is enough"). */
+a {
+  color: inherit;
+  text-decoration: underline;
 }
 
 .hint {
@@ -81,58 +99,6 @@ footer {
   color: #c0392b;
 }
 
-.form,
-.guide {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 16px;
-  margin: 16px 0;
-}
-
-.form {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-  gap: 12px 16px;
-  align-items: start;
-}
-
-.form > label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-weight: 600;
-}
-
-fieldset {
-  grid-column: 1 / -1;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 16px;
-}
-
-label.check {
-  display: inline-flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 6px;
-  font-weight: normal;
-}
-
-/* A dungeon's quests to pick: one a line, the checkbox by the first line of a long one. */
-fieldset.dungeon-quests {
-  flex-direction: column;
-}
-
-label.quest-choice {
-  align-items: flex-start;
-}
-
-label.quest-choice input {
-  margin-top: 3px;
-}
 
 select,
 input[type="number"],
@@ -158,15 +124,19 @@ button:disabled {
   cursor: progress;
 }
 
-.form > button {
-  grid-column: 1 / -1;
-  justify-self: start;
-}
-
 .downloads {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+/* A group's steps: everyone's, or one character's. */
+label.show-for {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 4px;
+  font-weight: 600;
 }
 
 ol {
@@ -228,27 +198,6 @@ li.step {
   font-size: 0.9rem;
 }
 
-.version {
-  margin: 0;
-  color: var(--muted);
-  font-size: 0.85rem;
-}
-
-.character {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 16px;
-  margin: 16px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.character label {
-  font-weight: 600;
-}
-
 textarea {
   font: 0.85rem/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace;
   width: 100%;
@@ -260,43 +209,9 @@ textarea {
   resize: vertical;
 }
 
-.character-summary {
-  margin: 0;
-  font-weight: 600;
-}
-
-/* A long guide's parts: a copy button and its string per part. */
-.game-parts {
-  list-style: none;
-  margin: 8px 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.game-parts li {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
-.game-parts textarea {
-  flex: 1;
-  min-width: 0;
-}
-
-.game {
-  margin: 12px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  align-items: flex-start;
-}
 
 /* Skipping quests: small, quiet buttons, so they don't compete with the guide. */
-button.skip,
-button.unskip {
+button.skip {
   background: transparent;
   border-color: var(--line);
   color: var(--muted);
@@ -310,29 +225,9 @@ button.skip {
   justify-self: end;
 }
 
-button.skip:hover:not(:disabled),
-button.unskip:hover {
+button.skip:hover:not(:disabled) {
   color: var(--text);
   border-color: var(--muted);
-}
-
-.skipped {
-  grid-column: 1 / -1;
-}
-
-.skipped ul {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 16px;
-}
-
-.skipped li {
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 
 /* The guide's steps beside its map; the map stays in view while the list scrolls. */
@@ -343,9 +238,6 @@ button.unskip:hover {
   align-items: start;
 }
 
-.guide-body > ol {
-  margin-top: 16px;
-}
 
 li.step {
   cursor: pointer;
@@ -425,7 +317,9 @@ li.step.selected {
 }
 
 .leg {
+  fill: none;
   stroke-width: 2;
+  stroke-linejoin: round;
   vector-effect: non-scaling-stroke;
   stroke-linecap: round;
   opacity: 0.75;
@@ -458,7 +352,10 @@ li.step.selected {
   vector-effect: non-scaling-stroke;
 }
 
+/* A marker's size stays the same on screen: the map sets `--unit` (user units per pixel), so
+   zooming doesn't redraw every step (see map.rs, `StepOnMap`). */
 .mark {
+  r: calc(var(--unit) * 4.5px);
   stroke: var(--panel);
   stroke-width: 1.5;
   vector-effect: non-scaling-stroke;
@@ -485,6 +382,7 @@ li.step.selected {
 }
 
 .step.focus .mark {
+  r: calc(var(--unit) * 8px);
   stroke: var(--text);
   stroke-width: 2;
 }
@@ -553,12 +451,12 @@ li.step.selected {
   font-weight: 400;
 }
 
-/* Planning progress, under the Plan button: the whole row of the form, at most 480 px. */
+/* Planning progress, beside the Plan button: at most 480 px. */
 .progress {
-  grid-column: 1 / -1;
   display: flex;
   flex-direction: column;
   gap: 4px;
+  flex: 1 1 320px;
   max-width: 480px;
 }
 
@@ -610,11 +508,6 @@ li.step.selected {
   margin-left: auto;
 }
 
-/* Following the list: room below the last step, so every step can reach the scroll line
-   (96 px from the top, see `map::SCROLL_LINE`). */
-.guide-body.following > ol {
-  padding-bottom: calc(100vh - 96px);
-}
 
 .map-column {
   position: sticky;
@@ -664,19 +557,14 @@ main {
 }
 
 main > header,
-main > .character,
 main > .form,
 main > footer {
+  width: 100%;
   max-width: 1320px;
   margin-left: auto;
   margin-right: auto;
 }
 
-main > .guide {
-  max-width: 2400px;
-  margin-left: auto;
-  margin-right: auto;
-}
 
 .guide-body {
   grid-template-columns: minmax(380px, 560px) minmax(0, 1fr);
@@ -826,64 +714,7 @@ li.step.selected .number {
   font-weight: 800;
 }
 
-/* The rest of the group: a row per character (race, class, its pasted string, Remove). */
-.group .hint {
-  width: 100%;
-  margin: 0;
-}
-
-.companion {
-  width: 100%;
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 6px 12px;
-  align-items: end;
-  padding: 8px 0;
-  border-top: 1px solid var(--line);
-}
-
-.companion label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-weight: 600;
-}
-
-.companion textarea,
-.companion-summary {
-  grid-column: 1 / -1;
-}
-
-.companion-summary {
-  margin: 0;
-  font-weight: 600;
-}
-
-/* Add and Remove: quiet, like the skip buttons, so Plan stays the one that stands out. */
-.group button.add,
-.companion button.remove {
-  background: transparent;
-  border-color: var(--line);
-  color: var(--text);
-  font-weight: 400;
-  padding: 4px 10px;
-  justify-self: start;
-}
-
-.group button.add:hover,
-.companion button.remove:hover {
-  border-color: var(--muted);
-}
-
-/* A group starting apart: the choice to, and the meetings tried. */
-.group label.apart {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 600;
-  width: 100%;
-}
-
+/* A group starting apart: the meetings tried. */
 .meetings {
   margin: 12px 0;
 }
@@ -933,4 +764,781 @@ li.section {
   margin-top: 20px;
   padding: 4px 0;
   border-bottom: 2px solid var(--level);
+}
+
+/* The page's header: the name, the tabs (Plan, Guide, Steps & map), then the quest data's and
+   the page's versions. As wide as the Plan tab's settings on every tab, Steps & map's whole
+   window too, so it stays put (the player: "The header width should match the Plan tab, and
+   stay when you switch to Guide or Steps & map"). */
+main > header {
+  display: flex;
+  align-items: stretch;
+  gap: 28px;
+  border-bottom: 1px solid var(--line);
+}
+
+main > header {
+  box-sizing: border-box;
+  height: var(--header-height);
+}
+
+main > header h1 {
+  align-self: center;
+  padding: 0;
+  font-size: 1.5rem;
+  line-height: 1.2;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.tabs button {
+  padding: 0 14px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 0.95rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tabs button[aria-current="page"] {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+}
+
+.tabs button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.about {
+  align-self: center;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+  text-align: right;
+}
+
+/* The settings: panels one under the other, Goal and Quests side by side. Explanations are
+   hover text, so the panels hold the settings and little else. */
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin: 16px 0;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.panel h2 {
+  margin: 0;
+  font-size: 1.06rem;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.small {
+  font-size: 0.85rem;
+}
+
+.pair {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.pair > .goal {
+  flex: 1 1 380px;
+}
+
+.pair > .quest-settings {
+  flex: 1.4 1 480px;
+}
+
+/* Quiet buttons (add, icons, links, choices), so Plan stays the one that stands out. */
+button.quiet,
+button.icon {
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-weight: 600;
+}
+
+button.quiet {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  font-size: 0.9rem;
+}
+
+button.icon {
+  display: inline-flex;
+  padding: 5px;
+}
+
+button.icon.remove {
+  color: var(--muted);
+}
+
+button.quiet:hover,
+button.icon:hover,
+button.icon.active {
+  border-color: var(--muted);
+  color: var(--text);
+}
+
+button.link {
+  align-self: flex-start;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font-weight: 400;
+  font-size: 0.9rem;
+}
+
+/* Characters: a card each, a full party in one row. */
+.cards {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg);
+  min-width: 0;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+}
+
+.badge,
+.count {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--panel);
+  background: var(--accent);
+  border-radius: 999px;
+  padding: 1px 8px;
+}
+
+.name-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.name-row .name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.name-row .level {
+  flex: none;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.paste {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+textarea.paste-box {
+  resize: none;
+}
+
+.card-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.card-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.card-fields select {
+  min-width: 0;
+  padding: 6px 8px;
+  font-size: 0.9rem;
+}
+
+select:disabled {
+  opacity: 0.75;
+}
+
+/* Two to four choices side by side, the chosen one filled. */
+.segmented {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.segmented button {
+  border: none;
+  border-radius: 6px;
+  padding: 7px 14px;
+  background: none;
+  color: var(--text);
+  font-weight: 400;
+}
+
+.segmented.small button {
+  padding: 5px 10px;
+  font-size: 0.9rem;
+}
+
+.segmented button[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--panel);
+  font-weight: 600;
+}
+
+label.inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-weight: 600;
+}
+
+label.to-level input {
+  width: 84px;
+}
+
+label.dungeon select {
+  min-width: 260px;
+  font-weight: 400;
+}
+
+.quest-settings .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 16px 24px;
+}
+
+.stacked {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.stacked select {
+  min-width: 190px;
+  font-size: 0.95rem;
+  font-weight: 400;
+}
+
+input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+label.switch-label {
+  display: flex;
+  align-self: flex-start;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+}
+
+input.switch {
+  appearance: none;
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--line);
+  cursor: pointer;
+}
+
+input.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: left 0.15s;
+}
+
+input.switch:checked {
+  background: var(--accent);
+}
+
+input.switch:checked::after {
+  left: 18px;
+  background: var(--panel);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Dungeons along the way: level bands, then each ticked one's quests to pick. */
+.bands {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 14px 16px;
+}
+
+.band {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.band h3 {
+  margin: 0 0 2px;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+label.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 400;
+}
+
+label.dungeon {
+  font-size: 0.9rem;
+}
+
+/* The level range never wraps (the player: "make sure the level ranges in the dungeons view
+   never wrap"); a long name wraps instead. */
+label.dungeon .dungeon-levels {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-left: 4px;
+  color: var(--muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+label.dungeon.ticked {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+label.dungeon.ticked .dungeon-levels {
+  font-weight: 400;
+}
+
+.fold-outs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+details.dungeon-quests {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+details.dungeon-quests summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+  padding: 10px 14px;
+  cursor: pointer;
+  list-style: none;
+}
+
+details.dungeon-quests summary::-webkit-details-marker {
+  display: none;
+}
+
+details.dungeon-quests summary::before {
+  content: "▸";
+  color: var(--muted);
+}
+
+details.dungeon-quests[open] summary::before {
+  content: "▾";
+}
+
+details.dungeon-quests summary .title {
+  font-weight: 600;
+}
+
+details.dungeon-quests .quest-choices {
+  padding: 2px 14px 12px;
+}
+
+.quest-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+label.quest-choice {
+  align-items: baseline;
+  gap: 10px;
+  font-size: 0.95rem;
+}
+
+label.quest-choice input {
+  position: relative;
+  top: 3px;
+}
+
+label.quest-choice.off {
+  color: var(--muted);
+}
+
+label.quest-choice .chain,
+label.quest-choice .follow-ups,
+label.quest-choice .chain-warning {
+  text-decoration: underline dotted;
+  cursor: help;
+}
+
+/* Skipped quests: a pill each, its cross plans it again. */
+.panel.skipped {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  padding: 14px 20px;
+}
+
+.panel.skipped h2 {
+  font-size: 0.95rem;
+}
+
+.skipped ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.skipped li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 0.9rem;
+}
+
+button.unskip {
+  display: inline-flex;
+  padding: 3px;
+  border: none;
+  background: none;
+  color: var(--muted);
+}
+
+button.unskip:hover {
+  color: var(--text);
+}
+
+/* The Plan button, at the bottom of the window while the settings are in view. */
+.plan-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  padding: 14px 20px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.2);
+}
+
+button.plan {
+  padding: 11px 26px;
+  border-radius: 8px;
+  font-weight: 700;
+}
+
+/* The Guide tab: the name and four figures, the guide strings as a grid (a row per guide, a
+   column per part, a copy icon in each, all the same width), where to meet, the files. */
+main > .result {
+  max-width: 1320px;
+  margin: 16px auto;
+}
+
+.guide-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.result-head {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 8px;
+}
+
+.result-head h2 {
+  margin: 0;
+  font-size: 1.6rem;
+  line-height: 1.2;
+}
+
+.result-head .warning {
+  margin: 0;
+}
+
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  padding: 14px 18px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.tile-value {
+  font-size: 1.6rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.guide-card p {
+  margin: 0;
+}
+
+.grid-scroll {
+  overflow-x: auto;
+}
+
+table.parts {
+  border-collapse: collapse;
+}
+
+table.parts th,
+table.parts td {
+  width: 52px;
+  padding: 4px 0;
+  text-align: center;
+}
+
+table.parts thead th {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted);
+  vertical-align: bottom;
+}
+
+table.parts thead tr.levels th {
+  font-weight: 400;
+}
+
+table.parts th.who {
+  width: 190px;
+  padding-right: 12px;
+  text-align: left;
+}
+
+table.parts tbody tr {
+  border-top: 1px solid var(--line);
+}
+
+table.parts tbody th.who {
+  padding: 6px 12px 6px 0;
+  font-size: 0.95rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+table.parts .under {
+  display: block;
+  font-weight: 400;
+}
+
+/* A split group's one guide together: one cell across every character's row. */
+table.parts td.shared {
+  vertical-align: middle;
+  background: var(--bg);
+  border-left: 1px solid var(--line);
+}
+
+button.copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 30px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--text);
+}
+
+button.copy:hover {
+  border-color: var(--muted);
+}
+
+button.copy.copied {
+  color: var(--turnin);
+}
+
+.where-to-meet {
+  flex: 1.4 1 520px;
+  gap: 10px;
+}
+
+.where-to-meet .meet-place {
+  font-weight: 700;
+}
+
+.files {
+  flex: 1 1 360px;
+}
+
+/* Steps & map: the window under the header, fixed, so the page never scrolls. The steps on
+   the left keep the current one on a line a quarter down (the wheel moves them, see
+   result.rs); the map fills the rest. Fixed the same on every tab, and on the others hidden
+   with `content-visibility`, which keeps its layout: laying out a long guide's rows again
+   took over 100 ms each time it came back (the player: "There is a notable delay when you
+   swap to Steps & map"). */
+.steps-view {
+  position: fixed;
+  top: var(--header-height);
+  left: 16px;
+  right: 16px;
+  bottom: 0;
+}
+
+.steps-view.away {
+  content-visibility: hidden;
+  visibility: hidden;
+}
+
+/* It has the keyboard while open (see result.rs); the step picked shows where you are. */
+.steps-view:focus {
+  outline: none;
+}
+
+.steps-view {
+  display: grid;
+  grid-template-columns: minmax(380px, 560px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  align-items: stretch;
+  gap: 0 16px;
+  min-height: 0;
+  padding: 10px 0 12px;
+}
+
+.steps-column {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  border-right: 1px solid var(--line);
+}
+
+.steps-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.steps-head label.show-for {
+  margin: 0;
+}
+
+.steps-list {
+  position: relative;
+  min-height: 0;
+  margin: 0;
+  padding: 0 12px 0 0;
+  overflow: hidden;
+}
+
+/* Room below the last step, so it can reach the line too. */
+.steps-list::after {
+  content: "";
+  display: block;
+  height: 70vh;
+}
+
+.steps-view .map-column {
+  position: static;
+  height: auto;
+  min-height: 0;
+  margin-top: 0;
 }

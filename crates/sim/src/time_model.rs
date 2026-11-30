@@ -58,12 +58,6 @@ pub struct TimeModel {
     /// calibration against logged turn-ins; 1 by default.
     #[serde(default = "default_pace")]
     pub pace: f32,
-    /// Seconds per profession skill point at low skill, for skill objectives. Missing
-    /// professions use `default_skill_point_seconds`.
-    #[serde(default = "default_skill_point_seconds_by_profession")]
-    pub skill_point_seconds: BTreeMap<model::Profession, f32>,
-    #[serde(default = "default_skill_point_seconds")]
-    pub default_skill_point_seconds: f32,
     /// Using an item on a creature, such as a Taming Rod's channel, once there.
     #[serde(default = "default_use_on_seconds")]
     pub use_on_seconds: f32,
@@ -81,6 +75,11 @@ pub struct TimeModel {
     /// character talks to an NPC, casts or buys for itself.
     #[serde(default = "default_switch_seconds")]
     pub switch_seconds: f32,
+    /// A group: the chance that an item starting a quest drops for everyone who can take the
+    /// quest from one kill; otherwise each of the others needs one more (the player, on
+    /// Forever: "A lot of quest starters drop for both, but it is not guaranteed").
+    #[serde(default = "default_starter_for_all")]
+    pub starter_for_all: f32,
     /// Escorts ([`model::Objective::Escort`]): the escorted NPC's pace, yards per second.
     #[serde(default = "default_escort_speed")]
     pub escort_speed: f32,
@@ -91,6 +90,11 @@ pub struct TimeModel {
     /// Escorts: waiting for the NPC, who on a busy server is often out with someone else.
     #[serde(default = "default_escort_wait_seconds")]
     pub escort_wait_seconds: f32,
+}
+
+/// (verify): "a lot" drop for both, so most, not all.
+fn default_starter_for_all() -> f32 {
+    0.75
 }
 
 /// (verify): escorted NPCs mostly walk (2.5 yards a second), well below running speed.
@@ -136,16 +140,6 @@ fn default_use_on_seconds() -> f32 {
     15.0
 }
 
-/// Fishing 1 to 20 took 6 minutes in game (not counting buying a pole).
-fn default_skill_point_seconds_by_profession() -> BTreeMap<model::Profession, f32> {
-    BTreeMap::from([(model::Profession::Fishing, 360.0 / 19.0)])
-}
-
-/// (verify): crafting needs materials, gathering needs nodes.
-fn default_skill_point_seconds() -> f32 {
-    30.0
-}
-
 fn default_pace() -> f32 {
     1.0
 }
@@ -183,10 +177,9 @@ impl Default for TimeModel {
             train_seconds: default_train_seconds(),
             npc_factor: BTreeMap::new(),
             pace: default_pace(),
-            skill_point_seconds: default_skill_point_seconds_by_profession(),
-            default_skill_point_seconds: default_skill_point_seconds(),
             use_on_seconds: default_use_on_seconds(),
             switch_seconds: default_switch_seconds(),
+            starter_for_all: default_starter_for_all(),
             first_rank_level: default_first_rank_level(),
             rank_every: default_rank_every(),
             untrained_per_rank: default_untrained_per_rank(),

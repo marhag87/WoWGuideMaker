@@ -1,0 +1,13 @@
+// Quests Forever has that can't be done as QuestieDB describes them, kept out of the dataset
+// like those on Questie's blacklist (`wgm import`, `--hidden-quests` for another file; quests
+// that need one of these go too). Each with why, in the player's words where they gave them.
+[
+    (
+        quest: 78150,
+        why: "Friend of the Library: books are handed in for it, which QuestieDB doesn't have (the player: \"Those quests require books to be handed in, so they're not available\")",
+    ),
+    (
+        quest: 79536,
+        why: "Greater Friend of the Library: the same",
+    ),
+]

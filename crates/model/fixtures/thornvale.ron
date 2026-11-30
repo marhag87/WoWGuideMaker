@@ -413,6 +413,38 @@
             prerequisites: (all_of: [90029]),
             tags: [Dungeon],
         ),
+        (
+            // One of an item from common mobs: in a group it drops for everyone who needs it
+            // (the player, on Forever: "Most rare (needing one) drop for both"). After Laid to
+            // Rest, so plans of the fixture's first levels don't take it.
+            id: 90035,
+            name: "The Bandit Captain's Seal",
+            level: 7,
+            min_level: 5,
+            xp: (value: 400, source: Fixture),
+            starts: [Npc(90101)],
+            ends: [Npc(90101)],
+            objectives: [Collect(item: 90317, count: (value: 1, source: Fixture))],
+            prerequisites: (all_of: [90033]),
+        ),
+        (
+            // Two hidden markers to visit, the quest's torch lit at each: Valuable Vantages'
+            // vials on three peaks, Andorhal's watchtowers. Listed far one first. After Laid to
+            // Rest, so plans of the fixture's first levels don't take it.
+            id: 90036,
+            name: "Beacons on the Ridge",
+            level: 7,
+            min_level: 5,
+            xp: (value: 400, source: Fixture),
+            starts: [Npc(90101)],
+            ends: [Npc(90101)],
+            objectives: [
+                Explore(position: (map: 0, x: 820.0, y: 420.0), radius: 20.0, item: Some(90318)),
+                Explore(position: (map: 0, x: 600.0, y: 300.0), radius: 20.0, item: Some(90318)),
+            ],
+            prerequisites: (all_of: [90033]),
+            provided_items: [90318],
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -735,6 +767,16 @@
             id: 90316,
             name: "Tarnished Locket",
             sources: [Drop(npc: 90131, chance: (value: (chance: 1.0), source: Fixture))],
+        ),
+        (
+            id: 90317,
+            name: "Bandit Captain's Seal",
+            sources: [Drop(npc: 90124, chance: (value: (chance: 0.25, samples: Some(400)), source: Fixture))],
+        ),
+        (
+            id: 90318,
+            name: "Beacon Torch",
+            sources: [],
         ),
     ],
     taxi_nodes: [

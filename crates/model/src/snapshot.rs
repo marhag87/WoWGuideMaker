@@ -1,7 +1,6 @@
 //! A character as the game reports it, from the `WoWGuideMaker` addon: the starting point for
 //! re-planning (see `docs/replanning.md`).
 
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use serde::Deserialize;
@@ -13,7 +12,6 @@ use crate::character::Race;
 use crate::ids::QuestId;
 use crate::ids::TaxiNodeId;
 use crate::position::Position;
-use crate::profession::Profession;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -43,8 +41,6 @@ pub struct Snapshot {
     pub hearth_cooldown: f32,
     pub completed: BTreeSet<QuestId>,
     pub log: Vec<SnapshotQuest>,
-    /// Professions known, with their skill.
-    pub professions: BTreeMap<Profession, u16>,
     /// Flight points known, as far as the addon has seen (flight maps opened).
     pub flights: BTreeSet<TaxiNodeId>,
     /// Seconds of /played when the snapshot was taken, when the addon knew it.

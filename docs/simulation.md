@@ -101,8 +101,6 @@ struct MemberState {
     log: Vec<ActiveQuest>,      // ≤ 40, with progress per objective
     completed: BTreeSet<QuestId>,
     trained_level: u8,          // level class spells were last trained at
-    professions: BTreeSet<Profession>,      // learned
-    skills: BTreeMap<Profession, u16>,      // skill levels the route has raised
     flights: BTreeSet<TaxiNodeId>,          // flight points known
     ran: BTreeSet<DungeonId>,               // dungeons run on this route (not in snapshots)
 }
@@ -110,8 +108,8 @@ struct MemberState {
 
 `Settings` give the characters (`members`, the main first; solo is a group of one) and where
 the group starts, and how it runs dungeons (`dungeon_runs`: minutes at each, an hour unless
-set, and whether boosted). Each `Member` has a race, class, flight access, start level,
-starting rested XP, professions and materials on hand. Each step applies to every character it can; see
+set). Each `Member` has a race, class, flight access, start level and
+starting rested XP. Each step applies to every character it can; see
 [groups.md](groups.md).
 
 ## Steps
@@ -129,10 +127,9 @@ see `routes/`.
 | `GoTo(position)` | Travels there |
 | `Abandon(q)` | Drops the quest from the log; it can be accepted again |
 | `Train(npc)` | Travels to a class trainer for the character's class and faction, trains (`train_seconds`) |
-| `Learn(npc)` | Travels to a profession trainer and learns the chosen professions it teaches (`train_seconds`) |
 | `FlightPath(npc)` | Travels to a flight master and learns its flight point (`accept_seconds`) |
 | `Alone(character, step)` | That character does the step by itself, the others waiting; it stays away (`State::away`) until everyone hearths, and nothing else goes on meanwhile |
-| `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless set, the same for every dungeon; the player: "assume all dungeons take 1 hour by default, make it an input field"), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level; boosted (`dungeon_runs.boosted`: carried through by a much higher character), none ("Boosted characters don't get any kill exp, only quests"). Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. Quests started by an item dropped inside (The Glowing Shard, from Mutanus) are taken, by everyone who can. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
+| `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless a plan file sets it, the same for every dungeon), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level. Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. Quests started by an item dropped inside (The Glowing Shard, from Mutanus) are taken, by everyone who can. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
 
 `Accept` checks, in this order:
 
@@ -140,21 +137,16 @@ see `routes/`.
 2. log not full (40);
 3. minimum level;
 4. race and class;
-5. the profession it needs, learned;
+5. no profession needed (`MissingProfession`: professions aren't planned);
 6. `all_of` and `any_of` prerequisites;
 7. `exclusive_with`.
 
 A failing step returns a `StepError` and leaves the state unchanged.
 
-**Professions:** `Member::professions` lists the professions the character will learn;
-`MemberState::professions` the ones learned. A quest with a skill requirement (every Camping 101
-except Cooking) needs its profession learned. Skill levels aren't modelled, so quests asking
-for more than skill 1 are never available. Turning in a quest with profession books among its
-rewards (A Humble Task) picks the book for a chosen profession still to learn and uses it.
-
-**Materials on hand:** `Member::materials_on_hand` lists professions whose skill-up
-materials the player already has (an alt, the bank). Their material objectives are done on
-accept.
+**Professions** aren't planned: they give little XP and are done on the side. A quest with a
+skill requirement (every Camping 101 but Cooking's) is never accepted. Characters had
+professions, trainers taught them, reward books and skill objectives were modelled; all of it
+went on 2026-11-30.
 
 **Timed quests** (`Quest::time_limit`) must be turned in within the limit after accepting. A
 step that runs the clock out fails with `TimeExpired`, so a route that dawdles is invalid.
@@ -170,11 +162,10 @@ kills), then is accepted there.
 | `KillAny` | The same, at the best hotspot among the NPCs |
 | `Collect` | Each source is costed separately, and the cheapest is used. A drop needs `remaining × group ÷ chance` expected kills; an object needs the same number of uses; a vendor is a trip plus `buy_seconds` |
 | `Interact` | Uses at the object's best hotspot |
-| `Explore` | Travel to the point |
+| `Explore` | Travel to the point, and use the quest's item there when it has one (`use_on_seconds`: Valuable Vantages' vials on each peak). Several spots (and talks) are visited nearest first, as below |
 | `Escort` | Travel to the quest giver's spot nearest the end (the escorted NPC sets off from there once asked), wait for them (`escort_wait_seconds`, 120 s: on a busy server someone else often has them), walk their way at their pace (`escort_speed`, 2.5 yards a second, over the same way a run takes), and their script (`escort_script_seconds`, 60 s: talk and ambushes, or a defended spot's waves). All verify; the group escorts together |
-| `Talk` | Travel to the NPC and talk (`accept_seconds`). When all that is left of a quest is talking to two or more people (Touring the Grounds: four around the Bulwark), they are visited nearest first, each from the last (`sim::talk_order`, straight lines), not in the quest's order; guides write a step for each, with its own arrow and `.target`, in that order |
+| `Talk` | Travel to the NPC and talk (`accept_seconds`). When all that is left of a quest is talking to two or more people (Touring the Grounds: four around the Bulwark), they are visited nearest first, each from the last (`sim::visit_order`, straight lines), not in the quest's order; guides write a step for each, with its own arrow and `.target`, in that order. Spots to reach (`Explore`) go round the same way, each with a `.use` button for the quest's item |
 | `UseOn` | Use the item on creatures at their best hotspot (`use_on_seconds`, 15 s, verify), without killing: no kill XP, and kills elsewhere don't count |
-| `Skill` | Raise the profession from its current skill: points × `skill_point_seconds` (Fishing 19 s, measured: 6 minutes for 1 to 20; others 30 s, verify). Buying a fishing pole isn't modelled |
 | `Cast` | Cast the spell right where the character is: `cast_seconds` (3 s, verify), no travel. A spell that must be cast in a particular place isn't modelled (only Skyborne's Falling With Style asks for one) |
 
 - **Choosing a hotspot:** the score is travel time minus a minute per spawn beyond the first
@@ -211,8 +202,11 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
 - **On the way to a camp:** travel to a camp kills other quests' mobs as usual (quilboars for
   Rite of Strength on the way to Chief Sharptusk), but skips mobs that count for the objective
   being worked there, so those kills aren't counted twice.
-- **Reports:** `StepReport::en_route` lists the kills per NPC and the objectives they counted
-  for. `en_route_seconds` and `en_route_xp` keep their time and XP apart, so the planner can
+- **Reports:** `StepReport::en_route` lists the kills per NPC, the objectives they counted
+  for and where each was (its spawn, and the run it was on: how many rides came before), for
+  a guide's step at them. `StepReport::hunted` lists the mobs the step's own work killed,
+  each with the objectives it was doing (for an item, the source chosen to loot it from),
+  for a guide's list of mobs to kill. `en_route_seconds` and `en_route_xp` keep their time and XP apart, so the planner can
   judge a step without the work it did for other quests. `StepReport::areas` lists where the
   step's own work was done (each camp's center and radius, explore spots), for guide maps.
   `StepReport::members` says, for each character of a group, whether the step was theirs, the
@@ -308,7 +302,8 @@ cargo run --release -p cli -- simulate --dataset out/dataset.ron --route routes/
 - Deaths, and competition from other players.
 - Performance: states clone `Vec`s and `BTreeSet`s, about 1–5% of a step's cost. Travel
   queries are most of it (5–7 µs each without navigation graphs; over the graphs, long ways
-  are searched with landmarks, see pathfinding.md).
+  are searched with landmarks, see pathfinding.md). Where a whole plan's time goes:
+  [architecture.md](architecture.md#where-planning-time-goes-profiled-2026-11-30).
 
 ## Valuing class quests and gear (planned)
 

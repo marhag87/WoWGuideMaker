@@ -7,7 +7,6 @@ Pre-made guides assume one setup. WoWGuideMaker builds a route for *yours*:
 - how many players are in your group;
 - your starting zone;
 - which dungeons you want to run;
-- your professions;
 - which class quests are worth it to you.
 
 It uses quest XP, quest locations, mob XP, drop rates and travel times to search for the

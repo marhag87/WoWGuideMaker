@@ -34,7 +34,7 @@ pub use simulator::Step;
 pub use simulator::StepError;
 pub use simulator::StepReport;
 pub use simulator::WorkArea;
-pub use simulator::talk_order;
+pub use simulator::visit_order;
 pub use time_model::TimeModel;
 pub use world::World;
 

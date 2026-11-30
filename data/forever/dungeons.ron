@@ -1,8 +1,9 @@
 // Dungeon runs: what a full clear kills, for a group of five at the dungeon's level, clearing it
 // for every quest inside. `wgm import` adds these to the dungeons QuestieDB lists (by area id;
-// the name must match QuestieDB's). Dungeons without a run here aren't planned. How long a run
-// takes is the player's setting, the same for every dungeon: an hour unless set
-// (`sim::DungeonRuns`, the web page's "Minutes at a dungeon").
+// the name must match QuestieDB's, or the group finder's for Forever's own dungeons, which
+// QuestieDB lacks). Dungeons without a run here aren't planned. How long a run takes is the
+// player's setting, the same for every dungeon: an hour unless set (`sim::DungeonRuns`, the web
+// page's "Minutes at a dungeon").
 //
 // All rough guesses (Heuristic) to start with: replace them with the kills of real runs. Dungeon
 // mobs are elites; `mob_levels` is the trash and bosses together.
@@ -15,6 +16,26 @@
             mob_levels: (min: 13, max: 16),
             source: Heuristic,
             note: "Guess: the kills of a full clear.",
+        ),
+    ),
+    (
+        id: 16919,
+        name: "The Hall of Thanes",
+        run: (
+            kills: 90,
+            mob_levels: (min: 13, max: 17),
+            source: Heuristic,
+            note: "Guess: a full clear to Durgen Dirgehammer. Levels: the group finder's.",
+        ),
+    ),
+    (
+        id: 16611,
+        name: "Ruins of Lordaeron",
+        run: (
+            kills: 110,
+            mob_levels: (min: 15, max: 20),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear. Levels: the group finder's.",
         ),
     ),
     (
@@ -55,6 +76,26 @@
             mob_levels: (min: 20, max: 27),
             source: Heuristic,
             note: "Guess: the kills of a full clear to Aku'mai.",
+        ),
+    ),
+    (
+        id: 16732,
+        name: "Excavation Site: Wetlands",
+        run: (
+            kills: 100,
+            mob_levels: (min: 25, max: 30),
+            source: Heuristic,
+            note: "Guess: a full clear to the Relic Guardian. Levels: the group finder's.",
+        ),
+    ),
+    (
+        id: 16544,
+        name: "City of Dalaran",
+        run: (
+            kills: 120,
+            mob_levels: (min: 27, max: 32),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear. Levels: the group finder's.",
         ),
     ),
     (
@@ -173,6 +214,26 @@
         ),
     ),
     (
+        id: 16550,
+        name: "The Drowned City",
+        run: (
+            kills: 110,
+            mob_levels: (min: 34, max: 39),
+            source: Heuristic,
+            note: "Guess: a full clear to Min'loth the Serpent. Levels: the group finder's.",
+        ),
+    ),
+    (
+        id: 16842,
+        name: "Krol'dok Stronghold",
+        run: (
+            kills: 110,
+            mob_levels: (min: 39, max: 45),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear. Levels: the group finder's.",
+        ),
+    ),
+    (
         id: 1337,
         name: "Uldaman",
         run: (
@@ -203,6 +264,16 @@
         ),
     ),
     (
+        id: 16620,
+        name: "Alcaz Prison",
+        run: (
+            kills: 100,
+            mob_levels: (min: 47, max: 52),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear. Levels: the group finder's.",
+        ),
+    ),
+    (
         id: 1477,
         name: "The Temple of Atal'Hakkar",
         run: (
@@ -221,5 +292,165 @@
             source: Heuristic,
             note: "Guess: the kills of a full clear.",
         ),
+    ),
+    (
+        id: 16554,
+        name: "Blackmaw Hold",
+        run: (
+            kills: 130,
+            mob_levels: (min: 53, max: 58),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear. Levels: the group finder's.",
+        ),
+    ),
+    (
+        id: 16667,
+        name: "Shaper's Terrace",
+        run: (
+            kills: 120,
+            mob_levels: (min: 57, max: 60),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear. Levels: the group finder's.",
+        ),
+    ),
+    (
+        id: 2057,
+        name: "Scholomance",
+        run: (
+            kills: 200,
+            mob_levels: (min: 57, max: 61),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Darkmaster Gandling.",
+        ),
+    ),
+    // Dire Maul, Blackrock Spire and Stratholme a wing at a time, as Scarlet Monastery: each is
+    // one dungeon in QuestieDB (Dire Maul's six areas are folded into it at import), but its
+    // wings are run on their own and the group finder lists Dire Maul's and Blackrock Spire's.
+    // Dire Maul's wings take QuestieDB's ids for one of their areas (`subZoneToParentZone.lua`:
+    // Gordok Commons, Capital Gardens, Warpwood Quarter); Lower Blackrock Spire keeps the
+    // dungeon's id and Upper takes another of its areas'; Stratholme's Living side keeps the
+    // dungeon's id and the Undead side takes The Gauntlet's. The names are OpenMap's, for their
+    // levels; Stratholme's sides, which the group finder lists as one, have the dungeon's. Every
+    // wing is entered at the dungeon's entrance (Stratholme's Undead side really at the service
+    // entrance, close by). `npcs` are what is in that wing only: the bosses, and the quest
+    // givers inside.
+    (
+        id: 10026,
+        name: "Dire Maul - East",
+        run: (
+            kills: 90,
+            mob_levels: (min: 54, max: 58),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Alzzin the Wildshaper.",
+        ),
+        wing_of: Some((
+            dungeon: 2557,
+            name: "Dire Maul",
+            // Zevrim Thornhoof, Hydrospawn, Lethtendris, Pusillin, Alzzin, Isalien, Old Ironbark.
+            npcs: [11490, 13280, 14327, 14354, 11492, 16097, 11491],
+        )),
+    ),
+    (
+        id: 10023,
+        name: "Dire Maul - West",
+        run: (
+            kills: 120,
+            mob_levels: (min: 56, max: 60),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Prince Tortheldrin.",
+        ),
+        wing_of: Some((
+            dungeon: 2557,
+            name: "Dire Maul",
+            // Tendris Warpwood, Illyanna Ravenoak, Magister Kalendris, Immol'thar, Prince
+            // Tortheldrin, Tsu'zee, Lord Hel'nurath, Lorekeeper Lydros, the Shen'dralar Ancient.
+            npcs: [11489, 11488, 11487, 11496, 11486, 11467, 14506, 14368, 14358],
+        )),
+    ),
+    (
+        id: 10022,
+        name: "Dire Maul - North",
+        run: (
+            kills: 100,
+            mob_levels: (min: 56, max: 60),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to King Gordok.",
+        ),
+        wing_of: Some((
+            dungeon: 2557,
+            name: "Dire Maul",
+            // Guard Mol'dar, Stomper Kreeg, Guard Fengus, Guard Slip'kik, Captain Kromcrush,
+            // Cho'Rush, King Gordok, Knot Thimblejack.
+            npcs: [14326, 14322, 14321, 14323, 14325, 14324, 11501, 14338],
+        )),
+    ),
+    (
+        id: 1583,
+        name: "Lower Blackrock Spire",
+        run: (
+            kills: 180,
+            mob_levels: (min: 55, max: 60),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Overlord Wyrmthalak.",
+        ),
+        wing_of: Some((
+            dungeon: 1583,
+            name: "Blackrock Spire",
+            // Highlord Omokk, Vosh'gajin, Voone, Mother Smolderweb, Urok Doomhowl, Zigris, Halycon,
+            // Gizrul, Wyrmthalak, Bannok Grimaxe.
+            npcs: [9196, 9236, 9237, 10596, 10584, 9736, 10220, 10268, 9568, 9596],
+        )),
+    ),
+    (
+        id: 10007,
+        name: "Upper Blackrock Spire",
+        run: (
+            kills: 150,
+            mob_levels: (min: 58, max: 62),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to General Drakkisath.",
+        ),
+        wing_of: Some((
+            dungeon: 1583,
+            name: "Blackrock Spire",
+            // Pyroguard Emberseer, Solakar Flamewreath, Goraluk Anvilcrack, Rend Blackhand, Gyth,
+            // The Beast, Drakkisath, Lord Valthalak, Awbee.
+            npcs: [9816, 10264, 10899, 10429, 10339, 10430, 10363, 16042, 10740],
+        )),
+    ),
+    (
+        id: 2017,
+        name: "Stratholme - Living",
+        run: (
+            kills: 200,
+            mob_levels: (min: 57, max: 60),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Balnazzar.",
+        ),
+        wing_of: Some((
+            dungeon: 2017,
+            name: "Stratholme",
+            // Hearthsinger Forresten, Timmy the Cruel, Malor, Cannon Master Willey, Archivist
+            // Galford, Balnazzar and Dathrohan, The Unforgiven, the Crimson Hammersmith, Aurius,
+            // Skul.
+            npcs: [10558, 10808, 11032, 10997, 10811, 10813, 10812, 10516, 11120, 10917, 10393],
+        )),
+    ),
+    (
+        id: 10001,
+        name: "Stratholme - Undead",
+        run: (
+            kills: 180,
+            mob_levels: (min: 58, max: 61),
+            source: Heuristic,
+            note: "Guess: the kills of a full clear to Baron Rivendare.",
+        ),
+        wing_of: Some((
+            dungeon: 2017,
+            name: "Stratholme",
+            // Baroness Anastari, Nerub'enkan, Maleki, Magistrate Barthilas, Ramstein, Baron
+            // Rivendare, the Black Guard Swordsmith, Ysida Harmon, Stonespine.
+            npcs: [10436, 10437, 10438, 10435, 10439, 10440, 11121, 16031, 10809],
+        )),
     ),
 ]

@@ -118,12 +118,6 @@ pub fn describe(dataset: &Dataset, step: &Step) -> String {
         ),
         Step::GoTo(position) => format!("go to {:.0}, {:.0}", position.x, position.y),
         Step::Abandon(id) => format!("abandon {}", quest(id)),
-        Step::Learn(npc) => format!(
-            "learn professions at {}",
-            dataset
-                .npc(*npc)
-                .map_or(npc.to_string(), |npc| npc.name.clone())
-        ),
         Step::FlightPath(npc) => format!(
             "get the flight path at {}",
             dataset

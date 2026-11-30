@@ -295,6 +295,7 @@ mod tests {
             run_instead_seconds: None,
             done_inside: Vec::new(),
             started: Vec::new(),
+            hunted: Vec::new(),
             members: Vec::new(),
         }
     }

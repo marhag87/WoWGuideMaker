@@ -16,9 +16,10 @@ use export::MapStep;
 use export::MarkKind;
 use gloo::render::AnimationFrame;
 use gloo::render::request_animation_frame;
+use gloo::storage::LocalStorage;
+use gloo::storage::Storage;
 use model::MapId;
 use model::Position;
-use wasm_bindgen::JsCast;
 use web_sys::Element;
 use yew::prelude::*;
 
@@ -32,9 +33,44 @@ const MIN_SPAN: f32 = 1200.0;
 /// Room around a window of steps, as a share of its size: enough to see where it leads.
 const WINDOW_MARGIN: f32 = 0.15;
 
-/// How much of the world the map shows across when it starts following the list, in yards.
-/// Zooming changes it; following then keeps it.
-const FOLLOW_SPAN: f32 = 1800.0;
+/// How much of the world the map shows across (its width) when following the list, in yards,
+/// until the player zooms: about a zone (Mulgore is 6,150 yards across), the player's "I want
+/// it to look something like this", with Mulgore filling the map.
+const FOLLOW_SPAN: f32 = 5500.0;
+
+/// Where the browser keeps the zoom following the list keeps, so it stays from step to step,
+/// continent to continent, plan to plan (the player: "The zoom level resets when you change
+/// continent, make it stay"). Yards across, whatever the map's shape: it was the view's box
+/// once, a square, and when Steps & map took the whole window the map became much wider than
+/// tall and showed far more than a zone across (the player: "The default zoom level
+/// regressed").
+const FOLLOW_KEY: &str = "wowguidemaker.map-across";
+
+/// The yards across following the list keeps: the player's last, else [`FOLLOW_SPAN`].
+fn follow_across() -> f32 {
+    LocalStorage::get::<f32>(FOLLOW_KEY)
+        .ok()
+        .filter(|across| across.is_finite() && *across >= 100.0)
+        .unwrap_or(FOLLOW_SPAN)
+}
+
+fn keep_follow_across(across: f32) {
+    let _ = LocalStorage::set(FOLLOW_KEY, across);
+}
+
+/// The map's height over its width; 1 until it is on the page.
+fn aspect(svg: &NodeRef) -> f32 {
+    svg.cast::<Element>()
+        .map(|element| element.get_bounding_client_rect())
+        .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0)
+        .map_or(1.0, |rect| (rect.height() / rect.width()) as f32)
+}
+
+/// The view following the list shows around `step`: `across` yards wide, and as tall as the
+/// map's shape makes it.
+fn follow_view(step: &MapStep, across: f32, svg: &NodeRef) -> View {
+    centered_on(step, across, across * aspect(svg))
+}
 
 /// North up: WoW's world `x` points north and `y` west, so the screen is (−y, −x).
 fn project(position: &Position) -> (f32, f32) {
@@ -116,6 +152,12 @@ impl View {
         }
     }
 
+    /// The yards across the map shows of this view, drawn "meet": a box of another shape than
+    /// the map's has more around it one way.
+    fn across(&self, svg: &NodeRef) -> f32 {
+        self.width.max(self.height / aspect(svg))
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
         other.x < self.x + self.width
             && other.x + other.width > self.x
@@ -151,6 +193,9 @@ pub struct MapProps {
     pub hovered: Option<usize>,
     /// The steps to show, first and last (inclusive); `None` shows all of them.
     pub window: Option<(usize, usize)>,
+    /// The steps to show at all (one character's of a group); `None`: every step.
+    #[prop_or_default]
+    pub only: Option<Rc<BTreeSet<usize>>>,
     /// A step clicked on the map.
     pub on_select: Callback<usize>,
     /// Zone maps that have art in `maps/`, by UiMap id.
@@ -197,8 +242,18 @@ fn in_window(window: Option<(usize, usize)>, number: usize) -> bool {
     window.is_none_or(|(first, last)| (first..=last).contains(&number))
 }
 
+/// Whether a step is drawn: in the window, and among the steps shown at all.
+fn shows(only: Option<&BTreeSet<usize>>, window: Option<(usize, usize)>, number: usize) -> bool {
+    in_window(window, number) && only.is_none_or(|only| only.contains(&number))
+}
+
 /// The view fitting the steps in the window (all without one) on one map.
-fn fit(map: &GuideMap, shown: MapId, window: Option<(usize, usize)>) -> View {
+fn fit(
+    map: &GuideMap,
+    shown: MapId,
+    window: Option<(usize, usize)>,
+    only: Option<&BTreeSet<usize>>,
+) -> View {
     let on = |position: &Position| position.map == shown;
     let start = window
         .is_none_or(|(first, _)| first <= 1)
@@ -206,7 +261,7 @@ fn fit(map: &GuideMap, shown: MapId, window: Option<(usize, usize)>) -> View {
     let steps = map
         .steps
         .iter()
-        .filter(|step| in_window(window, step.number));
+        .filter(|step| shows(only, window, step.number));
     // Areas count with their radius, so their circles fit too.
     let areas = |step: &MapStep| {
         step.areas
@@ -252,10 +307,15 @@ fn centered_on(step: &MapStep, width: f32, height: f32) -> View {
 }
 
 /// The view with `step` in the middle that also shows the steps in the window around it.
-fn fit_around(map: &GuideMap, step: &MapStep, window: (usize, usize)) -> View {
+fn fit_around(
+    map: &GuideMap,
+    step: &MapStep,
+    window: (usize, usize),
+    only: Option<&BTreeSet<usize>>,
+) -> View {
     let shown = step.at.map;
     let (cx, cy) = project(&step.at);
-    let bounds = fit(map, shown, Some(window));
+    let bounds = fit(map, shown, Some(window), only);
     // As far from the middle as the farthest edge of the fitted box, both ways.
     let half_width = (bounds.x - cx)
         .abs()
@@ -292,6 +352,142 @@ fn glide(view: UseStateHandle<View>, frame: Glide, from: View, to: View, started
     *frame.borrow_mut() = Some(handle);
 }
 
+#[derive(Properties)]
+struct StepOnMapProps {
+    map: Rc<GuideMap>,
+    number: usize,
+    /// The map shown: only what is on it is drawn.
+    shown: MapId,
+    focused: bool,
+    /// Its opacity in percent: following the list, the steps ahead fade.
+    fade: u8,
+    /// Following the list: a number beside each marker.
+    numbers: bool,
+    /// User units per screen pixel, for the current step's ring and callout and the numbers;
+    /// `None` for the others, whose markers take their size from the map's `--unit` (CSS), so
+    /// that zooming doesn't redraw them all.
+    unit: Option<f32>,
+    on_select: Callback<usize>,
+}
+
+// The map by pointer: comparing a 1-60 guide's steps for every one of them would be slow.
+impl PartialEq for StepOnMapProps {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.map, &other.map)
+            && self.number == other.number
+            && self.shown == other.shown
+            && self.focused == other.focused
+            && self.fade == other.fade
+            && self.numbers == other.numbers
+            && self.unit == other.unit
+            && self.on_select == other.on_select
+    }
+}
+
+/// One step on the map: the way to it, the areas it works and its marker. A component, so that
+/// panning, hovering or picking a step redraws only the steps it changes: showing all of a
+/// 1-60 guide, redrawing its 2,000 steps on every move made the page crawl (the player:
+/// "Pressing 'Show all steps' on a large guide slowdowns the browser to near unusability").
+#[function_component(StepOnMap)]
+fn step_on_map(props: &StepOnMapProps) -> Html {
+    let Some(step) = props.map.steps.get(props.number.wrapping_sub(1)) else {
+        return html! {};
+    };
+    let number = step.number;
+    let focused = props.focused;
+    let on = |position: &Position| position.map == props.shown;
+    let select = {
+        let on_select = props.on_select.clone();
+        Callback::from(move |event: MouseEvent| {
+            event.stop_propagation();
+            on_select.emit(number);
+        })
+    };
+    let title = html! { <title>{ format!("{number}. {}", step.label) }</title> };
+    // The way as a line per stretch of one kind (running, flying, ...), not one per leg: a way
+    // over the terrain has dozens of legs.
+    let mut stretches: Vec<(LegKind, Vec<(f32, f32)>)> = Vec::new();
+    for leg in step.path.iter().filter(|leg| on(&leg.from) && on(&leg.to)) {
+        let (from, to) = (project(&leg.from), project(&leg.to));
+        match stretches.last_mut() {
+            Some((kind, points)) if *kind == leg.kind && points.last() == Some(&from) => {
+                points.push(to);
+            }
+            _ => stretches.push((leg.kind, vec![from, to])),
+        }
+    }
+    let legs = stretches.into_iter().map(|(kind, points)| {
+        let kind = match kind {
+            LegKind::Run => "run",
+            LegKind::Fly => "fly",
+            LegKind::Sail => "sail",
+            LegKind::Hearth => "hearth",
+        };
+        let points: Vec<String> = points
+            .iter()
+            .map(|(x, y)| format!("{x:.1},{y:.1}"))
+            .collect();
+        html! { <polyline class={classes!("leg", kind)} points={points.join(" ")} /> }
+    });
+    let areas = step
+        .areas
+        .iter()
+        .filter(|area| on(&area.center))
+        .map(|area| {
+            let (cx, cy) = project(&area.center);
+            html! {
+                <circle class="area" cx={cx.to_string()} cy={cy.to_string()}
+                    r={area.radius.to_string()} />
+            }
+        });
+    let marker = on(&step.at).then(|| {
+        let (cx, cy) = project(&step.at);
+        let kind = match step.kind {
+            MarkKind::Accept => "accept",
+            MarkKind::Complete => "complete",
+            MarkKind::TurnIn => "turnin",
+            MarkKind::Service => "service",
+            MarkKind::Other => "other",
+        };
+        // Its radius comes from CSS (`r`, by the map's `--unit`).
+        html! {
+            <>
+                if let (true, Some(unit)) = (focused, props.unit) {
+                    // A ring that pulses round the current step, so the eye finds it.
+                    <circle class="pulse" cx={cx.to_string()} cy={cy.to_string()}
+                        r={(unit * 16.0).to_string()} />
+                }
+                <circle class={classes!("mark", kind)} cx={cx.to_string()} cy={cy.to_string()} />
+                if let Some(unit) = props.unit {
+                    if focused {
+                        <text class="callout" x={(cx + unit * 13.0).to_string()}
+                            y={(cy + unit * 5.0).to_string()} font-size={(unit * 15.0).to_string()}>
+                            <tspan class="callout-number">{ number }</tspan>
+                            { format!("  {}", short(&step.label)) }
+                        </text>
+                    } else if props.numbers {
+                        <text class="number quiet"
+                            x={(cx + unit * 8.0).to_string()} y={(cy - unit * 8.0).to_string()}
+                            font-size={(unit * 12.0).to_string()}>
+                            { number }
+                        </text>
+                    }
+                }
+            </>
+        }
+    });
+    html! {
+        <g class={classes!("step", focused.then_some("focus"))} data-step={number.to_string()}
+            data-zone={step.zone.map(|zone| zone.0.to_string()).unwrap_or_default()}
+            style={format!("opacity: {:.2}", f32::from(props.fade) / 100.0)} onclick={select}>
+            { title }
+            { for areas }
+            { for legs }
+            { marker.unwrap_or_default() }
+        </g>
+    }
+}
+
 #[function_component(GuideMapView)]
 pub fn guide_map_view(props: &MapProps) -> Html {
     let maps = maps_of(&props.map);
@@ -307,16 +503,20 @@ pub fn guide_map_view(props: &MapProps) -> Html {
                 .selected
                 .and_then(|number| props.map.steps.get(number.wrapping_sub(1))),
         ) {
-            (Some(_), Some(step)) => centered_on(step, FOLLOW_SPAN, FOLLOW_SPAN),
-            _ => fit(&props.map, first_map, props.window),
+            // Square until the map is on the page and its shape known: then the view is set
+            // again, at once (see below).
+            (Some(_), Some(step)) => centered_on(step, follow_across(), follow_across()),
+            _ => fit(&props.map, first_map, props.window, props.only.as_deref()),
         }
     });
     let frame: Glide = use_mut_ref(|| None);
-    // The zoom following the list keeps, in yards across: set when following starts, changed
-    // only by zooming or Fit, never by a glide under way.
-    let follow_size = use_mut_ref(|| (FOLLOW_SPAN, FOLLOW_SPAN));
+    // The yards across following the list keeps: changed only by zooming or Fit while
+    // following, never by a glide under way, nor by moving to another continent.
+    let follow_size = use_mut_ref(follow_across);
     let drag = use_mut_ref(|| None::<(f32, f32)>);
     let svg = use_node_ref();
+    // Whether the view has been set for the map on the page: the first time, it is set at once.
+    let placed = use_mut_ref(|| false);
 
     // Following the list: keep the current step in the middle, at the zoom the map has (a
     // set one when following starts). Showing all steps: fit the whole route.
@@ -326,24 +526,19 @@ pub fn guide_map_view(props: &MapProps) -> Html {
         let frame = frame.clone();
         let map = props.map.clone();
         let selected = props.selected;
-        let was_following = use_mut_ref(|| false);
         let follow_size = follow_size.clone();
-        use_effect_with(props.window, move |window| {
+        let svg = svg.clone();
+        let placed = placed.clone();
+        use_effect_with((props.window, props.only.clone()), move |(window, only)| {
+            let only = only.as_deref();
             let step = selected.and_then(|number| map.steps.get(number.wrapping_sub(1)));
             let target_map = step.map_or(*shown, |step| step.at.map);
-            let starting = window.is_some() && !*was_following.borrow();
-            *was_following.borrow_mut() = window.is_some();
             let target = match (window, step) {
-                (Some(_), Some(step)) => {
-                    if starting || target_map != *shown {
-                        *follow_size.borrow_mut() = (FOLLOW_SPAN, FOLLOW_SPAN);
-                    }
-                    let (width, height) = *follow_size.borrow();
-                    centered_on(step, width, height)
-                }
-                _ => fit(&map, target_map, *window),
+                (Some(_), Some(step)) => follow_view(step, *follow_size.borrow(), &svg),
+                _ => fit(&map, target_map, *window, only),
             };
-            if target_map != *shown {
+            let first = !std::mem::replace(&mut *placed.borrow_mut(), true);
+            if target_map != *shown || first {
                 shown.set(target_map);
                 *frame.borrow_mut() = None;
                 view.set(target);
@@ -360,13 +555,14 @@ pub fn guide_map_view(props: &MapProps) -> Html {
         let view = view.clone();
         let map = props.map.clone();
         let all = props.window.is_none();
+        let only = props.only.clone();
         use_effect_with(props.selected, move |selected| {
             if all
                 && let Some(selected_map) = selected.and_then(|number| map_of(&map, number))
                 && selected_map != *shown
             {
                 shown.set(selected_map);
-                view.set(fit(&map, selected_map, None));
+                view.set(fit(&map, selected_map, None, only.as_deref()));
             }
             || ()
         });
@@ -379,12 +575,21 @@ pub fn guide_map_view(props: &MapProps) -> Html {
     let on = |position: &Position| position.map == shown_map;
     let focus = props.hovered.or(props.selected);
 
+    // Zooming while following the list sets the zoom it keeps; zooming the whole route
+    // doesn't. Ctrl + wheel zooms (a trackpad's pinch too, which comes as one): the wheel alone
+    // is the steps view's, moving from step to step (the player: "make scroll always step. Use
+    // Ctrl + Scroll to zoom the map").
+    let following = props.window.is_some();
     let on_wheel = {
         let view = view.clone();
         let svg = svg.clone();
         let frame = frame.clone();
         let follow_size = follow_size.clone();
         Callback::from(move |event: WheelEvent| {
+            if !event.ctrl_key() {
+                return;
+            }
+            // Not the browser's zoom of the whole page.
             event.prevent_default();
             *frame.borrow_mut() = None;
             let Some(element) = svg.cast::<Element>() else {
@@ -393,7 +598,11 @@ pub fn guide_map_view(props: &MapProps) -> Html {
             let around = view.point(&element, &event);
             let factor = if event.delta_y() > 0.0 { 1.25 } else { 0.8 };
             let zoomed = view.zoom(factor, around);
-            *follow_size.borrow_mut() = (zoomed.width, zoomed.height);
+            if following {
+                let across = zoomed.across(&svg);
+                *follow_size.borrow_mut() = across;
+                keep_follow_across(across);
+            }
             view.set(zoomed);
         })
     };
@@ -440,11 +649,16 @@ pub fn guide_map_view(props: &MapProps) -> Html {
         let view = view.clone();
         let frame = frame.clone();
         let follow_size = follow_size.clone();
+        let svg = svg.clone();
         Callback::from(move |_: MouseEvent| {
             *frame.borrow_mut() = None;
             let center = (view.x + view.width / 2.0, view.y + view.height / 2.0);
             let zoomed = view.zoom(factor, center);
-            *follow_size.borrow_mut() = (zoomed.width, zoomed.height);
+            if following {
+                let across = zoomed.across(&svg);
+                *follow_size.borrow_mut() = across;
+                keep_follow_across(across);
+            }
             view.set(zoomed);
         })
     };
@@ -455,15 +669,20 @@ pub fn guide_map_view(props: &MapProps) -> Html {
         let window = props.window;
         let selected = props.selected;
         let follow_size = follow_size.clone();
+        let only = props.only.clone();
+        let svg = svg.clone();
         Callback::from(move |_: MouseEvent| {
             // Following the list: the current step in the middle, the steps ahead in view.
             let step = selected.and_then(|number| map.steps.get(number.wrapping_sub(1)));
+            let only = only.as_deref();
             let target = match (window, step) {
-                (Some(window), Some(step)) => fit_around(&map, step, window),
-                _ => fit(&map, shown_map, window),
+                (Some(window), Some(step)) => fit_around(&map, step, window, only),
+                _ => fit(&map, shown_map, window, only),
             };
             if window.is_some() {
-                *follow_size.borrow_mut() = (target.width, target.height);
+                let across = target.across(&svg);
+                *follow_size.borrow_mut() = across;
+                keep_follow_across(across);
             }
             glide(view.clone(), frame.clone(), *view, target, None);
         })
@@ -486,11 +705,12 @@ pub fn guide_map_view(props: &MapProps) -> Html {
         .or(props.selected)
         .and_then(|number| props.map.steps.get(number.wrapping_sub(1)))
         .and_then(|step| step.zone);
+    let only = props.only.as_deref();
     let zones_shown: BTreeSet<u32> = props
         .map
         .steps
         .iter()
-        .filter(|step| in_window(props.window, step.number))
+        .filter(|step| shows(only, props.window, step.number))
         .filter_map(|step| step.zone.map(|zone| zone.0))
         .collect();
     let layer = |zone: &export::MapZone| {
@@ -551,16 +771,12 @@ pub fn guide_map_view(props: &MapProps) -> Html {
             }
         });
 
+    // A component per step, so that panning, hovering or picking a step redraws only the
+    // steps it changes (see `StepOnMap`).
+    let numbers = props.window.is_some();
     let draw_step = |step: &MapStep| {
         let number = step.number;
         let focused = focus == Some(number);
-        let select = {
-            let on_select = props.on_select.clone();
-            Callback::from(move |event: MouseEvent| {
-                event.stop_propagation();
-                on_select.emit(number);
-            })
-        };
         // Following the list, the current step stands out and the ones ahead fade.
         let fade = if focused {
             1.0
@@ -570,80 +786,10 @@ pub fn guide_map_view(props: &MapProps) -> Html {
                 0.75 - 0.4 * ahead / (last.saturating_sub(first)).max(1) as f32
             })
         };
-        let title = html! { <title>{ format!("{number}. {}", step.label) }</title> };
-        let legs = step
-            .path
-            .iter()
-            .filter(|leg| on(&leg.from) && on(&leg.to))
-            .map(|leg| {
-                let (x1, y1) = project(&leg.from);
-                let (x2, y2) = project(&leg.to);
-                let kind = match leg.kind {
-                    LegKind::Run => "run",
-                    LegKind::Fly => "fly",
-                    LegKind::Sail => "sail",
-                    LegKind::Hearth => "hearth",
-                };
-                html! {
-                    <line class={classes!("leg", kind)} x1={x1.to_string()} y1={y1.to_string()}
-                        x2={x2.to_string()} y2={y2.to_string()} />
-                }
-            });
-        let areas = step
-            .areas
-            .iter()
-            .filter(|area| on(&area.center))
-            .map(|area| {
-                let (cx, cy) = project(&area.center);
-                html! {
-                    <circle class="area" cx={cx.to_string()} cy={cy.to_string()}
-                        r={area.radius.to_string()} />
-                }
-            });
-        let marker = on(&step.at).then(|| {
-            let (cx, cy) = project(&step.at);
-            let kind = match step.kind {
-                MarkKind::Accept => "accept",
-                MarkKind::Complete => "complete",
-                MarkKind::TurnIn => "turnin",
-                MarkKind::Service => "service",
-                MarkKind::Other => "other",
-            };
-            let radius = unit * if focused { 8.0 } else { 4.5 };
-            html! {
-                <>
-                    if focused {
-                        // A ring that pulses round the current step, so the eye finds it.
-                        <circle class="pulse" cx={cx.to_string()} cy={cy.to_string()}
-                            r={(unit * 16.0).to_string()} />
-                    }
-                    <circle class={classes!("mark", kind)} cx={cx.to_string()} cy={cy.to_string()}
-                        r={radius.to_string()} />
-                    if focused {
-                        <text class="callout" x={(cx + unit * 13.0).to_string()}
-                            y={(cy + unit * 5.0).to_string()} font-size={(unit * 15.0).to_string()}>
-                            <tspan class="callout-number">{ number }</tspan>
-                            { format!("  {}", short(&step.label)) }
-                        </text>
-                    } else if props.window.is_some() {
-                        <text class="number quiet"
-                            x={(cx + unit * 8.0).to_string()} y={(cy - unit * 8.0).to_string()}
-                            font-size={(unit * 12.0).to_string()}>
-                            { number }
-                        </text>
-                    }
-                </>
-            }
-        });
         html! {
-            <g class={classes!("step", focused.then_some("focus"))} data-step={number.to_string()}
-                data-zone={step.zone.map(|zone| zone.0.to_string()).unwrap_or_default()}
-                style={format!("opacity: {fade:.2}")} onclick={select}>
-                { title }
-                { for areas }
-                { for legs }
-                { marker.unwrap_or_default() }
-            </g>
+            <StepOnMap key={number} map={props.map.clone()} {number} shown={shown_map} {focused}
+                fade={(fade * 100.0).round() as u8} {numbers}
+                unit={(focused || numbers).then_some(unit)} on_select={props.on_select.clone()} />
         }
     };
     // Earlier steps under later ones, and the focused step on top of everything.
@@ -651,7 +797,7 @@ pub fn guide_map_view(props: &MapProps) -> Html {
         .map
         .steps
         .iter()
-        .filter(|step| in_window(props.window, step.number))
+        .filter(|step| shows(only, props.window, step.number))
         .collect();
     let others = shown_steps
         .iter()
@@ -682,12 +828,26 @@ pub fn guide_map_view(props: &MapProps) -> Html {
                     let frame = frame.clone();
                     let guide = props.map.clone();
                     let window = props.window;
+                    let only = props.only.clone();
+                    let follow_size = follow_size.clone();
+                    let svg = svg.clone();
                     html! {
                         <button class={classes!("tab", (map == shown_map).then_some("active"))}
                             onclick={Callback::from(move |_: MouseEvent| {
                                 *frame.borrow_mut() = None;
                                 shown.set(map);
-                                view.set(fit(&guide, map, window));
+                                // Following the list: the first step ahead on that map, at
+                                // the zoom following keeps; else all of the steps there.
+                                let ahead = window.and_then(|window| {
+                                    guide.steps.iter().find(|step| {
+                                        step.at.map == map
+                                            && shows(only.as_deref(), Some(window), step.number)
+                                    })
+                                });
+                                view.set(match ahead {
+                                    Some(step) => follow_view(step, *follow_size.borrow(), &svg),
+                                    None => fit(&guide, map, window, only.as_deref()),
+                                });
                             })}>
                             { map_name(&props.map, map) }
                         </button>
@@ -695,12 +855,12 @@ pub fn guide_map_view(props: &MapProps) -> Html {
                 }) }
                 { props.children.clone() }
                 <span class="spacer" />
-                <button class="zoom" title="Zoom in" onclick={zoom_button(0.66)}>{ "+" }</button>
-                <button class="zoom" title="Zoom out" onclick={zoom_button(1.5)}>{ "−" }</button>
+                <button class="zoom" title="Zoom in (or Ctrl + scroll)" onclick={zoom_button(0.66)}>{ "+" }</button>
+                <button class="zoom" title="Zoom out (or Ctrl + scroll)" onclick={zoom_button(1.5)}>{ "−" }</button>
                 <button class="zoom" title="Fit the steps shown" onclick={on_fit}>{ "Fit" }</button>
             </div>
             <svg ref={svg} viewBox={format!("{} {} {} {}", current.x, current.y, current.width, current.height)}
-                onwheel={on_wheel} onmousedown={on_down} onmousemove={on_move} onmouseup={on_up}
+                style={format!("--unit: {unit}")} onwheel={on_wheel} onmousedown={on_down} onmousemove={on_move} onmouseup={on_up}
                 role="img" aria-label="Map of the guide's route">
                 { for art }
                 { for zones }
@@ -745,61 +905,26 @@ fn now_bar(props: &MapProps) -> Html {
         return html! {};
     };
     let number = step.number;
-    let last = props.map.steps.len();
-    let go = |to: usize| {
+    // The steps before and after, among those shown at all.
+    let shown = |number: &usize| props.only.as_ref().is_none_or(|only| only.contains(number));
+    let before = (1..number).rev().find(shown);
+    let after = (number + 1..=props.map.steps.len()).find(shown);
+    let go = |to: Option<usize>| {
         let on_select = props.on_select.clone();
-        Callback::from(move |_: MouseEvent| on_select.emit(to))
+        Callback::from(move |_: MouseEvent| {
+            if let Some(to) = to {
+                on_select.emit(to);
+            }
+        })
     };
     html! {
         <div class="now" data-step={number.to_string()}>
-            <button class="step-back" title="The step before" disabled={number <= 1}
-                onclick={go(number.saturating_sub(1).max(1))}>{ "◀" }</button>
+            <button class="step-back" title="The step before" disabled={before.is_none()}
+                onclick={go(before)}>{ "◀" }</button>
             <span class="now-number">{ number }</span>
             <span class="now-label">{ &step.label }</span>
-            <button class="step-next" title="The next step" disabled={number >= last}
-                onclick={go((number + 1).min(last))}>{ "▶" }</button>
+            <button class="step-next" title="The next step" disabled={after.is_none()}
+                onclick={go(after)}>{ "▶" }</button>
         </div>
     }
-}
-
-/// The scroll line, in pixels from the top of the window: scrolling selects the step whose
-/// row is there, and selecting a step scrolls its row there. Near the top, so the selection
-/// only moves once the guide's list has reached the top of the window, and the map beside it
-/// is pinned and fully in view.
-pub const SCROLL_LINE: f64 = 96.0;
-
-/// Where step `number`'s row starts, in pixels from the top of the window.
-pub fn row_top(number: usize) -> Option<f64> {
-    gloo::utils::document()
-        .query_selector(&format!("li.step[data-step=\"{number}\"]"))
-        .ok()
-        .flatten()
-        .map(|row| row.get_bounding_client_rect().top())
-}
-
-/// The step whose row is at the scroll line: the first row reaching below it.
-pub fn step_at_scroll_line() -> Option<usize> {
-    let rows = gloo::utils::document().query_selector_all("li.step").ok()?;
-    (0..rows.length())
-        .filter_map(|index| rows.item(index)?.dyn_into::<Element>().ok())
-        .find(|row| row.get_bounding_client_rect().bottom() > SCROLL_LINE)?
-        .get_attribute("data-step")?
-        .parse()
-        .ok()
-}
-
-/// Scroll the guide's list so step `number`'s row is at the scroll line.
-pub fn scroll_to_step(number: usize) {
-    let row = gloo::utils::document()
-        .query_selector(&format!("li.step[data-step=\"{number}\"]"))
-        .ok()
-        .flatten();
-    let (Some(window), Some(row)) = (web_sys::window(), row) else {
-        return;
-    };
-    let top = row.get_bounding_client_rect().top();
-    let options = web_sys::ScrollToOptions::new();
-    options.set_top(top - SCROLL_LINE + 1.0);
-    options.set_behavior(web_sys::ScrollBehavior::Smooth);
-    window.scroll_by_with_scroll_to_options(&options);
 }

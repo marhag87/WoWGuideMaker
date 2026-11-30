@@ -68,6 +68,15 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
     doesn't ask to kill ("Heal 5 Injured Deathguard", "Free 15 Darrowshire Spirits": `UseOn`,
     7);
   - otherwise someone to talk to (`Talk`, 297).
+- **Event markers.** A creature target with Questie's event icon (`ICON_TYPE_EVENT`, 3) is
+  where something happens, often an invisible marker: Valuable Vantages' three "Credit"s,
+  one on each peak where the quest's Apothecary Vials go, or Andorhal's four watchtowers
+  where its torch is lit. One that is hostile, or whose quest gives an item, becomes a place
+  to go (`Explore` at its spawn, with `item` set to the quest's item to use there). The
+  "Credit"s used to be kills ("Kill Credit") and the towers people to talk to. A friendly
+  target with an event and no item (Piznik, Gol'dir) stays someone to talk to, and several of
+  something (free 6 scouts) stays a use or a kill. Guides give each spot a step with its own
+  arrow, nearest first (`sim::visit_order`), and a `.use` button for the item.
 - **Spell objectives** (slot 6 of the objectives): a spell to cast, by id only. They become
   `Cast`, named by the quest's objective text. Two in the current build: The Goddess Provides
   (Night Elf: Elune's Light and Shadowmeld) and Falling With Style (Skyborne: Walk on Air from
@@ -95,8 +104,14 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
   quests stay. Quests that need a hidden one first go too, and any entry it can't evaluate is
   kept and named in the import report. 156 quests in the current build (233 counting
   repeatable and unplayable ones). Without the file the import warns, and keeps them all.
+  Quests Forever has but that can't be done as QuestieDB describes them are kept out by hand
+  the same way, from `data/forever/hidden_quests.ron` (`--hidden-quests`), each with why:
+  Friend of the Library and Greater Friend of the Library, Season of Discovery's, for which
+  books are handed in that QuestieDB doesn't list (the player: "Those quests require books to
+  be handed in, so they're not available"); planned, they looked like a free accept and
+  turn-in.
 - **Rewards.** Not in Questie, apart from reputation (read only to tell a quest's faction, see
-  below). Empty for now, but for the profession books in the quest corrections.
+  below). Empty for now.
 - **Elite and dungeon tags.** Not stored as such:
   - Elite: a kill target has elite rank. Such quests get `suggested_group: 2`.
   - Dungeon: the quest's zone is a dungeon area. The dungeon lists it in its `quests`.
@@ -182,7 +197,26 @@ herbs and ores).
 
 ### Dungeons
 
-A dungeon per entry of QuestieDB's `Zones/dungeons.lua` (by area id, with its wings' areas):
+A dungeon per entry of QuestieDB's `Zones/dungeons.lua` (by area id, with its wings' areas),
+and one per dungeon the group finder lists that it lacks:
+
+- **Parts folded in:** `dungeons.lua` lists some areas of a dungeon as dungeons of their own:
+  Dire Maul's six (each a "Dire Maul") and Stratholme's Gauntlet. An entry whose area
+  `Zones/subZoneToParentZone.lua` makes part of another dungeon is folded into it, as more of
+  its areas, so its quests and what is found inside go with the dungeon. The import report
+  counts them (7 in the current build).
+- **Forever's own dungeons** (The Drowned City, Krol'dok Stronghold, Alcaz Prison, Blackmaw
+  Hold, Shaper's Terrace) are in OpenMap's instances (the group finder's) but not in
+  `dungeons.lua`, nor in `instanceIdToAreaId.lua`. Their area is the one QuestieDB's zone names
+  (`src/corrections/enum/zones.lua`) give the same name, ignoring case, punctuation and a
+  leading "The" ("Shaper's Terrace" is `THE_SHAPERS_TERRACE`; "Krol'dok Stronghold" is
+  `KROLDOK_STRONGHOLD`, not the outdoor `KROL_DOK_STRONGHOLD`), when exactly one does; QuestieDB
+  files their quests under it. A dungeon is added for it, with the group finder's name. The
+  import report lists the dungeons added and the instances whose area wasn't found (none in the
+  current build). Shaper's Terrace has no quests: QuestieDB files its one (Crystalline
+  Elements) under the zone outside.
+- Entries the group finder doesn't list (the Deeprun Tram, the PvP halls, later expansions'
+  dungeons) stay, without levels or a run: they are never offered or planned.
 
 - **Entrance:** OpenMap's instance entrance (`Places.lua`, from the client's tables: the spot
   by the portal a ghost returns to), matched by instance map id through QuestieDB's
@@ -199,17 +233,24 @@ A dungeon per entry of QuestieDB's `Zones/dungeons.lua` (by area id, with its wi
   isn't data: it's the player's setting, an hour unless set (the player: "assume all dungeons
   take 1 hour by default, make it an input field"). The name there must match QuestieDB's; the
   import report lists runs that match no dungeon.
-- **Wings run on their own** (Scarlet Monastery): QuestieDB has one dungeon, with everything
-  inside in its one area (the bosses' spawns are all `[796] = {{-1, -1}}`), but the wings are
-  far apart in level. `dungeons.ron` has an entry per wing, `wing_of` the dungeon, listing what
-  is in that wing only, by hand: the bosses, Vorrel Sengutz and the Library's books. The import
-  makes each wing a dungeon: the Graveyard keeps QuestieDB's id (796), the Library, Armory and
-  Cathedral take the ids QuestieDB gives them in `subZoneToParentZone.lua` (10008, 10009,
-  10010); the names are OpenMap's, for each wing's levels; the entrance is the dungeon's; the
+- **Wings run on their own** (Scarlet Monastery, Dire Maul, Blackrock Spire, Stratholme):
+  QuestieDB has one dungeon, with everything inside in its areas (Scarlet Monastery's bosses'
+  spawns are all `[796] = {{-1, -1}}`), but the wings are run on their own, and Scarlet
+  Monastery's are far apart in level. `dungeons.ron` has an entry per wing, `wing_of` the
+  dungeon, listing what is in that wing only, by hand: the bosses and quest givers inside,
+  Vorrel Sengutz and the Library's books. The import makes each wing a dungeon: one keeps the
+  dungeon's id (the Graveyard 796, Lower Blackrock Spire 1583, Stratholme's Living side 2017),
+  the others take ids QuestieDB gives areas of the dungeon in `subZoneToParentZone.lua` (the
+  Library, Armory and Cathedral 10008-10010; Dire Maul's North, West and East 10022, 10023 and
+  10026; Upper Blackrock Spire 10007; Stratholme's Undead side 10001, The Gauntlet); the names
+  are OpenMap's, for each wing's levels (Stratholme's sides, which the group finder lists as
+  one, have the dungeon's); the entrance is the dungeon's; the
   NPCs and objects inside listed for no wing (Scarlet trash) are in every wing; and the
   dungeon's quests go with each wing whose listed NPCs and objects they are done on, given by or
   handed in to, or with every wing when none are listed (Hearts of Zeal drops from every
-  wing's bosses and trash). The import report counts the wings.
+  wing's bosses and trash; Dire Maul's class books, and Blackrock Spire's quests started by an
+  item or done on objects, for now). The import report counts the wings: 11 in the current
+  build, and 35 dungeons with a run, every one the group finder lists but the raids.
 
 Deprecated client nodes (named `zzOLD…`) are dropped.
 
@@ -276,20 +317,38 @@ Levels are Classic's **(verify for Forever)**. Landing spots are zone percentage
 measured, each is the spot of a landmark next to it (the city's innkeeper, Moonglade's druid
 trainer) **(verify in game)**.
 
-## Quest corrections
+## In-world portals
 
-QuestieDB lacks some quest data the planner needs. `data/forever/quest_corrections.ron` (ours,
-committed) adds it, read by `wgm import` (`--corrections` for another file):
+`data/forever/portals.ron` (ours, committed) lists portals in the world anyone can step into:
+Rut'theran Village's up to Darnassus, and Darnassus' back down. The client's map data doesn't
+have them (where a portal leads is the server's), and neither does OpenMap, so without them
+the only way from Rut'theran's flight master up the tree was a straight line over the trunk
+(9 straight runs in the Night Elf Hunter 1-60). `wgm import` reads it (`--portals` for another
+file) and adds each direction as a transport of its own kind (`TransportKind::Portal`), its two
+spots turned from zone percentages into world positions; a portal whose zone map the dataset
+lacks is left out and reported. Stepping through costs `TravelParams::world_portal_seconds`,
+1 s of loading screen (timed in game), with no boat's wait. Guides say "Take the portal to
+Darnassus" (in RestedXP, `.goto` the portal, then `.zone`), and the map draws it as a jump.
+Spots pinned in game (2026-11-30): Rut'theran's portal at Teldrassil 55.9, 89.5 leaves you at
+Darnassus 30.7, 41.4; Darnassus' at 30.0, 41.4 leaves you at Teldrassil 55.9, 89.7.
 
-- **Profession books:** each starting zone has an early quest with a choice of books that
-  teach a gathering profession. In Mulgore it's A Humble Task (752): Mining for Dummies, Wild
-  Harvest or Pelt Collecting for Beginners. The other starting zones are still to add.
-- **Skill objectives:** Camping 101 quests need the profession raised before they can be
-  turned in ("Raise your Fishing to 20"); QuestieDB doesn't record it, and the game's quest log
-  shows no objective for it. Fishing 20 is confirmed in game; First Aid 20 is assumed
-  **(verify)**. First Aid also gets 19 Linen Cloth as materials, collected before the
-  skill-up: Linen Cloth has about 200 droppers in the drop tables, so kills along the way count.
-  Cooking's Camping 101 needs no skill-up.
+With the portals, and real ways preferred over straight lines (pathfinding.md), the Night Elf
+Hunter 1-60 has no straight run left (9 before), takes a portal 13 times, and finishes in
+123:58 instead of 124:53. In the baseline, Night Elf Priest 1-10 goes from 2:37:42 to 2:28:57.
+Human Warrior 1-10 goes from 2:21:55 to 2:37:52: at level 8, with nothing at its level left
+nearby, it now takes two boats and the portal to Teldrassil's quests (17 minutes) instead of
+widening the level window to eastern Elwynn. Teldrassil was further away before only because
+of the straight line up the trunk; the choice is the planner's level-window rule (an in-level
+quest anywhere before one level above next door).
+
+## Professions
+
+Not imported: professions aren't planned (the player: "they add barely any exp and can be
+completed as a side-thing that doesn't need a plan"). QuestieDB's skill requirement on a quest
+stays, so quests that need a profession are never taken. Until 2026-11-30 the import also read
+`data/forever/quest_corrections.ron` (A Humble Task's profession books, Camping 101's
+skill-ups and their materials; Fishing 20 for Camping 101: Fishing was measured in game, 6
+minutes from 1) and found profession trainers by subtitle; see the git history for both.
 
 ## Observed objective counts
 
@@ -298,13 +357,6 @@ reported in character snapshots, written by `wgm replan --save-counts`. `wgm imp
 them over the counts guessed from quest text, as `Source::Log`. Entries are keyed by the
 objective's index in the dataset; the import report lists any that no longer match an
 objective with a count, so a stale entry shows up instead of vanishing.
-
-## Profession trainers
-
-The importer finds them by subtitle, with the trainer flag set: "Mining Trainer", Forever's
-"Junior Mining Trainer", or Classic titles ("Fisherman", "Cook", "Journeyman Engineer"). Rank
-prefixes are ignored: any trainer is assumed to teach the apprentice rank **(verify)**. The
-current build finds 277.
 
 ## Wowhead (not yet)
 

@@ -56,7 +56,7 @@ id_type!(
     "spell"
 );
 id_type!(
-    /// Skill id (professions, weapon skills).
+    /// Skill id (professions, weapon skills): quests needing a profession say which.
     SkillId(u16),
     "skill"
 );

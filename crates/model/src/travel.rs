@@ -40,10 +40,13 @@ pub enum TransportKind {
     Boat,
     Zeppelin,
     Airship,
+    /// An in-world portal, there for anyone to step into (Rut'theran Village's up to
+    /// Darnassus): no waiting, only the loading screen. Hand-made ([`WorldPortal`]).
+    Portal,
 }
 
-/// A boat, zeppelin or airship trip from one dock to another. One direction; a two-way route
-/// is two transports.
+/// A boat, zeppelin or airship trip from one dock to another, or a step through an in-world
+/// portal. One direction; a two-way route is two transports.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transport {
     pub kind: TransportKind,
@@ -74,6 +77,35 @@ pub struct TransportFaction {
     pub source: Source,
     #[serde(default)]
     pub note: String,
+}
+
+/// An in-world portal: stepped into at `from`, it takes whoever uses it to `to` (Rut'theran
+/// Village's portal up to Darnassus, and Darnassus' back down). One direction; a two-way pair
+/// is two. The client's map data doesn't have them (where a portal leads is the server's), so
+/// they are hand-made, from `data/forever/portals.ron`; `wgm import` adds each as a transport
+/// ([`TransportKind::Portal`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldPortal {
+    /// What guides call it: "Rut'theran Village - Darnassus".
+    pub route: String,
+    /// Where it is stepped into.
+    pub from: ZoneSpot,
+    /// Where it leaves you.
+    pub to: ZoneSpot,
+    /// Only this faction's characters may use it; `None` for both.
+    #[serde(default)]
+    pub faction: Option<Faction>,
+    pub source: Source,
+    /// How the spots were found.
+    #[serde(default)]
+    pub note: String,
+}
+
+/// A spot on a zone map, as percentages, the way the game's map and guides give it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ZoneSpot {
+    pub zone: UiMapId,
+    pub at: [f32; 2],
 }
 
 /// A class spell that takes its caster somewhere fixed (a teleport), or opens the way there for

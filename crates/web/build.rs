@@ -5,8 +5,8 @@
 //! - `WGM_BUILD_ID`: a hash of the sources the page and its worker are built from. The worker
 //!   is started as `worker.js?v=<id>`, so a browser never runs a cached worker from another
 //!   build (its messages would not fit the page's).
-//! - `WGM_DATASET_HASH`, `WGM_MAPS_HASH`: hashes of the dataset and the zone map list, fetched
-//!   with them for the same reason.
+//! - `WGM_DATASET_HASH`, `WGM_PAGE_DATASET_HASH`, `WGM_MAPS_HASH`: hashes of the worker's
+//!   dataset, the page's and the zone map list, fetched with them for the same reason.
 
 use std::fs;
 use std::path::Path;
@@ -90,6 +90,11 @@ fn main() {
         file_hash("data/dataset.cbor")
     );
     println!("cargo:rerun-if-changed=data/dataset.cbor");
+    println!(
+        "cargo:rustc-env=WGM_PAGE_DATASET_HASH={}",
+        file_hash("data/page.cbor")
+    );
+    println!("cargo:rerun-if-changed=data/page.cbor");
     // The zone map list changes whenever the art does (`wgm web-data --maps` rewrites both).
     println!(
         "cargo:rustc-env=WGM_MAPS_HASH={}",

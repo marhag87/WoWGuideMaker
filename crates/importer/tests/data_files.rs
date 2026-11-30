@@ -18,11 +18,16 @@ fn hand_made_data_files_read() -> TestResult {
     let enclosures: Vec<model::Enclosure> =
         ron::from_str(&read_to_string(data("enclosures.ron"))?)?;
     assert!(!enclosures.is_empty());
-    let corrections: Vec<model::QuestCorrection> =
-        ron::from_str(&read_to_string(data("quest_corrections.ron"))?)?;
-    assert!(!corrections.is_empty());
     let _: Vec<model::ObservedCount> =
         ron::from_str(&read_to_string(data("objective_counts.ron"))?)?;
+    let hidden: Vec<model::HiddenQuest> =
+        ron::from_str(&read_to_string(data("hidden_quests.ron"))?)?;
+    assert!(
+        hidden
+            .iter()
+            .any(|hidden| hidden.quest == model::QuestId(78150) && !hidden.why.is_empty()),
+        "Friend of the Library is kept out"
+    );
     let spells: Vec<model::TravelSpell> =
         ron::from_str(&read_to_string(data("travel_spells.ron"))?)?;
     assert!(
@@ -46,6 +51,22 @@ fn hand_made_data_files_read() -> TestResult {
             .any(|route| route.route == "Stormwind - Auberdine"
                 && route.faction == Some(model::Faction::Alliance))
     );
+    let portals: Vec<model::WorldPortal> = ron::from_str(&read_to_string(data("portals.ron"))?)?;
+    assert!(
+        portals
+            .iter()
+            .any(|portal| portal.route == "Rut'theran Village - Darnassus")
+    );
+    for portal in &portals {
+        assert!(
+            [portal.from.at, portal.to.at]
+                .iter()
+                .flatten()
+                .all(|at| (0.0..=100.0).contains(at)),
+            "{}: map percentages",
+            portal.route
+        );
+    }
     let dungeons: Vec<model::DungeonCorrection> =
         ron::from_str(&read_to_string(data("dungeons.ron"))?)?;
     assert!(
@@ -138,4 +159,63 @@ fn transport_factions_apply_to_both_directions() {
     // A route left out stays open to both.
     assert_eq!(dataset.transports[2].faction, None);
     assert_eq!(dataset.transports[2].faction_source, None);
+}
+
+#[test]
+fn portals_become_transports_at_their_zone_spots() {
+    use model::Faction;
+    use model::MapId;
+    use model::Position;
+    use model::Source;
+    use model::TransportKind;
+    use model::UiMapId;
+    use model::WorldPortal;
+    use model::Zone;
+    use model::ZoneSpot;
+    // A zone map 2000 yards across and 1000 down from the origin.
+    let zone = Zone {
+        id: UiMapId(9001),
+        name: "Thornvale".to_owned(),
+        map: MapId(0),
+        origin: [0.0, 0.0],
+        right: [2000.0, 0.0],
+        down: [0.0, 1000.0],
+    };
+    let mut dataset = model::Dataset {
+        zones: [(zone.id, zone)].into(),
+        ..Default::default()
+    };
+    let spot = |zone: u32, x: f32, y: f32| ZoneSpot {
+        zone: UiMapId(zone),
+        at: [x, y],
+    };
+    let portals = [
+        WorldPortal {
+            route: "Up - Down".to_owned(),
+            from: spot(9001, 10.0, 50.0),
+            to: spot(9001, 90.0, 20.0),
+            faction: Some(Faction::Alliance),
+            source: Source::Manual,
+            note: String::new(),
+        },
+        WorldPortal {
+            route: "Nowhere - Here".to_owned(),
+            from: spot(4242, 10.0, 10.0),
+            to: spot(9001, 50.0, 50.0),
+            faction: None,
+            source: Source::Manual,
+            note: String::new(),
+        },
+    ];
+    let unknown = importer::pipeline::add_portals(&mut dataset, &portals);
+    assert_eq!(unknown, vec!["Nowhere - Here".to_owned()]);
+    let [portal] = dataset.transports.as_slice() else {
+        panic!("one portal: {:?}", dataset.transports);
+    };
+    assert_eq!(portal.kind, TransportKind::Portal);
+    assert_eq!(portal.route, "Up - Down");
+    assert_eq!(portal.from, Position::new(MapId(0), 200.0, 500.0));
+    assert_eq!(portal.to, Position::new(MapId(0), 1800.0, 200.0));
+    assert_eq!(portal.faction, Some(Faction::Alliance));
+    assert_eq!(portal.faction_source, Some(Source::Manual));
 }

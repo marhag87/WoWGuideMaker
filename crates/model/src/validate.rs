@@ -273,10 +273,7 @@ impl Dataset {
                 Objective::KillAny { npcs, .. } => self.check_any_npc(id, npcs, issues),
                 Objective::Collect { item, .. } => self.check_lootable(id, *item, issues),
                 Objective::Interact { object, .. } => self.check_object(id, *object, issues),
-                Objective::Explore { .. }
-                | Objective::Escort { .. }
-                | Objective::Skill { .. }
-                | Objective::Cast { .. } => {}
+                Objective::Explore { .. } | Objective::Escort { .. } | Objective::Cast { .. } => {}
             }
             if objective.count() == 0 {
                 issues.push(Issue::ZeroCount { quest: id, index });
@@ -577,7 +574,6 @@ mod tests {
     fn reports_collect_item_without_source() {
         let mut q = quest(10);
         q.objectives = vec![Objective::Collect {
-            materials_for: None,
             item: ItemId(5),
             count: Sourced::new(3, Source::Fixture),
         }];

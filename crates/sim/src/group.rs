@@ -1,12 +1,10 @@
 //! Who is leveling: the characters of a group, the main first. Solo is a group of one. See
 //! `docs/groups.md`.
 
-use std::collections::BTreeSet;
 use std::ops::Deref;
 
 use model::Class;
 use model::Faction;
-use model::Profession;
 use model::Race;
 use serde::Deserialize;
 use serde::Serialize;
@@ -22,14 +20,6 @@ pub struct Member {
     /// Starting rested XP pool.
     #[serde(default)]
     pub rested: u32,
-    /// Professions this character will learn: the route visits their trainers, and their
-    /// profession quests become available once learned.
-    #[serde(default)]
-    pub professions: BTreeSet<Profession>,
-    /// Professions whose skill-up materials the player already has (an alt, the bank): those
-    /// material objectives are done on accept.
-    #[serde(default)]
-    pub materials_on_hand: BTreeSet<Profession>,
 }
 
 /// The characters leveling together, the main first: the one played from. Never empty, and all
@@ -114,8 +104,6 @@ mod tests {
             flights: FlightAccess::All,
             start_level: 1,
             rested: 0,
-            professions: BTreeSet::new(),
-            materials_on_hand: BTreeSet::new(),
         }
     }
 

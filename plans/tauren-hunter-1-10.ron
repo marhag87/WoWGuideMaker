@@ -9,16 +9,11 @@
                 class: Hunter,
                 flights: Known([]),
                 start_level: 1,
-                professions: [Mining, Engineering, Cooking, Fishing, FirstAid],
             ),
         ],
         start: (map: 1, x: -2917.58, y: -257.98),
     ),
     options: (
         target_level: 10,
-        // Camping 101 quests to do for their recipe, skill-up included, even when the XP
-        // isn't worth it. Add FirstAid for its recipe too (needs Linen Cloth; add FirstAid to
-        // the character's materials_on_hand if an alt or the bank has the cloth).
-        camping_recipes: [Fishing],
     ),
 )

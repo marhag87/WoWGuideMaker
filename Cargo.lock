@@ -2279,6 +2279,7 @@ dependencies = [
  "sim",
  "travel",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
  "yew",
 ]

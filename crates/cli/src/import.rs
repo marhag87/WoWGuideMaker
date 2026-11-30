@@ -44,12 +44,15 @@ pub struct ImportArgs {
     /// Hand-made class travel spells: mage teleports and portals, Teleport: Moonglade.
     #[arg(long, default_value = "data/forever/travel_spells.ron")]
     travel_spells: PathBuf,
-    /// Hand-made quest data QuestieDB lacks: profession books, skill objectives.
-    #[arg(long, default_value = "data/forever/quest_corrections.ron")]
-    corrections: PathBuf,
     /// Which faction may take each boat, zeppelin and airship route.
     #[arg(long, default_value = "data/forever/transport_factions.ron")]
     transport_factions: PathBuf,
+    /// Hand-made in-world portals: Rut'theran Village's up to Darnassus and back.
+    #[arg(long, default_value = "data/forever/portals.ron")]
+    portals: PathBuf,
+    /// Quests Forever has that can't be done as QuestieDB describes them, kept out.
+    #[arg(long, default_value = "data/forever/hidden_quests.ron")]
+    hidden_quests: PathBuf,
     /// Objective counts the game reported (`wgm replan --save-counts` adds to it).
     #[arg(long, default_value = "data/forever/objective_counts.ron")]
     counts: PathBuf,
@@ -94,13 +97,15 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         area_to_ui_map: read(files::AREA_TO_UI_MAP)?,
         dungeons: read(files::DUNGEONS)?,
         instance_areas: read(files::INSTANCE_AREAS)?,
+        sub_zones: read(files::SUB_ZONES)?,
         zone_ids: read(files::ZONE_IDS)?,
         dump: read_file(&args.dump)?,
         enclosures: ron::from_str(&read_file(&args.enclosures)?)?,
         travel_spells: ron::from_str(&read_file(&args.travel_spells)?)?,
-        corrections: ron::from_str(&read_file(&args.corrections)?)?,
         transport_factions: ron::from_str(&read_file(&args.transport_factions)?)?,
+        portals: ron::from_str(&read_file(&args.portals)?)?,
         counts: ron::from_str(&read_file(&args.counts)?)?,
+        hidden_quests: ron::from_str(&read_file(&args.hidden_quests)?)?,
         dungeon_runs: ron::from_str(&read_file(&args.dungeons)?)?,
     };
     let imported = pipeline::import(&sources)?;
@@ -119,6 +124,18 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
     print!("{}", imported.report);
     println!("enclosures: {}", dataset.enclosures.len());
     println!("travel spells: {}", dataset.travel_spells.len());
+    let portals = dataset
+        .transports
+        .iter()
+        .filter(|transport| transport.kind == model::TransportKind::Portal)
+        .count();
+    println!("portals: {portals}");
+    if !imported.report.unknown_portal_zones.is_empty() {
+        println!(
+            "  left out, no such zone map: {}",
+            imported.report.unknown_portal_zones.join(", ")
+        );
+    }
     let runs = dataset
         .dungeons
         .values()

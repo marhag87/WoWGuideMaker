@@ -13,6 +13,9 @@
    - a native binary that runs the planner with `rayon` and serves the Yew UI locally;
    - only the CLI, if the web app is fast enough.
 
+   A gpui UI (native, and in the browser through gpui's WebGPU backend) was tried and set
+   aside: its browser build needs nightly Rust. See [standalone-app.md](standalone-app.md).
+
 All three share the same core crates. The only Lua is inside the game: the generated guide
 file and three small addons (character logging, the map dump, path checks).
 
@@ -37,7 +40,7 @@ crates/
   (calibrate) Fitting time-model parameters from the addon's logs lives in `sim::calibrate`
               for now (a player's pace); pooled calibration may become its own crate.
   cli/        clap front end (`wgm`) over importer / planner / export.
-  web/        Yew app (Trunk build): settings, route view, export download. Plans in a Web
+  web/        Yew app (Trunk build): settings, the guide, steps & map. Plans in a Web
               Worker (`src/bin/worker.rs`).
   e2e/        Browser tests: serves the built site and drives headless Chrome.
   (desktop/)  Not yet decided. See "Products" above.
@@ -102,3 +105,41 @@ The planner evaluates candidate routes millions of times, so:
   state at that point.
 - Use a cheap approximate score inside the search loop, and run the full simulation only when
   accepting a candidate.
+
+### Where planning time goes (profiled 2026-11-30)
+
+The Night Elf Hunter 1-60 (`plans/long/nightelf-hunter-1-60.ron`) over the navigation graphs,
+planner of 4c45e79, timed with scratch counters (not kept) around the planner's phases, the
+simulator's steps and the travel queries. With the timers it took 1,194 s, against about 14
+minutes without them (about 3 without the graphs). Seconds include what is nested inside, so
+rows overlap:
+
+| Part | Calls | Seconds |
+|---|---:|---:|
+| Greedy planning (6 segments of 10 levels) | 6 | 380 |
+| Improvement pass, each segment | 6 | 629 |
+| Improvement pass, long moves over the whole route | 1 | 183 |
+| Simulated steps | 4.1 M | 1,166 |
+| — replaying candidate routes (`improve::finish`) | 563 k | 683 |
+| — the planner's trials (`Planner::trial`) | 418 k | 367 |
+| Travel times (`Network::time`) | 25.5 M | 486 |
+| — hubs near a point (`Network::near`) | 59 M | 218 |
+| Walks over a graph (`nav::length`) | 403 M | 669 |
+| — locating both ends on the graph (`nav::end`) | 817 M | 361 |
+| — first-time searches (A* with landmarks; the rest are cache hits) | 244 k | 208 |
+| Building travel networks (one per set of known flight points) | 34 | 3.5 |
+| Building landmarks | 3 | 1.4 |
+
+- **Nearly all of it is simulating steps** (1,166 of 1,194 s), most of that for the improvement
+  pass's replays and the planner's trials.
+- **The graphs' cost is repetition, not searching.** What they add (about 670 s, the gap
+  between 14 and 3 minutes) is mostly asking the same walks again: the 403 M walks were only
+  283,049 distinct pairs of end points. Each walk locates both ends anew (the cluster, the
+  anchors in the nine clusters around, the sample spot) before its cached way is looked up.
+  Each travel time also walks to and from up to 12 hubs near each end (`NEAR_HUBS` × 2).
+- **A memo of walks by their exact ends** (tried in the same profile, about 15 MB) cut the run
+  to 823 s (−31%), with the same guide to the second.
+- **After that, first-time searches are the biggest travel cost** (226 s): what working out
+  ways in advance would save (between quest givers, camps and flight masters, by the levels
+  they are visited at), or each one's walk to its nearest flight masters. Outside travel, the
+  biggest costs are the improvement pass's replays and the trials.

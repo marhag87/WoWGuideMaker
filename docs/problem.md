@@ -46,7 +46,7 @@ NP-hard, so we use heuristics plus a fast simulator, not an exact solver.
 | Class | Kill-speed profile, and which class quests are available |
 | Class quests | Optional. Valued by their effect: gear changes the kill-time model, skills get a user weight or deadline |
 | Dungeons | Each one is a large optional node with a time cost, mob XP and its quest bundle |
-| Professions | Time for gathering detours and loot, trainer visits, profession quests, gold |
+| Professions | Not planned: little XP, done on the side. Quests that need one are left out |
 | Target level | When to stop (usually 60) |
 | Risk tolerance | Highest mob level above the player we plan to fight (matters a lot for hardcore) |
 | Exclusions | No escort quests, avoid contested zones, and similar |

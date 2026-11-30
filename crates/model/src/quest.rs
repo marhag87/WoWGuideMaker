@@ -10,7 +10,6 @@ use crate::ids::QuestId;
 use crate::ids::SkillId;
 use crate::ids::SpellId;
 use crate::position::Position;
-use crate::profession::Profession;
 use crate::source::Sourced;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,21 +79,21 @@ pub enum Objective {
         count: Sourced<u16>,
     },
     /// Collect items. Each group member needs their own.
-    Collect {
-        item: ItemId,
-        count: Sourced<u16>,
-        /// Materials for raising this profession (cloth for First Aid), from the quest
-        /// corrections. Already done when the player has them on hand.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        materials_for: Option<Profession>,
-    },
+    Collect { item: ItemId, count: Sourced<u16> },
     /// Use a game object directly (no item involved).
     Interact {
         object: ObjectId,
         count: Sourced<u16>,
     },
-    /// Reach a location.
-    Explore { position: Position, radius: f32 },
+    /// Reach a location: an area to explore, or a hidden marker where something happens
+    /// (Valuable Vantages' three peaks, Andorhal's watchtowers).
+    Explore {
+        position: Position,
+        radius: f32,
+        /// The quest's item to use there (the Apothecary Vials placed on each peak).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<ItemId>,
+    },
     /// Take someone somewhere, or stand by them through their event (Escorting Erland,
     /// Defend Shakes O'Breen): they set off from the quest giver once the quest is accepted,
     /// at their own pace and with their own script, and on a busy server someone else may
@@ -118,9 +117,6 @@ pub enum Objective {
         item: Option<ItemId>,
         count: Sourced<u16>,
     },
-    /// Raise a profession to a skill level (Camping 101: Fishing needs Fishing 20). QuestieDB
-    /// doesn't have these; they come from the hand-made quest corrections.
-    Skill { profession: Profession, level: u16 },
     /// Cast a spell, wherever the character is: The Goddess Provides has a Night Elf cast
     /// Elune's Light and Shadowmeld. QuestieDB has the spell but not its name, so `text` is
     /// the quest's objective text, which names it ("Cast Elune's Light and Shadowmeld.").
@@ -143,7 +139,6 @@ impl Objective {
             Objective::Explore { .. }
             | Objective::Escort { .. }
             | Objective::Talk { .. }
-            | Objective::Skill { .. }
             | Objective::Cast { .. } => 1,
         }
     }
@@ -162,7 +157,6 @@ impl Objective {
             Objective::Explore { .. }
             | Objective::Escort { .. }
             | Objective::Talk { .. }
-            | Objective::Skill { .. }
             | Objective::Cast { .. } => false,
         }
     }
@@ -176,6 +170,15 @@ pub struct ObservedCount {
     /// Index in the dataset's objectives.
     pub objective: usize,
     pub count: u16,
+}
+
+/// A quest kept out of the dataset by hand: Forever has it, but it can't be done as QuestieDB
+/// describes it (`data/forever/hidden_quests.ron`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenQuest {
+    pub quest: QuestId,
+    /// Why, for the next person to read the list.
+    pub why: String,
 }
 
 /// Who may take the quest. Empty lists mean "anyone".
@@ -230,35 +233,6 @@ pub struct Rewards {
     /// Pick one.
     #[serde(default)]
     pub choice_items: Vec<ItemId>,
-    /// Pick one: books that teach a profession when used (A Humble Task's Mining for Dummies).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub profession_books: Vec<ProfessionBook>,
-}
-
-/// A quest reward item that teaches a profession when used.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfessionBook {
-    pub item: ItemId,
-    pub name: String,
-    pub profession: Profession,
-}
-
-/// Hand-made data for a quest that QuestieDB doesn't have (`data/forever/quest_corrections.ron`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QuestCorrection {
-    pub quest: QuestId,
-    /// Reward books to pick from that teach a profession.
-    #[serde(default)]
-    pub profession_books: Vec<ProfessionBook>,
-    /// An extra objective: raise this profession to this level.
-    #[serde(default)]
-    pub raise_skill: Option<(Profession, u16)>,
-    /// Materials the skill-up needs (item, count), collected before it.
-    #[serde(default)]
-    pub materials: Vec<(ItemId, u16)>,
-    pub source: crate::source::Source,
-    #[serde(default)]
-    pub note: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

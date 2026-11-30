@@ -43,12 +43,16 @@
    - ✅ Dungeons "now" (a guide for one dungeon alone) and along the way (its quests and chains
      picked up in passing, the run at the level of its quests): every quest for a dungeon and
      the chains leading there, then the run, then the hand-ins
-     ([planner.md](planner.md#dungeons)). The web page has "Dungeon now", a box per dungeon,
-     the minutes at a dungeon (an hour by default) and Boosted (no kill XP).
+     ([planner.md](planner.md#dungeons)). The web page has "Dungeons" (one now) and a box
+     per dungeon along the way; a run takes an hour. (Boosted runs and the minutes at a
+     dungeon were on the page once; the player dropped them: dungeon XP is "low enough to be
+     noise", and a re-plan fixes the rest.)
    - ✅ Picking which quests to do, each with its chain's XP and, once planned, its time and
      XP an hour; warnings for quests far from your level in "now".
    - ✅ Scarlet Monastery a wing at a time: each wing a dungeon of its own, a quest spanning
-     wings carried from run to run.
+     wings carried from run to run. Dire Maul, Blackrock Spire and Stratholme too.
+   - ✅ Every dungeon the group finder lists, Forever's own among them (The Drowned City,
+     Krol'dok Stronghold, Alcaz Prison, Blackmaw Hold, Shaper's Terrace), with a run (guesses).
 6. **Snapshots, re-planning, logging and calibration.** In progress; see
    [replanning.md](replanning.md).
    - ✅ `addon/WoWGuideMaker`: per-character snapshot, hearthstone position, known flight
@@ -75,8 +79,11 @@
    - ✅ Planning in a Web Worker; the dataset fetched with a content hash; Try again when it
      fails to load; OpenMap's licence shipped and linked.
    - ✅ A map of the guide beside its steps (lines, worked areas, markers; linked to the list),
-     over the world map art of the zones with steps, following the list as you scroll (or
-     showing every step).
+     over the world map art of the zones with steps, following the list (or showing every
+     step).
+   - ✅ The result in tabs: the Guide (figures, the guide strings as a grid of copy icons, where
+     to meet, the files) and Steps & map, built when opened and filling the window, the wheel
+     stepping through the list.
    - ✅ 1-60 plans, with a progress bar while planning and a step list that stays quick. The
      suggested target is 20, or 10 levels above the character when that's higher.
    - ⏳ Shareable settings URLs, static hosting.
@@ -108,7 +115,8 @@
      baseline.
    - ✅ Guides for a group: names in the Markdown guide; one RestedXP guide for the group,
      each character seeing its own steps (a guide each when two can't be told apart, and
-     for a split group's parts alone), guide strings to match.
+     for a split group's parts alone, which lead on to one guide together), guide strings to
+     match.
    - ✅ Snapshots per character: `wgm replan --snapshot` per account, calibration from every
      character's log.
    - ✅ The web app's list of characters, and copy buttons for the guide strings.
@@ -143,7 +151,8 @@
   or leave them for the planner to ignore?
 
 - **Standalone distribution.** Native shell around the web app, local server plus native
-  planner, or CLI only. Decide after milestone 7.
+  planner, or CLI only. Decide after milestone 7. gpui was tried and set aside (its browser
+  build needs nightly Rust); see [standalone-app.md](standalone-app.md).
 - **Wowhead tooltip coverage.** Does the tooltip JSON include quest XP and drop data for Forever?
   This decides how much of the saved-page workflow we need.
 - **Forever rule changes.** Mount level and cost, XP formulas, quest XP falloff, group bonus.

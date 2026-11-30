@@ -2,7 +2,7 @@
 
 Generates customizable leveling guides (RestedXP-style) for **World of Warcraft: Forever** from
 quest, mob and travel data, optimized for the player's own settings: group size, starting zone,
-dungeons, professions, class quests and similar.
+dungeons, class quests and similar.
 
 Ships as a hosted web app (Yew) and later a downloadable standalone application; packaging for
 the standalone app is not decided yet. Licensed GPL-3.0 ([LICENSE.md](LICENSE.md)). Every crate
@@ -93,11 +93,12 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   OpenMap addon is at `Interface/AddOns/OpenMap`. Both OpenMap flags are optional. Questie's
   quest blacklist (quests QuestieDB has that aren't in Forever, such as Season of Discovery's)
   is read from the `Questie` addon next to QuestieDB (`--questie-addon` for another). Hand-made
-  enclosures (mesas), travel spells (teleports, portals), which faction may take each boat,
-  zeppelin and airship, and dungeon runs (the kills of a full clear, and Scarlet Monastery's
-  wings) come from `data/forever/enclosures.ron`, `travel_spells.ron`,
-  `transport_factions.ron` and `dungeons.ron` by default, quest corrections and observed
-  objective counts from `quest_corrections.ron` and `objective_counts.ron`; run from the repo
+  enclosures (mesas), travel spells (teleports, portals), in-world portals (Rut'theran's up to
+  Darnassus), which faction may take each boat, zeppelin and airship, and dungeon runs (the
+  kills of a full clear, and the wings of Scarlet Monastery, Dire Maul, Blackrock Spire and
+  Stratholme) come from `data/forever/enclosures.ron`, `travel_spells.ron`, `portals.ron`,
+  `transport_factions.ron` and `dungeons.ron` by default, observed objective counts from
+  `objective_counts.ron`, quests kept out by hand from `hidden_quests.ron`; run from the repo
   root.
   SavedVariables are in `D:\Games\World of Warcraft\_forever_\WTF\Account\<ACCOUNT>\SavedVariables`.
 - **Simulate a route:** `cargo run --release -p cli -- simulate --dataset out/dataset.ron
@@ -153,8 +154,8 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   changed, and attach it for the reach test; build whole once the fix is right. `terrain survey
   --client .. --tiles X0_Y0 X1_Y1 [--builder]` maps how open the ground is.
 - **Web app:** `cargo run --release -p cli -- web-data --dataset out/dataset.ron --maps zones`
-  writes `crates/web/data/dataset.cbor` and the zone map art in `crates/web/data/maps/` (both
-  ignored by git; leave out `--maps` to keep the art already there; add `--navigation` to
+  writes `crates/web/data/dataset.cbor` (the worker's), `page.cbor` (the page's, without
+  navigation graphs) and the zone map art in `crates/web/data/maps/` (all ignored by git; leave out `--maps` to keep the art already there; add `--navigation` to
   keep the dataset's navigation graphs); then `trunk serve --release --port 8080`
   from `crates/web` (Trunk must run from that folder). Check it with
   `cargo clippy -p web --target wasm32-unknown-unknown -- -D warnings`.

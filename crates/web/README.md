@@ -37,34 +37,62 @@ cd crates\web; trunk build --release; cd ..\..
 cargo test -p e2e -- --ignored
 ```
 
-One scenario covers loading the data, planning, the map (a group per step, lines, areas, zone
-names, and selection both ways between list and map), the default target, a target of 60
-(the Plan button doesn't move), the progress shown while planning, the profession and
-camping checkboxes, both
-downloads (caught in the page and checked), the guide string, a pasted character string (a bad
-one and a good one, re-planned from), a second race, and skipping a quest (re-planned without
-it, kept across a reload, then unskipped). It also checks that the dataset is fetched with
-its hash, that OpenMap's licence is served, that the page keeps responding while the worker
-plans with the improvement pass, and (a second test) that a failed dataset load can be
-retried. Other scenarios cover dungeons (now and along the way, Scarlet Monastery's wings,
-run minutes and Boosted, picking quests), guides over 250 steps in parts, groups (copies, one
-guide for a Hunter and a Warrior, starting apart) and group quests. It takes about 3
+One scenario covers loading the data, the settings as redesigned (a Main card, no
+professions, no improvement toggle), planning, the tabs (Guide and Steps & map wait for a
+plan, a plan opens the Guide, a Skip re-plans in place), the Guide tab's figures and copy
+icons (the clipboard caught in the page), Steps & map (the page never scrolls, the step picked
+sits a quarter down the list, the wheel over the list and the map, Ctrl + wheel zooming, the
+keys, the last step reaching the line), the map (a group per step, lines, areas, zone names,
+and selection both ways between list and map), the default target, a target of 60 (the Plan
+button doesn't move), the progress shown while planning, both downloads (caught in the page and
+checked), the guide string, a pasted character string (a bad one and a good one with a
+surname, re-planned from), a second race, and skipping a quest (re-planned without it, kept
+across a reload, then unskipped). It also checks that the dataset
+is fetched with its hash, that OpenMap's licence is served, that the page keeps responding
+while the worker plans with the improvement pass, and (a second test) that a failed dataset
+load can be retried. After the first plan the page is opened with `?quick`, which plans
+without the improvement pass, for the tests alone. Other scenarios cover dungeons (the
+Dungeons goal and along the way, every level band shown whatever the target, Scarlet
+Monastery's wings, picking quests with their chains and follow-ups on hover), guides over 250
+steps in parts (a column each in the Guide's grid), groups (a row each, one guide for a Hunter
+and a Warrior, one character's steps alone, starting apart, where they meet and the one guide
+together across both rows, a full party of five in one row) and group quests. It takes about 3
 minutes.
 
 ## What it does
 
-- **Settings:** race (with its starting area), class, the rest of the group, target level,
-  highest quest level (your level by default; higher only when nothing else is left), how
-  strongly to prefer quests at your level, group quests (elites: on when there's more than one
-  character, until you change it), professions, Camping 101 recipes, dungeons ("Dungeon now"
-  for a guide of one dungeon alone, or "Dungeons along the way"; "Dungeon runs": minutes at a
-  dungeon and Boosted; each chosen dungeon's quests to tick), and whether to run the
-  improvement pass.
-- **Group:** for multiboxing or a static group, Add a character: its race (the first one's
-  faction), class and, optionally, its pasted character string. Everyone starts where the
-  first character is, unless "Start in their own zones" is ticked (then the page shows where
-  they meet). The group gets one guide when RestedXP can tell its characters apart, else a
-  guide each (see `docs/groups.md`).
+- **Settings** (`src/inputs.rs`, redesigned on a canvas with the player: "There is too much
+  text. A lot of it is obvious", so explanations are hover text), in panels:
+  - **Characters:** a card each, the main first with its Main badge, up to a full party of five
+    in one row ("Add a character" by the heading until then). A card has its race (the main's
+    faction for the others; a main of the other faction takes them along) and class, and
+    buttons: paste from the game (it reads the clipboard, and opens a box for Ctrl+V too), clear
+    a pasted character, remove. A pasted card shows the character's full name and level
+    (Forever's characters have surnames: "Bertram Greenfall"), its summary on hover.
+  - **Goal:** Level up (to a level) or Dungeons (a guide for one dungeon now, from where you
+    are, see docs/planner.md#dungeons).
+  - **Quests:** highest quest level (your level by default; higher only when nothing else is
+    left), how strongly to prefer quests at your level (None, Mild, Strong, Very strong), group
+    quests (elites: on when there's more than one character, until you change it). "Prefer
+    kill quests" was here for a day: it didn't avoid quests with items to collect (see
+    docs/planner.md).
+  - **Dungeons along the way** (leveling only): a box each, in bands by the group finder's
+    lowest level, all of them whatever the target level, so the page keeps its height (the
+    player: "I don't like the page changing height when you change target level").
+    Each ticked dungeon folds out its quests to tick: level, "chain first", "starts inside",
+    "follow-ups" (the names on hover), the XP; once planned, what it all took. For Dungeons,
+    the one dungeon's quests, with how far each is from your level.
+  - **Skipped quests** as pills, and the Plan button in a bar at the bottom of the window,
+    with planning's progress beside it.
+- The route is always improved (the improvement pass; the player: "it should always be on");
+  `?quick` in the address plans without it, for the browser tests. Professions and the run's
+  minutes and Boosted were dropped from the page; a run takes an hour.
+- **Group:** for multiboxing or a static group. New characters from different starting areas
+  each level alone from their own first and then meet (you can't do another race's first
+  quests; the page shows where they meet); same start, together; pasted characters start where
+  they are, all where the main is. The group gets one guide when RestedXP can tell its
+  characters apart, else a guide each; starting apart, a guide each alone, then one together
+  (see `docs/groups.md`).
 - **Flight paths:** a new character knows its home city's (a Tauren Thunder Bluff's, an Orc or
   Troll Orgrimmar's) and gets the others as the route passes a flight master ("Get the **Crossroads** flight path from **Devrak**"); flights only use those. A
   pasted character starts with the flight points it knows.
@@ -77,27 +105,68 @@ minutes.
 - **Long guides:** the step list is a component per row (`StepRow`), so picking or hovering a
   step re-renders only the rows it changes: about 20 ms per step on a 1-60 guide, against 50
   to 65 ms when every row re-rendered. The guide's props compare by pointer, so the page
-  doesn't compare a whole guide each time it re-renders.
+  doesn't compare a whole guide each time it re-renders. The map too has a component per step
+  (`map::StepOnMap`), each way drawn as a line per stretch of one kind (running, flying, ...)
+  rather than one per leg, and its markers sized by CSS from the map's `--unit` (user units per
+  pixel), so zooming, panning, hovering or picking a step redraws only the steps it changes
+  (the player: "Pressing 'Show all steps' on a large guide slowdowns the browser to near
+  unusability"). On a 1,032-step Tauren Hunter 1-40, showing all steps drew 12,133 lines and every hover, step or pan took 36 to 47 ms; now 705 lines, 8 to 19 ms, and "Show all steps" itself 78 ms instead of 244.
 - **Planning:** in a Web Worker (`src/bin/worker.rs`, built by Trunk; shared code in
   `src/planning.rs`), started as `worker.js?v=<build id>` (a hash of the sources, from
   `build.rs`) so a browser never runs a cached worker from another build. The worker loads the dataset and builds the simulator's
   world once, then plans each request; messages are CBOR. The page stays responsive and shows
   "Planning…" until the answer to the newest request arrives.
 - **Progress:** while it plans, the worker sends progress reports (`Response::Progress`, from
-  `planner::plan_with_progress`), and the page shows a bar under the Plan button with the
+  `planner::plan_with_progress`), and the page shows a bar beside the Plan button with the
   levels being planned, what the planner is doing (planning the route at level N, improving
   it pass N of 3, or taking quests along from earlier visits) and an estimated percentage.
   Only the newest request's reports are shown. A long plan (1-60) takes minutes, so this is
   how you know it's still going.
-- **Loading:** the dataset is fetched as `dataset.cbor?v=<hash>` (`build.rs` hashes the file),
-  so a cached dataset never meets a newer page. When the load fails, the page says why and
+- **Loading:** the page loads `page.cbor`, the dataset without the navigation graphs (only
+  planning needs them), so the settings and the dungeon list show without waiting for them;
+  with the graphs they took 1.5 s more to decode, at 80 MB. The worker loads the full
+  `dataset.cbor` on its own. Each is fetched as `<file>?v=<hash>` (`build.rs` hashes the
+  files), so a cached dataset never meets a newer page. When the load fails, the page says why and
   offers Try again.
 - **Credits:** the footer credits QuestieDB and OpenMap, and links OpenMap's MIT licence,
   which ships next to the page (`OpenMap-MIT.txt`, from `licenses/`).
-- **Route view:** every step with what to do, where, the predicted time, and mobs to kill on
-  the way, grouped by predicted level.
-- **Map** (`src/map.rs`), beside the steps, filling the rest of the window's width (the
-  guide spans the whole window; the steps are a column of at most 560 px) and its height: the route as SVG, north up, in world yards, from
+- **Tabs** (`src/main.rs`, the result redesigned on the canvas with the player: "a tab thing
+  for the steps/map view you can swap to and only generate it if the user clicks it"): Plan
+  (the settings), Guide and Steps & map, the last two waiting for a plan. Plan opens the Guide
+  once it's planned; a Skip re-plans in place, on Steps & map. The settings stay in the page
+  while another tab shows. Steps & map is built only once opened (a 1-60 guide has over 2,000
+  steps), then kept in the page, hidden on the other tabs, so coming back is instant (the
+  player: "There is a notable delay when you swap to Steps & map"): fixed under the header on
+  every tab and hidden with `content-visibility`, which keeps its layout (laying a 1-40
+  guide's rows out again took 130 ms; coming back now takes about 20 ms, the first opening
+  about 210). Its keys are off while hidden. It opens on the step last picked rather than scrolling down to it (the player: "Make
+  it start there without scrolling"); a new plan starts it from the first. The header is as
+  wide as the Plan tab's settings (1320 px, centred) on every tab, Steps & map too, with the
+  scrollbar's room kept whether a tab scrolls or not, so it stays put (the player: "The header
+  width should match the Plan tab, and stay when you switch to Guide or Steps & map").
+- **Guide tab** (`src/result.rs`): the plan's name, four figures (predicted time, levels,
+  quests, steps), then the guide strings as a grid: a row per guide (Everyone, the character
+  alone, or a row per character), a column per part headed by its levels ("Alone" over a split
+  group's parts alone), and a copy icon in each cell, ticked once copied (the hover text says
+  how to import it). Then where a group that started apart meets, and the files.
+- **Steps & map** (`src/result.rs`): the whole window, and the page never scrolls (the player:
+  "The steps/map should take up the rest of the page so that scrolling only selects the step,
+  no other movement"). Every step with what to do, where, the predicted time, and mobs to kill
+  on the way, grouped by predicted level, in a column of at most 560 px; the map fills the rest.
+  The step picked sits on a line a quarter down the list, so the steps before it show too, and
+  the list has room below its last step so every step can reach the line. The wheel moves one
+  step a notch anywhere in the view, over the list and the map alike (a trackpad's worth of
+  one, at most one step every 150 ms, so it never skips a step; the player: "make scroll always
+  step"); Ctrl + wheel zooms the map. The arrow keys step too, Page Up and Page Down ten, Home
+  and End to the ends (not while typing in a field). The view takes the keyboard when it opens
+  and whenever a key steps, so the tab's button, or a button clicked last, doesn't light up
+  with a focus ring. Clicking a step in the list or on the map
+  puts its row on the line. Above the list, "N of M", and for a group, "Steps for" shows
+  everyone's steps or one character's: the list and the map leave out the steps only others do
+  (each row and map step says who it is for, `export::Row::members`), the levels are that
+  character's, and the keys, the wheel and the map's buttons step through that character's
+  steps only.
+- **Map** (`src/map.rs`), beside the steps: the route as SVG, north up, in world yards, from
   `export::GuideMap`. Lines for the way to each step (running solid, flying dashed, boats
   dotted, hearthing dash-dot), dashed circles for the camps and spots each step worked, and a
   marker where each step ends, coloured by kind (accept, do, turn in, trainer or inn). Under
@@ -107,48 +176,48 @@ minutes.
   art shows its zone's shape and name itself, so outlines would only cut across it. Each zone's art paints some of the
   land around it, so the current step's zone is drawn on top, then the zones of the other steps
   shown, then the rest. Without the art, just the outlines.
-  Wheel to zoom, drag to pan, Fit; a tab per continent or separate map (Forever's Zephras
+  Ctrl + wheel to zoom, drag to pan, ± and Fit; a tab per continent or separate map (Forever's Zephras
   Isle) the route visits. It is there to check a generated guide at a glance, without
   loading it in the game.
-  - **Following the list** (the default): the step whose row is at the scroll line (96 px from
-    the top of the window, so it only moves once the list has reached the top and the map is
-    pinned in full view) is selected. The map shows it and the next 10 steps, fading ahead,
-    and glides to keep it in the middle; not every step has to be in view. It starts 1800
-    yards across and keeps the zoom you set (wheel, ±); Fit zooms to the steps ahead around
-    the current one. Over the list, the mouse wheel moves one step a notch (a trackpad's
-    worth of one, at most one step every 150 ms), so it never skips a step; above the first
-    step and below the last it scrolls the page. The left and right arrow keys step too (not
-    while typing in a field). Clicking a step in the list or on the map scrolls its row to the
-    line, so clicking and scrolling agree. The list has room below its last step (the window's
-    height less the line), so every step can reach the line.
+  - **Following the list** (the default): the map shows the step picked and the next 10
+    steps, fading ahead, and glides to keep it in the middle; not every step has to be in view.
+    It starts 5500 yards across the map's width (about a zone: Mulgore fills it), whatever the
+    map's shape, and keeps the zoom you set while following (Ctrl + wheel, ±, Fit) from step to
+    step and continent to continent; the browser keeps it, in yards across, for later plans and
+    visits (local storage). It was a square view once, which showed far more across when the
+    map became wider than tall (the player: "The default zoom level regressed"). Zooming the whole route ("Show all steps")
+    doesn't change it. Fit zooms to the steps ahead around the current one, and a continent's
+    tab shows the first step ahead there at that zoom.
   - **The current step** stands out: a bar above the map with its number and what to do, and
     ◀ ▶ to step back and forth; on the map, a pulsing ring, bright lines and areas, and its
     number and name beside it; in the list, a tinted row with a bar and its number in colour.
   - **Show all steps** (in the map's toolbar): the whole route at once (the spaghetti), with the clicked or hovered
     step highlighted; "Follow the list" goes back.
-- **Your character:** paste the string from the addon (`/wgm`, Copy my character); the page
-  re-plans from where you are, with race, class and progress from it.
+- **Your character:** paste the string from the addon (`/wgm`, Copy my character) into a
+  card; the page plans from where you are, with race, class and progress from it.
 - **Skipping quests:** each quest step has a Skip button: the quest is never planned (and
-  abandoned if it's in your log) and the page re-plans. Skipped quests are listed with the
-  settings, each with Unskip, and kept in the browser's local storage (`wgm.skip`).
+  abandoned if it's in your log) and the page re-plans. Skipped quests are listed under the
+  settings, each a pill whose cross plans it again, and kept in the browser's local storage (`wgm.skip`).
 - **Version:** the page shows the commit it was built from (`build.rs` sets `WGM_BUILD`; a
   `+` means uncommitted changes), and stamps it into the guide strings it makes, as
   `-- WoWGuideMaker web app <commit>` after `#version`. Guides from the page are named with
   it instead of `v1`: "Tauren Hunter 1-16 (from level 11) b9d50ff".
-- **Copy guide for the game:** the guide as a string for the addon's Import guide box, which
-  hands it to RestedXP. No files. A long guide (over 250 steps) is in parts, each a RestedXP
-  guide leading to the next, with a copy button per part ("Copy part 2 of 9: levels 14–19"):
-  import them one at a time, later parts when you get to them. A group gets one guide for
-  everyone (one button, to import in each character's game), or, when two characters can't be
-  told apart (or for a split group's parts alone), a guide per character with its own button
-  ("Copy Hunter 2's guide").
-- **Downloads:** Markdown, and the RestedXP addon as a stored (uncompressed) zip written by
-  `src/zip.rs`.
+- **Guide strings for the game** (the Guide tab's grid): each a string for the addon (right-click
+  its minimap button, Ctrl+V), which hands it to RestedXP. No files. A long guide (over 250
+  steps) is in parts, each a RestedXP guide leading to the next, a column each ("Copy part 2 of
+  9: levels 14–19" to screen readers): import them one at a time, later parts when you get to
+  them. A group gets one guide for everyone (one row, to import in each character's game), or,
+  when two characters can't be told apart (or for a split group's parts alone), a row per
+  character ("Copy Hunter 2's guide"). A split group's guides alone lead on to one guide
+  together for everyone, a cell across every row (see docs/groups.md).
+- **Files** (the Guide tab): Markdown, and the RestedXP addon as a stored (uncompressed) zip
+  written by `src/zip.rs`.
 
 ## Sizes
 
-- `dataset.cbor`: 6.8 MB, about 1.4 MB gzipped, without the navigation graphs; 82.3 MB with
-  all three (`wgm web-data --navigation`). Static hosts compress it.
+- `dataset.cbor` (the worker's): 6.8 MB, about 1.4 MB gzipped, without the navigation
+  graphs; 82.3 MB with all three (`wgm web-data --navigation`). Static hosts compress it.
+- `page.cbor` (the page's): always without the graphs, so 6.8 MB.
 - The app: about 1.5 MB of WebAssembly for the page, and 1.7 MB for the worker.
 
 ## Not yet

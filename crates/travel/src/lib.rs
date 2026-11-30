@@ -66,6 +66,10 @@ pub struct TravelParams {
     /// A portal: as a teleport, and everyone clicking it.
     #[serde(default = "default_portal_seconds")]
     pub portal_seconds: f32,
+    /// Stepping through an in-world portal (Rut'theran Village's up to Darnassus): no cast,
+    /// no waiting, only the loading screen.
+    #[serde(default = "default_world_portal_seconds")]
+    pub world_portal_seconds: f32,
 }
 
 fn default_teleport_seconds() -> f32 {
@@ -74,6 +78,11 @@ fn default_teleport_seconds() -> f32 {
 
 fn default_portal_seconds() -> f32 {
     30.0
+}
+
+/// Rut'theran Village's portal and Darnassus': about a second of loading screen, timed in game.
+fn default_world_portal_seconds() -> f32 {
+    1.0
 }
 
 /// Speed that builds up while moving: `step_bonus` more every `step_seconds`, up to
@@ -110,6 +119,7 @@ impl Default for TravelParams {
             plainsrunning: SpeedRamp::default(),
             teleport_seconds: default_teleport_seconds(),
             portal_seconds: default_portal_seconds(),
+            world_portal_seconds: default_world_portal_seconds(),
         }
     }
 }
@@ -354,6 +364,14 @@ impl Run {
     }
 }
 
+/// Whether a run may be a straight line where the map's navigation graph has no way. Maps
+/// without a graph always run straight (and through enclosures' exits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lines {
+    Allowed,
+    NotOverAGraph,
+}
+
 /// Hubs considered at each end of a query: the nearest few on the same map.
 const NEAR_HUBS: usize = 6;
 
@@ -426,18 +444,18 @@ impl Network {
             }
             let from = dock(transport.from, &mut hubs);
             let to = dock(transport.to, &mut hubs);
-            let crossing = transport
-                .from
-                .distance(&transport.to)
-                .map_or(params.transport_crossing, |distance| {
-                    distance / params.transport_speed
-                });
-            transport_edges.push((
-                from,
-                to,
-                params.transport_wait + crossing,
-                transport.route.clone(),
-            ));
+            let seconds = if transport.kind == model::TransportKind::Portal {
+                params.world_portal_seconds
+            } else {
+                let crossing = transport
+                    .from
+                    .distance(&transport.to)
+                    .map_or(params.transport_crossing, |distance| {
+                        distance / params.transport_speed
+                    });
+                params.transport_wait + crossing
+            };
+            transport_edges.push((from, to, seconds, transport.route.clone()));
         }
 
         let speed = params.run_speed
@@ -626,19 +644,31 @@ impl Network {
     /// traveller has one: over the navigation graph where there is one, else straight and
     /// through the exits of enclosures.
     pub fn run_time(&self, from: &Position, to: &Position) -> Option<f32> {
-        let (length, waiting) = self.run_way(from, to)?;
+        self.run_time_by(from, to, Lines::Allowed)
+    }
+
+    /// [`Network::run_time`], with or without straight lines where the map's graph has no way.
+    fn run_time_by(&self, from: &Position, to: &Position, lines: Lines) -> Option<f32> {
+        let (length, waiting) = self.run_way_by(from, to, lines)?;
         Some(self.seconds_for(length) + waiting)
     }
 
     /// The way on foot that [`Network::run_time`] times: its length in yards, and the
     /// seconds waited on it (elevators). For someone else's pace, an escorted NPC's.
     pub fn run_way(&self, from: &Position, to: &Position) -> Option<(f32, f32)> {
+        self.run_way_by(from, to, Lines::Allowed)
+    }
+
+    /// [`Network::run_way`]; with [`Lines::NotOverAGraph`], `None` where the map has a graph
+    /// and it has no way (for any piece of the run, through an enclosure's exits).
+    fn run_way_by(&self, from: &Position, to: &Position, lines: Lines) -> Option<(f32, f32)> {
         if let Some(walk) = self.walk_length(from, to) {
             return Some((walk.length, walk.riding));
         }
+        let line_allowed = |at: &Position| lines == Lines::Allowed || !self.has_graph(at.map);
         let (length, exits, mut waiting) = self.run_path(from, to)?;
         if exits.is_empty() {
-            return Some((length * self.params.winding, waiting));
+            return line_allowed(from).then_some((length * self.params.winding, waiting));
         }
         // Through an enclosure's exits (an elevator, a mesa's ramp): each piece between them
         // over the graph where it has a way, else straight and winding.
@@ -650,7 +680,8 @@ impl Network {
                     walked += walk.length;
                     waiting += walk.riding;
                 }
-                None => straight += at.distance(point)?,
+                None if line_allowed(&at) => straight += at.distance(point)?,
+                None => return None,
             }
             at = *point;
         }
@@ -789,6 +820,16 @@ impl Network {
         self.best(from, to).map(|(seconds, _)| seconds)
     }
 
+    /// [`Network::best_by`] over ways only, and only when nothing reaches that way, with
+    /// straight lines where a graph has no way: a run the graph can't find is never chosen
+    /// over a real way, however much shorter its line. Taking Darnassus' portal down to
+    /// Rut'theran Village and running a straight line up the trunk to Dolanaar (1,019 yards)
+    /// beat walking out of Darnassus.
+    fn best(&self, from: &Position, to: &Position) -> Option<(f32, Option<Via>)> {
+        self.best_by(from, to, Lines::NotOverAGraph)
+            .or_else(|| self.best_by(from, to, Lines::Allowed))
+    }
+
     /// Fastest route with its legs, or `None` when `to` can't be reached.
     pub fn route(&self, from: &Position, to: &Position) -> Option<Route> {
         let (seconds, via) = self.best(from, to)?;
@@ -917,14 +958,14 @@ impl Network {
     /// beats. The best way so far is then worked out for real, its far runs searched, until
     /// the best is all real: a quest on another continent, far from any hub there, costs a
     /// search or two, not one to each of its nearest hubs.
-    fn best(&self, from: &Position, to: &Position) -> Option<(f32, Option<Via>)> {
+    fn best_by(&self, from: &Position, to: &Position, lines: Lines) -> Option<(f32, Option<Via>)> {
         let mut direct = if self.searched_only_if_quicker(from, to) {
             Run::Floor(self.run_floor(from, to)?)
         } else {
-            Run::known(self.run_time(from, to))
+            Run::known(self.run_time_by(from, to, lines))
         };
         let mut starts: Vec<(usize, Run, bool)> = self
-            .near(from)
+            .near(from, lines)
             .into_iter()
             .map(|(hub, run)| (hub, run, false))
             .collect();
@@ -939,7 +980,7 @@ impl Network {
                     _ => None,
                 }),
         );
-        let mut ends = self.near(to);
+        let mut ends = self.near(to, lines);
         loop {
             // The best by what is known: running all the way first, a hub's way when quicker.
             let mut best: Option<(f32, Option<(usize, usize)>)> =
@@ -956,7 +997,7 @@ impl Network {
             match via {
                 None => match direct {
                     Run::Known(_) => return Some((seconds, None)),
-                    Run::Floor(_) => direct = Run::known(self.run_time(from, to)),
+                    Run::Floor(_) => direct = Run::known(self.run_time_by(from, to, lines)),
                 },
                 Some((start, end)) => {
                     let (i, to_hub, teleported) = starts[start];
@@ -972,10 +1013,12 @@ impl Network {
                         ));
                     }
                     if let Run::Floor(_) = to_hub {
-                        starts[start].1 = Run::known(self.run_time(from, &self.hubs[i].position));
+                        starts[start].1 =
+                            Run::known(self.run_time_by(from, &self.hubs[i].position, lines));
                     }
                     if let Run::Floor(_) = from_hub {
-                        ends[end].1 = Run::known(self.run_time(&self.hubs[j].position, to));
+                        ends[end].1 =
+                            Run::known(self.run_time_by(&self.hubs[j].position, to, lines));
                     }
                 }
             }
@@ -984,7 +1027,7 @@ impl Network {
 
     /// The nearest hubs on the same map, with the running time to them: worked out for those
     /// a short run away, a floor for those farther (see [`Network::best`]).
-    fn near(&self, position: &Position) -> Vec<(usize, Run)> {
+    fn near(&self, position: &Position, lines: Lines) -> Vec<(usize, Run)> {
         // Candidates by straight distance first, so only a few running times are worked out.
         let mut candidates: Vec<(usize, f32)> = self
             .hubs
@@ -1001,7 +1044,7 @@ impl Network {
                 if self.searched_only_if_quicker(position, hub) {
                     Some((index, Run::Floor(self.run_floor(position, hub)?)))
                 } else {
-                    Some((index, Run::Known(self.run_time(position, hub)?)))
+                    Some((index, Run::Known(self.run_time_by(position, hub, lines)?)))
                 }
             })
             .collect();
@@ -1194,6 +1237,37 @@ mod tests {
                 .legs
                 .iter()
                 .any(|leg| matches!(leg, Leg::Transport { .. }))
+        );
+    }
+
+    #[test]
+    fn a_portal_costs_its_loading_screen_not_a_wait() {
+        let mut data = model::fixture::thornvale();
+        // A portal from Brookmere's square to Highport's docks, 4,800 yards east.
+        let (square, docks) = (at(1400.0, 300.0), at(6000.0, 2000.0));
+        data.transports.push(model::Transport {
+            kind: model::TransportKind::Portal,
+            route: "Brookmere - Highport portal".to_owned(),
+            from: square,
+            to: docks,
+            faction: None,
+            faction_source: None,
+        });
+        let params = TravelParams::default();
+        let network = Network::new(&data, params, &traveller(FlightAccess::None));
+        let route = network.route(&square, &docks).expect("route");
+        assert!(
+            route
+                .legs
+                .iter()
+                .any(|leg| matches!(leg, Leg::Transport { route, .. } if route == "Brookmere - Highport portal")),
+            "{route:?}"
+        );
+        // Stepped straight through: no boat's wait, no crossing.
+        assert!(
+            (route.seconds - params.world_portal_seconds).abs() < 1.0,
+            "{} s",
+            route.seconds
         );
     }
 
@@ -1410,6 +1484,57 @@ mod tests {
             way.length / 7.0
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_way_through_a_portal_beats_a_straight_line_the_graph_has_no_way_for() {
+        use model::navigation::HALF_MAP;
+        // The nav tests' graph 30 times over, with nothing across the clusters' border: two
+        // islands, as Rut'theran Village and the top of Teldrassil are.
+        let mut graph = nav::tests::graph_scaled(30.0);
+        graph.edges.clear();
+        graph.edge_start = vec![0; graph.nodes.len() + 1];
+        let point = |south: f32, east: f32| {
+            Position::new(MapId(1), HALF_MAP - south * 30.0, HALF_MAP - east * 30.0)
+        };
+        // 1,500 yards apart in a straight line, one on each island.
+        let (from, to) = (point(25.0, 75.0), point(25.0, 125.0));
+        let mut data = model::fixture::thornvale();
+        data.navigation.push(std::rc::Rc::new(graph));
+        let walking = traveller(FlightAccess::None);
+        // No other way: the straight line it was, reported as one.
+        let network = Network::new(&data, TravelParams::default(), &walking);
+        let line = network
+            .route(&from, &to)
+            .expect("a straight line, as a last resort");
+        assert_eq!(line.straight.len(), 1, "{line:?}");
+        // A portal 1,500 yards south on each island: a real way about twice as long as the line.
+        data.transports.push(model::Transport {
+            kind: model::TransportKind::Portal,
+            route: "Island portal".to_owned(),
+            from: point(75.0, 75.0),
+            to: point(75.0, 125.0),
+            faction: None,
+            faction_source: None,
+        });
+        let network = Network::new(&data, TravelParams::default(), &walking);
+        let route = network.route(&from, &to).expect("through the portal");
+        assert!(route.straight.is_empty(), "{:?}", route.straight);
+        assert!(
+            route
+                .legs
+                .iter()
+                .any(|leg| matches!(leg, Leg::Transport { route, .. } if route == "Island portal")),
+            "{:?}",
+            route.legs
+        );
+        assert!(
+            route.seconds > line.seconds,
+            "{} vs {}",
+            route.seconds,
+            line.seconds
+        );
+        assert_eq!(network.time(&from, &to), Some(route.seconds));
     }
 
     #[test]

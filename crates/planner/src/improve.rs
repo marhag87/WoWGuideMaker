@@ -16,7 +16,6 @@ use std::collections::BTreeSet;
 
 use model::DungeonId;
 use model::Position;
-use model::Profession;
 use model::QuestId;
 use model::TaxiNodeId;
 use sim::ActiveQuest;
@@ -106,7 +105,7 @@ pub(crate) fn improve(
         must_reach: before
             .last()
             .is_some_and(|end| group::lowest_level(end) >= options.target_level),
-        // Training and professions learned by the time the route reaches the target: moves may
+        // Training and flight paths got by the time the route reaches the target: moves may
         // not push them past it. They give no XP, so the time to the target alone would always
         // prefer that, and the steps after the target are cut.
         errands: Errands::at_target(&before, options.target_level),
@@ -167,9 +166,23 @@ impl Search<'_, '_> {
         region_end: usize,
         slack: Option<f32>,
     ) -> bool {
-        let Some(state) = self.before.get(changed) else {
+        let Some(time) = self.judge(&moved, changed, region_end, slack) else {
             return false;
         };
+        self.keep(moved, changed, time);
+        true
+    }
+
+    /// The time to the target of `moved`, as [`Search::attempt_within`] judges it, when it
+    /// would be kept.
+    fn judge(
+        &self,
+        moved: &[Step],
+        changed: usize,
+        region_end: usize,
+        slack: Option<f32>,
+    ) -> Option<f32> {
+        let state = self.before.get(changed)?;
         let limit = match slack {
             Some(slack) => self.best + slack,
             None => self.best - MIN_GAIN,
@@ -192,24 +205,25 @@ impl Search<'_, '_> {
                 current: self.best,
             }),
         };
-        let Some(done) = finish(
+        let done = finish(
             self.simulator,
             state.clone(),
             &moved[changed..],
             self.options,
             &bounds,
-        ) else {
-            return false;
-        };
+        )?;
         let late = match slack {
             Some(_) => done.time > limit,
             None => done.time >= limit,
         };
-        if late || !self.errands.kept(&moved, changed, &done) {
-            return false;
-        }
+        (!late && self.errands.kept(moved, changed, &done)).then_some(done.time)
+    }
+
+    /// Make `moved` the current route, reaching the target in `time`; nothing before `changed`
+    /// differs.
+    fn keep(&mut self, moved: Vec<Step>, changed: usize, time: f32) {
         self.steps = moved;
-        self.best = done.time;
+        self.best = time;
         // Nothing before `changed` moved: replay from there only.
         self.before.truncate(changed + 1);
         let from = self.before[changed].clone();
@@ -223,6 +237,27 @@ impl Search<'_, '_> {
         if cut_after_target(&mut self.steps, &self.before, self.options.target_level) {
             self.before.truncate(self.steps.len() + 1);
         }
+    }
+
+    /// Move the step at `index` back to whichever of `places` (each before that step of the
+    /// current route) reaches the target soonest, when it is no more than `slack` later than
+    /// now. The first of `places` wins a tie. Returns whether it moved.
+    fn move_to_best(&mut self, index: usize, places: &[usize], slack: f32) -> bool {
+        let mut best: Option<(f32, usize, Vec<Step>)> = None;
+        for &to in places {
+            let mut moved = self.steps.clone();
+            let step = moved.remove(index);
+            moved.insert(to, step);
+            if let Some(time) = self.judge(&moved, to, index + 1, Some(slack))
+                && best.as_ref().is_none_or(|(fastest, ..)| time < *fastest)
+            {
+                best = Some((time, to, moved));
+            }
+        }
+        let Some((time, to, moved)) = best else {
+            return false;
+        };
+        self.keep(moved, to, time);
         true
     }
 
@@ -375,7 +410,8 @@ impl Search<'_, '_> {
     /// A finished quest is handed in the first time the route stands at its ender, as a player
     /// does, rather than kept for a later visit (Dalar's Analysis, held 23 minutes though Dalar
     /// stood a few yards from its giver). Each hand-in goes back to the earliest such stay, of
-    /// the first `LONG_MOVE_VISITS`, where everyone who hands it in there has it done; it stays
+    /// the first `LONG_MOVE_VISITS`, where everyone who hands it in there has it done, at the
+    /// stay's fastest place for it (see [`stay_places`]); it stays
     /// when the route is still valid and reaches the target at most `PICK_UP_SLACK` later.
     /// Returns whether any hand-in moved.
     fn hand_in_early(&mut self) -> bool {
@@ -410,13 +446,13 @@ impl Search<'_, '_> {
                             .is_some_and(|distance| distance <= reach)
                     })
             };
-            let done = |state: &State| {
-                at_ender(state)
-                    && handing.iter().all(|&member| {
-                        state.members[member].has(id)
-                            && self.simulator.is_complete_for(state, member, id)
-                    })
+            let ready = |state: &State| {
+                handing.iter().all(|&member| {
+                    state.members[member].has(id)
+                        && self.simulator.is_complete_for(state, member, id)
+                })
             };
+            let done = |state: &State| at_ender(state) && ready(state);
             let visits = if handing.is_empty() {
                 Vec::new()
             } else {
@@ -425,10 +461,8 @@ impl Search<'_, '_> {
                 })
             };
             for to in visits {
-                let mut moved = self.steps.clone();
-                let turn_in = moved.remove(index);
-                moved.insert(to, turn_in);
-                if self.attempt_within(moved, to, index + 1, Some(PICK_UP_SLACK)) {
+                let places = stay_places(&self.before, to, index, done, ready);
+                if self.move_to_best(index, &places, PICK_UP_SLACK) {
                     moved_any = true;
                     break;
                 }
@@ -441,7 +475,8 @@ impl Search<'_, '_> {
     /// The player's rule: a quest the route takes anyway is picked up the first time the route
     /// stands at its giver with it on offer, rather than fetched later (The Decrepit Ferry, on
     /// offer when The Dead Fields was handed in at its giver). Each accept goes back to the
-    /// earliest such stay, of the first `LONG_MOVE_VISITS`, where everyone who takes it there
+    /// earliest such stay, of the first `LONG_MOVE_VISITS`, at its fastest place for it (see
+    /// [`stay_places`]), where everyone who takes it there
     /// could already, with room in their quest logs (`sim::simulator::QUEST_LOG_SIZE`) all the way to where
     /// it was; it stays when the route is still valid and reaches the target at most
     /// `PICK_UP_SLACK` later. Returns whether any accept moved.
@@ -477,12 +512,12 @@ impl Search<'_, '_> {
                             .is_some_and(|distance| distance <= reach)
                     })
             };
-            let on_offer = |state: &State| {
-                at_giver(state)
-                    && takers
-                        .iter()
-                        .all(|&member| self.simulator.can_accept_for(state, member, id))
+            let offered = |state: &State| {
+                takers
+                    .iter()
+                    .all(|&member| self.simulator.can_accept_for(state, member, id))
             };
+            let on_offer = |state: &State| at_giver(state) && offered(state);
             let room = |state: &State| {
                 takers
                     .iter()
@@ -497,13 +532,9 @@ impl Search<'_, '_> {
                 })
             };
             for to in visits {
-                if !self.before[to..=index].iter().all(room) {
-                    continue;
-                }
-                let mut moved = self.steps.clone();
-                let accept = moved.remove(index);
-                moved.insert(to, accept);
-                if self.attempt_within(moved, to, index + 1, Some(PICK_UP_SLACK)) {
+                let mut places = stay_places(&self.before, to, index, on_offer, offered);
+                places.retain(|&place| self.before[place..=index].iter().all(room));
+                if self.move_to_best(index, &places, PICK_UP_SLACK) {
                     moved_any = true;
                     break;
                 }
@@ -512,6 +543,29 @@ impl Search<'_, '_> {
         }
         moved_any
     }
+}
+
+/// Where a step moved back to the stay that starts at `to` (from `index`, later) may go: before
+/// any step of the stay (while `here` holds), and before the step that arrives there when
+/// `ready` holds before it, so the way in passes the NPC first. Not just the stay's first step:
+/// two accepts moved back to Zoram'gar each went first, whichever moved last ahead of the
+/// other, and the route went from Marukai on the platform down to Karang Amakkar and back up to
+/// Mitsuwa, after flying in past Karang. The first place the route stands there comes first, so
+/// it wins a tie (see [`Search::move_to_best`]).
+fn stay_places(
+    states: &[State],
+    to: usize,
+    index: usize,
+    here: impl Fn(&State) -> bool,
+    ready: impl Fn(&State) -> bool,
+) -> Vec<usize> {
+    let mut places: Vec<usize> = (to..index).take_while(|&at| here(&states[at])).collect();
+    if let Some(arrival) = to.checked_sub(1)
+        && ready(&states[arrival])
+    {
+        places.push(arrival);
+    }
+    places
 }
 
 /// The first step of each stay (consecutive states where `here` holds) in `states`, the first
@@ -585,7 +639,7 @@ fn runs(
 fn is_errand(step: &Step) -> bool {
     matches!(
         step,
-        Step::Train(_) | Step::Learn(_) | Step::FlightPath(_) | Step::Abandon(_)
+        Step::Train(_) | Step::FlightPath(_) | Step::Abandon(_)
     )
 }
 
@@ -595,7 +649,7 @@ fn is_errand(step: &Step) -> bool {
 pub(crate) fn trailing_errands(steps: &[Step]) -> usize {
     steps
         .iter()
-        .take_while(|step| matches!(step, Step::Train(_) | Step::Learn(_) | Step::FlightPath(_)))
+        .take_while(|step| matches!(step, Step::Train(_) | Step::FlightPath(_)))
         .count()
 }
 
@@ -618,7 +672,6 @@ pub(crate) fn cut_after_target(steps: &mut Vec<Step>, before: &[State], target: 
 #[derive(Debug, Clone)]
 struct Done {
     trained_level: u8,
-    professions: BTreeSet<Profession>,
     flights: BTreeSet<TaxiNodeId>,
 }
 
@@ -629,7 +682,6 @@ impl Done {
             .iter()
             .map(|character| Self {
                 trained_level: character.trained_level,
-                professions: character.professions.clone(),
                 flights: character.flights.clone(),
             })
             .collect()
@@ -637,9 +689,7 @@ impl Done {
 
     /// Whether this has done at least what `then` had.
     fn covers(&self, then: &Self) -> bool {
-        self.trained_level >= then.trained_level
-            && self.professions.is_superset(&then.professions)
-            && self.flights.is_superset(&then.flights)
+        self.trained_level >= then.trained_level && self.flights.is_superset(&then.flights)
     }
 }
 
@@ -681,7 +731,7 @@ struct Finished {
 }
 
 /// The step index (in the replayed steps) at which the target level was reached, with the
-/// training, professions and flight paths each character had done by then.
+/// training and flight paths each character had done by then.
 struct Reached {
     index: usize,
     done: Vec<Done>,
@@ -896,7 +946,7 @@ fn in_order(log: &[ActiveQuest], any_order: bool) -> Vec<&ActiveQuest> {
 }
 
 /// Whether a replayed state is back on the current route: the same place, and for everyone the
-/// same level, XP, quests, progress, training, professions and flight points, whatever the time.
+/// same level, XP, quests, progress, training and flight points, whatever the time.
 /// With `any_order`, the quests in the logs may be in another order. Killed spawns aren't
 /// compared (they only matter until they respawn).
 fn rejoined(state: &State, reference: &State, any_order: bool) -> bool {
@@ -924,8 +974,6 @@ fn rejoined(state: &State, reference: &State, any_order: bool) -> bool {
             && same_log
             && character.completed == other.completed
             && character.trained_level == other.trained_level
-            && character.professions == other.professions
-            && character.skills == other.skills
             && character.flights == other.flights
     };
     state.away.map(|away| away.member) == reference.away.map(|away| away.member)
@@ -976,8 +1024,6 @@ mod tests {
                     flights: FlightAccess::None,
                     start_level: 5,
                     rested: 0,
-                    professions: Default::default(),
-                    materials_on_hand: Default::default(),
                 },
                 Position::new(MapId(0), 400.0, 400.0),
             ),
@@ -1036,8 +1082,6 @@ mod tests {
                     flights: FlightAccess::None,
                     start_level: 3,
                     rested: 0,
-                    professions: Default::default(),
-                    materials_on_hand: Default::default(),
                 },
                 abbey,
             ),
@@ -1092,8 +1136,6 @@ mod tests {
                     flights: FlightAccess::None,
                     start_level: 3,
                     rested: 0,
-                    professions: Default::default(),
-                    materials_on_hand: Default::default(),
                 },
                 brookmere,
             ),
@@ -1152,8 +1194,6 @@ mod tests {
                     flights: FlightAccess::None,
                     start_level: 3,
                     rested: 0,
-                    professions: Default::default(),
-                    materials_on_hand: Default::default(),
                 },
                 abbey,
             ),
@@ -1195,6 +1235,65 @@ mod tests {
     }
 
     #[test]
+    fn a_quest_picked_up_when_passing_goes_where_the_walk_is_shortest() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(
+            &world,
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 3,
+                    rested: 0,
+                },
+                Position::new(MapId(0), 400.0, 400.0),
+            ),
+            TimeModel::default(),
+        );
+        let mut start = simulator.start();
+        start.position = Position::new(MapId(0), 400.0, 1000.0);
+        // From the south, the way in passes Marshal Hale (400, 400) and stops 50 yards past
+        // him, then goes on north. Word from Brookmere, taken from him on a later visit, goes
+        // back to the first: on the way in, not 50 yards back after arriving and out again
+        // (as Karang Amakkar, passed coming up from Zoram'gar's flight master, came after
+        // Marukai on the platform).
+        let word = QuestId(90015);
+        let at = |x, y| Step::GoTo(Position::new(MapId(0), x, y));
+        let steps = vec![
+            at(400.0, 350.0),
+            at(400.0, 0.0),
+            at(400.0, 400.0),
+            Step::Accept(word),
+            Step::TurnIn(word),
+        ];
+        let options = PlanOptions {
+            target_level: 10,
+            improve_window: 0,
+            ..PlanOptions::default()
+        };
+        let improved = improve(
+            &simulator,
+            &start,
+            steps.clone(),
+            &options,
+            Moves::All,
+            &mut |_, _| {},
+        );
+        assert_eq!(
+            improved,
+            [
+                Step::Accept(word),
+                steps[0].clone(),
+                steps[1].clone(),
+                steps[2].clone(),
+                Step::TurnIn(word),
+            ]
+        );
+    }
+
+    #[test]
     fn a_finished_quest_is_handed_in_the_first_time_its_ender_is_passed() {
         let data = model::fixture::thornvale();
         let world = World::new(&data);
@@ -1207,8 +1306,6 @@ mod tests {
                     flights: FlightAccess::None,
                     start_level: 3,
                     rested: 0,
-                    professions: Default::default(),
-                    materials_on_hand: Default::default(),
                 },
                 Position::new(MapId(0), 400.0, 400.0),
             ),
@@ -1274,8 +1371,6 @@ mod tests {
                     flights: FlightAccess::None,
                     start_level: 2,
                     rested: 0,
-                    professions: Default::default(),
-                    materials_on_hand: Default::default(),
                 },
                 Position::new(MapId(0), 400.0, 400.0),
             ),
@@ -1333,8 +1428,6 @@ mod tests {
                     flights: FlightAccess::None,
                     start_level: 1,
                     rested: 0,
-                    professions: Default::default(),
-                    materials_on_hand: Default::default(),
                 },
                 abbey,
             ),

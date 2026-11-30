@@ -1,5 +1,9 @@
 //! `wgm web-data`: the dataset in the compact form the web app loads (CBOR), and optionally
 //! the zone map images its guide map draws under the route.
+//!
+//! Two files: `dataset.cbor` for the planning worker, and `page.cbor` next to it for the
+//! page, without the navigation graphs. The page only shows settings (dungeons, quest names),
+//! and decoding the graphs (most of the 82 MB) held up its dungeon list for 1.5 s.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -28,7 +32,7 @@ pub struct WebDataArgs {
     #[arg(long)]
     dataset: PathBuf,
     /// Where to write it, usually `crates/web/data/dataset.cbor` (not committed: it is
-    /// derived from QuestieDB).
+    /// derived from QuestieDB). The page's copy goes next to it as `page.cbor`.
     #[arg(long, default_value = "crates/web/data/dataset.cbor")]
     out: PathBuf,
     /// A folder of zone map images, `Zone_<area id>_<Zone_Name>_<InternalName>.png`, each the
@@ -58,6 +62,22 @@ pub fn run(args: WebDataArgs) -> Result<(), Box<dyn Error>> {
         args.out.display(),
         bytes.len() as f64 / 1_000_000.0
     );
+    // The page's copy: the same without the navigation graphs, which only planning needs.
+    let page = folder.join(PAGE_FILE);
+    let page_bytes = if dataset.navigation.is_empty() {
+        bytes
+    } else {
+        dataset.navigation.clear();
+        let mut light = Vec::new();
+        ciborium::into_writer(&dataset, &mut light)?;
+        light
+    };
+    write(&page, &page_bytes)?;
+    println!(
+        "wrote {} ({:.1} MB)",
+        page.display(),
+        page_bytes.len() as f64 / 1_000_000.0
+    );
     let maps = folder.join("maps");
     create_dir_all(&maps)?;
     match &args.maps {
@@ -68,6 +88,9 @@ pub fn run(args: WebDataArgs) -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+/// The page's dataset file, next to the worker's.
+const PAGE_FILE: &str = "page.cbor";
 
 /// A zone name as file names and the dataset both can spell it: "Un'Goro Crater" and
 /// "UnGoro_Crater" are both `ungorocrater`.

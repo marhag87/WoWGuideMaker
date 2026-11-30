@@ -41,6 +41,9 @@ pub struct MapStep {
     pub areas: Vec<WorkArea>,
     /// The zone the step ends in (as the guide's zone percentages name it).
     pub zone: Option<UiMapId>,
+    /// The characters the step is for, as in [`crate::Row::members`].
+    #[serde(default)]
+    pub members: Vec<usize>,
 }
 
 /// What a step is, for its marker.
@@ -49,7 +52,7 @@ pub enum MarkKind {
     Accept,
     Complete,
     TurnIn,
-    /// Class training, learning a profession, setting the hearthstone.
+    /// Class training, a flight path, setting the hearthstone.
     Service,
     /// Hearthing, abandoning, going somewhere.
     Other,
@@ -68,7 +71,7 @@ pub enum LegKind {
     Fly,
     /// A boat, zeppelin or airship.
     Sail,
-    /// The hearthstone, or a teleport or portal: a jump.
+    /// The hearthstone, or a teleport or portal (a mage's, or one in the world): a jump.
     Hearth,
 }
 
@@ -115,10 +118,17 @@ impl Guide<'_> {
                         }
                     }
                     Ride::Transport {
-                        from: start, to, ..
+                        route,
+                        from: start,
+                        to,
                     } => {
                         leg(*start, LegKind::Run, &mut from);
-                        leg(*to, LegKind::Sail, &mut from);
+                        let kind = if self.transport_kind(route) == model::TransportKind::Portal {
+                            LegKind::Hearth
+                        } else {
+                            LegKind::Sail
+                        };
+                        leg(*to, kind, &mut from);
                     }
                     // A teleport jumps, like the hearthstone, from wherever the group is.
                     Ride::Teleport { to, .. } => leg(*to, LegKind::Hearth, &mut from),
@@ -146,9 +156,7 @@ impl Guide<'_> {
                     Step::Accept(_) => MarkKind::Accept,
                     Step::Complete(_) | Step::Dungeon(_) => MarkKind::Complete,
                     Step::TurnIn(_) => MarkKind::TurnIn,
-                    Step::Train(_) | Step::Learn(_) | Step::FlightPath(_) | Step::SetHearth(_) => {
-                        MarkKind::Service
-                    }
+                    Step::Train(_) | Step::FlightPath(_) | Step::SetHearth(_) => MarkKind::Service,
                     // (`inner` has unwrapped steps done alone.)
                     Step::Hearth | Step::GoTo(_) | Step::Abandon(_) | Step::Alone(..) => {
                         MarkKind::Other
@@ -162,6 +170,7 @@ impl Guide<'_> {
                     .dataset
                     .zone_at(&report.position)
                     .map(|(zone, ..)| zone.id),
+                members: self.members_of(report),
             });
         }
         GuideMap {
@@ -247,8 +256,6 @@ mod tests {
                 flights: FlightAccess::All, // Level 5 for the long turn-in.
                 start_level: 5,
                 rested: 0,
-                professions: Default::default(),
-                materials_on_hand: Default::default(),
             },
             Position::new(MapId(0), 400.0, 400.0),
         );

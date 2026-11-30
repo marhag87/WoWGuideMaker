@@ -168,23 +168,35 @@ pub fn area_to_ui_map(source: &str) -> Result<BTreeMap<u16, u32>, LuaError> {
     Ok(base)
 }
 
-/// Reads `Zones/instanceIdToAreaId.lua`: instance map id → AreaTable id, for matching
-/// OpenMap's dungeon entrances (by instance) to QuestieDB's dungeons (by area). The table names
-/// most areas `ZoneDB.zoneIDs.NAME`; their numbers come from `src/corrections/enum/zones.lua`
-/// (`constants.zoneIDs = { NAME = id, ... }`) and replace the names before reading.
-pub fn instance_areas(instances: &str, zone_ids: &str) -> Result<BTreeMap<u16, u16>, LuaError> {
-    let small = |value: &Value| lua::int(value).and_then(|id| u16::try_from(id).ok());
+/// Reads `src/corrections/enum/zones.lua`: QuestieDB's names for areas
+/// (`constants.zoneIDs = { NAME = id, ... }`).
+pub fn zone_ids(source: &str) -> Result<BTreeMap<String, u16>, LuaError> {
     let mut names = BTreeMap::new();
-    for assignment in lua_literal::assignments(zone_ids)? {
+    for assignment in lua_literal::assignments(source)? {
         if assignment.target != "constants.zoneIDs" {
             continue;
         }
         for (name, id) in lua::pairs(&assignment.value) {
-            if let (Some(name), Some(id)) = (lua::text(&name), small(id)) {
+            if let (Some(name), Some(id)) = (
+                lua::text(&name),
+                lua::int(id).and_then(|id| u16::try_from(id).ok()),
+            ) {
                 names.insert(name.into_owned(), id);
             }
         }
     }
+    Ok(names)
+}
+
+/// Reads `Zones/instanceIdToAreaId.lua`: instance map id → AreaTable id, for matching
+/// OpenMap's dungeon entrances (by instance) to QuestieDB's dungeons (by area). The table names
+/// most areas `ZoneDB.zoneIDs.NAME`; their numbers come from [`zone_ids`] and replace the
+/// names before reading.
+pub fn instance_areas(
+    instances: &str,
+    names: &BTreeMap<String, u16>,
+) -> Result<BTreeMap<u16, u16>, LuaError> {
+    let small = |value: &Value| lua::int(value).and_then(|id| u16::try_from(id).ok());
     const NAMED: &str = "ZoneDB.zoneIDs.";
     let mut source = String::with_capacity(instances.len());
     let mut rest = instances;
@@ -213,6 +225,91 @@ pub fn instance_areas(instances: &str, zone_ids: &str) -> Result<BTreeMap<u16, u
         }
     }
     Ok(found)
+}
+
+/// The area QuestieDB names like a dungeon the group finder lists, for instances
+/// `instanceIdToAreaId.lua` lacks (Forever's own: The Drowned City is `THE_DROWNED_CITY`). Names
+/// match ignoring case, punctuation and a leading "The" ("Shaper's Terrace" is
+/// `THE_SHAPERS_TERRACE`, "Krol'dok Stronghold" `KROLDOK_STRONGHOLD`, not the zone
+/// `KROL_DOK_STRONGHOLD`). `None` unless exactly one area matches.
+pub fn area_by_name(name: &str, names: &BTreeMap<String, u16>) -> Option<u16> {
+    let wanted = name_key(name);
+    let mut found = names
+        .iter()
+        .filter(|(other, _)| name_key(other) == wanted)
+        .map(|(_, &id)| id);
+    let area = found.next()?;
+    found.all(|other| other == area).then_some(area)
+}
+
+/// A name in QuestieDB's form: words in capitals joined by `_`, apostrophes dropped, no leading
+/// "THE".
+fn name_key(name: &str) -> String {
+    let mut key = String::with_capacity(name.len());
+    for c in name.chars().filter(|&c| c != '\'') {
+        if c.is_ascii_alphanumeric() {
+            key.push(c.to_ascii_uppercase());
+        } else if !key.is_empty() && !key.ends_with('_') {
+            key.push('_');
+        }
+    }
+    let key = key.trim_end_matches('_');
+    key.strip_prefix("THE_").unwrap_or(key).to_owned()
+}
+
+/// Reads `Zones/subZoneToParentZone.lua`: sub-area → the area it is part of (Dire Maul's
+/// Gordok Commons → Dire Maul). The override table wins.
+pub fn sub_zones(source: &str) -> Result<BTreeMap<u16, u16>, LuaError> {
+    let mut base = BTreeMap::new();
+    let mut overrides = BTreeMap::new();
+    for assignment in lua_literal::assignments(source)? {
+        let into = match assignment.target.as_str() {
+            "ZoneDB.private.subZoneToParentZone" => &mut base,
+            "ZoneDB.private.subZoneToParentZoneOverride" => &mut overrides,
+            _ => continue,
+        };
+        let Some(text) = lua::text(&assignment.value) else {
+            continue;
+        };
+        for (area, parent) in lua::pairs(&lua_literal::returned(&text)?) {
+            let small = |value: &Value| lua::int(value).and_then(|id| u16::try_from(id).ok());
+            if let (Some(area), Some(parent)) = (small(&area), small(parent)) {
+                into.insert(area, parent);
+            }
+        }
+    }
+    base.extend(overrides);
+    Ok(base)
+}
+
+/// Folds the dungeons `dungeons.lua` lists that are part of another one it lists into that one,
+/// as more of its areas: Dire Maul's six areas (each listed as a "Dire Maul" of its own) into
+/// Dire Maul, Stratholme's Gauntlet into Stratholme. Returns the areas folded.
+pub fn fold_sub_dungeons(
+    dungeons: &mut BTreeMap<u16, Dungeon>,
+    sub_zones: &BTreeMap<u16, u16>,
+) -> Vec<u16> {
+    let parts: Vec<(u16, u16)> = dungeons
+        .keys()
+        .filter_map(|&area| {
+            let parent = *sub_zones.get(&area)?;
+            (parent != area && dungeons.contains_key(&parent)).then_some((area, parent))
+        })
+        .collect();
+    for &(area, parent) in &parts {
+        let Some(part) = dungeons.remove(&area) else {
+            continue;
+        };
+        let Some(whole) = dungeons.get_mut(&parent) else {
+            continue;
+        };
+        for area in std::iter::once(area).chain(part.alt_areas) {
+            if area != parent && !whole.alt_areas.contains(&area) {
+                whole.alt_areas.push(area);
+            }
+        }
+    }
+    parts.into_iter().map(|(area, _)| area).collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -320,8 +417,75 @@ mod tests {
                 [2959] = 16544, -- City of Dalaran
             }
         "#;
-        let found = instance_areas(instances, zones)?;
+        let found = instance_areas(instances, &zone_ids(zones)?)?;
         assert_eq!(found, BTreeMap::from([(33, 209), (43, 718), (2959, 16544)]));
+        Ok(())
+    }
+
+    #[test]
+    fn finds_an_area_by_the_group_finders_name() {
+        let names = BTreeMap::from([
+            ("THE_DROWNED_CITY".to_owned(), 16550),
+            ("THE_SHAPERS_TERRACE".to_owned(), 16667),
+            ("THE_SHAPERS_TERRACE_FOREVER".to_owned(), 16985),
+            ("KROLDOK_STRONGHOLD".to_owned(), 16842),
+            ("KROL_DOK_STRONGHOLD".to_owned(), 17780),
+            ("BLACKMAW_HOLD".to_owned(), 16554),
+            ("TWIN_A".to_owned(), 1),
+            ("THE_TWIN_A".to_owned(), 2),
+        ]);
+        assert_eq!(area_by_name("The Drowned City", &names), Some(16550));
+        assert_eq!(area_by_name("Shaper's Terrace", &names), Some(16667));
+        assert_eq!(area_by_name("Krol'dok Stronghold", &names), Some(16842));
+        assert_eq!(area_by_name("Blackmaw Hold", &names), Some(16554));
+        // Two areas answer to it: none.
+        assert_eq!(area_by_name("Twin A", &names), None);
+        assert_eq!(area_by_name("Alcaz Prison", &names), None);
+    }
+
+    #[test]
+    fn folds_a_dungeons_parts_into_it() -> TestResult {
+        let source = r#"
+            ZoneDB.private.subZoneToParentZoneOverride = [[return {
+                [10001] = 2017, -- Stratholme - The Gauntlet
+            }]]
+            ZoneDB.private.subZoneToParentZone = [[return {
+                [10022] = 2557, -- Dire Maul - Gordok Commons
+                [10026] = 2557, -- Dire Maul - Warpwood Quarter
+                [10001] = 85,
+                [6454] = 85, -- Deathknell -> Tirisfal Glades
+            }]]
+        "#;
+        let sub_zones = sub_zones(source)?;
+        assert_eq!(sub_zones[&10001], 2017);
+        let dungeon = |area: u16, name: &str| {
+            (
+                area,
+                Dungeon {
+                    area,
+                    name: name.to_owned(),
+                    alt_areas: Vec::new(),
+                    parent_zone: 357,
+                    entrances: Vec::new(),
+                },
+            )
+        };
+        let mut dungeons = BTreeMap::from([
+            dungeon(2557, "Dire Maul"),
+            dungeon(10022, "Dire Maul"),
+            dungeon(10026, "Dire Maul"),
+            dungeon(2017, "Stratholme"),
+            dungeon(10001, "Stratholme"),
+            dungeon(718, "Wailing Caverns"),
+        ]);
+        let folded = fold_sub_dungeons(&mut dungeons, &sub_zones);
+        assert_eq!(folded, [10001, 10022, 10026]);
+        assert_eq!(
+            dungeons.keys().copied().collect::<Vec<_>>(),
+            [718, 2017, 2557]
+        );
+        assert_eq!(dungeons[&2557].alt_areas, [10022, 10026]);
+        assert_eq!(dungeons[&2017].alt_areas, [10001]);
         Ok(())
     }
 

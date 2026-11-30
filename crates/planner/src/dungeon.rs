@@ -531,10 +531,7 @@ fn only_inside(world: &World<'_>, dungeon: &model::Dungeon, objective: &Objectiv
                     ItemSource::Vendor { .. } => false,
                 })
         }),
-        Objective::Explore { .. }
-        | Objective::Escort { .. }
-        | Objective::Skill { .. }
-        | Objective::Cast { .. } => false,
+        Objective::Explore { .. } | Objective::Escort { .. } | Objective::Cast { .. } => false,
     }
 }
 

@@ -31,8 +31,6 @@ fn member(level: u8) -> Member {
         flights: FlightAccess::All,
         start_level: level,
         rested: 0,
-        professions: Default::default(),
-        materials_on_hand: Default::default(),
     }
 }
 
@@ -405,6 +403,16 @@ fn quest_mobs_on_the_way_are_killed_en_route() -> TestResult {
         .ok_or("wolves killed on the way")?;
     assert!(wolves.kills >= 3, "{wolves:?}");
     assert_eq!(wolves.objectives, vec![(q(90002), 0)]);
+    // Where each was, for a guide's step at them: wolf spawns, on the one run (no rides).
+    let den = &data.npc(NpcId(90120)).ok_or("wolves")?.spawns;
+    assert_eq!(wolves.spots.len(), wolves.kills as usize);
+    assert!(
+        wolves
+            .spots
+            .iter()
+            .all(|(ride, at)| *ride == 0 && den.contains(at)),
+        "{wolves:?}"
+    );
     let progress = state.main().log[0].progress[0];
     assert!((progress - wolves.kills as f32).abs() < 1e-3, "{progress}");
     assert!(through.xp_gained > 0);
@@ -564,64 +572,22 @@ fn wolves(report: &crate::StepReport) -> u32 {
 }
 
 #[test]
-fn profession_quests_need_the_profession_learned() -> TestResult {
+fn quests_needing_a_profession_are_never_taken() -> TestResult {
     let mut data = thornvale();
-    // Brother Tomas also teaches Mining; Welcome to Thornvale needs it and rewards a book.
-    let tomas = data.npcs.get_mut(&NpcId(90105)).ok_or("Brother Tomas")?;
-    tomas.services.push(model::Service::ProfessionTrainer(
-        model::Profession::Mining.skill(),
-    ));
+    // Welcome to Thornvale needs Mining here. Professions aren't planned: they give little XP
+    // and are done on the side.
     let welcome = data.quests.get_mut(&q(90001)).ok_or("Welcome")?;
     welcome.requirements.skill = Some(model::SkillRequirement {
-        skill: model::Profession::Mining.skill(),
+        skill: model::SkillId(186),
         min: 1,
     });
-    welcome.rewards.profession_books = vec![model::ProfessionBook {
-        item: model::ItemId(1),
-        name: "Skinning for Beginners".to_owned(),
-        profession: model::Profession::Skinning,
-    }];
     let world = World::new(&data);
-    let sim = Simulator::new(
-        &world,
-        Settings::solo(
-            Member {
-                professions: [model::Profession::Mining, model::Profession::Skinning].into(),
-                ..member(1)
-            },
-            ABBEY,
-        ),
-        TimeModel::default(),
-    );
+    let sim = simulator(&world, settings(ABBEY, 1));
     let mut state = sim.start();
     assert!(matches!(
         sim.step(&mut state, &Step::Accept(q(90001))),
         Err(StepError::MissingProfession { .. })
     ));
-    assert_eq!(
-        sim.profession_trainers(&state, &Default::default()),
-        vec![NpcId(90105)]
-    );
-    sim.step(&mut state, &Step::Learn(NpcId(90105)))?;
-    assert!(
-        state
-            .main()
-            .professions
-            .contains(&model::Profession::Mining)
-    );
-    assert_eq!(
-        sim.step(&mut state, &Step::Learn(NpcId(90105))),
-        Err(StepError::NothingToLearn(NpcId(90105)))
-    );
-    sim.step(&mut state, &Step::Accept(q(90001)))?;
-    sim.step(&mut state, &Step::TurnIn(q(90001)))?;
-    assert!(
-        state
-            .main()
-            .professions
-            .contains(&model::Profession::Skinning),
-        "learned from the reward book"
-    );
     Ok(())
 }
 
@@ -678,7 +644,6 @@ fn a_snapshot_restores_progress_and_reports_differences() -> TestResult {
                 time_left: Some(100.0),
             },
         ],
-        professions: [(model::Profession::Mining, 1)].into(),
         ..Snapshot::default()
     };
     let restored = sim.restore(&snapshot);
@@ -693,12 +658,6 @@ fn a_snapshot_restores_progress_and_reports_differences() -> TestResult {
         state.main().log[1]
     );
     assert!(state.main().completed.contains(&q(90001)));
-    assert!(
-        state
-            .main()
-            .professions
-            .contains(&model::Profession::Mining)
-    );
     assert_eq!(restored.counts.len(), 1);
     assert_eq!(
         (restored.counts[0].dataset, restored.counts[0].game),
@@ -768,61 +727,6 @@ fn spread_out_mobs_are_hunted_camp_by_camp() -> TestResult {
     assert_eq!(report.waypoints.len(), 4, "{:?}", report.waypoints);
     // Waiting at one pair would take 3 respawns of 60 s at least; roaming is quicker.
     assert!(report.seconds < 8.0 * 60.0, "{}", report.seconds);
-    Ok(())
-}
-
-#[test]
-fn skill_objectives_take_time_and_materials_can_be_on_hand() -> TestResult {
-    use model::Profession;
-
-    let mut data = thornvale();
-    // Welcome to Thornvale needs Linen-like cloth (Kobold Candles stand in) and First Aid 20.
-    let welcome = data.quests.get_mut(&q(90001)).ok_or("Welcome")?;
-    welcome.objectives = vec![
-        model::Objective::Collect {
-            item: model::ItemId(90304),
-            count: model::Sourced::new(5, model::Source::Manual),
-            materials_for: Some(Profession::FirstAid),
-        },
-        model::Objective::Skill {
-            profession: Profession::FirstAid,
-            level: 20,
-        },
-    ];
-    let world = World::new(&data);
-    let run = |on_hand: bool| -> Result<(f32, u32), String> {
-        let sim = Simulator::new(
-            &world,
-            Settings::solo(
-                Member {
-                    materials_on_hand: if on_hand {
-                        [Profession::FirstAid].into()
-                    } else {
-                        Default::default()
-                    },
-                    ..member(1)
-                },
-                ABBEY,
-            ),
-            TimeModel::default(),
-        );
-        let mut state = sim.start();
-        state.main_mut().professions.insert(Profession::FirstAid);
-        sim.step(&mut state, &Step::Accept(q(90001)))
-            .map_err(|e| e.to_string())?;
-        let report = sim
-            .step(&mut state, &Step::Complete(q(90001)))
-            .map_err(|e| e.to_string())?;
-        assert_eq!(state.main().skills.get(&Profession::FirstAid), Some(&20));
-        Ok((report.seconds, report.kills))
-    };
-    let (farmed, kills) = run(false)?;
-    let (on_hand, no_kills) = run(true)?;
-    assert!(kills > 0, "candles are farmed from kobolds");
-    assert_eq!(no_kills, 0, "nothing to farm with the materials on hand");
-    // 19 skill points at the default 30 s each, either way.
-    assert!(on_hand >= 19.0 * 30.0, "{on_hand}");
-    assert!(farmed > on_hand, "{farmed} vs {on_hand}");
     Ok(())
 }
 
@@ -936,7 +840,7 @@ fn people_to_talk_to_are_visited_nearest_first() -> TestResult {
     sim.step(&mut state, &Step::Accept(rounds))?;
     let report = sim.step(&mut state, &Step::Complete(rounds))?;
     assert_eq!(report.position, Position::new(MapId(0), 1400.0, 300.0));
-    let order = crate::talk_order(
+    let order = crate::visit_order(
         &data,
         data.quest(rounds).ok_or("Abbey Rounds")?,
         ABBEY,
@@ -1237,6 +1141,67 @@ fn drops_are_only_killed_for_who_still_needs_them() -> TestResult {
 }
 
 #[test]
+fn an_item_needed_once_drops_for_everyone() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    // The Bandit Captain's Seal: one each, a quarter of the bandits drop it.
+    let kills = |settings: Settings| -> Result<u32, StepError> {
+        let sim = simulator(&world, settings);
+        let mut state = sim.start();
+        for character in &mut state.members {
+            character.completed.insert(q(90033));
+        }
+        sim.step(&mut state, &Step::Accept(q(90035)))?;
+        let report = sim.step(&mut state, &Step::Complete(q(90035)))?;
+        assert!(sim.is_complete(&state, q(90035)));
+        assert!(
+            state
+                .members
+                .iter()
+                .all(|character| character.has(q(90035)))
+        );
+        Ok(report.kills)
+    };
+    let solo = kills(settings(ABBEY, 6))?;
+    let both = kills(pair(ABBEY, 6))?;
+    assert!(solo >= 3, "{solo} kills for a quarter chance");
+    assert!(
+        both.abs_diff(solo) <= 1,
+        "{both} kills for two, {solo} alone"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_quest_starting_drop_mostly_drops_for_everyone() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    // Folded Plans start Mysterious Plans: 8% of the bandits drop them.
+    let kills = |settings: Settings| -> Result<u32, StepError> {
+        let sim = simulator(&world, settings);
+        let mut state = sim.start();
+        let report = sim.step(&mut state, &Step::Accept(q(90019)))?;
+        assert!(
+            state
+                .members
+                .iter()
+                .all(|character| character.has(q(90019)))
+        );
+        Ok(report.kills)
+    };
+    let solo = kills(settings(ABBEY, 5))?;
+    let both = kills(pair(ABBEY, 5))?;
+    // A pair needs 1 + 0.25 of them, not 2.
+    let expected = solo as f32 * (1.0 + (1.0 - TimeModel::default().starter_for_all));
+    assert!(
+        (both as f32 - expected).abs() <= 2.0,
+        "{both} kills for two, {solo} alone"
+    );
+    assert!(both < 2 * solo - 2, "{both} kills for two, {solo} alone");
+    Ok(())
+}
+
+#[test]
 fn each_character_uses_its_own_quest_object() -> TestResult {
     let data = thornvale();
     let world = World::new(&data);
@@ -1529,10 +1494,30 @@ fn one_goes_off_alone_until_everyone_hearths() -> TestResult {
         ),
         Err(StepError::Apart(1))
     );
-    // The hearth brings everyone home.
-    sim.step(&mut state, &Step::Hearth)?;
+    // The hearth brings everyone home. The warrior waits at the inn, so only the mage hearths
+    // back and the warrior keeps its hearthstone (the player: "It was a split with the mage,
+    // who should teleport and then hearth back"); the way back without it is the mage's.
+    let before = state.time;
+    let report = sim.step(&mut state, &Step::Hearth)?;
     assert_eq!(state.away, None);
     assert_eq!(state.position, BROOKMERE);
+    let took_part: Vec<bool> = report.members.iter().map(|m| m.took_part).collect();
+    assert_eq!(took_part, [false, true]);
+    assert!(
+        state.members[0].hearth_ready_at <= before,
+        "the warrior's is ready"
+    );
+    assert!(
+        state.members[1].hearth_ready_at > state.time,
+        "the mage's cools down"
+    );
+    assert!(
+        report
+            .run_instead_seconds
+            .is_some_and(|seconds| seconds > 60.0),
+        "from Highport: {:?}",
+        report.run_instead_seconds
+    );
 
     // Alone, a step alone is just the step.
     let solo = simulator(&world, Settings::solo(mage, BROOKMERE));
@@ -1596,17 +1581,14 @@ fn a_dungeon_run_does_whats_inside_and_takes_the_quests_its_drops_start() -> Tes
 }
 
 #[test]
-fn a_boosted_run_gives_the_quests_but_no_kill_xp() -> TestResult {
+fn a_run_takes_the_minutes_a_plan_sets() -> TestResult {
     let data = thornvale();
     let world = World::new(&data);
-    let boosted = Settings {
-        dungeon_runs: crate::DungeonRuns {
-            minutes: 25.0,
-            boosted: true,
-        },
+    let quick = Settings {
+        dungeon_runs: crate::DungeonRuns { minutes: 25.0 },
         ..pair(ABBEY, 6)
     };
-    let sim = simulator(&world, boosted);
+    let sim = simulator(&world, quick);
     let mut state = sim.start();
     for step in [
         Step::Accept(q(90029)),
@@ -1619,12 +1601,9 @@ fn a_boosted_run_gives_the_quests_but_no_kill_xp() -> TestResult {
     // The way there and the 25 minutes set.
     assert!(report.seconds > 1500.0, "{}", report.seconds);
     assert!(report.seconds < 1800.0, "{}", report.seconds);
-    assert_eq!(report.kills, 0);
-    assert!(report.members.iter().all(|member| member.xp_gained == 0));
-    assert!(
-        sim.is_complete(&state, q(90030)),
-        "the boss's kill still counts"
-    );
+    assert!(report.kills > 0);
+    assert!(report.members.iter().all(|member| member.xp_gained > 0));
+    assert!(sim.is_complete(&state, q(90030)), "the boss's kill counts");
     Ok(())
 }
 

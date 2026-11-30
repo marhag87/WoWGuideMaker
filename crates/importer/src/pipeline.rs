@@ -29,6 +29,7 @@ pub mod files {
     pub const AREA_TO_UI_MAP: &str = "support/Forever/Zones/areaIdToUiMapId.lua";
     pub const DUNGEONS: &str = "support/Forever/Zones/dungeons.lua";
     pub const INSTANCE_AREAS: &str = "support/Forever/Zones/instanceIdToAreaId.lua";
+    pub const SUB_ZONES: &str = "support/Forever/Zones/subZoneToParentZone.lua";
     pub const ZONE_IDS: &str = "src/corrections/enum/zones.lua";
 
     /// Relative to the Questie addon folder.
@@ -60,6 +61,7 @@ pub struct Sources {
     pub area_to_ui_map: String,
     pub dungeons: String,
     pub instance_areas: String,
+    pub sub_zones: String,
     pub zone_ids: String,
     /// Optional: Questie's quest blacklist, for the quests not in Forever that QuestieDB still
     /// has (Season of Discovery's). Without it, every QuestieDB quest may be planned.
@@ -71,13 +73,17 @@ pub struct Sources {
     /// Hand-made class travel spells (teleports, portals), from
     /// `data/forever/travel_spells.ron`.
     pub travel_spells: Vec<model::TravelSpell>,
-    /// Hand-made quest data QuestieDB lacks, from `data/forever/quest_corrections.ron`.
-    pub corrections: Vec<model::QuestCorrection>,
     /// Which faction may take each transport route, from
     /// `data/forever/transport_factions.ron`.
     pub transport_factions: Vec<model::TransportFaction>,
+    /// Hand-made in-world portals (Rut'theran Village's up to Darnassus), from
+    /// `data/forever/portals.ron`.
+    pub portals: Vec<model::WorldPortal>,
     /// Objective counts the game reported, from `data/forever/objective_counts.ron`.
     pub counts: Vec<model::ObservedCount>,
+    /// Quests kept out by hand, as Questie's blacklist keeps out its own, from
+    /// `data/forever/hidden_quests.ron`.
+    pub hidden_quests: Vec<model::HiddenQuest>,
     /// Hand-made dungeon runs (time, kills), from `data/forever/dungeons.ron`.
     pub dungeon_runs: Vec<model::DungeonCorrection>,
 }
@@ -105,6 +111,58 @@ pub struct Imported {
     pub issues: Vec<Issue>,
 }
 
+/// The dungeons the group finder lists (OpenMap's instances, from the game's tables) that
+/// QuestieDB's `dungeons.lua` lacks: Forever's own, The Drowned City or Blackmaw Hold. When
+/// `instanceIdToAreaId.lua` lacks the instance too, its area is the one QuestieDB names like it
+/// ([`support::area_by_name`]); QuestieDB files the dungeon's quests under that area. A dungeon
+/// is added for an area no dungeon has, named as the group finder names it; its entrance is
+/// OpenMap's. Returns the dungeons added and the instances whose area wasn't found.
+pub fn group_finder_dungeons(
+    openmap: &openmap::OpenMapData,
+    zone_names: &BTreeMap<String, u16>,
+    instance_areas: &mut BTreeMap<u16, u16>,
+    dungeons: &mut BTreeMap<u16, support::Dungeon>,
+) -> (Vec<String>, Vec<String>) {
+    let mut added = Vec::new();
+    let mut unmatched = Vec::new();
+    for wing in openmap
+        .instances
+        .iter()
+        .flat_map(|instance| &instance.wings)
+    {
+        let area = match instance_areas.get(&wing.map) {
+            Some(&area) => area,
+            None => match support::area_by_name(&wing.name, zone_names) {
+                Some(area) => {
+                    instance_areas.insert(wing.map, area);
+                    area
+                }
+                None => {
+                    unmatched.push(format!("{} ({})", wing.name, wing.map));
+                    continue;
+                }
+            },
+        };
+        let known = dungeons
+            .values()
+            .any(|dungeon| dungeon.area == area || dungeon.alt_areas.contains(&area));
+        if !known {
+            dungeons.insert(
+                area,
+                support::Dungeon {
+                    area,
+                    name: wing.name.clone(),
+                    alt_areas: Vec::new(),
+                    parent_zone: 0,
+                    entrances: Vec::new(),
+                },
+            );
+            added.push(wing.name.clone());
+        }
+    }
+    (added, unmatched)
+}
+
 /// Sets each transport's faction from the hand-made routes, in order: both directions, or
 /// the one arriving on a map. Returns the routes no transport matches (misspelt, or gone
 /// from the data).
@@ -130,6 +188,34 @@ pub fn set_transport_factions(
     unknown
 }
 
+/// Add each hand-made in-world portal as a transport ([`model::TransportKind::Portal`]), its
+/// spots on the zone maps turned into world positions. Returns the routes with a zone map the
+/// dataset doesn't have, which are left out.
+pub fn add_portals(dataset: &mut model::Dataset, portals: &[model::WorldPortal]) -> Vec<String> {
+    let mut unknown = Vec::new();
+    for portal in portals {
+        let world = |spot: &model::ZoneSpot| {
+            dataset
+                .zones
+                .get(&spot.zone)
+                .map(|zone| zone.world(spot.at[0], spot.at[1]))
+        };
+        let (Some(from), Some(to)) = (world(&portal.from), world(&portal.to)) else {
+            unknown.push(portal.route.clone());
+            continue;
+        };
+        dataset.transports.push(model::Transport {
+            kind: model::TransportKind::Portal,
+            route: portal.route.clone(),
+            from,
+            to,
+            faction: portal.faction,
+            faction_source: Some(portal.source),
+        });
+    }
+    unknown
+}
+
 pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
     let support_error = |file| move |source| ImportError::Support { file, source };
     let raw = RawQuestieDb::from_toc(&sources.toc)?;
@@ -140,9 +226,15 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
         .map_err(support_error(files::ITEM_DROPS))?;
     let area_to_ui_map = support::area_to_ui_map(&sources.area_to_ui_map)
         .map_err(support_error(files::AREA_TO_UI_MAP))?;
-    let dungeons = support::dungeons(&sources.dungeons).map_err(support_error(files::DUNGEONS))?;
-    let instance_areas = support::instance_areas(&sources.instance_areas, &sources.zone_ids)
+    let mut dungeons =
+        support::dungeons(&sources.dungeons).map_err(support_error(files::DUNGEONS))?;
+    let zone_names =
+        support::zone_ids(&sources.zone_ids).map_err(support_error(files::ZONE_IDS))?;
+    let mut instance_areas = support::instance_areas(&sources.instance_areas, &zone_names)
         .map_err(support_error(files::INSTANCE_AREAS))?;
+    let sub_zones =
+        support::sub_zones(&sources.sub_zones).map_err(support_error(files::SUB_ZONES))?;
+    let folded = support::fold_sub_dungeons(&mut dungeons, &sub_zones);
     let dump = dump::parse(&sources.dump)?;
     let blacklist = sources
         .quest_blacklist
@@ -161,6 +253,12 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
         })
         .transpose()
         .map_err(ImportError::OpenMap)?;
+    let (added, unmatched) = openmap
+        .as_ref()
+        .map(|openmap| {
+            group_finder_dungeons(openmap, &zone_names, &mut instance_areas, &mut dungeons)
+        })
+        .unwrap_or_default();
 
     let (dataset, report) = convert::convert(&convert::Inputs {
         openmap: openmap.as_ref(),
@@ -173,14 +271,19 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
         instance_areas: &instance_areas,
         dungeon_runs: &sources.dungeon_runs,
         dump: &dump,
-        corrections: &sources.corrections,
         hidden: &blacklist
             .as_ref()
             .map(|blacklist| blacklist.hidden.clone())
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into_iter()
+            .chain(sources.hidden_quests.iter().map(|hidden| hidden.quest.0))
+            .collect(),
     });
     let mut dataset = dataset;
     let mut report = report;
+    report.dungeons_folded = folded.len();
+    report.dungeons_added = added;
+    report.instances_unmatched = unmatched;
     if let Some(blacklist) = blacklist {
         report.blacklist_read = true;
         report.blacklist_not_understood = blacklist.not_understood;
@@ -189,6 +292,7 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
     dataset.travel_spells.clone_from(&sources.travel_spells);
     report.unknown_transport_routes =
         set_transport_factions(&mut dataset, &sources.transport_factions);
+    report.unknown_portal_zones = add_portals(&mut dataset, &sources.portals);
     for observed in &sources.counts {
         let applied = dataset
             .quests
@@ -234,5 +338,58 @@ impl fmt::Display for IssueSummary<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::openmap::OpenMapData;
+    use crate::openmap::OpenMapInstance;
+    use crate::openmap::OpenMapSpot;
+    use crate::openmap::OpenMapWing;
+
+    #[test]
+    fn a_dungeon_questie_lacks_comes_from_the_group_finder() {
+        let wing = |map: u16, name: &str| OpenMapWing {
+            map,
+            name: name.to_owned(),
+            raid: false,
+            min_level: 35,
+            max_level: 42,
+        };
+        let openmap = OpenMapData {
+            instances: vec![OpenMapInstance {
+                at: OpenMapSpot::Zone(1434, 0.213, 0.278),
+                wings: vec![
+                    wing(2970, "The Drowned City"),
+                    wing(43, "Wailing Caverns"),
+                    wing(3333, "Nowhere Known"),
+                ],
+            }],
+            ..OpenMapData::default()
+        };
+        let names = BTreeMap::from([
+            ("THE_DROWNED_CITY".to_owned(), 16550),
+            ("WAILING_CAVERNS".to_owned(), 718),
+        ]);
+        let mut instance_areas = BTreeMap::from([(43, 718)]);
+        let mut dungeons = BTreeMap::from([(
+            718,
+            support::Dungeon {
+                area: 718,
+                name: "Wailing Caverns".to_owned(),
+                alt_areas: Vec::new(),
+                parent_zone: 17,
+                entrances: Vec::new(),
+            },
+        )]);
+        let (added, unmatched) =
+            group_finder_dungeons(&openmap, &names, &mut instance_areas, &mut dungeons);
+        assert_eq!(added, ["The Drowned City"]);
+        assert_eq!(unmatched, ["Nowhere Known (3333)"]);
+        assert_eq!(instance_areas.get(&2970), Some(&16550));
+        assert_eq!(dungeons[&16550].name, "The Drowned City");
+        assert_eq!(dungeons.len(), 2);
     }
 }

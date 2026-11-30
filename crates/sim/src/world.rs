@@ -204,10 +204,7 @@ impl<'a> World<'a> {
                     ItemSource::Vendor { .. } => false,
                 })
             }),
-            Objective::Explore { .. }
-            | Objective::Escort { .. }
-            | Objective::Skill { .. }
-            | Objective::Cast { .. } => false,
+            Objective::Explore { .. } | Objective::Escort { .. } | Objective::Cast { .. } => false,
         }
     }
 
