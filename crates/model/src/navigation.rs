@@ -275,11 +275,20 @@ pub struct Pruned {
     pub spots: usize,
 }
 
+/// A point located on the graph: its cluster, the sample spot it uses there, and its straight
+/// distance to that spot.
+pub type LocatedPoint = (u32, u32, f32);
+
 /// What routing over the graph has worked out, kept for the next query.
 #[derive(Default)]
 pub struct NavMemo {
     /// Ways searched, by pair of sample spots.
     pub ways: HashMap<(u64, u64), SpotWay>,
+    /// Points located on the graph, by their exact coordinates (`f32::to_bits`): the cluster
+    /// and sample spot each uses and its distance from it, `None` off the graph. A plan asks
+    /// the same few thousand points again and again (403 million walks between 283,049 pairs of
+    /// ends on a 1-60), and finding a point's spot looks round its cluster each time.
+    pub ends: HashMap<(u32, u32), Option<LocatedPoint>>,
     /// Per node, which island of the graph it's on (nodes joined by edges either way).
     pub islands: Option<Vec<u32>>,
     /// Per node, whether a main part of the graph reaches it, and whether it reaches one

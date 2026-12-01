@@ -17,11 +17,14 @@ pub use nav::Reach;
 pub use nav::Walk;
 pub use nav::describe as walk_describe;
 pub use nav::length as walk_length;
+pub use nav::prepare as prepare_graph;
 pub use nav::reach as walk_reach;
 pub use nav::way as walk_way;
 pub use nav::way_cost as walk_cost;
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use model::Dataset;
@@ -342,7 +345,13 @@ pub struct Network {
     /// any number of connections. A connecting flight is one hub-to-hub step (`Edge::Fly`),
     /// so it pays `flight_overhead` once, not once per hop.
     flight_next: Vec<Vec<Option<usize>>>,
+    /// [`Network::near`]'s answers, by the point's map and exact coordinates and whether
+    /// straight lines may stand in: a plan asks for the same points' hubs again and again.
+    near: RefCell<HashMap<NearKey, Vec<(usize, Run)>>>,
 }
+
+/// A point's map, its coordinates' bits, and whether straight lines may stand in.
+type NearKey = (u16, u32, u32, bool);
 
 /// A run's time in [`Network::best`]: worked out, or its floor until it is.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -533,6 +542,7 @@ impl Network {
             next: Vec::new(),
             direct: Vec::new(),
             flight_next: Vec::new(),
+            near: RefCell::default(),
         };
         let hubs = &network.hubs;
         let n = hubs.len();
@@ -1028,6 +1038,22 @@ impl Network {
     /// The nearest hubs on the same map, with the running time to them: worked out for those
     /// a short run away, a floor for those farther (see [`Network::best`]).
     fn near(&self, position: &Position, lines: Lines) -> Vec<(usize, Run)> {
+        let key = (
+            position.map.0,
+            position.x.to_bits(),
+            position.y.to_bits(),
+            lines == Lines::Allowed,
+        );
+        if let Some(found) = self.near.borrow().get(&key) {
+            return found.clone();
+        }
+        let found = self.find_near(position, lines);
+        self.near.borrow_mut().insert(key, found.clone());
+        found
+    }
+
+    /// [`Network::near`], worked out.
+    fn find_near(&self, position: &Position, lines: Lines) -> Vec<(usize, Run)> {
         // Candidates by straight distance first, so only a few running times are worked out.
         let mut candidates: Vec<(usize, f32)> = self
             .hubs

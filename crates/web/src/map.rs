@@ -732,7 +732,7 @@ pub fn guide_map_view(props: &MapProps) -> Html {
     let art = art.into_iter().map(|(zone, bounds)| {
         html! {
             <image class="zone-art" data-zone={zone.id.0.to_string()}
-                href={format!("maps/{}.jpg?v={}", zone.id.0, web::planning::MAPS_HASH)}
+                href={web::planning::map_art(&format!("{}.jpg", zone.id.0))}
                 x={bounds.x.to_string()}
                 y={bounds.y.to_string()} width={bounds.width.to_string()}
                 height={bounds.height.to_string()} preserveAspectRatio="none" />

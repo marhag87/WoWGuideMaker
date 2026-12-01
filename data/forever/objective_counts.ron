@@ -1,5 +1,25 @@
 [
     (
+        quest: 216,
+        objective: 0,
+        count: 12,
+    ),
+    (
+        quest: 216,
+        objective: 1,
+        count: 12,
+    ),
+    (
+        quest: 1087,
+        objective: 0,
+        count: 4,
+    ),
+    (
+        quest: 1087,
+        objective: 1,
+        count: 4,
+    ),
+    (
         quest: 99108,
         objective: 0,
         count: 3,

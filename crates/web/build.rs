@@ -7,6 +7,9 @@
 //!   build (its messages would not fit the page's).
 //! - `WGM_DATASET_HASH`, `WGM_PAGE_DATASET_HASH`, `WGM_MAPS_HASH`: hashes of the worker's
 //!   dataset, the page's and the zone map list, fetched with them for the same reason.
+//!
+//! A release (`wgm release`) also passes in `WGM_RELEASE_ID` and the names it gives the files
+//! (`WGM_DATASET_FILE`, `WGM_PAGE_FILE`, `WGM_MAPS_DIR`), which the page then fetches instead.
 
 use std::fs;
 use std::path::Path;
@@ -101,6 +104,17 @@ fn main() {
         file_hash("data/maps/maps.json")
     );
     println!("cargo:rerun-if-changed=data/maps/maps.json");
+    // A release's names for the files (`wgm release`).
+    for name in [
+        "WGM_RELEASE_ID",
+        "WGM_DATASET_FILE",
+        "WGM_PAGE_FILE",
+        "WGM_MAPS_DIR",
+        "WGM_ADDON_FILE",
+        "WGM_ADDON_VERSION",
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
     // A new commit, or code changed in the crates the page is built from.
     for path in [
         "../../.git/HEAD",

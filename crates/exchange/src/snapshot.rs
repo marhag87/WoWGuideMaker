@@ -5,6 +5,7 @@ use ciborium::Value;
 use model::Class;
 use model::EventKind;
 use model::Faction;
+use model::Following;
 use model::GameEvent;
 use model::MapId;
 use model::Position;
@@ -43,7 +44,19 @@ pub fn from_string(string: &str) -> Result<Snapshot, StringError> {
         .map_err(|error| StringError::Damaged(error.to_string()))?;
     let name = text(&root, "character").unwrap_or_default();
     let snapshot = field(&root, "snapshot").ok_or(StringError::Empty)?;
-    Ok(from_value(&name, snapshot, field(&root, "events")))
+    let mut parsed = from_value(&name, snapshot, field(&root, "events"));
+    parsed.addon = text(&root, "addon");
+    parsed.following = field(&root, "following").and_then(following);
+    Ok(parsed)
+}
+
+/// The guide RestedXP had the character on (`following`), when it named one.
+fn following(entry: &Value) -> Option<Following> {
+    Some(Following {
+        guide: text(entry, "guide")?,
+        group: text(entry, "group"),
+        step: int(entry, "step").and_then(|step| u32::try_from(step).ok()),
+    })
 }
 
 /// A character string as the addon makes it, from the table it serializes (a CBOR value):
@@ -155,6 +168,8 @@ fn character(name: &str, entry: &Value) -> Snapshot {
             .collect(),
         played: optional_count(entry, "played"),
         events: Vec::new(),
+        addon: None,
+        following: None,
     }
 }
 
@@ -292,6 +307,15 @@ mod tests {
             (key("character"), key("Nahoom")),
             (key("snapshot"), snapshot),
             (key("events"), events),
+            (key("addon"), key("1+dd3f8d07")),
+            (
+                key("following"),
+                Value::Map(vec![
+                    (key("guide"), key("Tauren Hunter 1-10 v1")),
+                    (key("group"), key("WoWGuideMaker")),
+                    (key("step"), Value::Integer(42.into())),
+                ]),
+            ),
         ]);
         let string = to_string(&root);
         // Pasted text may wrap.
@@ -299,6 +323,16 @@ mod tests {
         let snapshot = from_string(&wrapped)?;
         assert_eq!(snapshot.character, "Nahoom");
         assert_eq!((snapshot.level, snapshot.xp), (9, 4969));
+        // Which addon made it, and where RestedXP had the character: a tester's report.
+        assert_eq!(snapshot.addon.as_deref(), Some("1+dd3f8d07"));
+        assert_eq!(
+            snapshot.following,
+            Some(Following {
+                guide: "Tauren Hunter 1-10 v1".to_owned(),
+                group: Some("WoWGuideMaker".to_owned()),
+                step: Some(42),
+            })
+        );
         assert_eq!(snapshot.race, Some(Race::Tauren));
         assert!(snapshot.completed.contains(&QuestId(747)));
         assert_eq!(snapshot.events.len(), 1);

@@ -74,6 +74,24 @@ struct End {
 /// pruned ones; the spot over the Venture Co. mine is on a ledge only dropped onto, while
 /// Fizsprocket stands in the mine below.
 fn end(graph: &NavGraph, x: f32, y: f32) -> Option<End> {
+    let key = (x.to_bits(), y.to_bits());
+    if let Some(found) = graph.cache.0.borrow().ends.get(&key) {
+        return found.map(|(cluster, sample, offset)| End {
+            cluster,
+            sample: sample as usize,
+            offset,
+        });
+    }
+    let found = find_end(graph, x, y);
+    let kept = found
+        .as_ref()
+        .and_then(|end| Some((end.cluster, u32::try_from(end.sample).ok()?, end.offset)));
+    graph.cache.0.borrow_mut().ends.insert(key, kept);
+    found
+}
+
+/// [`end`], worked out.
+fn find_end(graph: &NavGraph, x: f32, y: f32) -> Option<End> {
     let (cluster, sample) = graph.locate(x, y)?;
     let found = graph.clusters.get(&cluster)?;
     let distance = |spot: &model::navigation::NavSample| (spot.x - x).hypot(spot.y - y);
@@ -300,6 +318,18 @@ fn direct(
         length: (to.0 - from.0).hypot(to.1 - from.1) * factor,
         riding: 0.0,
     })
+}
+
+/// Work out ahead what a graph's searches set up on first use: which parts of it are joined,
+/// its open ground's portals, and its landmarks (about a second a continent natively). The web
+/// app's worker does it while the player fills in the form, so the first plan doesn't wait.
+pub fn prepare(graph: &NavGraph) {
+    main_part(graph);
+    open_nodes(graph);
+    if let Some(node) = graph.nodes.len().checked_sub(1) {
+        island_of(graph, node as u32);
+    }
+    landmarks(graph);
 }
 
 /// The main part and open nodes, worked out once per graph.

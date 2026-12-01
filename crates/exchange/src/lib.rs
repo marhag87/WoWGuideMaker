@@ -1,6 +1,7 @@
 //! What passes between the game and the app, in both directions: guide strings for the
 //! WoWGuideMaker addon, character strings from it, and the addon's snapshot tables (the same
-//! shape in its SavedVariables, read by the importer). Lua tables arrive as CBOR values; see
+//! shape in its SavedVariables, read by the importer); and testers' reports from the web app
+//! ([`report`]). Lua tables arrive as CBOR values; see
 //! [`lua`].
 //!
 //! Pure: no I/O, and it builds for `wasm32-unknown-unknown`, so the web app reads character
@@ -8,6 +9,7 @@
 
 pub mod codec;
 pub mod lua;
+pub mod report;
 pub mod snapshot;
 
 pub use codec::GUIDE_PREFIX;

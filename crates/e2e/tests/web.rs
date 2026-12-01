@@ -602,6 +602,33 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .ok_or("the re-planned guide string decodes")?;
     assert!(text.contains("#name Tauren Hunter 1-10 (from level 5) "));
+    // A tester's report: the page's version, its settings, the character as pasted (with the
+    // addon's log) and the plan (the player: "make sure they can give me the relevant data
+    // when there is a problem").
+    let (copied, label) = page.report()?;
+    assert_eq!(label, "Report copied");
+    let report = exchange::report::from_string(&copied)?;
+    assert_eq!(report.build, build);
+    assert_eq!(report.release, None, "trunk serve isn't a release");
+    assert_eq!(report.characters, vec![character()]);
+    assert!(
+        report
+            .plan
+            .as_deref()
+            .is_some_and(|plan| plan.starts_with("Predicted")),
+        "{:?}",
+        report.plan
+    );
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(
+        matches!(report.settings, ciborium::Value::Map(_)),
+        "{:?}",
+        report.settings
+    );
+    assert!(
+        !page.exists(".older-addon")?,
+        "outside a release no addon is older"
+    );
     page.paste(0, "")?;
     page.wait_for("() => document.querySelector('.card.main .name') === null")?;
     assert_eq!(page.value("To level")?, "10");
@@ -649,6 +676,126 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     page.reload()?;
     assert!(page.skipped()?.is_empty(), "unskipping is kept too");
 
+    // The page keeps the rest across visits too (the player: "Keep both the pasted characters,
+    // planned guide and steps & map in browser storage"): the settings, the guide and the tab
+    // it was on, planned with this version so not marked.
+    assert_eq!(page.value("To level")?, "10");
+    assert_eq!(page.current_tab()?, "Steps & map");
+    assert_eq!(
+        page.text(".guide-tab .result-head h2")?,
+        "Human Warrior 1-10"
+    );
+    assert!(page.exists(".steps-view li.step")?);
+    assert!(!page.exists(".old-guide")?, "marked old");
+    // One planned with another version is marked, still shown, and Plan again plans it anew
+    // (the player: "Make it clear that data is old if there is a new version loaded").
+    page.age_kept_guide(false)?;
+    page.reload()?;
+    assert_eq!(
+        page.text(".old-guide strong")?,
+        "Planned with an older version"
+    );
+    assert_eq!(page.current_tab()?, "Steps & map");
+    assert!(page.exists(".steps-view li.step")?);
+    let before = page.eval("Number(document.querySelector('main').dataset.plan)")?;
+    page.click(".old-guide button.plan-again")?;
+    page.wait_for(&format!(
+        "() => Number(document.querySelector('main').dataset.plan) > {before} \
+            && document.querySelector('.old-guide') === null"
+    ))?;
+    assert_eq!(page.current_tab()?, "Guide", "Plan again opens the Guide");
+    page.skip(quest)?;
+
+    // Quests are skipped from the Plan tab too, found by name or id, without planning (the
+    // player: "It takes a long time to replan sometimes. Lets add it in the Plan tab"): the
+    // guide's own first and tagged, each with its Wowhead link; the Plan bar says the guide
+    // doesn't skip it yet.
+    page.tab("Plan")?;
+    let plan_number = || page.eval("Number(document.querySelector('main').dataset.plan)");
+    let before = plan_number()?;
+    let planned = page
+        .eval("Number(document.querySelector('.steps-view button.skip')?.dataset.quest ?? 0)")?
+        .as_u64()
+        .and_then(|id| u32::try_from(id).ok())
+        .filter(|id| *id != 0)
+        .ok_or("a quest in the guide")?;
+    let found = page.search_skip(&planned.to_string())?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["quest"], planned);
+    assert_eq!(found[0]["guide"], true);
+    assert_eq!(
+        found[0]["wowhead"],
+        format!("https://www.wowhead.com/forever/quest={planned}")
+    );
+    page.search_key("Enter")?;
+    page.wait_for(&format!(
+        "() => document.querySelector('.skipped .pills li[data-quest=\"{planned}\"]') !== null"
+    ))?;
+    assert!(page.exists(".skipped .pills a.wowhead")?);
+    assert_eq!(
+        page.text(".plan-note")?,
+        "1 skipped since the guide was planned"
+    );
+    assert_eq!(
+        plan_number()?,
+        before,
+        "skipping on the Plan tab doesn't plan"
+    );
+    let found = page.search_skip("the")?;
+    assert_eq!(found.len(), 8, "at most eight");
+    let more = page.eval("document.querySelector('.skip-matches li.more')?.textContent ?? ''")?;
+    assert!(
+        more.as_str().is_some_and(|more| more.starts_with("and ")),
+        "{more}"
+    );
+    assert_eq!(found[0]["guide"], true, "{found:?}");
+    assert!(
+        found.iter().all(|row| row["name"]
+            .as_str()
+            .is_some_and(|name| name.to_lowercase().contains("the"))),
+        "{found:?}"
+    );
+    page.search_key("Escape")?;
+    page.wait_for("() => document.querySelector('.skip-matches') === null")?;
+    // A pill's cross takes it back, without planning either.
+    page.unskip(planned)?;
+    page.wait_for("() => document.querySelector('.plan-note') === null")?;
+    assert_eq!(plan_number()?, before);
+    // One that version planned in a shape this one can't read: only the notice, and the
+    // settings.
+    page.age_kept_guide(true)?;
+    page.reload()?;
+    assert_eq!(
+        page.text(".old-guide strong")?,
+        "Your last guide is from an older version"
+    );
+    assert_eq!(page.current_tab()?, "Plan");
+    assert_eq!(page.count(".tabs button:disabled")?, 2);
+    assert_eq!(page.value("To level")?, "10");
+
+    // Reset asks first, then clears it all: the page is as on a first visit, then and after a
+    // reload.
+    page.click("button.reset")?;
+    assert!(page.exists(".reset-confirm")?);
+    page.click(".reset-confirm button.quiet")?;
+    page.wait_for("() => document.querySelector('.reset-confirm') === null")?;
+    assert_eq!(page.value("To level")?, "10", "Cancel keeps it all");
+    assert_eq!(page.skipped()?, vec![quest]);
+    for visit in ["reset", "reloaded"] {
+        if visit == "reset" {
+            page.click("button.reset")?;
+            page.click(".reset-confirm button.clear-all")?;
+            page.wait_for("() => document.querySelector('.old-guide') === null")?;
+        } else {
+            page.reload()?;
+        }
+        assert_eq!(page.value("To level")?, "20", "{visit}");
+        assert!(page.skipped()?.is_empty(), "{visit}");
+        assert_eq!(page.current_tab()?, "Plan", "{visit}");
+        assert_eq!(page.count(".tabs button:disabled")?, 2, "{visit}");
+        assert!(!page.exists(".old-guide")?, "{visit}");
+    }
+
     // A new page's suggested target: 20 for a new character, and for the pasted level 5 one
     // too (10 levels on only when that's higher).
     assert_eq!(page.value("To level")?, "20");
@@ -658,6 +805,35 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     page.paste(0, "")?;
     page.wait_for("() => document.querySelector('.card.main .name') === null")?;
     assert_eq!(page.value("To level")?, "20");
+
+    // With the clipboard readable and holding a character, the paste button takes it and the
+    // paste box never flashes open (the player: "When the page gets clipboard access it looks
+    // a bit glitchy"). The pasted character is kept across visits.
+    let pasted = page.eval(&format!(
+        "(async () => {{
+            navigator.clipboard.readText = async () => {text:?};
+            let opened = false;
+            const watch = new MutationObserver(() => {{
+                if (document.querySelector('.card.main .paste-box')) opened = true;
+            }});
+            watch.observe(document.querySelector('.cards'), {{ childList: true, subtree: true }});
+            document.querySelector('.card.main button.paste').click();
+            for (let i = 0; i < 300 && !document.querySelector('.card.main .name'); i++) {{
+                await new Promise(resolve => setTimeout(resolve, 10));
+            }}
+            await new Promise(resolve => setTimeout(resolve, 300));
+            watch.disconnect();
+            delete navigator.clipboard.readText;
+            return {{ opened, pasted: document.querySelector('.card.main .name') !== null }};
+        }})()",
+        text = character()
+    ))?;
+    assert_eq!(pasted["pasted"], true, "{pasted}");
+    assert_eq!(pasted["opened"], false, "the paste box flashed open");
+    page.reload()?;
+    assert!(page.exists(".card.main .name")?, "the character is kept");
+    page.paste(0, "")?;
+    page.wait_for("() => document.querySelector('.card.main .name') === null")?;
 
     // Dungeons with a run to plan, lowest first, in level bands, all of them whatever the target
     // (the player: "I don't like the page changing height when you change target level"). The

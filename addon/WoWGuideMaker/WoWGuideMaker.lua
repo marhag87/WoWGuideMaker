@@ -404,6 +404,34 @@ local SNAPSHOT_PREFIX = "WGM1S:"
 local GUIDE_PREFIX = "WGM1G:"
 local EXPORT_EVENTS = 500
 
+-- The addon's version from its .toc: "1" from a copy of the repository, "1+dd3f8d07" from a
+-- release (`wgm release` stamps in its content), for the web app to tell an older addon.
+local function addonVersion()
+  local get = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+  if not get then
+    return nil
+  end
+  local ok, version = pcall(get, "WoWGuideMaker", "Version")
+  if ok then
+    return version
+  end
+  return nil
+end
+
+-- The guide RestedXP has this character on and its step, from RestedXP's own saved data, so a
+-- tester's character string says where they were when something looked wrong.
+local function following()
+  local data = _G.RXPCData
+  if type(data) ~= "table" or not data.currentGuideName then
+    return nil
+  end
+  return {
+    guide = data.currentGuideName,
+    group = data.currentGuideGroup,
+    step = data.currentStep,
+  }
+end
+
 local function canEncode()
   return C_EncodingUtil and C_EncodingUtil.SerializeCBOR and C_EncodingUtil.CompressString
     and C_EncodingUtil.EncodeBase64 and C_EncodingUtil.DecodeBase64
@@ -422,6 +450,8 @@ local function snapshotString()
     character = characterKey(),
     snapshot = entry.snapshot or current,
     events = events,
+    addon = addonVersion(),
+    following = following(),
   }
   local cbor = C_EncodingUtil.SerializeCBOR(payload)
   local compressed = C_EncodingUtil.CompressString(cbor, Enum.CompressionMethod.Deflate)
@@ -1026,7 +1056,10 @@ local function createMinimapButton()
   background:SetSize(20, 20)
   background:SetPoint("TOPLEFT", 7, -5)
   local icon = button:CreateTexture(nil, "ARTWORK")
-  icon:SetTexture("Interface\\Icons\\INV_Misc_Book_09")
+  -- A spyglass: Forever Dungeon Journal's button has the book (INV_Misc_Book_09) this had,
+  -- and the other buttons the player and testers use have their own art (the player: "it is
+  -- used by DungeonJournal that we all use").
+  icon:SetTexture("Interface\\Icons\\INV_Misc_Spyglass_03")
   icon:SetSize(17, 17)
   icon:SetPoint("TOPLEFT", 7, -6)
   icon:SetTexCoord(0.05, 0.95, 0.05, 0.95)

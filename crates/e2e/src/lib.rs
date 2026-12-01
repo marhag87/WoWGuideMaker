@@ -111,6 +111,10 @@ fn respond(
     Ok(())
 }
 
+/// The page has its quest data, and has looked for the guide kept from an earlier visit.
+const LOADED: &str = "() => document.querySelector('.status.ready') !== null \
+    && document.querySelector('main')?.dataset.looked === 'true'";
+
 /// A browser tab on the app, with helpers that run JavaScript in the page.
 pub struct Page {
     // Kept alive for the tab.
@@ -119,17 +123,18 @@ pub struct Page {
 }
 
 impl Page {
-    /// Open the app in headless Chrome and wait for the quest data to load.
+    /// Open the app in headless Chrome and wait for the quest data to load, and for the guide
+    /// kept from an earlier visit to be looked for.
     pub fn open(url: &str) -> Result<Self, Error> {
         let page = Self::open_loading(url)?;
-        page.wait_for("() => document.querySelector('.status.ready') !== null")?;
+        page.wait_for(LOADED)?;
         Ok(page)
     }
 
     /// Go to another address (the app with `?quick`, say) and wait for the quest data.
     pub fn navigate(&self, url: &str) -> Result<(), Error> {
         self.tab.navigate_to(url)?.wait_until_navigated()?;
-        self.wait_for("() => document.querySelector('.status.ready') !== null")
+        self.wait_for(LOADED)
     }
 
     /// Open the app without waiting for the quest data.
@@ -394,10 +399,62 @@ impl Page {
             .unwrap_or_default())
     }
 
+    /// What "Copy report" copies (the clipboard caught in the page), and the button's label
+    /// right after.
+    pub fn report(&self) -> Result<(String, String), Error> {
+        let value = self.eval(
+            "(async () => {
+                const caught = [];
+                const clipboard = navigator.clipboard;
+                const original = clipboard.writeText;
+                clipboard.writeText = text => { caught.push(text); return Promise.resolve(); };
+                const button = document.querySelector('.about button.report');
+                button.click();
+                await new Promise(resolve => setTimeout(resolve, 50));
+                clipboard.writeText = original;
+                return [caught[0] ?? '', button.textContent];
+            })()",
+        )?;
+        let text = |index: usize| value[index].as_str().unwrap_or_default().to_owned();
+        Ok((text(0), text(1)))
+    }
+
     /// Take a quest off the skipped list. Re-plans only when a guide is showing.
     pub fn unskip(&self, quest: u32) -> Result<(), Error> {
         self.eval(&format!(
-            "document.querySelector('.skipped li[data-quest=\"{quest}\"] button').click()"
+            "document.querySelector('.skipped .pills li[data-quest=\"{quest}\"] button.unskip').click()"
+        ))?;
+        Ok(())
+    }
+
+    /// Type into the Skipped quests' search box and return the quests it lists, each as
+    /// `{quest, name, guide, wowhead}`: its id, its name, whether it is tagged as in the guide,
+    /// and its Wowhead link.
+    pub fn search_skip(&self, text: &str) -> Result<Vec<Value>, Error> {
+        let value = self.eval(&format!(
+            "(async () => {{
+                const input = document.querySelector('.skip-search input');
+                input.focus();
+                input.dispatchEvent(new FocusEvent('focus'));
+                input.value = {text:?};
+                input.dispatchEvent(new InputEvent('input', {{ bubbles: true }}));
+                await new Promise(resolve => setTimeout(resolve, 150));
+                return [...document.querySelectorAll('.skip-matches li.match')].map(row => ({{
+                    quest: Number(row.dataset.quest),
+                    name: row.querySelector('.match-name').textContent,
+                    guide: row.querySelector('.in-guide') !== null,
+                    wowhead: row.querySelector('a.wowhead').href,
+                }}));
+            }})()"
+        ))?;
+        Ok(value.as_array().cloned().unwrap_or_default())
+    }
+
+    /// Press a key in the Skipped quests' search box: "Enter", "ArrowDown", "Escape".
+    pub fn search_key(&self, key: &str) -> Result<(), Error> {
+        self.eval(&format!(
+            "document.querySelector('.skip-search input')
+                .dispatchEvent(new KeyboardEvent('keydown', {{ key: {key:?}, bubbles: true }}))"
         ))?;
         Ok(())
     }
@@ -405,7 +462,7 @@ impl Page {
     /// The quests on the skipped list.
     pub fn skipped(&self) -> Result<Vec<u32>, Error> {
         let value = self.eval(
-            "[...document.querySelectorAll('.skipped li')].map(item => Number(item.dataset.quest))",
+            "[...document.querySelectorAll('.skipped .pills li')].map(item => Number(item.dataset.quest))",
         )?;
         Ok(value
             .as_array()
@@ -417,10 +474,39 @@ impl Page {
             .unwrap_or_default())
     }
 
-    /// Load the page again (settings start over; the skipped list is kept by the browser).
+    /// Load the page again: what the browser keeps comes back (Reset clears it).
     pub fn reload(&self) -> Result<(), Error> {
         self.tab.reload(false, None)?.wait_until_navigated()?;
-        self.wait_for("() => document.querySelector('.status.ready') !== null")
+        self.wait_for(LOADED)
+    }
+
+    /// Change the guide the browser keeps as if another version of the page had planned it
+    /// (its stamp's sources hash, `kept.rs`), and with `unreadable` as if that version's guide
+    /// had another shape (its `output` key renamed). Takes effect at the next load.
+    pub fn age_kept_guide(&self, unreadable: bool) -> Result<(), Error> {
+        self.eval(&format!(
+            "(async () => {{
+                const request = (made) => new Promise((resolve, reject) => {{
+                    const asked = made();
+                    asked.onsuccess = () => resolve(asked.result);
+                    asked.onerror = () => reject(asked.error);
+                }});
+                const database = await request(() => indexedDB.open('wowguidemaker', 1));
+                const store = () => database.transaction('kept', 'readwrite').objectStore('kept');
+                const bytes = await request(() => store().get('guide'));
+                const find = (text) => {{
+                    const pattern = [0x60 + text.length, ...[...text].map(c => c.charCodeAt(0))];
+                    return bytes.findIndex((_, at) => pattern.every((byte, i) => bytes[at + i] === byte));
+                }};
+                // The stamp's \"id\": a short text string, its characters all zeros.
+                const id = find('id') + 3;
+                bytes.fill(0x30, id + 1, id + 1 + bytes[id] - 0x60);
+                if ({unreadable}) bytes[find('output') + 6] = 0x78;
+                await request(() => store().put(bytes, 'guide'));
+                database.close();
+            }})()"
+        ))?;
+        Ok(())
     }
 
     /// Run `action` (JavaScript), wait for the next guide and read it: its name and summary

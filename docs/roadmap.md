@@ -147,6 +147,8 @@
 - **QuestieDB dynamic corrections.** Corrections that depend on faction, race or class stay in
   QuestieDB's Lua and aren't applied yet. Check how many there are and whether they matter for
   leveling routes.
+- **Polestar** ([polestar.md](polestar.md)): import forever-db's objective counts, map frames
+  and recorded escort times? Write Polestar guides as well as, or instead of, RestedXP guides?
 - **Quests with no start or end.** About 130 in the current build. Drop them in the importer,
   or leave them for the planner to ignore?
 

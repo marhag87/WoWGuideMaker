@@ -49,6 +49,26 @@ pub struct Snapshot {
     /// What the addon logged while playing, oldest first.
     #[serde(default)]
     pub events: Vec<GameEvent>,
+    /// The addon that made the character string, from its `.toc`: `1+dd3f8d07` from a release
+    /// (`wgm release` stamps in its content), `1` from a copy of the repository. `None` from an
+    /// addon before it said, and from its SavedVariables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addon: Option<String>,
+    /// The guide RestedXP had the character on when the string was copied, for a tester's
+    /// report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub following: Option<Following>,
+}
+
+/// A guide in RestedXP and the step it is at (RestedXP's own saved `currentGuideName`,
+/// `currentGuideGroup` and `currentStep`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Following {
+    pub guide: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
 }
 
 /// Something that happened while playing, with its time: for comparing with the plan and

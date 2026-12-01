@@ -77,7 +77,9 @@ pub struct TimeModel {
     pub switch_seconds: f32,
     /// A group: the chance that an item starting a quest drops for everyone who can take the
     /// quest from one kill; otherwise each of the others needs one more (the player, on
-    /// Forever: "A lot of quest starters drop for both, but it is not guaranteed").
+    /// Forever: "A lot of quest starters drop for both, but it is not guaranteed"). Not for a
+    /// sure drop, a named mob's: that drops for everyone ("All of those quest items have 100%
+    /// and drop for everyone in the party").
     #[serde(default = "default_starter_for_all")]
     pub starter_for_all: f32,
     /// Escorts ([`model::Objective::Escort`]): the escorted NPC's pace, yards per second.

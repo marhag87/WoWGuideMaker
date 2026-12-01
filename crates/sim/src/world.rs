@@ -36,12 +36,36 @@ pub struct Hotspot {
 /// Smallest radius of a hotspot: a single spawn still covers a little ground.
 const MIN_RADIUS: f32 = 15.0;
 
+/// A dropper's camps where other kinds of mob drop the same item too, worked together (Satyr
+/// Horns: four kinds of satyr at Bleakheart Hollow; the player: "they drop from many
+/// different satyrs"): each of its hotspots, counting every kind there worth killing (its drop
+/// chance at least half the best there), with each kind's spawns there and its chance.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DropCamps {
+    pub spots: Vec<Hotspot>,
+    /// For each of `spots`: (kind, its spawns there, its expected drop chance).
+    pub kinds: Vec<Vec<(NpcId, u16, f32)>>,
+}
+
+impl DropCamps {
+    /// The kinds worked at a spot of these camps.
+    pub fn kinds_at(&self, spot: &Hotspot) -> &[(NpcId, u16, f32)] {
+        self.spots
+            .iter()
+            .position(|other| other.center == spot.center)
+            .map_or(&[], |index| &self.kinds[index])
+    }
+}
+
 /// The dataset plus derived lookups. Build once and share.
 #[derive(Debug)]
 pub struct World<'a> {
     pub data: &'a Dataset,
     npc_hotspots: BTreeMap<NpcId, Vec<Hotspot>>,
     object_hotspots: BTreeMap<ObjectId, Vec<Hotspot>>,
+    /// Items quests ask for or start from that several kinds of mob drop: each dropper's
+    /// camps, where some other kind stands too.
+    item_camps: BTreeMap<(ItemId, NpcId), DropCamps>,
     quest_xp: BTreeMap<QuestId, (u32, bool)>,
     /// Items each NPC drops, with the chance per kill.
     npc_drops: BTreeMap<NpcId, Vec<(ItemId, f32)>>,
@@ -83,7 +107,7 @@ impl<'a> World<'a> {
                 .copied()
                 .collect()
         };
-        let npc_hotspots = data
+        let npc_hotspots: BTreeMap<NpcId, Vec<Hotspot>> = data
             .npcs
             .values()
             .map(|npc| {
@@ -99,6 +123,51 @@ impl<'a> World<'a> {
                 (object.id, clusters(&spawns))
             })
             .collect();
+        let quest_items: BTreeSet<ItemId> = data
+            .quests
+            .values()
+            .flat_map(|quest| {
+                let collected = quest
+                    .objectives
+                    .iter()
+                    .filter_map(|objective| match objective {
+                        Objective::Collect { item, .. } => Some(*item),
+                        _ => None,
+                    });
+                let starters = quest.starts.iter().filter_map(|start| match start {
+                    Endpoint::Item(item) => Some(*item),
+                    _ => None,
+                });
+                collected.chain(starters).collect::<Vec<_>>()
+            })
+            .collect();
+        let mut item_camps = BTreeMap::new();
+        for id in quest_items {
+            let Some(item) = data.item(id) else {
+                continue;
+            };
+            let droppers: Vec<(NpcId, f32, Vec<Position>)> = item
+                .sources
+                .iter()
+                .filter_map(|source| match source {
+                    ItemSource::Drop { npc, chance } => {
+                        let found = data.npc(*npc)?;
+                        let spawns = distinct(&outside(&found.spawns, inside_npcs.get(npc)));
+                        Some((*npc, expected_chance(&chance.value), spawns))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if droppers.len() < 2 {
+                continue;
+            }
+            for (npc, _, _) in &droppers {
+                let hotspots = npc_hotspots.get(npc).map_or(&[][..], Vec::as_slice);
+                if let Some(camps) = drop_camps(*npc, hotspots, &droppers) {
+                    item_camps.insert((id, *npc), camps);
+                }
+            }
+        }
         let mut npc_drops: BTreeMap<NpcId, Vec<(ItemId, f32)>> = BTreeMap::new();
         let mut object_drops: BTreeMap<ObjectId, Vec<(ItemId, f32)>> = BTreeMap::new();
         for item in data.items.values() {
@@ -150,6 +219,7 @@ impl<'a> World<'a> {
             data,
             npc_hotspots,
             object_hotspots,
+            item_camps,
             quest_xp: estimate_quest_xp(data),
             npc_drops,
             object_drops,
@@ -234,6 +304,11 @@ impl<'a> World<'a> {
 
     pub fn object_hotspots(&self, object: ObjectId) -> &[Hotspot] {
         self.object_hotspots.get(&object).map_or(&[], Vec::as_slice)
+    }
+
+    /// A dropper's camps where other kinds drop the item too; `None` where it stands alone.
+    pub fn item_camps(&self, item: ItemId, npc: NpcId) -> Option<&DropCamps> {
+        self.item_camps.get(&(item, npc))
     }
 
     /// Full-value quest XP, and whether it is an estimate (the data had none).
@@ -336,6 +411,57 @@ pub fn clusters(spawns: &[Position]) -> Vec<Hotspot> {
         });
     }
     hotspots
+}
+
+/// See [`DropCamps`]: `npc`'s hotspots, each counting the kinds dropping the item that stand
+/// there too and are worth killing. `None` when no other kind stands at any of them.
+fn drop_camps(
+    npc: NpcId,
+    hotspots: &[Hotspot],
+    droppers: &[(NpcId, f32, Vec<Position>)],
+) -> Option<DropCamps> {
+    let mut camps = DropCamps::default();
+    let mut shared = false;
+    for spot in hotspots {
+        let near: Vec<(NpcId, u16, f32)> = droppers
+            .iter()
+            .filter_map(|(kind, chance, spawns)| {
+                let count = if *kind == npc {
+                    spot.count
+                } else {
+                    let near = spawns
+                        .iter()
+                        .filter(|spawn| {
+                            spawn
+                                .distance(&spot.center)
+                                .is_some_and(|d| d <= CLUSTER_RADIUS)
+                        })
+                        .count();
+                    u16::try_from(near).unwrap_or(u16::MAX)
+                };
+                (count > 0).then_some((*kind, count, *chance))
+            })
+            .collect();
+        let best = near
+            .iter()
+            .map(|&(_, _, chance)| chance)
+            .fold(0.0, f32::max);
+        let kinds: Vec<(NpcId, u16, f32)> = near
+            .into_iter()
+            .filter(|&(_, _, chance)| chance >= best / 2.0)
+            .collect();
+        shared |= kinds.len() > 1;
+        let count: u16 = kinds.iter().map(|&(_, count, _)| count).sum();
+        // More mobs on the same ground stand closer together.
+        let spacing = spot.spacing * (f32::from(spot.count) / f32::from(count.max(1))).sqrt();
+        camps.spots.push(Hotspot {
+            count,
+            spacing,
+            ..*spot
+        });
+        camps.kinds.push(kinds);
+    }
+    shared.then_some(camps)
 }
 
 /// The spawns with exact duplicates removed, keeping the first of each in order.

@@ -21,6 +21,18 @@
         "crates/web/dist"
       ],
       "port": 8082
+    },
+    {
+      "name": "release-site",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8083",
+        "--directory",
+        "out/release/site"
+      ],
+      "port": 8083
     }
   ]
 }

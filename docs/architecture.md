@@ -139,6 +139,25 @@ rows overlap:
   Each travel time also walks to and from up to 12 hubs near each end (`NEAR_HUBS` × 2).
 - **A memo of walks by their exact ends** (tried in the same profile, about 15 MB) cut the run
   to 823 s (−31%), with the same guide to the second.
+- **Built 2026-12-01 as two memos** instead: each point's spot on the graph, by its exact
+  coordinates (`NavMemo::ends`, beside the ways already cached by spot pair), and each
+  network's runs to the hubs near a point (`Network::near`). Over the graphs, the Tauren
+  Hunter 1-10 plans in 11.1 s instead of 14.9 (−25%) and the Undead pair's 24-34 in 73.6 s
+  instead of 116.7 (−37%), each guide byte for byte the same.
+- **Kills on the way were the rest of it** (profiled again 2026-12-01, the pair's 24-34): with
+  walks following the graph's turns, a trip has about 20 running legs, and each leg went
+  through every spawn of every mob the log wanted (9.8 M legs, 38.6 of 75 s, 9 of them listing
+  the wanted mobs again). They are now gathered once a trip, only those near its way
+  (`Simulator::spawns_along`). The Tauren Hunter 1-10 plans in 6.9 s and the pair's 24-34 in
+  36.1 s (from 14.9 and 116.7 this morning), the guides the same.
+- **In the browser** (2026-12-01, default settings: a Tauren Hunter 1-20, 347 steps): from
+  pressing Plan to the guide took 156 s on the release before these changes, with the
+  worker loading its dataset and building the graphs' landmarks only then, and 48.7 s after,
+  the page having asked the worker to load and prepare as it opened.
+- **What is left** (the pair, 41 s with the timers): first-time A* searches 11 s, the
+  simulator's camp choices (`camp_plan`, `best_hotspot`) about 10 s, finding the group's travel
+  network for a state 6.5 s (2.1 M times, building the flight points everyone knows anew
+  each time), the rest spread out.
 - **After that, first-time searches are the biggest travel cost** (226 s): what working out
   ways in advance would save (between quest givers, camps and flight masters, by the levels
   they are visited at), or each one's walk to its nearest flight masters. Outside travel, the

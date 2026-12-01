@@ -38,7 +38,10 @@ minimap button (a book on the minimap's edge; drag it to move it) opens it:
 `/wgm` opens the window too. `/wgm minimap` hides or shows the button.
 
 Both strings are base64 of Deflate-compressed data, made with the client's `C_EncodingUtil`;
-the character string holds CBOR of the snapshot and the last 500 logged events.
+the character string holds CBOR of the snapshot and the last 500 logged events, the addon's
+version (`1+dd3f8d07` from a release, which stamps it) and the guide and step RestedXP has the
+character on. So a tester's character string is also their report: where they were, and what
+they did on the way there.
 `/wgm status` prints a summary instead of opening the window.
 
 RestedXP's own Import window takes only strings encrypted for your account (its protection for

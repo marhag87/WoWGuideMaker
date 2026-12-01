@@ -1202,6 +1202,84 @@ fn a_quest_starting_drop_mostly_drops_for_everyone() -> TestResult {
 }
 
 #[test]
+fn a_sure_quest_starter_drops_for_everyone() -> TestResult {
+    // The Folded Plans as a named mob's starter would be: every kill gives them, to everyone
+    // in the group (the player: "All of those quest items have 100% and drop for everyone in
+    // the party").
+    let mut data = thornvale();
+    let plans = data
+        .items
+        .get_mut(&model::ItemId(90308))
+        .ok_or("Folded Plans")?;
+    plans.sources = vec![model::ItemSource::Drop {
+        npc: model::NpcId(90124),
+        chance: model::Sourced::new(model::DropChance::certain(), model::Source::Fixture),
+    }];
+    let world = World::new(&data);
+    let kills = |settings: Settings| -> Result<u32, StepError> {
+        let sim = simulator(&world, settings);
+        let mut state = sim.start();
+        Ok(sim.step(&mut state, &Step::Accept(q(90019)))?.kills)
+    };
+    assert_eq!(kills(settings(ABBEY, 5))?, 1);
+    assert_eq!(kills(pair(ABBEY, 5))?, 1, "one kill for both");
+    Ok(())
+}
+
+#[test]
+fn a_drop_is_farmed_from_every_kind_at_its_camp() -> TestResult {
+    // Kobold Diggers work among the Kobold Laborers and carry candles as often: the candles
+    // come from both, sooner than from the laborers alone (the player, of Satyr Horns: "they
+    // drop from many different satyrs").
+    let candles = |with_diggers: bool| -> Result<(f32, Vec<NpcId>), Box<dyn std::error::Error>> {
+        let mut data = thornvale();
+        if with_diggers {
+            let laborer = data.npcs.get(&NpcId(90121)).ok_or("laborer")?.clone();
+            let digger = model::Npc {
+                id: NpcId(90199),
+                name: "Kobold Digger".to_owned(),
+                spawns: laborer
+                    .spawns
+                    .iter()
+                    .map(|spawn| Position::new(spawn.map, spawn.x + 10.0, spawn.y + 10.0))
+                    .collect(),
+                ..laborer
+            };
+            data.npcs.insert(digger.id, digger);
+            data.items
+                .get_mut(&model::ItemId(90304))
+                .ok_or("candle")?
+                .sources
+                .push(model::ItemSource::Drop {
+                    npc: NpcId(90199),
+                    chance: model::Sourced::new(
+                        model::DropChance::new(0.45, Some(2100)),
+                        model::Source::Fixture,
+                    ),
+                });
+        }
+        let world = World::new(&data);
+        let sim = simulator(&world, settings(ABBEY, 3));
+        let mut state = sim.start();
+        state.main_mut().completed.insert(q(90002));
+        sim.step(&mut state, &Step::Accept(q(90004)))?;
+        let report = sim.step(&mut state, &Step::Complete(q(90004)))?;
+        let hunted = report.hunted.iter().map(|(npc, _)| *npc).collect();
+        Ok((report.seconds, hunted))
+    };
+    let (alone, hunted) = candles(false)?;
+    assert_eq!(hunted, [NpcId(90121)]);
+    let (both, hunted) = candles(true)?;
+    assert_eq!(
+        hunted,
+        [NpcId(90121), NpcId(90199)],
+        "both kinds, for the guide's list"
+    );
+    assert!(both < alone, "{both} s with the diggers, {alone} s without");
+    Ok(())
+}
+
+#[test]
 fn each_character_uses_its_own_quest_object() -> TestResult {
     let data = thornvale();
     let world = World::new(&data);

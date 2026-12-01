@@ -159,6 +159,16 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   keep the dataset's navigation graphs); then `trunk serve --release --port 8080`
   from `crates/web` (Trunk must run from that folder). Check it with
   `cargo clippy -p web --target wasm32-unknown-unknown -- -D warnings`.
+- **Release:** `cargo run --release -p cli -- release` (after `web-data`, with everything
+  committed, or `--allow-dirty`) builds the site for hosting into `out/release/<id>/`, every
+  file named by its content, with the addon zip; see docs/distribution.md. `cargo run
+  --release -p cli -- upload out/release/<id>` puts it in the R2 bucket (credentials from
+  `WGM_R2_*` in the environment), `--to out/release/site` in a local stand-in served by the
+  `release-site` preview (port 8083). Uploading to R2 publishes it to the testers: only when
+  the player says so.
+- **A tester's report** (the web app's "Copy report", pasted into a file): `cargo run
+  --release -p cli -- report <file>` prints it and writes the characters pasted in to
+  `out/report/character-N.txt` for `replan --snapshot`.
 - **Browser tests:** `crates/e2e` drives the built site in headless Chrome (DevTools protocol,
   no driver to install). After `trunk build --release` (or with `trunk serve` running, which
   keeps `crates/web/dist` current), run `cargo test -p e2e -- --ignored`. Run them after every

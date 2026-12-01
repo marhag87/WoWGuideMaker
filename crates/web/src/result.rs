@@ -18,7 +18,7 @@ use yew::prelude::*;
 
 use crate::inputs::thousands;
 use crate::map;
-use crate::zip;
+use export::zip;
 
 /// The addon folder name of downloaded RestedXP guides.
 const ADDON: &str = "WoWGuideMaker_Guide";
@@ -190,12 +190,17 @@ fn guide_grid(guide: &Output) -> Grid {
 #[derive(Properties)]
 pub struct GuideTabProps {
     pub guide: Rc<Output>,
+    /// The strings copied, by index into `Output::game`, so each character sees where it got
+    /// to; kept by the page, across visits too.
+    pub copied: Rc<BTreeSet<usize>>,
+    pub on_copied: Callback<Rc<BTreeSet<usize>>>,
 }
 
-// By pointer, as a new plan is always a new `Rc`.
+// The guide by pointer, as a new plan is always a new `Rc`. The callback only sets the page's
+// state, so an older one does as well.
 impl PartialEq for GuideTabProps {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.guide, &other.guide)
+        Rc::ptr_eq(&self.guide, &other.guide) && self.copied == other.copied
     }
 }
 
@@ -205,11 +210,11 @@ impl PartialEq for GuideTabProps {
 #[function_component(GuideTab)]
 pub fn guide_tab(props: &GuideTabProps) -> Html {
     let guide = &props.guide;
-    // The strings copied, by index into `Output::game`, so each character sees where it got to.
-    let copied = use_state(BTreeSet::<usize>::new);
+    let copied = &props.copied;
     let copy = |index: usize| {
         let guide = guide.clone();
         let copied = copied.clone();
+        let on_copied = props.on_copied.clone();
         Callback::from(move |_: MouseEvent| {
             let Some(part) = guide.game.get(index) else {
                 return;
@@ -217,9 +222,9 @@ pub fn guide_tab(props: &GuideTabProps) -> Html {
             if let Some(window) = web_sys::window() {
                 let _ = window.navigator().clipboard().write_text(&part.string);
             }
-            let mut next = (*copied).clone();
+            let mut next = BTreeSet::clone(&copied);
             next.insert(index);
-            copied.set(next);
+            on_copied.emit(Rc::new(next));
         })
     };
     let markdown = {

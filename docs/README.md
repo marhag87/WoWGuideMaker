@@ -11,6 +11,8 @@
 | [pathfinding.md](pathfinding.md) | Routes over the real terrain: navigation data from the client, touch-ups, logged movement |
 | [replanning.md](replanning.md) | Re-planning mid-route from a character snapshot, with adjustments (a core goal) |
 | [groups.md](groups.md) | Static groups of different characters, as a multiboxer plays them |
+| [polestar.md](polestar.md) | Polestar Guides, the closest project: how it differs, and its open data we could use |
+| [distribution.md](distribution.md) | Getting the web app to testers: hosting, `wgm release`, caching |
 | [standalone-app.md](standalone-app.md) | The downloadable app: what it's for, planning on the GPU, the gpui trial |
 | [roadmap.md](roadmap.md) | Milestones and open questions |
 

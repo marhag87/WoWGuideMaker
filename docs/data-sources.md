@@ -13,6 +13,7 @@ records where it came from (`model::Source`), and guesses are marked `Heuristic`
 | **OpenMap (MIT)** | Full flight network with real path lengths, boats and zeppelins, flight times measured in game | ✅ Imported (optional) |
 | **Wowhead (`/forever`)** | Objective counts, better drop rates with sample counts, rewards | Not yet; see below |
 | **WarcraftDB (Lexicon)** | Second opinion on spawns and drops | Investigate later |
+| **forever-db (Polestar, GPL-3.0)** | Objective counts, map frames in world yards, spawns with heights; players' recorded escort times | Not yet; see [polestar.md](polestar.md) |
 | **warcraft.wiki.gg** | Game rules: mob XP, quest XP falloff, group bonus, rested XP | Manual reference |
 | **Our logging addon** | Real kill times, travel and flight times, drop counts | Milestone 6 |
 
@@ -167,8 +168,14 @@ built on `full_moon`). It never runs code.
 - **Drops without a rate:** Questie lists the NPC as a dropper but has no rate.
   - When other NPCs have known rates for the same item, the item's lowest known rate is used.
     The unlisted droppers are usually the rare ones.
+  - Otherwise, an item that starts a quest and that one named mob alone drops is a sure drop:
+    such a starter (Tideress's Befouled Water Globe, Owatanka's Tailspike, the Ashenvale hunt's
+    paw, head and claw) is made to drop every time. At 25% the planner expected four kills with
+    respawns between and left those quests out. Named means at most four spawn points (the
+    Barrens' hunted beasts roam between four); a dropper with more is a kind of mob (Lost
+    Watchers have 79), and its starter keeps the 25%.
   - Otherwise 25% is used.
-  - Both are `Source::Heuristic`.
+  - All of these are `Source::Heuristic`.
 - **Unknown droppers:** drops naming NPCs or objects QuestieDB doesn't have are skipped.
 - **Objects:** an object that yields an item counts as a certain drop (`Heuristic`).
 - **Vendors:** Questie's item vendor lists become `ItemSource::Vendor`.

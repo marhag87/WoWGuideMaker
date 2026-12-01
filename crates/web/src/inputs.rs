@@ -34,6 +34,12 @@ use crate::Data;
 /// A full party: the most characters a plan takes.
 pub const PARTY: usize = 5;
 
+/// How long the paste button waits for the clipboard before opening the card's box. A browser
+/// that lets the page read it answers within a few milliseconds: the box then never opens, where
+/// it used to flash open and shut (the player: "When the page gets clipboard access it looks a
+/// bit glitchy"). One that asks first, or won't, gets the box after this.
+const CLIPBOARD_WAIT_MS: u32 = 150;
+
 /// How strongly quests above the character's level are put off: the planner's
 /// `above_level_factor` per level above, with its label.
 const PREFERENCES: [(f32, &str); 4] = [
@@ -46,41 +52,112 @@ const PREFERENCES: [(f32, &str); 4] = [
 /// Dungeons along the way, in bands by the lowest level the group finder gives them.
 const BANDS: [(u8, u8); 5] = [(1, 19), (20, 29), (30, 39), (40, 49), (50, 60)];
 
-/// A character pasted from the addon, or why it couldn't be read.
+/// A character pasted from the addon, or why it couldn't be read; with the text as pasted,
+/// for a tester's report ("Copy report").
 #[derive(Clone, PartialEq)]
 pub enum Character {
     None,
-    Ready(Rc<Snapshot>),
-    Invalid(String),
+    Ready(Rc<Snapshot>, Rc<str>),
+    Invalid(String, Rc<str>),
 }
 
 impl Character {
     /// Read a pasted character string; empty text is no character.
     pub fn read(text: &str) -> Self {
-        if text.trim().is_empty() {
+        let pasted: Rc<str> = Rc::from(text.trim());
+        if pasted.is_empty() {
             Character::None
         } else {
-            match exchange::snapshot::from_string(text) {
-                Ok(snapshot) => Character::Ready(Rc::new(snapshot)),
-                Err(error) => Character::Invalid(error.to_string()),
+            match exchange::snapshot::from_string(&pasted) {
+                Ok(snapshot) => Character::Ready(Rc::new(snapshot), pasted),
+                Err(error) => Character::Invalid(error.to_string(), pasted),
             }
         }
     }
 
     pub fn snapshot(&self) -> Option<Snapshot> {
         match self {
-            Character::Ready(snapshot) => Some(Snapshot::clone(snapshot)),
+            Character::Ready(snapshot, _) => Some(Snapshot::clone(snapshot)),
             _ => None,
+        }
+    }
+
+    /// The text as pasted, read or not.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Character::None => None,
+            Character::Ready(_, text) | Character::Invalid(_, text) => Some(text),
         }
     }
 
     /// Its level, or 1 for a new character.
     pub fn level(&self) -> u8 {
         match self {
-            Character::Ready(snapshot) => snapshot.level.max(1),
+            Character::Ready(snapshot, _) => snapshot.level.max(1),
             _ => 1,
         }
     }
+}
+
+/// The cards whose paste box is open, and those reading the clipboard first (their button shows
+/// pressed), by card (0: the main).
+#[derive(Debug, Default, PartialEq)]
+pub struct Pasting {
+    open: BTreeSet<usize>,
+    reading: BTreeSet<usize>,
+}
+
+pub enum Paste {
+    /// Reading the clipboard for the card.
+    Read(usize),
+    /// Open its box.
+    Open(usize),
+    /// Open its box if it is still reading: the clipboard had no character, or is slow.
+    OpenIfReading(usize),
+    Close(usize),
+    CloseAll,
+}
+
+impl Reducible for Pasting {
+    type Action = Paste;
+
+    fn reduce(self: Rc<Self>, action: Paste) -> Rc<Self> {
+        let mut open = self.open.clone();
+        let mut reading = self.reading.clone();
+        match action {
+            Paste::Read(index) => {
+                reading.insert(index);
+            }
+            Paste::Open(index) => {
+                reading.remove(&index);
+                open.insert(index);
+            }
+            Paste::OpenIfReading(index) => {
+                if reading.remove(&index) {
+                    open.insert(index);
+                }
+            }
+            Paste::Close(index) => {
+                reading.remove(&index);
+                open.remove(&index);
+            }
+            Paste::CloseAll => {
+                open.clear();
+                reading.clear();
+            }
+        }
+        Rc::new(Pasting { open, reading })
+    }
+}
+
+/// The clipboard as a character, if the browser lets the page read it.
+async fn read_clipboard() -> Option<Character> {
+    let window = web_sys::window()?;
+    let text = JsFuture::from(window.navigator().clipboard().read_text())
+        .await
+        .ok()?
+        .as_string()?;
+    Some(Character::read(&text))
 }
 
 /// A character's name as the game shows it: "Bertram Greenfall" (Forever's characters have
@@ -154,7 +231,7 @@ pub fn view_characters(
     form: &UseStateHandle<Form>,
     main: &UseStateHandle<Character>,
     companions: &UseStateHandle<Vec<Character>>,
-    pasting: &UseStateHandle<BTreeSet<usize>>,
+    pasting: &UseReducerHandle<Pasting>,
 ) -> Html {
     // A pasted character's race and class are its card's; its box closes.
     let set_character = {
@@ -163,8 +240,8 @@ pub fn view_characters(
         let companions = companions.clone();
         let pasting = pasting.clone();
         Callback::from(move |(index, character): (usize, Character)| {
-            let ready = matches!(character, Character::Ready(_));
-            if let Character::Ready(snapshot) = &character {
+            let ready = matches!(character, Character::Ready(..));
+            if let Character::Ready(snapshot, _) = &character {
                 let mut next = (*form).clone();
                 if let Some(race) = snapshot.race {
                     set_race(&mut next, index, race);
@@ -177,10 +254,7 @@ pub fn view_characters(
                 }
             }
             if ready || character == Character::None {
-                let mut open = (*pasting).clone();
-                if open.remove(&index) {
-                    pasting.set(open);
-                }
+                pasting.dispatch(Paste::Close(index));
             }
             if index == 0 {
                 main.set(character);
@@ -193,30 +267,35 @@ pub fn view_characters(
             }
         })
     };
-    // Open the card's paste box, and read the clipboard: when it holds a character string,
-    // that's it (the box takes Ctrl+V otherwise).
+    // Read the clipboard: when it holds a character string, that's it; else (or when the
+    // browser is slow to say) the card's paste box opens, which takes Ctrl+V. Pressed again,
+    // the box opens at once, or closes.
     let open_paste = {
         let pasting = pasting.clone();
         let set_character = set_character.clone();
         Callback::from(move |index: usize| {
-            let mut open = (*pasting).clone();
-            if !open.insert(index) {
-                open.remove(&index);
-                pasting.set(open);
+            if pasting.open.contains(&index) {
+                pasting.dispatch(Paste::Close(index));
                 return;
             }
-            pasting.set(open);
+            if pasting.reading.contains(&index) {
+                pasting.dispatch(Paste::Open(index));
+                return;
+            }
+            pasting.dispatch(Paste::Read(index));
+            let later = pasting.dispatcher();
+            gloo::timers::callback::Timeout::new(CLIPBOARD_WAIT_MS, move || {
+                later.dispatch(Paste::OpenIfReading(index));
+            })
+            .forget();
+            let read = pasting.dispatcher();
             let set_character = set_character.clone();
             yew::platform::spawn_local(async move {
-                let Some(window) = web_sys::window() else {
-                    return;
-                };
-                let read = JsFuture::from(window.navigator().clipboard().read_text()).await;
-                if let Some(text) = read.ok().and_then(|text| text.as_string()) {
-                    let character = Character::read(&text);
-                    if matches!(character, Character::Ready(_)) {
+                match read_clipboard().await {
+                    Some(character @ Character::Ready(..)) => {
                         set_character.emit((index, character));
                     }
+                    _ => read.dispatch(Paste::OpenIfReading(index)),
                 }
             });
         })
@@ -252,7 +331,7 @@ pub fn view_characters(
                 pasted.remove(index - 1);
             }
             companions.set(pasted);
-            pasting.set(BTreeSet::new());
+            pasting.dispatch(Paste::CloseAll);
         })
     };
     let add = {
@@ -289,6 +368,12 @@ pub fn view_characters(
             <div class="panel-head">
                 <h2 id="characters">{ "Characters" }</h2>
                 <span class="spacer" />
+                if let (Some(file), Some(version)) = (web::planning::ADDON_FILE, web::planning::ADDON_VERSION) {
+                    <a class="addon-link" href={file} download={file}
+                        title={format!("The WoWGuideMaker addon (version {version}): unzip it into World of Warcraft\\_forever_\\Interface\\AddOns. It needs RestedXP.")}>
+                        { "Get the addon" }
+                    </a>
+                }
                 if full {
                     <span class="muted small">{ "A full party" }</span>
                 } else {
@@ -300,7 +385,8 @@ pub fn view_characters(
             <div class="cards">
                 { for cards.enumerate().map(|(index, (race, class, character))| html! {
                     <CharacterCard {index} {race} {class} {character} {faction}
-                        open={pasting.contains(&index)}
+                        open={pasting.open.contains(&index)}
+                        reading={pasting.reading.contains(&index)}
                         set_character={set_character.clone()}
                         open_paste={open_paste.clone()}
                         set_race={set_race.clone()}
@@ -323,6 +409,8 @@ struct CardProps {
     faction: model::Faction,
     /// The paste box is open.
     open: bool,
+    /// Reading the clipboard, before the box opens.
+    reading: bool,
     set_character: Callback<(usize, Character)>,
     open_paste: Callback<usize>,
     set_race: Callback<(usize, Race)>,
@@ -348,7 +436,7 @@ fn character_card(props: &CardProps) -> Html {
         });
     }
     let pasted = match &props.character {
-        Character::Ready(snapshot) => Some(snapshot.clone()),
+        Character::Ready(snapshot, _) => Some(snapshot.clone()),
         _ => None,
     };
     let emit = |callback: &Callback<usize>| {
@@ -400,16 +488,24 @@ fn character_card(props: &CardProps) -> Html {
         .filter(|(race, ..)| main || race.faction() == props.faction);
     let name_row = match (&pasted, &props.character) {
         (Some(snapshot), _) => html! {
-            <div class="name-row" title={summary_of(snapshot)}>
-                <span class="name">{ character_name(snapshot) }</span>
-                <span class="level">{ format!("level {}", snapshot.level) }</span>
-            </div>
+            <>
+                <div class="name-row" title={summary_of(snapshot)}>
+                    <span class="name">{ character_name(snapshot) }</span>
+                    <span class="level">{ format!("level {}", snapshot.level) }</span>
+                </div>
+                if let Some(file) = web::planning::ADDON_FILE.filter(|_| web::planning::older_addon(snapshot.addon.as_deref())) {
+                    <div class="warning small older-addon">
+                        { "Copied with an older addon: " }
+                        <a href={file} download={file}>{ "get the new one" }</a>
+                    </div>
+                }
+            </>
         },
         (None, character) if props.open => html! {
             <div class="paste">
                 <textarea ref={paste_box} class="paste-box" rows="2"
                     placeholder="Ctrl+V the string from /wgm" oninput={on_paste} />
-                if let Character::Invalid(error) = character {
+                if let Character::Invalid(error, _) = character {
                     <span class="error small">{ error }</span>
                 }
             </div>
@@ -431,7 +527,7 @@ fn character_card(props: &CardProps) -> Html {
                         { icon(CROSS) }
                     </button>
                 } else {
-                    <button type="button" class={classes!("icon", "paste", props.open.then_some("active"))}
+                    <button type="button" class={classes!("icon", "paste", (props.open || props.reading).then_some("active"))}
                         aria-label="Paste from game"
                         title="Paste from game: in game, /wgm, Copy my character"
                         onclick={emit(&props.open_paste)}>
@@ -475,6 +571,9 @@ const PLUS: &str = "M12 5v14M5 12h14";
 const CROSS: &str = "M6 6l12 12M18 6L6 18";
 const CLIPBOARD: &str =
     "M9 3h6v4H9zM16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2";
+const SEARCH: &str = "M18 11a7 7 0 1 1-14 0a7 7 0 1 1 14 0M20 20l-4-4";
+const EXTERNAL: &str =
+    "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5";
 const TRASH: &str = "M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3";
 
 /// A 14 px line icon.
@@ -952,43 +1051,235 @@ fn quest_rows(
     }
 }
 
-/// The skipped quests, a pill each with a button to plan it again.
-pub fn view_skipped(
-    data: &Data,
-    skip: &BTreeSet<QuestId>,
-    set_skip: &Callback<(QuestId, bool)>,
-) -> Html {
-    if skip.is_empty() {
-        return html! {};
+/// How many quests the skip search lists at most.
+const SKIP_MATCHES: usize = 8;
+
+#[derive(Properties)]
+pub struct SkippedProps {
+    /// The page's dataset, once loaded.
+    pub dataset: Option<Rc<Dataset>>,
+    pub form: Form,
+    /// Quests every pasted character has done: not offered.
+    pub done: Rc<BTreeSet<QuestId>>,
+    /// The quests in the guide shown: offered first, and tagged.
+    pub in_guide: Rc<BTreeSet<QuestId>>,
+    /// Skip a quest, or take it back, without planning: that waits for Plan.
+    pub on_skip: Callback<(QuestId, bool)>,
+}
+
+// The dataset by pointer (comparing it whole would take long). The callback only sets the
+// page's form, which is compared.
+impl PartialEq for SkippedProps {
+    fn eq(&self, other: &Self) -> bool {
+        let same_data = match (&self.dataset, &other.dataset) {
+            (Some(one), Some(other)) => Rc::ptr_eq(one, other),
+            (None, None) => true,
+            _ => false,
+        };
+        same_data
+            && self.form == other.form
+            && self.done == other.done
+            && self.in_guide == other.in_guide
     }
-    let name = |id: QuestId| match data {
-        Data::Ready(dataset) => dataset
-            .quest(id)
-            .map_or(id.to_string(), |quest| quest.name.clone()),
-        _ => id.to_string(),
+}
+
+/// The skipped quests: a search box to skip one by name (the player: "It takes a long time to
+/// replan sometimes. Lets add it in the Plan tab"), and a pill for each, whose cross takes it
+/// back. Neither plans: the next Plan does. Each quest links to Wowhead.
+#[function_component(SkippedPanel)]
+pub fn skipped_panel(props: &SkippedProps) -> Html {
+    let text = use_state(String::new);
+    // The match picked with the arrow keys or the mouse.
+    let chosen = use_state(|| 0usize);
+    // The box has the keyboard: the matches show.
+    let focused = use_state(|| false);
+    let typed = text.trim().chars().count() >= 2;
+    let listing = *focused && typed && props.dataset.is_some();
+    let (found, more) = match &props.dataset {
+        Some(dataset) if listing => web::planning::skip_matches(
+            dataset,
+            &props.form,
+            &props.done,
+            &props.in_guide,
+            &text,
+            SKIP_MATCHES,
+        ),
+        _ => (Vec::new(), 0),
+    };
+    let pick = {
+        let on_skip = props.on_skip.clone();
+        let text = text.clone();
+        let chosen = chosen.clone();
+        Callback::from(move |id: QuestId| {
+            on_skip.emit((id, true));
+            text.set(String::new());
+            chosen.set(0);
+        })
+    };
+    let on_input = {
+        let text = text.clone();
+        let chosen = chosen.clone();
+        Callback::from(move |event: InputEvent| {
+            if let Some(input) = event.target_dyn_into::<HtmlInputElement>() {
+                text.set(input.value());
+                chosen.set(0);
+            }
+        })
+    };
+    let on_key = {
+        let ids: Vec<QuestId> = found.iter().map(|found| found.id).collect();
+        let chosen = chosen.clone();
+        let text = text.clone();
+        let pick = pick.clone();
+        Callback::from(move |event: KeyboardEvent| match event.key().as_str() {
+            "ArrowDown" => {
+                event.prevent_default();
+                chosen.set((*chosen + 1).min(ids.len().saturating_sub(1)));
+            }
+            "ArrowUp" => {
+                event.prevent_default();
+                chosen.set(chosen.saturating_sub(1));
+            }
+            "Enter" => {
+                if let Some(&id) = ids.get(*chosen) {
+                    event.prevent_default();
+                    pick.emit(id);
+                }
+            }
+            "Escape" => text.set(String::new()),
+            _ => {}
+        })
+    };
+    let on_focus = {
+        let focused = focused.clone();
+        Callback::from(move |_: FocusEvent| focused.set(true))
+    };
+    let on_blur = {
+        let focused = focused.clone();
+        Callback::from(move |_: FocusEvent| focused.set(false))
+    };
+    // A match is picked by its click; the box keeps the keyboard meanwhile.
+    let keep_focus = Callback::from(|event: MouseEvent| event.prevent_default());
+    let name_of = |id: QuestId| {
+        props
+            .dataset
+            .as_ref()
+            .and_then(|dataset| dataset.quest(id))
+            .map_or_else(
+                || (id.to_string(), None),
+                |quest| (quest.name.clone(), Some(quest.level)),
+            )
+    };
+    let shared = |id: QuestId| {
+        props
+            .dataset
+            .as_ref()
+            .is_some_and(|dataset| web::planning::name_shared(dataset, &props.form, id))
     };
     html! {
         <section class="panel skipped" aria-labelledby="skipped">
             <h2 id="skipped" title="Never planned; kept in this browser. Quests already in your log are abandoned.">
                 { "Skipped quests" }
             </h2>
-            <ul>
-                { for skip.iter().map(|&id| {
-                    let set_skip = set_skip.clone();
-                    let quest = name(id);
-                    html! {
-                        <li data-quest={id.0.to_string()}>
-                            { &quest }
-                            <button type="button" class="unskip" aria-label={format!("Plan {quest} again")}
-                                title="Plan this quest again"
-                                onclick={Callback::from(move |_: MouseEvent| set_skip.emit((id, false)))}>
-                                { icon(CROSS) }
-                            </button>
-                        </li>
-                    }
-                }) }
-            </ul>
+            <div class="skip-search">
+                <label class="search-box" title="Quests never to plan: type part of a name">
+                    { icon(SEARCH) }
+                    <input type="search" role="combobox" aria-label="Skip a quest"
+                        aria-expanded={listing.to_string()} aria-controls="skip-matches"
+                        autocomplete="off" spellcheck="false" placeholder="Skip a quest…"
+                        value={(*text).clone()} oninput={on_input} onkeydown={on_key}
+                        onfocus={on_focus} onblur={on_blur} />
+                </label>
+                if listing {
+                    <ul id="skip-matches" class="skip-matches" role="listbox" aria-label="Quests to skip">
+                        { for found.iter().enumerate().map(|(index, found)| {
+                            let id = found.id;
+                            let pick = pick.clone();
+                            let hover = {
+                                let chosen = chosen.clone();
+                                Callback::from(move |_: MouseEvent| chosen.set(index))
+                            };
+                            let place = found.zone.as_ref().map_or_else(
+                                || found.level.to_string(),
+                                |zone| format!("{} · {zone}", found.level),
+                            );
+                            html! {
+                                <li role="option" class={classes!("match", (index == *chosen).then_some("chosen"))}
+                                    aria-selected={(index == *chosen).to_string()}
+                                    data-quest={id.0.to_string()}
+                                    title={format!("Quest {}: level {}", id.0, found.level)}
+                                    onmousedown={keep_focus.clone()} onmouseenter={hover}
+                                    onclick={Callback::from(move |_: MouseEvent| pick.emit(id))}>
+                                    <span class="match-name">{ highlighted(&found.name, &text) }</span>
+                                    if props.in_guide.contains(&id) {
+                                        <span class="in-guide">{ "in the guide" }</span>
+                                    }
+                                    <span class="match-place">{ place }</span>
+                                    { wowhead_link(id, &found.name) }
+                                </li>
+                            }
+                        }) }
+                        if found.is_empty() {
+                            <li class="none muted">{ "No quest found" }</li>
+                        }
+                        if more > 0 {
+                            <li class="more muted">{ format!("and {more} more") }</li>
+                        }
+                    </ul>
+                }
+            </div>
+            if !props.form.skip.is_empty() {
+                <ul class="pills">
+                    { for props.form.skip.iter().map(|&id| {
+                        let on_skip = props.on_skip.clone();
+                        let (quest, level) = name_of(id);
+                        html! {
+                            <li data-quest={id.0.to_string()}>
+                                { &quest }
+                                if let Some(level) = level.filter(|_| shared(id)) {
+                                    <span class="muted small">{ format!("level {level}") }</span>
+                                }
+                                { wowhead_link(id, &quest) }
+                                <button type="button" class="unskip" aria-label={format!("Plan {quest} again")}
+                                    title="Plan this quest again"
+                                    onclick={Callback::from(move |_: MouseEvent| on_skip.emit((id, false)))}>
+                                    { icon(CROSS) }
+                                </button>
+                            </li>
+                        }
+                    }) }
+                </ul>
+            }
         </section>
+    }
+}
+
+/// A quest's name with what was typed marked.
+fn highlighted(name: &str, text: &str) -> Html {
+    let typed = text.trim().to_lowercase();
+    let lower = name.to_lowercase();
+    // Only where lower case keeps the name's byte offsets (every name in the data).
+    let at = lower
+        .find(&typed)
+        .filter(|_| !typed.is_empty() && lower.len() == name.len());
+    match at {
+        Some(at) if name.is_char_boundary(at) && name.is_char_boundary(at + typed.len()) => {
+            let end = at + typed.len();
+            html! { <>{ &name[..at] }<mark>{ &name[at..end] }</mark>{ &name[end..] }</> }
+        }
+        _ => html! { { name } },
+    }
+}
+
+/// The quest on Wowhead's WoW Forever database, in a new tab; clicking it picks nothing.
+pub fn wowhead_link(id: QuestId, name: &str) -> Html {
+    html! {
+        <a class="wowhead" href={format!("https://www.wowhead.com/forever/quest={}", id.0)}
+            target="_blank" rel="noopener" title="On Wowhead" aria-label={format!("{name} on Wowhead")}
+            onmousedown={Callback::from(|event: MouseEvent| event.prevent_default())}
+            onclick={Callback::from(|event: MouseEvent| event.stop_propagation())}>
+            { icon(EXTERNAL) }
+        </a>
     }
 }
 
@@ -1029,6 +1320,7 @@ pub fn view_plan_bar(
     ready: bool,
     busy: bool,
     progress: Option<&Progress>,
+    note: Option<String>,
     on_plan: Callback<MouseEvent>,
 ) -> Html {
     let label = if busy { "Planning…" } else { "Plan" };
@@ -1039,14 +1331,49 @@ pub fn view_plan_bar(
             </button>
             if busy {
                 { view_progress(progress) }
+            } else if let Some(note) = note {
+                <span class="plan-note muted">{ note }</span>
             }
         </div>
+    }
+}
+
+/// What the Plan bar says when the skipped quests have changed since the guide shown was
+/// planned: skipping on the Plan tab waits for Plan.
+pub fn skip_note(skip: &BTreeSet<QuestId>, planned: &BTreeSet<QuestId>) -> Option<String> {
+    let added = skip.difference(planned).count();
+    let taken_back = planned.difference(skip).count();
+    match (added, taken_back) {
+        (0, 0) => None,
+        (added, 0) => Some(format!("{added} skipped since the guide was planned")),
+        (0, taken_back) => Some(format!(
+            "{taken_back} taken back since the guide was planned"
+        )),
+        _ => Some("Skipped quests changed since the guide was planned".to_owned()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plan_bar_says_how_the_skipped_quests_changed() {
+        let set = |ids: &[u32]| ids.iter().copied().map(QuestId).collect::<BTreeSet<_>>();
+        assert_eq!(skip_note(&set(&[1, 2]), &set(&[1, 2])), None);
+        assert_eq!(
+            skip_note(&set(&[1, 2, 3]), &set(&[1])).as_deref(),
+            Some("2 skipped since the guide was planned")
+        );
+        assert_eq!(
+            skip_note(&set(&[]), &set(&[1])).as_deref(),
+            Some("1 taken back since the guide was planned")
+        );
+        assert_eq!(
+            skip_note(&set(&[2]), &set(&[1])).as_deref(),
+            Some("Skipped quests changed since the guide was planned")
+        );
+    }
 
     #[test]
     fn numbers_get_thousands_separators() {

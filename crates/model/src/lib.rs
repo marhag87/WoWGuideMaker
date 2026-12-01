@@ -61,6 +61,7 @@ pub use quest::Requirements;
 pub use quest::Rewards;
 pub use quest::SkillRequirement;
 pub use snapshot::EventKind;
+pub use snapshot::Following;
 pub use snapshot::GameEvent;
 pub use snapshot::Snapshot;
 pub use snapshot::SnapshotObjective;

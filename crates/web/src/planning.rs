@@ -14,7 +14,9 @@ use gloo::worker::WorkerScope;
 use model::Class;
 use model::Dataset;
 use model::DungeonId;
+use model::Quest;
 use model::QuestId;
+use model::QuestTag;
 use model::Race;
 use model::Snapshot;
 use planner::PlanOptions;
@@ -47,38 +49,142 @@ pub const DATASET_HASH: &str = env!("WGM_DATASET_HASH");
 /// only planning needs; `wgm web-data` writes both).
 pub const PAGE_DATASET_HASH: &str = env!("WGM_PAGE_DATASET_HASH");
 
-/// The page's dataset, next to it.
-pub const PAGE_DATASET: &str = "page.cbor";
+/// A release (`wgm release`): its id, when this page is one. A release names every file it
+/// fetches by its content, and passes the names in at build time (`WGM_DATASET_FILE` and the
+/// rest), so the page only ever loads its own files: a static host serves whatever file is
+/// there now, ignoring `?v=`, and a tab left open across a release, or a page the browser kept,
+/// would otherwise pair old code with new data (the player: "I don't want any issues because
+/// they're using old files"). Outside a release (`trunk serve`) the files keep their names and
+/// are fetched as `<file>?v=<hash>`, past the browser's cache.
+pub const RELEASE: Option<&str> = option_env!("WGM_RELEASE_ID");
 
-/// Fetch and decode a dataset from `url` (`dataset.cbor` for the worker, which needs it
-/// absolute since it runs from a `blob:` URL; `page.cbor` for the page), fetched with its hash
-/// `version`.
-pub async fn load_dataset(url: &str, version: &str) -> Result<Dataset, String> {
-    let response = gloo::net::http::Request::get(url)
-        .query([("v", version)])
+/// The addon shipped with this release (`WoWGuideMaker-v1-dd3f8d07.zip`), and its version as
+/// its character strings give it (`1+dd3f8d07`): `None` outside a release.
+pub const ADDON_FILE: Option<&str> = option_env!("WGM_ADDON_FILE");
+pub const ADDON_VERSION: Option<&str> = option_env!("WGM_ADDON_VERSION");
+
+/// Whether a character string came from an older addon than this release's: from one that
+/// didn't say (before it did), or another release's. One from a copy of the repository (no
+/// `+`) is a developer's, and passes; outside a release nothing is older.
+pub fn older_addon(addon: Option<&str>) -> bool {
+    older_than(addon, ADDON_VERSION)
+}
+
+fn older_than(addon: Option<&str>, current: Option<&str>) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    addon.is_none_or(|version| version.contains('+') && version != current)
+}
+
+/// The file on the server naming its current release, fetched past every cache.
+pub const RELEASE_FILE: &str = "release.txt";
+
+/// A file's address: its name in a release (`release`), or `<name>?v=<hash>`.
+fn versioned(release: Option<&str>, name: &str, hash: &str) -> String {
+    match release {
+        Some(file) => file.to_owned(),
+        None => format!("{name}?v={hash}"),
+    }
+}
+
+/// The worker's dataset, next to the page.
+pub fn dataset_file() -> String {
+    versioned(
+        option_env!("WGM_DATASET_FILE"),
+        "dataset.cbor",
+        DATASET_HASH,
+    )
+}
+
+/// The page's dataset, next to it.
+pub fn page_dataset_file() -> String {
+    versioned(option_env!("WGM_PAGE_FILE"), "page.cbor", PAGE_DATASET_HASH)
+}
+
+/// A file of the zone map art: in `maps-<hash>/` in a release, else `maps/<file>?v=<hash>`.
+pub fn map_art(file: &str) -> String {
+    match option_env!("WGM_MAPS_DIR") {
+        Some(folder) => format!("{folder}/{file}"),
+        None => format!("maps/{file}?v={MAPS_HASH}"),
+    }
+}
+
+/// The planning worker's script: `worker-<release>.js` in a release, so a page never starts
+/// another release's worker (its messages would not fit); else versioned by the sources' hash.
+/// (Its wasm is the same name with `_bg.wasm`: gloo-worker swaps the `.js`.)
+pub fn worker_file() -> String {
+    match RELEASE {
+        Some(release) => format!("./worker-{release}.js"),
+        None => format!("./worker.js?v={}", env!("WGM_BUILD_ID")),
+    }
+}
+
+/// Whether the server has a newer release than this page (`RELEASE_FILE`). Never outside a
+/// release; a server's error or fallback page (anything but a release id) isn't one.
+pub async fn newer_release() -> bool {
+    let Some(this) = RELEASE else {
+        return false;
+    };
+    let Ok(response) = gloo::net::http::Request::get(RELEASE_FILE)
+        .cache(web_sys::RequestCache::NoStore)
         .send()
         .await
-        .map_err(|error| error.to_string())?;
+    else {
+        return false;
+    };
     if !response.ok() {
-        let file = url.rsplit('/').next().unwrap_or(url);
+        return false;
+    }
+    let text = response.text().await.unwrap_or_default();
+    let now = text.trim();
+    is_release_id(now) && now != this
+}
+
+/// A release id: 12 lowercase hex digits (`wgm release`).
+fn is_release_id(text: &str) -> bool {
+    text.len() == 12
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// A GET for `address`, its `?name=value` handed to gloo as its query: gloo joins a query left
+/// in the address to its own with an `&`, even an empty one (`page.cbor?v=…&`).
+fn get(address: &str) -> gloo::net::http::RequestBuilder {
+    match address.split_once('?') {
+        Some((path, query)) => gloo::net::http::Request::get(path)
+            .query(query.split('&').filter_map(|pair| pair.split_once('='))),
+        None => gloo::net::http::Request::get(address),
+    }
+}
+
+/// Fetch and decode a dataset from `url`: `dataset_file()` for the worker, made absolute since
+/// it runs from a `blob:` URL; `page_dataset_file()` for the page.
+pub async fn load_dataset(url: &str) -> Result<Dataset, String> {
+    let response = get(url).send().await.map_err(|error| error.to_string())?;
+    if !response.ok() {
+        let file = url
+            .rsplit('/')
+            .next()
+            .unwrap_or(url)
+            .split('?')
+            .next()
+            .unwrap_or(url);
         return Err(format!("{file}: HTTP {}", response.status()));
     }
     let bytes = response.binary().await.map_err(|error| error.to_string())?;
     ciborium::from_reader::<Dataset, _>(bytes.as_slice()).map_err(|error| error.to_string())
 }
 
-/// A hash of the zone map list (`build.rs`): the list and the images are fetched with it, so
-/// new art is never hidden by a cached old file.
+/// A hash of the zone map list (`build.rs`): outside a release the list and the images are
+/// fetched with it, so new art is never hidden by a cached old file.
 pub const MAPS_HASH: &str = env!("WGM_MAPS_HASH");
 
 /// The zone maps that have art (`maps/maps.json` from `wgm web-data --maps`), by UiMap id.
 /// Empty when there is no list, or what came back isn't one: the map then draws without art.
 pub async fn load_art() -> std::collections::BTreeSet<u32> {
-    let Ok(response) = gloo::net::http::Request::get("maps/maps.json")
-        .query([("v", MAPS_HASH)])
-        .send()
-        .await
-    else {
+    let Ok(response) = get(&map_art("maps.json")).send().await else {
         return Default::default();
     };
     if !response.ok() {
@@ -107,6 +213,77 @@ fn parse_art(text: &str) -> std::collections::BTreeSet<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quests_to_skip_are_found_by_name_or_id() {
+        let data = model::fixture::thornvale();
+        let mut form = Form::new(BTreeSet::new());
+        form.race = Race::Human;
+        form.class = Class::Warrior;
+        let none = BTreeSet::new();
+        let names = |(found, _): (Vec<SkipMatch>, usize)| {
+            found
+                .into_iter()
+                .map(|found| found.name)
+                .collect::<Vec<_>>()
+        };
+        // In any case, lowest level first.
+        assert_eq!(
+            names(skip_matches(&data, &form, &none, &none, "BANDIT", 8)),
+            [
+                "Bandit Trouble",
+                "The Bandit Captain",
+                "The Bandit Captain's Seal"
+            ]
+        );
+        // Those in the guide first; at most so many, and how many more.
+        let guide = BTreeSet::from([QuestId(90035)]);
+        let (found, more) = skip_matches(&data, &form, &none, &guide, "bandit", 2);
+        assert_eq!(found[0].name, "The Bandit Captain's Seal");
+        assert_eq!((found.len(), more), (2, 1));
+        // Not those skipped already, nor those every pasted character has done.
+        form.skip.insert(QuestId(90017));
+        let done = BTreeSet::from([QuestId(90018)]);
+        assert_eq!(
+            names(skip_matches(&data, &form, &done, &none, "bandit", 8)),
+            ["The Bandit Captain's Seal"]
+        );
+        // A class's quests for a group with that class; the id finds a quest too.
+        assert_eq!(
+            names(skip_matches(&data, &form, &none, &none, "90009", 8)),
+            ["Steel and Resolve"]
+        );
+        assert!(
+            skip_matches(&data, &form, &none, &none, "arcane", 8)
+                .0
+                .is_empty()
+        );
+        form.others.push(Companion {
+            race: Race::Human,
+            class: Class::Mage,
+        });
+        assert_eq!(
+            names(skip_matches(&data, &form, &none, &none, "arcane", 8)),
+            ["Arcane Study"]
+        );
+        // One letter finds nothing; no other quest has this name.
+        assert!(
+            skip_matches(&data, &form, &none, &none, "a", 8)
+                .0
+                .is_empty()
+        );
+        assert!(!name_shared(&data, &form, QuestId(90017)));
+    }
+
+    #[test]
+    fn older_addons_are_told_apart() {
+        let release = Some("1+dd3f8d07");
+        assert!(!older_than(Some("1+dd3f8d07"), release), "this release's");
+        assert!(older_than(Some("1+0badc0de"), release), "another release's");
+        assert!(older_than(None, release), "from before addons said");
+        assert!(!older_than(Some("1"), release), "a developer's copy");
+        assert!(!older_than(None, None), "outside a release");
+    }
 
     #[test]
     fn the_suggested_target_is_20_or_10_levels_on() {
@@ -368,6 +545,100 @@ pub struct Output {
     pub note: String,
     /// A group that started apart: where they meet.
     pub meeting: Option<MeetingSummary>,
+    /// The quests skipped when it was planned: the Plan tab says when they have changed since.
+    #[serde(default)]
+    pub skip: BTreeSet<QuestId>,
+}
+
+/// A quest found by name, for the Skipped quests' search box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkipMatch {
+    pub id: QuestId,
+    pub name: String,
+    pub level: u8,
+    /// The zone it starts in, when it starts at an NPC or object.
+    pub zone: Option<String>,
+}
+
+/// Quests the planner could plan for the group whose name holds `text` (in any case), or whose
+/// id it is: those in `first` (the guide shown), then by level; the first `limit`, and how
+/// many more there are. Not those skipped already, nor those in `done` (every pasted
+/// character has them). Fewer than two letters find nothing.
+pub fn skip_matches(
+    data: &Dataset,
+    form: &Form,
+    done: &BTreeSet<QuestId>,
+    first: &BTreeSet<QuestId>,
+    text: &str,
+    limit: usize,
+) -> (Vec<SkipMatch>, usize) {
+    let text = text.trim().to_lowercase();
+    if text.chars().count() < 2 {
+        return (Vec::new(), 0);
+    }
+    let id = text.parse::<u32>().ok().map(QuestId);
+    let mut found: Vec<&Quest> = data
+        .quests
+        .values()
+        .filter(|quest| {
+            (Some(quest.id) == id || quest.name.to_lowercase().contains(&text))
+                && !form.skip.contains(&quest.id)
+                && !done.contains(&quest.id)
+                && plannable(form, quest)
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        (!first.contains(&a.id), a.level, &a.name, a.id).cmp(&(
+            !first.contains(&b.id),
+            b.level,
+            &b.name,
+            b.id,
+        ))
+    });
+    let more = found.len().saturating_sub(limit);
+    let found = found
+        .into_iter()
+        .take(limit)
+        .map(|quest| SkipMatch {
+            id: quest.id,
+            name: quest.name.clone(),
+            level: quest.level,
+            zone: start_zone(data, quest),
+        })
+        .collect();
+    (found, more)
+}
+
+/// Whether another quest the planner could plan for the group has this one's name (there are
+/// seven "Battle of Hillsbrad"): its pill then shows its level.
+pub fn name_shared(data: &Dataset, form: &Form, id: QuestId) -> bool {
+    let Some(quest) = data.quest(id) else {
+        return false;
+    };
+    data.quests
+        .values()
+        .any(|other| other.id != id && other.name == quest.name && plannable(form, other))
+}
+
+/// Whether the planner could plan a quest for the group: one of them may take it, and it needs
+/// no profession, PvP or raid.
+fn plannable(form: &Form, quest: &Quest) -> bool {
+    quest.requirements.skill.is_none()
+        && !quest.has_tag(QuestTag::Pvp)
+        && !quest.has_tag(QuestTag::Raid)
+        && std::iter::once((form.race, form.class))
+            .chain(form.others.iter().map(|other| (other.race, other.class)))
+            .any(|(race, class)| quest.requirements.allows(race, class))
+}
+
+/// The zone a quest starts in.
+fn start_zone(data: &Dataset, quest: &Quest) -> Option<String> {
+    quest
+        .starts
+        .iter()
+        .find_map(|&start| data.endpoint_positions(start).first())
+        .and_then(|position| data.zone_at(position))
+        .map(|(zone, ..)| zone.name.clone())
 }
 
 /// How many quests a route hands in.
@@ -621,6 +892,7 @@ pub fn plan(
         rows,
         sections: Vec::new(),
         meetings: Vec::new(),
+        skip: BTreeSet::new(),
         markdown: guide.markdown(),
         lua: guide.restedxp(),
         toc: export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),
@@ -721,6 +993,7 @@ fn journey_output(
         rows,
         sections,
         meetings: guides.meeting_rows(),
+        skip: BTreeSet::new(),
         markdown: guides.markdown(),
         lua: guides.restedxp(),
         toc: export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),
@@ -878,9 +1151,20 @@ pub struct Request {
     pub others: Vec<Option<Snapshot>>,
     /// Where the dataset is, as an absolute URL: the worker loads it on the first request.
     pub dataset: String,
-    /// Only the planned dungeons' quests to pick from ([`Response::Choices`]), no plan.
-    #[serde(default)]
-    pub choices_only: bool,
+    pub ask: Ask,
+}
+
+/// What a [`Request`] asks of the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ask {
+    /// A plan ([`Response::Planned`], after [`Response::Progress`] reports).
+    Plan,
+    /// Only the planned dungeons' quests to pick from ([`Response::Choices`]).
+    Choices,
+    /// Nothing to answer: load the dataset and get its navigation graphs ready
+    /// ([`travel::prepare_graph`]). The page asks as it opens, so the first plan waits for
+    /// neither the 40 MB download nor the graphs' landmarks.
+    Prepare,
 }
 
 /// The worker's answer to a [`Request`]: progress reports while it plans, then the plan.
@@ -892,7 +1176,7 @@ pub enum Response {
         progress: Progress,
     },
     Planned(Box<Output>),
-    /// The planned dungeons' quests, for a request with `choices_only`.
+    /// The planned dungeons' quests, for a request with [`Ask::Choices`].
     Choices {
         number: u32,
         dungeons: Vec<DungeonChoices>,
@@ -955,14 +1239,19 @@ impl PlanWorker {
                 let pasted: Vec<Option<&Snapshot>> = std::iter::once(request.character.as_ref())
                     .chain(request.others.iter().map(Option::as_ref))
                     .collect();
-                if request.choices_only {
-                    let dungeons = dungeon_choices(world, &request.form, &pasted);
-                    scope.respond(id, Response::Choices { number, dungeons });
-                    return;
+                match request.ask {
+                    Ask::Plan => {}
+                    Ask::Choices => {
+                        let dungeons = dungeon_choices(world, &request.form, &pasted);
+                        scope.respond(id, Response::Choices { number, dungeons });
+                        return;
+                    }
+                    Ask::Prepare => return,
                 }
-                let planned = plan(world, &request.form, number, &pasted, &mut |progress| {
+                let mut planned = plan(world, &request.form, number, &pasted, &mut |progress| {
                     scope.respond(id, Response::Progress { number, progress })
                 });
+                planned.skip.clone_from(&request.form.skip);
                 scope.respond(id, Response::Planned(Box::new(planned)));
             }
             Loading::Failed(error) => scope.respond(id, Response::Failed(error.clone())),
@@ -994,6 +1283,12 @@ impl Worker for PlanWorker {
         for (id, request) in std::mem::take(&mut self.waiting) {
             self.answer(scope, id, &request);
         }
+        // What the graphs' searches would set up on the first plan, before it is asked for.
+        if let Loading::Ready(world) = self.state {
+            for graph in &world.data.navigation {
+                travel::prepare_graph(graph);
+            }
+        }
     }
 
     fn received(&mut self, scope: &WorkerScope<Self>, request: Self::Input, id: HandlerId) {
@@ -1003,7 +1298,7 @@ impl Worker for PlanWorker {
                 let scope = scope.clone();
                 let url = request.dataset.clone();
                 yew::platform::spawn_local(async move {
-                    scope.send_message(Loaded::Done(load_dataset(&url, DATASET_HASH).await));
+                    scope.send_message(Loaded::Done(load_dataset(&url).await));
                 });
                 self.waiting.push((id, request));
             }

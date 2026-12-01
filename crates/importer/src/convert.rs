@@ -72,8 +72,17 @@ const EXPLORE_RADIUS: f32 = 20.0;
 const ESCORT_WORDS: [&str; 7] = [
     "escort", "protect", "defend", "escape", "safety", "safely", "rescue",
 ];
-/// Drop chance assumed when Questie lists a drop without a rate.
+/// Drop chance assumed when Questie lists a drop without a rate. Not for an item that starts a
+/// quest and drops from one named mob alone: such a starter (Tideress's Befouled Water Globe,
+/// Owatanka's Tailspike) is made to drop every time, so it is taken as sure. Guessed at 25%,
+/// the planner expected four kills with respawns between, and left such quests out (the
+/// player: "There is a named mob you usually kill while doing that. Why isn't that in the
+/// plan?").
 const GUESSED_DROP_CHANCE: f32 = 0.25;
+/// The most spawn points a named mob has: Owatanka and the Barrens' other hunted beasts roam
+/// between four. A dropper with more is a kind of mob (Lost Watchers have 79), whose quest
+/// starter is a chance drop.
+const NAMED_SPAWNS: usize = 4;
 /// Quests added by Forever use ids from here up (Classic ids stay below).
 const FOREVER_QUEST_IDS: u32 = 90_000;
 /// How close (yards) a flight master must stand to a flight node to be matched to it.
@@ -184,6 +193,8 @@ pub struct ImportReport {
     pub guessed_drop_rates_from_other_npcs: usize,
     /// Droppers without a rate for items with no known rates at all.
     pub guessed_drop_rates_default: usize,
+    /// Quest-starting items one named mob alone drops, with no known rate: taken as sure.
+    pub guessed_sure_quest_starters: usize,
     /// Drop sources naming NPCs or objects QuestieDB doesn't have.
     pub unknown_drop_sources_skipped: usize,
     pub vendor_sources: usize,
@@ -403,9 +414,12 @@ impl fmt::Display for ImportReport {
         writeln!(
             f,
             "item sources: {} vendors; guessed drop rates: {} from the item's other droppers, {} \
-             defaulted to {GUESSED_DROP_CHANCE}; {} drops from unknown NPCs or objects skipped",
+             quest starters one named mob drops taken as sure, {} defaulted to \
+             {GUESSED_DROP_CHANCE}; {} \
+             drops from unknown NPCs or objects skipped",
             self.vendor_sources,
             self.guessed_drop_rates_from_other_npcs,
+            self.guessed_sure_quest_starters,
             self.guessed_drop_rates_default,
             self.unknown_drop_sources_skipped
         )?;
@@ -469,6 +483,8 @@ struct Converter<'a> {
     /// The quests each breadcrumb leads to, from both sides of QuestieDB's breadcrumb fields:
     /// the breadcrumb's `breadcrumbForQuestId` and the target's `breadcrumbs`.
     breadcrumb_targets: BTreeMap<u32, BTreeSet<u32>>,
+    /// Items that start a quest: by QuestieDB's quests (`startedBy`) or items (`startQuest`).
+    quest_starters: BTreeSet<u32>,
     report: ImportReport,
 }
 
@@ -482,7 +498,15 @@ impl<'a> Converter<'a> {
             }
         }
         let mut breadcrumb_targets: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let mut quest_starters: BTreeSet<u32> = inputs
+            .questie
+            .items
+            .values()
+            .filter(|item| item.start_quest.is_some())
+            .map(|item| item.id)
+            .collect();
         for quest in inputs.questie.quests.values() {
+            quest_starters.extend(quest.started_by.items.iter().copied());
             if let Some(target) = quest.breadcrumb_for {
                 breadcrumb_targets
                     .entry(quest.id)
@@ -505,6 +529,7 @@ impl<'a> Converter<'a> {
             dungeon_quests: BTreeMap::new(),
             zone_samples: Vec::new(),
             breadcrumb_targets,
+            quest_starters,
             report: ImportReport::default(),
         }
     }
@@ -1366,6 +1391,18 @@ impl<'a> Converter<'a> {
         }
         // Droppers Questie lists without a rate. When other NPCs have known rates for this
         // item, the unlisted ones are usually the rare droppers, so use the lowest known rate.
+        // With none, a quest starter that one named mob alone drops is sure
+        // (`GUESSED_DROP_CHANCE`).
+        let droppers: Vec<&QuestieNpc> = item
+            .npc_drops
+            .iter()
+            .filter_map(|npc| questie.npcs.get(npc))
+            .collect();
+        let named =
+            |npc: &QuestieNpc| npc.spawns.values().map(Vec::len).sum::<usize>() <= NAMED_SPAWNS;
+        let sure = lowest_known.is_none()
+            && self.quest_starters.contains(&id.0)
+            && matches!(droppers.as_slice(), [only] if named(only));
         for &npc in &item.npc_drops {
             if !questie.npcs.contains_key(&npc) {
                 self.report.unknown_drop_sources_skipped += 1;
@@ -1376,6 +1413,10 @@ impl<'a> Converter<'a> {
                     Some(lowest) => {
                         self.report.guessed_drop_rates_from_other_npcs += 1;
                         lowest
+                    }
+                    None if sure => {
+                        self.report.guessed_sure_quest_starters += 1;
+                        1.0
                     }
                     None => {
                         self.report.guessed_drop_rates_default += 1;
@@ -2292,6 +2333,74 @@ mod tests {
         assert!((guessed.value.chance - 0.4).abs() < 1e-6);
         assert_eq!(report.guessed_drop_rates_from_other_npcs, 1);
         assert_eq!(report.guessed_drop_rates_default, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_quest_starter_one_named_mob_drops_is_sure() -> testresult::TestResult {
+        let (mut questie, dump) = inputs_fixture();
+        // Quest 8 starts from a letter only the Kobold Worker drops, quest 9 from a map both
+        // kobolds drop, quest 10 from a tooth only Kobold Diggers drop, all over the place;
+        // Questie gives none a rate.
+        let everywhere: Vec<(f32, f32)> = (0..=NAMED_SPAWNS)
+            .map(|spawn| (spawn as f32, 30.0))
+            .collect();
+        questie
+            .npcs
+            .insert(8, npc(8, "Kobold Digger", 0, spawns(12, &everywhere)));
+        for (quest, item, droppers) in [(8, 900, vec![7]), (9, 901, vec![6, 7]), (10, 902, vec![8])]
+        {
+            let mut started = questie.quests[&7].clone();
+            started.id = quest;
+            started.started_by = Givers {
+                items: vec![item],
+                ..Givers::default()
+            };
+            questie.quests.insert(quest, started);
+            questie.items.insert(
+                item,
+                QuestieItem {
+                    id: item,
+                    name: format!("Starter {item}"),
+                    npc_drops: droppers,
+                    object_drops: Vec::new(),
+                    item_drops: Vec::new(),
+                    start_quest: None,
+                    vendors: Vec::new(),
+                },
+            );
+        }
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: Some("1.0"),
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
+            hidden: &BTreeSet::new(),
+            dump: &dump,
+            openmap: None,
+        });
+        let chance = |item: u32| -> Result<(f32, Source), &str> {
+            dataset.items[&ItemId(item)].sources[0]
+                .chance()
+                .map(|chance| (chance.value.chance, chance.source))
+                .ok_or("a drop")
+        };
+        let (letter, source) = chance(900)?;
+        assert_eq!(source, Source::Heuristic, "still a guess");
+        assert!((letter - 1.0).abs() < 1e-6);
+        assert!(
+            (chance(901)?.0 - GUESSED_DROP_CHANCE).abs() < 1e-6,
+            "several droppers"
+        );
+        assert!(
+            (chance(902)?.0 - GUESSED_DROP_CHANCE).abs() < 1e-6,
+            "a kind of mob"
+        );
+        assert_eq!(report.guessed_sure_quest_starters, 1);
         Ok(())
     }
 

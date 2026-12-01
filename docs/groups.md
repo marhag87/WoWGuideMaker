@@ -88,7 +88,9 @@ side by side can check the XP split: both log the XP of each kill.
   everyone who needs it ("Most rare (needing one) drop for both"), so one character's kills
   do (`shared_item` in `sim::simulator`). An item that starts a quest mostly drops for everyone who can take
   it ("A lot of quest starters drop for both, but it is not guaranteed"): a pair needs 1.25 on
-  average, not 2 (`TimeModel::starter_for_all`, 0.75 **(verify)**). Before this, a pair killed a
+  average, not 2 (`TimeModel::starter_for_all`, 0.75 **(verify)**). A sure drop, a named
+  mob's quest starter (Tideress, Owatanka), drops for everyone: one kill for the group ("All of
+  those quest items have 100% and drop for everyone in the party"). Before this, a pair killed a
   rare twice for its quest starter, waiting for the respawn: the Undead Paladin and Mage 24-34
   spent 3.1 hours more on such drops than the Mage alone.
 - **Objects:** like drops, each character uses and loots its own **(verify)**: the uses add

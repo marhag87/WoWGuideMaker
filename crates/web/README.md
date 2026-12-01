@@ -22,7 +22,8 @@ cd crates\web; trunk serve --release --port 8080
 ```
 
 `trunk build --release` writes the static site to `crates/web/dist`. In the Claude desktop
-app, `.claude/launch.json` has the same `trunk serve` as the `web` preview.
+app, `.claude/launch.json` has the same `trunk serve` as the `web` preview. `wgm release` builds
+the site for hosting, every file named by its content (docs/distribution.md).
 
 ## Testing
 
@@ -46,8 +47,12 @@ keys, the last step reaching the line), the map (a group per step, lines, areas,
 and selection both ways between list and map), the default target, a target of 60 (the Plan
 button doesn't move), the progress shown while planning, both downloads (caught in the page and
 checked), the guide string, a pasted character string (a bad one and a good one with a
-surname, re-planned from), a second race, and skipping a quest (re-planned without it, kept
-across a reload, then unskipped). It also checks that the dataset
+surname, re-planned from; with the clipboard readable, taken without the paste box opening),
+a second race, skipping a quest (re-planned without it, kept across a reload, then unskipped;
+from the Plan tab by id and by name, without planning, and taken back),
+and what the page keeps across a reload (the settings, the character, the guide and its tab;
+a guide from another version marked, Plan again, one it can't read; Reset, cancelled then
+done). It also checks that the dataset
 is fetched with its hash, that OpenMap's licence is served, that the page keeps responding
 while the worker plans with the improvement pass, and (a second test) that a failed dataset
 load can be retried. After the first plan the page is opened with `?quick`, which plans
@@ -66,7 +71,8 @@ minutes.
   - **Characters:** a card each, the main first with its Main badge, up to a full party of five
     in one row ("Add a character" by the heading until then). A card has its race (the main's
     faction for the others; a main of the other faction takes them along) and class, and
-    buttons: paste from the game (it reads the clipboard, and opens a box for Ctrl+V too), clear
+    buttons: paste from the game (it reads the clipboard; when that holds no character, or the
+    browser is slow to answer, a box opens for Ctrl+V), clear
     a pasted character, remove. A pasted card shows the character's full name and level
     (Forever's characters have surnames: "Bertram Greenfall"), its summary on hover.
   - **Goal:** Level up (to a level) or Dungeons (a guide for one dungeon now, from where you
@@ -125,7 +131,9 @@ minutes.
 - **Loading:** the page loads `page.cbor`, the dataset without the navigation graphs (only
   planning needs them), so the settings and the dungeon list show without waiting for them;
   with the graphs they took 1.5 s more to decode, at 80 MB. The worker loads the full
-  `dataset.cbor` on its own. Each is fetched as `<file>?v=<hash>` (`build.rs` hashes the
+  `dataset.cbor` on its own, as soon as the page's data is in (`Ask::Prepare`), and gets the
+  navigation graphs' landmarks and parts ready (`travel::prepare_graph`), so the first plan
+  waits for neither while the player pastes characters and picks settings. Each is fetched as `<file>?v=<hash>` (`build.rs` hashes the
   files), so a cached dataset never meets a newer page. When the load fails, the page says why and
   offers Try again.
 - **Credits:** the footer credits QuestieDB and OpenMap, and links OpenMap's MIT licence,
@@ -196,12 +204,33 @@ minutes.
 - **Your character:** paste the string from the addon (`/wgm`, Copy my character) into a
   card; the page plans from where you are, with race, class and progress from it.
 - **Skipping quests:** each quest step has a Skip button: the quest is never planned (and
-  abandoned if it's in your log) and the page re-plans. Skipped quests are listed under the
-  settings, each a pill whose cross plans it again, and kept in the browser's local storage (`wgm.skip`).
+  abandoned if it's in your log) and the page re-plans. On the Plan tab, the Skipped quests
+  panel has a search box ("Skip a quest…"): two letters or more of a name, or a quest id, list
+  up to eight quests the group could be planned (its faction and classes, no profession, PvP or
+  raid quests, none skipped or done by every pasted character), the guide's own first and
+  tagged "in the guide", each with its level, the zone it starts in and a link to Wowhead's
+  WoW Forever database. Arrows and Enter, or a click, skip one. Skipped quests are pills (with
+  the level when another quest has the name, and the Wowhead link) whose cross takes them
+  back. Neither re-plans: the Plan bar says when the skipped quests have changed since the
+  guide was planned. Kept in the browser (`wgm.skip`).
+- **Kept in the browser** (`src/kept.rs`): the settings, the pasted characters, the tab and
+  step you were at and the guide parts copied, in local storage (`wgm.*`); the guide itself,
+  several megabytes for a long one, in IndexedDB (database `wowguidemaker`, store `kept`),
+  stamped with the page's version. The page opens as you left it. A guide planned with another
+  version (another release, or other sources: `WGM_BUILD_ID`) is still shown, with a notice
+  under the header, "Planned with an older version" (its commit and when), and Plan again; one
+  that version can't read leaves only the notice. **Reset** (the header) asks "Start over?",
+  then clears it all.
 - **Version:** the page shows the commit it was built from (`build.rs` sets `WGM_BUILD`; a
   `+` means uncommitted changes), and stamps it into the guide strings it makes, as
   `-- WoWGuideMaker web app <commit>` after `#version`. Guides from the page are named with
   it instead of `v1`: "Tauren Hunter 1-16 (from level 11) b9d50ff".
+- **Releases** (`wgm release`, docs/distribution.md): every file fetched by its content's name,
+  and "New version: reload" in the header when the server has a newer release; "Get the addon"
+  on the Characters panel, and a warning on a card copied with an older addon.
+- **Copy report** (the header): one string for the developer with the page's version, the
+  settings, the characters as pasted (with the addon's log), the plan and any error; `wgm
+  report` reads it.
 - **Guide strings for the game** (the Guide tab's grid): each a string for the addon (right-click
   its minimap button, Ctrl+V), which hands it to RestedXP. No files. A long guide (over 250
   steps) is in parts, each a RestedXP guide leading to the next, a column each ("Copy part 2 of
@@ -211,7 +240,7 @@ minutes.
   character ("Copy Hunter 2's guide"). A split group's guides alone lead on to one guide
   together for everyone, a cell across every row (see docs/groups.md).
 - **Files** (the Guide tab): Markdown, and the RestedXP addon as a stored (uncompressed) zip
-  written by `src/zip.rs`.
+  written by `export::zip`.
 
 ## Sizes
 
@@ -222,6 +251,6 @@ minutes.
 
 ## Not yet
 
-- Shareable settings URLs, and the other settings kept in local storage.
+- Shareable settings URLs.
 - Starting areas other than Northshire and Camp Narache are Classic's **(verify)**; Forever's
   Skyborne races aren't offered yet.

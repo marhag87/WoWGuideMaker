@@ -14,6 +14,7 @@ use model::Endpoint;
 use model::Faction;
 use model::ItemId;
 use model::ItemSource;
+use model::MapId;
 use model::Npc;
 use model::NpcId;
 use model::ObjectId;
@@ -29,12 +30,14 @@ use serde::Serialize;
 use travel::FlightAccess;
 use travel::Leg;
 use travel::Network;
+use travel::Route;
 use travel::Traveller;
 
 use crate::group::Member;
 use crate::group::Members;
 use crate::time_model::TimeModel;
 use crate::world::CLUSTER_RADIUS;
+use crate::world::DropCamps;
 use crate::world::Hotspot;
 use crate::world::World;
 use crate::xp;
@@ -337,7 +340,8 @@ pub struct StepReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub done_inside: Vec<(QuestId, usize)>,
     /// Mobs the step's own work killed (not those on the way), each with the objectives it
-    /// was doing then: for a guide's list of mobs to kill, which for an item is the mob the
+    /// was doing then, in the order first hunted (at a camp of several kinds, the most
+    /// numerous first): for a guide's list of mobs to kill, which for an item is the mobs the
     /// simulator chose to loot it from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hunted: Vec<(NpcId, Vec<(QuestId, usize)>)>,
@@ -452,7 +456,22 @@ struct Tally {
     run_instead_seconds: Option<f32>,
     done_inside: Vec<(QuestId, usize)>,
     started: Vec<QuestId>,
-    hunted: BTreeMap<NpcId, BTreeSet<(QuestId, usize)>>,
+    hunted: Vec<(NpcId, BTreeSet<(QuestId, usize)>)>,
+}
+
+impl Tally {
+    /// A mob hunted for the objective being worked on ([`StepReport::hunted`]).
+    fn hunt(&mut self, npc: NpcId) {
+        let Some(busy) = self.busy else {
+            return;
+        };
+        match self.hunted.iter_mut().find(|(hunted, _)| *hunted == npc) {
+            Some((_, objectives)) => {
+                objectives.insert(busy);
+            }
+            None => self.hunted.push((npc, BTreeSet::from([busy]))),
+        }
+    }
 }
 
 /// One NPC's kills on the way in a step: [`EnRouteKills`] as it is counted.
@@ -988,6 +1007,7 @@ impl<'w> Simulator<'w> {
             .network(state)
             .route(&state.position, &to)
             .ok_or_else(|| StepError::Unreachable(format!("{to:?}")))?;
+        let along = self.spawns_along(state, &route);
         let mut from = state.position;
         let mut flying = false;
         // Travel time is added as the trip goes, so kills on the way are stamped about when
@@ -1032,7 +1052,7 @@ impl<'w> Simulator<'w> {
                     if route.straight.contains(&(from, *end)) {
                         tally.straight.push((from, *end));
                     }
-                    self.kill_along(state, from, *end, tally);
+                    self.kill_along(state, from, *end, &along, tally);
                     from = *end;
                     flying = false;
                 }
@@ -1077,10 +1097,78 @@ impl<'w> Simulator<'w> {
         Ok(())
     }
 
+    /// The spawns a trip's runs might kill on the way: mobs quests in the log still need (no
+    /// elites alone, none inside a dungeon), on a map the trip runs on, inside the box round
+    /// its points widened by `en_route_reach`. Worked out once a trip for [`Self::kill_along`]
+    /// to check each leg against: a walk over the graph has about 20 legs, and going through
+    /// every wanted mob's every spawn on each took half of a plan's time (9.8 million legs on a
+    /// pair's 24-34). A mob whose objective finishes during the trip is still in, and skipped
+    /// when it comes up ([`Self::advanced_by`]).
+    fn spawns_along(&self, state: &State, route: &Route) -> Vec<(&'w Npc, usize)> {
+        let reach = self.model.en_route_reach;
+        if reach <= 0.0 {
+            return Vec::new();
+        }
+        // Each map's box round the trip's points: where it starts, and where each leg ends (a
+        // run starts at the trip's start or where the leg before it ended).
+        let mut boxes: BTreeMap<MapId, [f32; 4]> = BTreeMap::new();
+        let mut include = |at: &Position| {
+            let bounds = boxes.entry(at.map).or_insert([at.x, at.y, at.x, at.y]);
+            bounds[0] = bounds[0].min(at.x);
+            bounds[1] = bounds[1].min(at.y);
+            bounds[2] = bounds[2].max(at.x);
+            bounds[3] = bounds[3].max(at.y);
+        };
+        include(&state.position);
+        for leg in &route.legs {
+            match leg {
+                Leg::Run { to } | Leg::Transport { to, .. } | Leg::Teleport { to, .. } => {
+                    include(to);
+                }
+                Leg::Fly { to: node, .. } => {
+                    if let Some(node) = self.world.data.taxi_node(*node) {
+                        include(&node.position);
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for npc in self.wanted_npcs(state) {
+            let Some(npc) = self.world.data.npc(npc) else {
+                continue;
+            };
+            if npc.rank.is_elite() && self.settings.members.len() < 2 {
+                continue;
+            }
+            for (index, spawn) in npc.spawns.iter().enumerate() {
+                let Some(bounds) = boxes.get(&spawn.map) else {
+                    continue;
+                };
+                let near = spawn.x >= bounds[0] - reach
+                    && spawn.x <= bounds[2] + reach
+                    && spawn.y >= bounds[1] - reach
+                    && spawn.y <= bounds[3] + reach;
+                // Inside a dungeon, not by its entrance.
+                if near && !self.world.inside_spawn(npc.id, spawn) {
+                    found.push((npc, index));
+                }
+            }
+        }
+        found
+    }
+
     /// Kills on a running leg: mobs that quests in the log still need, at most
-    /// `en_route_reach` yards off the path, nearest the path first. Each costs its fight plus
-    /// the detour there and back.
-    fn kill_along(&self, state: &mut State, from: Position, to: Position, tally: &mut Tally) {
+    /// `en_route_reach` yards off the path, nearest the path first, of the trip's spawns
+    /// within reach (`along`, [`Self::spawns_along`]). Each costs its fight plus the detour
+    /// there and back.
+    fn kill_along(
+        &self,
+        state: &mut State,
+        from: Position,
+        to: Position,
+        along: &[(&'w Npc, usize)],
+        tally: &mut Tally,
+    ) {
         let reach = self.model.en_route_reach;
         if reach <= 0.0 || from.map != to.map {
             return;
@@ -1091,28 +1179,16 @@ impl<'w> Simulator<'w> {
             .cleared
             .retain(|cleared| cleared.at + self.respawn(cleared.npc) > now);
         let mut candidates: Vec<(f32, &'w Npc, usize)> = Vec::new();
-        for npc in self.wanted_npcs(state) {
-            let Some(npc) = self.world.data.npc(npc) else {
-                continue;
-            };
-            if npc.rank.is_elite() && self.settings.members.len() < 2 {
-                continue;
-            }
-            for (index, spawn) in npc.spawns.iter().enumerate() {
-                // Inside a dungeon, not by its entrance.
-                if self.world.inside_spawn(npc.id, spawn) {
-                    continue;
-                }
-                let cleared = state
-                    .cleared
-                    .iter()
-                    .any(|cleared| cleared.npc == npc.id && cleared.spawn == index);
-                if let Some(offset) = offset_from_segment(&from, &to, spawn)
-                    && offset <= reach
-                    && !cleared
-                {
-                    candidates.push((offset, npc, index));
-                }
+        for &(npc, index) in along {
+            let cleared = state
+                .cleared
+                .iter()
+                .any(|cleared| cleared.npc == npc.id && cleared.spawn == index);
+            if let Some(offset) = offset_from_segment(&from, &to, &npc.spawns[index])
+                && offset <= reach
+                && !cleared
+            {
+                candidates.push((offset, npc, index));
             }
         }
         candidates.sort_by(|a, b| {
@@ -1396,9 +1472,9 @@ impl<'w> Simulator<'w> {
         if givers.is_empty() {
             // Started by an item: get it first (usually a drop), then use it where it is. One
             // kill mostly gives everyone who can take the quest one; otherwise the others need
-            // one more each (`TimeModel::starter_for_all`).
-            let amount =
-                1.0 + takers.len().saturating_sub(1) as f32 * (1.0 - self.model.starter_for_all);
+            // one more each (`TimeModel::starter_for_all`). A sure drop, a named mob's, drops
+            // for everyone (the player: "All of those quest items have 100% and drop for
+            // everyone in the party").
             let item = quest
                 .starts
                 .iter()
@@ -1407,6 +1483,12 @@ impl<'w> Simulator<'w> {
                     _ => None,
                 })
                 .ok_or_else(|| StepError::Unreachable(quest.name.clone()))?;
+            let for_all = if sure_drop(item) {
+                1.0
+            } else {
+                self.model.starter_for_all
+            };
+            let amount = 1.0 + takers.len().saturating_sub(1) as f32 * (1.0 - for_all);
             self.obtain(state, item, amount, takers.len(), tally)?;
         } else {
             let (position, _) = self
@@ -1859,8 +1941,9 @@ impl<'w> Simulator<'w> {
     }
 
     /// Get `amount` of an item (expected, for the whole group) from its quickest source: kills
-    /// for a drop, uses for an object, or a trip to a vendor, where each of the `buyers` buys
-    /// their own. Kills and uses credit every active quest as usual.
+    /// for a drop (with the other kinds dropping it at the same camps), uses for an object, or
+    /// a trip to a vendor, where each of the `buyers` buys their own. Kills and uses credit
+    /// every active quest as usual.
     fn obtain(
         &self,
         state: &mut State,
@@ -1870,14 +1953,18 @@ impl<'w> Simulator<'w> {
         tally: &mut Tally,
     ) -> Result<(), StepError> {
         let buying = self.each(buyers, self.model.buy_seconds);
-        // Each source on its own; take the one expected to be quickest.
+        // Each source on its own; take the one expected to be quickest. A dropper whose camps
+        // other kinds dropping it share is worked with them.
         let mut best: Option<(f32, &ItemSource)> = None;
         for source in &item.sources {
             let cost = match source {
-                ItemSource::Drop { npc, chance } => {
-                    let kills = amount / crate::world::expected_chance(&chance.value);
-                    self.kill_estimate(state, *npc, kills)
-                }
+                ItemSource::Drop { npc, chance } => match self.world.item_camps(item.id, *npc) {
+                    Some(camps) => self.farm_estimate(state, camps, amount),
+                    None => {
+                        let kills = amount / crate::world::expected_chance(&chance.value);
+                        self.kill_estimate(state, *npc, kills)
+                    }
+                },
                 ItemSource::Object { object, chance } => {
                     let uses = amount / crate::world::expected_chance(&chance.value);
                     self.use_estimate(state, *object, uses)
@@ -1895,10 +1982,13 @@ impl<'w> Simulator<'w> {
         }
         let (_, source) = best.ok_or_else(|| StepError::Unreachable(item.name.clone()))?;
         match source {
-            ItemSource::Drop { npc, chance } => {
-                let kills = amount / crate::world::expected_chance(&chance.value);
-                self.kill(state, *npc, kills, tally)
-            }
+            ItemSource::Drop { npc, chance } => match self.world.item_camps(item.id, *npc) {
+                Some(camps) => self.farm(state, camps, amount, &item.name, tally),
+                None => {
+                    let kills = amount / crate::world::expected_chance(&chance.value);
+                    self.kill(state, *npc, kills, tally)
+                }
+            },
             ItemSource::Object { object, chance } => {
                 let uses = amount / crate::world::expected_chance(&chance.value);
                 self.use_object(state, *object, uses, tally)
@@ -1937,21 +2027,22 @@ impl<'w> Simulator<'w> {
             })
     }
 
-    /// Where to do `amount` kills or uses at these hotspots, starting at the best one. Clear a
-    /// camp, then walk to the nearest camp not visited yet when that costs less per unit than
-    /// waiting for respawns at the biggest camp visited so far; otherwise wait there. Spread-out
-    /// mobs and objects mean roaming, not waiting. `alive` gives a camp's spawns that are up.
+    /// Where to do `amount` kills or uses (or get drops) at these hotspots, starting at the
+    /// best one. Clear a camp, then walk to the nearest camp not visited yet when that costs
+    /// less per unit than waiting for respawns at the biggest camp visited so far; otherwise
+    /// wait there. Spread-out mobs and objects mean roaming, not waiting. `alive` gives what a
+    /// camp holds now: its spawns that are up, or the drops they carry.
     fn camp_plan(
         &self,
         state: &State,
         spots: &[Hotspot],
         amount: f32,
         respawn: f32,
-        alive: impl Fn(&Hotspot) -> u16,
+        alive: impl Fn(&Hotspot) -> f32,
     ) -> Option<CampPlan> {
         let (first, to_first) = self.best_hotspot(state, spots, amount)?;
         let network = self.network(state);
-        let size = |spot: &Hotspot| f32::from(alive(spot).max(1));
+        let size = |spot: &Hotspot| alive(spot).max(f32::EPSILON);
         let mut plan = CampPlan {
             visits: Vec::new(),
             wait: None,
@@ -2054,7 +2145,7 @@ impl<'w> Simulator<'w> {
             self.world.npc_hotspots(npc),
             kills,
             self.respawn(npc),
-            |spot| self.alive_at(state, data, spot),
+            |spot| f32::from(self.alive_at(state, data, spot)),
         )
         .map_or(f32::INFINITY, |plan| {
             Self::plan_seconds(&plan, |spot| fight + self.walk(spot))
@@ -2068,7 +2159,7 @@ impl<'w> Simulator<'w> {
             self.world.object_hotspots(object),
             uses,
             self.object_respawn(object),
-            |spot| spot.count,
+            |spot| f32::from(spot.count.max(1)),
         )
         .map_or(f32::INFINITY, |plan| {
             Self::plan_seconds(&plan, |spot| self.model.interact_seconds + self.walk(spot))
@@ -2086,6 +2177,12 @@ impl<'w> Simulator<'w> {
     /// Spawns of a camp that are up: its count less the ones killed recently within reach of
     /// its center (at least 1).
     fn alive_at(&self, state: &State, npc: &Npc, spot: &Hotspot) -> u16 {
+        self.alive_of(state, npc, &spot.center, spot.count).max(1)
+    }
+
+    /// Of `count` spawns of an NPC around `center`, those up: less the ones killed recently
+    /// within reach.
+    fn alive_of(&self, state: &State, npc: &Npc, center: &Position, count: u16) -> u16 {
         let respawn = self.respawn(npc.id);
         let dead = state
             .cleared
@@ -2094,15 +2191,162 @@ impl<'w> Simulator<'w> {
                 cleared.npc == npc.id
                     && cleared.at + respawn > state.time
                     && npc.spawns.get(cleared.spawn).is_some_and(|spawn| {
-                        spawn
-                            .distance(&spot.center)
-                            .is_some_and(|d| d <= CLUSTER_RADIUS)
+                        spawn.distance(center).is_some_and(|d| d <= CLUSTER_RADIUS)
                     })
             })
             .count();
-        spot.count
-            .saturating_sub(u16::try_from(dead).unwrap_or(u16::MAX))
-            .max(1)
+        count.saturating_sub(u16::try_from(dead).unwrap_or(u16::MAX))
+    }
+
+    /// The drops a camp of several kinds holds now: each kind's spawns up there times its
+    /// chance; at least one kill's worth.
+    fn camp_drops(&self, state: &State, camps: &DropCamps, spot: &Hotspot) -> f32 {
+        let kinds = camps.kinds_at(spot);
+        let up: f32 = kinds
+            .iter()
+            .map(|&(npc, count, chance)| {
+                self.world.data.npc(npc).map_or(0.0, |data| {
+                    f32::from(self.alive_of(state, data, &spot.center, count)) * chance
+                })
+            })
+            .sum();
+        let one = kinds
+            .iter()
+            .map(|&(_, _, chance)| chance)
+            .fold(0.0, f32::max);
+        up.max(one)
+    }
+
+    /// Seconds per drop at a camp of several kinds: their kills, fought and walked, in
+    /// proportion to their spawns, over the drops those give.
+    fn drop_seconds(&self, state: &State, camps: &DropCamps, spot: &Hotspot) -> f32 {
+        let walk = self.walk(spot);
+        let (mut seconds, mut drops) = (0.0, 0.0);
+        for &(npc, count, chance) in camps.kinds_at(spot) {
+            if let Some(data) = self.world.data.npc(npc) {
+                let count = f32::from(count);
+                seconds += count * (self.fight_seconds(state, data) + walk);
+                drops += count * chance;
+            }
+        }
+        if drops > 0.0 {
+            seconds / drops
+        } else {
+            f32::INFINITY
+        }
+    }
+
+    /// The respawn time of camps of several kinds: theirs, by their spawns.
+    fn camps_respawn(&self, camps: &DropCamps) -> f32 {
+        let (mut sum, mut spawns) = (0.0, 0.0);
+        for &(npc, count, _) in camps.kinds.iter().flatten() {
+            sum += f32::from(count) * self.respawn(npc);
+            spawns += f32::from(count);
+        }
+        if spawns > 0.0 {
+            sum / spawns
+        } else {
+            self.model.default_respawn
+        }
+    }
+
+    /// Expected seconds for `amount` drops of an item at the camps where its droppers stand
+    /// together, travel included; infinite when they can't be reached.
+    fn farm_estimate(&self, state: &State, camps: &DropCamps, amount: f32) -> f32 {
+        self.camp_plan(
+            state,
+            &camps.spots,
+            amount,
+            self.camps_respawn(camps),
+            |spot| self.camp_drops(state, camps, spot),
+        )
+        .map_or(f32::INFINITY, |plan| {
+            Self::plan_seconds(&plan, |spot| self.drop_seconds(state, camps, spot))
+        })
+    }
+
+    /// `amount` expected drops of an item at the camps where its droppers stand together:
+    /// every kind there killed, in proportion to its spawns up (the player, of Satyr Horns:
+    /// "they drop from many different satyrs").
+    fn farm(
+        &self,
+        state: &mut State,
+        camps: &DropCamps,
+        amount: f32,
+        item: &str,
+        tally: &mut Tally,
+    ) -> Result<(), StepError> {
+        let plan = self
+            .camp_plan(
+                state,
+                &camps.spots,
+                amount,
+                self.camps_respawn(camps),
+                |spot| self.camp_drops(state, camps, spot),
+            )
+            .ok_or_else(|| StepError::Unreachable(item.to_owned()))?;
+        for (spot, units) in &plan.visits {
+            self.go_unless_here(state, spot.center, tally)?;
+            state.time += self.farm_camp(state, camps, spot, *units, tally);
+        }
+        if let Some((spot, units, wait)) = plan.wait {
+            self.go_unless_here(state, spot.center, tally)?;
+            let fighting = self.farm_camp(state, camps, &spot, units, tally);
+            state.time += fighting.max(units * wait);
+        }
+        self.camp_waypoints(&plan, tally);
+        Ok(())
+    }
+
+    /// `drops` expected drops at one camp: the kills they take, shared between its kinds by
+    /// their spawns up (by their spawns, when all were killed lately). The seconds fighting
+    /// and walking.
+    fn farm_camp(
+        &self,
+        state: &mut State,
+        camps: &DropCamps,
+        spot: &Hotspot,
+        drops: f32,
+        tally: &mut Tally,
+    ) -> f32 {
+        let found: Vec<(&Npc, u16, u16, f32)> = camps
+            .kinds_at(spot)
+            .iter()
+            .filter_map(|&(npc, count, chance)| {
+                let data = self.world.data.npc(npc)?;
+                let up = self.alive_of(state, data, &spot.center, count);
+                Some((data, up, count, chance))
+            })
+            .collect();
+        let none_up = found.iter().all(|&(_, up, _, _)| up == 0);
+        let kinds: Vec<(&Npc, f32, f32)> = found
+            .into_iter()
+            .map(|(data, up, count, chance)| {
+                (data, f32::from(if none_up { count } else { up }), chance)
+            })
+            .collect();
+        let total: f32 = kinds.iter().map(|&(_, weight, _)| weight).sum();
+        let per_kill: f32 = kinds
+            .iter()
+            .map(|&(_, weight, chance)| weight * chance)
+            .sum::<f32>()
+            / total.max(f32::EPSILON);
+        let kills = drops / per_kill.max(0.01);
+        let walk = self.walk(spot);
+        let mut seconds = 0.0;
+        // The most numerous first, for the guide's list of mobs.
+        let mut kinds = kinds;
+        kinds.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (data, weight, _) in kinds {
+            let share = kills * weight / total.max(f32::EPSILON);
+            if share <= 0.0 {
+                continue;
+            }
+            tally.hunt(data.id);
+            seconds += self.fight_many(state, data, share, walk, tally);
+            self.clear_camp(state, data, spot);
+        }
+        seconds
     }
 
     /// The adjustment for kills of this NPC (1 without one).
@@ -2129,12 +2373,10 @@ impl<'w> Simulator<'w> {
                 self.world.npc_hotspots(npc),
                 kills,
                 self.respawn(npc),
-                |spot| self.alive_at(state, data, spot),
+                |spot| f32::from(self.alive_at(state, data, spot)),
             )
             .ok_or_else(|| StepError::Unreachable(data.name.clone()))?;
-        if let Some(busy) = tally.busy {
-            tally.hunted.entry(npc).or_default().insert(busy);
-        }
+        tally.hunt(npc);
         for (spot, units) in &plan.visits {
             self.go_unless_here(state, spot.center, tally)?;
             state.time += self.fight_many(state, data, *units, self.walk(spot), tally);
@@ -2280,7 +2522,7 @@ impl<'w> Simulator<'w> {
                 self.world.object_hotspots(object),
                 uses,
                 self.object_respawn(object),
-                |spot| spot.count,
+                |spot| f32::from(spot.count.max(1)),
             )
             .ok_or_else(|| StepError::Unreachable(object.to_string()))?;
         let per_use = |spot: &Hotspot| self.model.interact_seconds + self.walk(spot);
@@ -2638,6 +2880,15 @@ impl<'w> Simulator<'w> {
         }
         Ok(())
     }
+}
+
+/// Whether every kill of an item's droppers gives it: a named mob's quest starter (Tideress's
+/// Befouled Water Globe), which then drops for everyone in the group.
+fn sure_drop(item: &model::Item) -> bool {
+    !item.sources.is_empty()
+        && item.sources.iter().all(|source| {
+            matches!(source, ItemSource::Drop { chance, .. } if chance.value.chance >= 1.0)
+        })
 }
 
 /// Add XP to a character, levelling up as it fills.

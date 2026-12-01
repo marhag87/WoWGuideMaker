@@ -1,5 +1,6 @@
-//! A minimal zip writer: stored (uncompressed) files, enough to hand out a guide addon folder
-//! in one download. Guides are small, so compression isn't worth a dependency.
+//! A minimal zip writer: stored (uncompressed) files, enough to hand out an addon folder
+//! in one download (a guide from the web app, the addon in a release). Addons are small, so
+//! compression isn't worth a dependency.
 
 /// A zip archive of `files` (path inside the zip, contents).
 pub fn stored(files: &[(String, Vec<u8>)]) -> Vec<u8> {

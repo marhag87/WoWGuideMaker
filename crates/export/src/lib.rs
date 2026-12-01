@@ -8,6 +8,7 @@
 
 mod journey;
 mod map;
+pub mod zip;
 
 use std::collections::BTreeSet;
 use std::fmt::Write;

@@ -1,7 +1,9 @@
 mod import;
 mod plan;
 mod questie;
+mod release;
 mod replan;
+mod report;
 mod simulate;
 mod terrain;
 mod terrain_graph;
@@ -9,6 +11,7 @@ mod terrain_path;
 mod terrain_survey;
 mod terrain_track;
 mod tile_loader;
+mod upload;
 mod web_data;
 
 use std::error::Error;
@@ -36,6 +39,15 @@ enum Command {
     Replan(replan::ReplanArgs),
     /// Write the dataset in the compact form the web app loads.
     WebData(web_data::WebDataArgs),
+    /// Build the web app as a release: a folder of files named by their content, ready to
+    /// upload (docs/distribution.md).
+    Release(release::ReleaseArgs),
+    /// Read a tester's report from the web app ("Copy report"), and write out the characters
+    /// pasted in.
+    Report(report::ReportArgs),
+    /// Upload a release folder to the R2 bucket testers load it from, or to a folder standing
+    /// in for it (docs/distribution.md).
+    Upload(upload::UploadArgs),
     /// Inspect QuestieDB data.
     Questie {
         #[command(subcommand)]
@@ -58,6 +70,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Command::Plan(args) => plan::run(args),
         Command::Replan(args) => replan::run(args),
         Command::WebData(args) => web_data::run(args),
+        Command::Release(args) => release::run(args),
+        Command::Report(args) => report::run(args),
+        Command::Upload(args) => upload::run(args),
         Command::Questie { command } => questie::run(command),
         Command::Terrain { command } => terrain::run(command),
     }

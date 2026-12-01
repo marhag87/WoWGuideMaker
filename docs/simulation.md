@@ -184,6 +184,15 @@ kills), then is accepted there.
 - **Choosing a source:** an item's drop, object and vendor sources are costed with the same camp
   plan as the work itself (travel, roaming and respawn waits), and the cheapest is used. A
   `KillAny` objective picks its NPC the same way.
+- **Kinds sharing a camp:** when other kinds of mob that drop the item stand at a dropper's
+  camp (`sim::world::DropCamps`: their spawns within 200 yards of its center), the camp is
+  worked with all of them (the player, of Satyr Horns at Bleakheart Hollow: "they drop from
+  many different satyrs"). Only kinds worth killing count: a drop chance at least half the best there, so
+  Canvas Scraps' Kul Tiras Sailors (35%) don't bring in the boars around them (0.09%). The camp
+  holds the drops its spawns up carry; a drop takes the kinds' fight and walk times by their
+  spawns, over their chances; the kills are shared between the kinds by their spawns up, the
+  most numerous first, and each is reported as hunted, so the guide lists them all. Each dropper
+  is still costed on its own camps, and the cheapest wins.
 - **Expected amounts can be fractional,** e.g. 1.03 kills for a 97% drop. Time, XP and credit
   all use the fraction. Once its expected work is done, the objective counts as complete.
 
@@ -196,6 +205,10 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
   as long as killing one still advances an unfinished objective: a kill target, or a drop for a
   collect objective. Items a vendor sells don't count. Elites are skipped solo.
 - **Cost:** the fight plus the detour there and back. XP and shared credit work as usual.
+- **Checked cheaply:** the wanted mobs' spawns that could be in reach at all are found once a
+  trip (inside the box round its points, widened by the reach), and each leg checks only
+  those: a walk over the graph has about 20 legs, and checking every wanted spawn on each was
+  half of a plan's time.
 - **Respawns:** a spawn killed on the way, or at a camp, stays dead until its respawn time has
   passed (`State::cleared`). Camps count only their living spawns. Kills on the way are stamped
   after the travel time of their leg.
