@@ -36,7 +36,11 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
   Timed quests keep the time the game says is left (the addon records quest timers); without
   a timer they get their full limit, with a note. It also notes quests the dataset doesn't
   know, a race token it doesn't know, a hearthstone set before the addon saw it, and an
-  XP-per-level mismatch with our table.
+  XP-per-level mismatch with our table. The log's quests are marked as found
+  (`ActiveQuest::found`): the planner goes out of its way for one only when the trip is worth
+  it, as for a new quest, and otherwise does it when the route passes by (see
+  [planner.md](planner.md), "moves on"). The Family Crypt, carried from level 13, is no
+  longer a trip back to Tirisfal at 29.
 - **Settings:** `sim::settings_from` takes race, class, position, level, rested XP and known
   flight points from the snapshot, the rest from the plan file. The snapshot is the main
   character's: in a group, the others start as the plan has them, until each gets a snapshot

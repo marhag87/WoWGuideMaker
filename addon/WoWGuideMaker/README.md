@@ -37,6 +37,12 @@ minimap button (a book on the minimap's edge; drag it to move it) opens it:
 
 `/wgm` opens the window too. `/wgm minimap` hides or shows the button.
 
+**Remove guides** (in the window's Guide section, or `/wgm clear`) takes every WoWGuideMaker
+guide out of RestedXP, after asking. RestedXP has no way to drop a guide it has loaded, so the
+game reloads to finish. Importing another plan replaces the saved one too, but the old plan's
+parts stay in RestedXP's list until the next reload. Each plan's parts are in a submenu of
+their own under WoWGuideMaker ("Paladin & Mage 27-37").
+
 Both strings are base64 of Deflate-compressed data, made with the client's `C_EncodingUtil`;
 the character string holds CBOR of the snapshot and the last 500 logged events, the addon's
 version (`1+dd3f8d07` from a release, which stamps it) and the guide and step RestedXP has the
@@ -56,7 +62,10 @@ It keeps, per character:
   quests, hearthstone and its cooldown, known flight points.
 - **Where your hearthstone is set**, recorded when you set it at an innkeeper. Set it once
   with the addon running so re-plans know where hearthing takes you.
-- **Known flight points**, recorded each time you open a flight map.
+- **Known flight points**, recorded each time you open a flight map. Until one has opened
+  with the addon running, none are known, and the guide walks and sends you for flight paths
+  you have: from level 10 the window says "No flight paths recorded yet" when you copy your
+  character (a tester's level 42 guide walked everywhere).
 - **An event log** with timestamps (quests accepted and turned in, level-ups), for calibrating
   predictions later: each event with your level, XP, a turn-in's XP reward, and **/played**.
   The addon asks the game for /played once a session (at login or `/reload`, without the usual

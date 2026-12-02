@@ -56,6 +56,23 @@ efficient action anywhere in the world: a new quest, an active quest's objective
 turn-in. Quests with far-away objectives or turn-ins stay in the log until the route passes
 them, so batching across zones falls out of the loop.
 
+A trip for a new quest has to beat the same threshold as picking it up. The quests the plan
+took on are seen through, whatever the trip is worth, so a guide never has a quest taken and
+then left. **Quests found in the log** when planning began are different: they come from
+the character's snapshot (`ActiveQuest::found`), and nothing ever judged them. A trip for one
+of them has to beat the threshold too (class quests always count as worth it). Below it,
+they wait until the route passes by. A plan in segments, or a split group's plan from its
+meeting, carries the quests it took on unmarked, so they stay seen through.
+
+Until 2026-12-02 found quests needed only to be worth something. An Undead pair re-planned
+at level 27 carried quests from levels 11 to 22. At 29, with nothing else worth a trip from
+Undercity, they spent an hour on them, among them The Family Crypt (level 13: 460 XP for 12
+minutes) and Arugal's Folly (27 minutes for 675 XP). Judged like new ones, they took the
+pair to 37 in 27:28 instead of 28:11. The plans from level 1 have no found quests and didn't
+change. Judging the plan's own quests the same way was tried. It was faster (the pair in
+26:32, the Tauren Hunter 1-10 8 minutes sooner), but the guides took Break Sharptusk! and
+never did it.
+
 A turn-in is judged as a trip: it, then the other finished quests a short walk
 (`turn_in_seconds`) from there, nearest first, as the next cycle hands them in. Four quests
 waiting in Thunder Bluff are worth the flight together, though none is alone.
@@ -65,7 +82,10 @@ goes (see Filters), the planner takes the best quest within the normal window wh
 is, its trip there counted, rather than stop. A zone's flight point isn't known before the
 first visit, so the first trip into a new zone is a long run that no quest is worth on its
 own; the quests after it are close. This is what takes a Tauren from The Barrens into
-Stonetalon and Ashenvale on the way to 20.
+Stonetalon and Ashenvale on the way to 20. The quests found in the log count here too, on
+what they are worth like any other, gray ones as well: quest XP on Forever falls to half,
+never below ("Gray quests can still be worth some exp"). Leaving out those 10 or more levels
+below everyone who has them, as picking up does, made no difference to any plan.
 
 ### Filters
 
@@ -98,7 +118,9 @@ Stonetalon and Ashenvale on the way to 20.
   the greedy route is sensitive to an early pick. Worth offering again once grinding is
   planned, as the alternative to a quest.
 - Quests 10 or more levels below the character are left out: they give half XP on Forever,
-  in a zone the character has left behind.
+  in a zone the character has left behind. Dropping this was compared on 2026-12-02 and
+  left out; grinding is to be the fallback when a route runs dry
+  ([the plan](#planned-grinding-as-the-fallback-not-built)).
 - Dungeon quests only for a planned dungeon (see [Dungeons](#dungeons)): its block's quests,
   and before the block its quests and their chains within the level window; raid quests
   never.
@@ -275,8 +297,9 @@ picking quests up earlier has little left to gain on this route.
 
 ### Known limits
 
-- No grinding steps. The hearthstone is used for trips back to a hub (see
-  [The hearthstone](#the-hearthstone)).
+- No grinding steps: a route with no quests left stops short (the plan:
+  [grinding as the fallback](#planned-grinding-as-the-fallback-not-built)). The hearthstone
+  is used for trips back to a hub (see [The hearthstone](#the-hearthstone)).
 - Flight paths are only got when the route passes or nears a flight master, never as a
   long trip of their own, even when one would pay off later.
 - Only moves are tried in the improvement pass. Removing or swapping quests, beam search and
@@ -579,6 +602,59 @@ chain goes through Razorfen Kraul, not planned.
 Quests given inside a dungeon are taken at the entrance, as nothing says where inside they are
 ("Quests inside is fine, we have no map access inside").
 
+## Planned: grinding as the fallback (not built)
+
+Agreed with the player on 2026-12-02 ("Keep the cutoff and lets plan to use grinding as a
+fallback if we can't find any suitable quests"); not started.
+
+**Why.** With the cutoff for quests 10 or more levels below (see Filters), the Orc Rogue 1-60
+runs out of quests at level 31 and stops (`StopReason::NothingToDo`, 35:43 in). Dropping the
+cutoff was tried the same day: the Orc Rogue then reached 60 (115:10), but it was no answer.
+The other routes moved both ways: Night Elf Hunter 1-60 122:37 → 119:36, Human Warrior 1-60
+125:18 → 127:32, Tauren Hunter 1-60 111:49 → 111:45. The two real re-plans got slower: the
+Undead pair 27 → 37 27:28 → 28:08, and a tester's Night Elf Druid 42 → 46 8:05 → 8:41.
+Planning took 25–50% longer, and the plans 1-12 didn't change.
+
+**When.** Only where the planner gives up today: nothing in the level window, even widened to
+`MAX_STRETCH`, and nothing anywhere for the new-area move ([`Planner::travel_on`]). Routes that
+never run dry don't change. Grinding doesn't compete with the new-area move: that move judges
+one quest with the whole trip charged to it, so the first trip into a new zone would always
+lose to grinding, though it opens a dozen quests nearby.
+
+**Where.** Hostile normal (not elite) mobs from one level above gray to one above the group,
+whose spawns stand together in a camp, within reach. The camp with the most XP per hour, the
+trip there counted, is chosen; the few best by a quick estimate are simulated. Ties go to the
+lowest NPC id.
+
+**How long.** Until the lowest character reaches the next level, then the planner looks again:
+each level opens quests (min levels, the window).
+
+**Simulator.** A new step, `Grind(mob, level)`: kills at that mob's camps until everyone is at
+the level. It reuses what kill objectives have: the camp plan with waits for respawns
+(`camp_plan`, `fight_many`), rested XP, XP shared by level, credit for kill objectives in the
+log, and the camps as work areas and targets for guides. Moved by the improvement pass, its
+kills follow from the levels; a grind with nothing left to do is dropped.
+
+**Guides.**
+
+- **Web Steps & map and the Markdown guide:** "Grind to level 32: Jungle Stalker, Stranglethorn
+  Tiger — Stranglethorn Vale 40.2, 12.5", with the camp on the map and the step's time.
+- **RestedXP:** as its own Forever guides write it (`Alliance-1-13_Human.lua`). That is a loop
+  of `.goto` points around the camp (radius 30, the first with 0), then `.xp 5 >> Grind to
+  level 5` and `.mob Defias Thug`.
+
+**Flagged.** `wgm plan` and `replan` warn with the level ("no quests left at 31"): as the first
+design said, it usually means quests are missing from the data. The Orc Rogue's 31 is the
+first case to look into.
+
+**Checks.**
+
+- Thornvale fixture tests: the step in the simulator, the planner choosing it, and the export.
+- Browser tests for the new row.
+- The baseline, expected unchanged.
+- The same comparison: the four 1-60 plans (Night Elf Hunter, Human Warrior, Orc Rogue, Tauren
+  Hunter) and the two re-plans.
+
 ## Approach: level segments, not zones (milestone 5)
 
 Forever quests send you all over the world, so planning zone by zone fails. Instead the route is
@@ -676,11 +752,20 @@ guide without the game.
   gets one guide when RestedXP can tell its characters apart, else a guide and strings each
   (`guide-string-rogue.txt`); see [groups.md](groups.md#guides);
 - headers `#classic`, `#forever`, `<< Alliance` or `<< Horde`, `#group WoWGuideMaker`,
-  `#name`, `#next` (parts), `#version`;
-- one `step` per route step, with `.goto Zone,x,y` and then `.accept id`, `.complete id,index`
+  `#subgroup` (the plan: "Paladin & Mage 27-37", so RestedXP lists its parts in a submenu of
+  their own and shows the plan as the guide window's title; the parts' `#name`s keep the
+  version tag, as RestedXP tells guides apart by group and name only), `#name`, `#next`
+  (parts), `#version`;
+- one `step` per route step, with `.goto` and then `.accept id`, `.complete id,index`
   (one per objective), `.turnin id`, `.home`, `.hs`, `.trainer`, `.fp Crossroads` (a flight
   path, named without its zone) or `.abandon id`; a dungeon run says how to run it (`>>Find a
   group of five and run …`) with the `.complete` lines the run does;
+- a point is given as RestedXP's own Forever guides give one: the zone's map number and the
+  continent, then world coordinates, y before x (`.goto 1439/1,533.43,6399.55` is Laird in
+  Auberdine), and `.zone` takes the map number. Not the zone's name: RestedXP looks names up in
+  a table of its own, which lacks Forever's Riverglades (2548), Mount Hyjal (2482) and
+  Shen'dralas (2652); a step there it couldn't place was skipped (the player: "Step 20 was to
+  go to riverglades, but restedxp skipped it");
 - the mobs to kill fill RestedXP's list beside the guide, as in its own guides: under each
   `.complete` line, `.mob +Hillsbrad Farmhand` per mob, or `.unitscan +Farmer Ray` for a
   named one (the one to kill, the one carrying the one item at least half the time, rare, or

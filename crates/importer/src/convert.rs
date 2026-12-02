@@ -227,6 +227,8 @@ pub struct ImportReport {
     pub zone_hint_cells: usize,
     /// Quests whose text gives a time limit: id, name, seconds.
     pub timed_quests: Vec<(u32, String, f32)>,
+    /// Forever's quests asking for work QuestieDB doesn't list ([`QuestTag::UnknownWork`]).
+    pub unknown_work: Vec<(u32, String)>,
     /// Quests whose end trigger is an escort (see `is_escort`): id, name.
     pub escorts: Vec<(u32, String)>,
     /// Breadcrumbs made unavailable by the quest they lead to (`exclusive_with`).
@@ -374,6 +376,20 @@ impl fmt::Display for ImportReport {
                 f,
                 "escorts (from the end trigger's text): {}, e.g. {}",
                 self.escorts.len(),
+                names.join(", ")
+            )?;
+        }
+        if !self.unknown_work.is_empty() {
+            let names: Vec<String> = self
+                .unknown_work
+                .iter()
+                .map(|(id, name)| format!("{name} ({id})"))
+                .collect();
+            writeln!(
+                f,
+                "quests asking for work QuestieDB doesn't list (Forever's, no objectives, handed \
+                 in where taken; never planned): {}: {}",
+                names.len(),
                 names.join(", ")
             )?;
         }
@@ -1033,6 +1049,20 @@ impl<'a> Converter<'a> {
         }
         if quest.quest_flags & QuestieQuest::FLAG_RAID != 0 {
             tags.push(QuestTag::Raid);
+        }
+        // One of Forever's own quests that QuestieDB gives no objectives, handed in where it
+        // is taken, asks for work it doesn't list: Upstream Contamination was planned as a bare
+        // turn-in while the game asked "0/1 Contaminant eliminated" (the player: "my tester
+        // didn't see it as a task to do"). A delivery, taken here and handed in there, is no
+        // such thing.
+        let handed_in_where_taken = !starts.is_empty()
+            && starts.len() == ends.len()
+            && starts.iter().all(|start| ends.contains(start));
+        if quest.id >= FOREVER_QUEST_IDS && objectives.is_empty() && handed_in_where_taken {
+            tags.push(QuestTag::UnknownWork);
+            self.report
+                .unknown_work
+                .push((quest.id, quest.name.clone()));
         }
 
         let time_limit = crate::questie::timer::time_limit(&quest.objectives_text).map(|seconds| {
@@ -2402,6 +2432,43 @@ mod tests {
         );
         assert_eq!(report.guessed_sure_quest_starters, 1);
         Ok(())
+    }
+
+    #[test]
+    fn work_questie_doesnt_list_is_marked() {
+        let (mut questie, dump) = inputs_fixture();
+        // Forever's own quests with no objectives: one handed in where it is taken (Upstream
+        // Contamination's shape), one taken here and handed in there (a delivery); and one of
+        // Classic's handed in where taken (The Hunt Completed's shape).
+        for (id, ender) in [(90100, 197), (90101, 7), (8, 197)] {
+            let mut quest = questie.quests[&7].clone();
+            quest.id = id;
+            quest.objectives = Objectives::default();
+            quest.finished_by = Givers {
+                npcs: vec![ender],
+                ..Givers::default()
+            };
+            questie.quests.insert(id, quest);
+        }
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: Some("1.0"),
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
+            hidden: &BTreeSet::new(),
+            dump: &dump,
+            openmap: None,
+        });
+        let unknown = |id: u32| dataset.quests[&QuestId(id)].has_tag(QuestTag::UnknownWork);
+        assert!(unknown(90100), "Forever's, handed in where taken");
+        assert!(!unknown(90101), "a delivery");
+        assert!(!unknown(8), "Classic's data lists its work");
+        assert!(!unknown(7), "it has objectives");
+        assert_eq!(report.unknown_work.len(), 1);
     }
 
     #[test]

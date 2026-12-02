@@ -433,6 +433,65 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     key("End")?;
     selected(last)?;
     on_line(last)?;
+    // The bar beside the list: its handle at the bottom on the last step; dragged to the top,
+    // the first; clicked half way, a step in the middle (the player: "add a scrollbar in the
+    // steps window so you can drag quickly and see where you are").
+    let handle_low = page.eval(
+        "(() => {
+            const bar = document.querySelector('.step-bar').getBoundingClientRect();
+            const thumb = document.querySelector('.step-thumb').getBoundingClientRect();
+            return bar.bottom - thumb.bottom;
+        })()",
+    )?;
+    assert!(
+        handle_low.as_f64().is_some_and(|gap| gap.abs() < 2.0),
+        "the handle isn't at the bottom: {handle_low}"
+    );
+    let drag = |to: f64| {
+        page.eval(&format!(
+            "(async () => {{
+                const bar = document.querySelector('.step-bar');
+                const box = bar.getBoundingClientRect();
+                const at = (part) => ({{ clientX: box.left + 5, clientY: box.top + box.height * part,
+                    button: 0, pointerId: 1, bubbles: true, cancelable: true }});
+                bar.dispatchEvent(new PointerEvent('pointerdown', at(0.9)));
+                bar.dispatchEvent(new PointerEvent('pointermove', at({to})));
+                await new Promise(resolve => setTimeout(resolve, 100));
+                const label = document.querySelector('.step-bar.dragging .step-thumb-label')?.textContent;
+                bar.dispatchEvent(new PointerEvent('pointerup', at({to})));
+                return label;
+            }})()"
+        ))
+    };
+    let label = drag(0.0)?;
+    selected(1)?;
+    assert!(
+        label
+            .as_str()
+            .is_some_and(|label| label.starts_with("Level ")),
+        "{label}"
+    );
+    assert!(!page.exists(".step-bar.dragging")?, "let go");
+    drag(0.5)?;
+    let middle = page
+        .eval("Number(document.querySelector('li.step.selected').dataset.step)")?
+        .as_u64()
+        .unwrap_or(0);
+    assert!(
+        (last as u64 / 4..=last as u64 * 3 / 4).contains(&middle),
+        "step {middle} of {last}"
+    );
+    // Each quest step links to the quest on Wowhead, next to Skip.
+    let link = page.eval(
+        "document.querySelector('li.step .step-actions a.wowhead')?.getAttribute('href') ?? ''",
+    )?;
+    assert!(
+        link.as_str()
+            .is_some_and(|link| link.starts_with("https://www.wowhead.com/forever/quest=")),
+        "{link}"
+    );
+    key("End")?;
+    selected(last)?;
     // On another tab the view stays in the page, hidden, so coming back is instant (the player:
     // "There is a notable delay when you swap to Steps & map"); its keys are off meanwhile.
     page.tab("Guide")?;
@@ -582,6 +641,10 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert_eq!(page.text(".card.main .name")?, "Tester Greenfall");
     assert_eq!(page.text(".card.main .level")?, "level 5");
     assert!(page.exists(".card.main select:disabled")?);
+    assert!(
+        !page.exists(".card.main .no-flights")?,
+        "a level 5 may know no flight paths"
+    );
     // The target set by hand stays (a new page's defaults are checked at the end).
     assert_eq!(page.value("To level")?, "10");
     let replanned = page.plan()?;
@@ -900,6 +963,9 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     }
     page.paste(0, &character_at(19, 21300, (-441.0, -2596.0)))?;
     page.wait_for("() => document.querySelector('.card.main .name') !== null")?;
+    // A level 19 copied with no flight paths recorded is told to open a flight master (the
+    // player: "We should have a warning for that").
+    assert!(page.exists(".card.main .no-flights")?);
     page.press(".goal-mode", "Dungeons")?;
     page.wait_for("() => document.querySelector('label.dungeon select') !== null")?;
     page.select("Dungeon", "718")?;

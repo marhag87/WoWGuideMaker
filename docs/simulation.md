@@ -152,7 +152,12 @@ went on 2026-11-30.
 step that runs the clock out fails with `TimeExpired`, so a route that dawdles is invalid.
 
 An item-started quest first obtains its starting item from the cheapest source (usually
-kills), then is accepted there.
+kills), then is accepted there. When the quest also asks for that item (Mirage Mirror: "Find
+someone in the Badlands that would be interested in this discovery", 19 quests, mostly
+Forever's), each taker holds one already: that objective is done on accepting, rather than
+another one farmed. The mobs hunted for the item are reported (`hunted`, with no objective), and
+guides list them to target on the step that gets it (the player: "Mirage Mirror doesn't have a
+target").
 
 ### Doing objectives
 

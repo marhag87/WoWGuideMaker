@@ -111,6 +111,17 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
   books are handed in that QuestieDB doesn't list (the player: "Those quests require books to
   be handed in, so they're not available"); planned, they looked like a free accept and
   turn-in.
+- **Work QuestieDB doesn't list.** Some of Forever's own quests (ids from 90000) have no
+  objectives in QuestieDB, though they ask for work: "Collect 10 Dried Hanging Herbs", "Slay
+  10 Lost Ones". Planned, they looked like a free accept and turn-in, and a tester was told
+  to hand in Upstream Contamination while the game asked "0/1 Contaminant eliminated" (the
+  player: "my tester didn't see it as a task to do"). A quest that is handed in where it is
+  taken can't be a delivery, so Forever's quests of that shape with no objectives are tagged
+  `QuestTag::UnknownWork`: never planned, and one already in a character's log counts as done
+  only when the game says so (the addon's snapshot). They stay in the dataset, so a pasted
+  character who did one still gets its follow-ups. The import report lists them. QuestieDB
+  1.1.9 gave 32 of the 75 such quests their objectives or end trigger (Upstream Contamination
+  among them: "Contaminant eliminated" at its spot); 45 are left.
 - **Rewards.** Not in Questie, apart from reputation (read only to tell a quest's faction, see
   below). Empty for now.
 - **Elite and dungeon tags.** Not stored as such:

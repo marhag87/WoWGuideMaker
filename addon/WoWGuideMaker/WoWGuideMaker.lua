@@ -614,6 +614,9 @@ local PAD = 16
 local CHIP_HEIGHT = 36
 local GREEN = { 0.25, 1, 0.25 }
 local RED = { 1, 0.25, 0.25 }
+local GOLD = { 1, 0.82, 0 }
+-- From this level a character has flight paths: with none recorded, the window says so.
+local FLIGHTS_EXPECTED_LEVEL = 10
 
 -- Hover text: a title and lines, read when shown (so it can change).
 local function hoverText(frame, lines)
@@ -680,10 +683,36 @@ local function chip(index)
   return frame
 end
 
+-- Remove every imported guide: RestedXP has no way to drop one it has loaded, so the game
+-- reloads, and the guides are gone from its list (the player: "a button in the addon for
+-- clearing all guides"). Its memory of your place in each stays in its own data.
+local function clearGuides()
+  wipe(storedGuides())
+  WoWGuideMakerDB.guideSet = nil
+  WoWGuideMakerDB.guideParts = nil
+  ReloadUI()
+end
+
+StaticPopupDialogs["WOWGUIDEMAKER_CLEAR"] = {
+  text = "Remove every WoWGuideMaker guide from RestedXP?\n\nThe game reloads to finish.",
+  button1 = "Remove",
+  button2 = CANCEL,
+  OnAccept = clearGuides,
+  timeout = 0,
+  whileDead = true,
+  hideOnEscape = true,
+  preferredIndex = 3,
+}
+
+local function confirmClear()
+  StaticPopup_Show("WOWGUIDEMAKER_CLEAR")
+end
+
 -- Lay the guide section out: its name, a chip per part (wrapping), the paste box and the
 -- message; the window grows to fit.
 local function renderGuide()
   local guide = currentGuide()
+  window.clear:SetShown(guide ~= nil)
   if guide then
     window.guideName:SetText(guide.name)
     window.guideTag:SetText(guide.tag)
@@ -928,6 +957,12 @@ local function createWindow()
   window.guideTag:SetPoint("BOTTOMLEFT", window.guideName, "BOTTOMRIGHT", 8, 1)
   window.guideCount = window:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
   window.guideCount:SetPoint("TOPRIGHT", -PAD, -146)
+  window.clear = CreateFrame("Button", nil, window, "UIPanelButtonTemplate")
+  window.clear:SetSize(110, 20)
+  window.clear:SetPoint("TOPRIGHT", -PAD, -118)
+  window.clear:SetText("Remove guides")
+  window.clear:SetScript("OnClick", confirmClear)
+  hoverText(window.clear, { "Remove guides", "Takes every WoWGuideMaker guide out of RestedXP. The game reloads." })
 
   local paste = stringBox(WIDTH - 2 * PAD - 6 - 56)
   paste:SetScript("OnEditFocusGained", function()
@@ -991,6 +1026,12 @@ local function showWindow(mode)
   window.copy:SetCursorPosition(0)
   if ok then
     renderGuide()
+    -- Flight paths are read when a flight master's map opens. Without them the guide walks,
+    -- and sends you for flight paths you have.
+    if next(character().flights) == nil and (UnitLevel("player") or 0) >= FLIGHTS_EXPECTED_LEVEL then
+      say(GOLD, "No flight paths recorded yet",
+        "Open a flight master's map, then copy your character again.")
+    end
   else
     say(RED, "Could not make the string: " .. tostring(result))
   end
@@ -1137,6 +1178,8 @@ SlashCmdList.WOWGUIDEMAKER = function(argument)
   elseif argument == "minimap" then
     WoWGuideMakerDB.minimap.hide = not WoWGuideMakerDB.minimap.hide
     showMinimapButton()
+  elseif argument == "clear" then
+    confirmClear()
   else
     open()
   end

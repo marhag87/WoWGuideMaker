@@ -242,6 +242,10 @@ pub enum QuestTag {
     Dungeon,
     Raid,
     Pvp,
+    /// It asks for work the data doesn't list: one of Forever's own quests that QuestieDB
+    /// gives no objectives, handed in where it is taken (Herbs of the Hollow: "Collect 10
+    /// Dried Hanging Herbs"). Never planned; in a log, done only when the game says so.
+    UnknownWork,
 }
 
 #[cfg(test)]

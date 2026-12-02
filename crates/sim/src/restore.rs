@@ -222,6 +222,9 @@ impl Simulator<'_> {
                 id: quest.id,
                 progress,
                 accepted_at,
+                // Work the data doesn't list is done when the game says so.
+                finished: known.has_tag(model::QuestTag::UnknownWork) && quest.complete,
+                found: true,
             });
         }
         let bind = snapshot.bind_position;

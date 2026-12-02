@@ -114,6 +114,13 @@ pub struct ActiveQuest {
     pub progress: Vec<f32>,
     /// When it was accepted, for timed quests.
     pub accepted_at: f32,
+    /// The game said it is done: for a quest whose work the data doesn't list
+    /// ([`model::QuestTag::UnknownWork`]), the only way it counts as done.
+    pub finished: bool,
+    /// In the character's log when the snapshot was taken ([`Simulator::restore`]), rather than
+    /// taken on by a plan. The planner sees its own quests through; these have to be worth the
+    /// trip like a new quest.
+    pub found: bool,
 }
 
 /// Where a group is: shared by everyone, as it stays together, plus each character's own state.
@@ -236,6 +243,8 @@ pub enum StepError {
     UnknownDungeon(DungeonId),
     #[error("{0} is already turned in")]
     AlreadyDone(QuestId),
+    #[error("{0} asks for work the data doesn't list")]
+    UnknownWork(QuestId),
     #[error("{0} is already in the quest log")]
     AlreadyActive(QuestId),
     #[error("{0} is not in the quest log")]
@@ -340,7 +349,7 @@ pub struct StepReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub done_inside: Vec<(QuestId, usize)>,
     /// Mobs the step's own work killed (not those on the way), each with the objectives it
-    /// was doing then, in the order first hunted (at a camp of several kinds, the most
+    /// was doing then (none for a quest's starting item), in the order first hunted (at a camp of several kinds, the most
     /// numerous first): for a guide's list of mobs to kill, which for an item is the mobs the
     /// simulator chose to loot it from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -460,16 +469,18 @@ struct Tally {
 }
 
 impl Tally {
-    /// A mob hunted for the objective being worked on ([`StepReport::hunted`]).
+    /// A mob hunted for the objective being worked on, or for a quest's starting item
+    /// ([`StepReport::hunted`]).
     fn hunt(&mut self, npc: NpcId) {
-        let Some(busy) = self.busy else {
-            return;
-        };
-        match self.hunted.iter_mut().find(|(hunted, _)| *hunted == npc) {
-            Some((_, objectives)) => {
-                objectives.insert(busy);
+        let at = match self.hunted.iter().position(|(hunted, _)| *hunted == npc) {
+            Some(at) => at,
+            None => {
+                self.hunted.push((npc, BTreeSet::new()));
+                self.hunted.len() - 1
             }
-            None => self.hunted.push((npc, BTreeSet::from([busy]))),
+        };
+        if let Some(busy) = self.busy {
+            self.hunted[at].1.insert(busy);
         }
     }
 }
@@ -1502,11 +1513,31 @@ impl<'w> Simulator<'w> {
                 .map(|index| takers.contains(&index))
                 .collect(),
         );
+        // Taken from an item it also asks for (Mirage Mirror: "Find someone in the Badlands that
+        // would be interested in this discovery"): each taker holds one already.
+        let held = givers.is_empty().then(|| {
+            quest.starts.iter().find_map(|start| match start {
+                Endpoint::Item(item) => Some(*item),
+                _ => None,
+            })
+        });
+        let held = held.flatten();
         for index in takers {
-            let progress = vec![0.0; quest.objectives.len()];
+            let progress = quest
+                .objectives
+                .iter()
+                .map(|objective| match objective {
+                    Objective::Collect { item, count } if Some(*item) == held => {
+                        f32::from(count.value).min(1.0)
+                    }
+                    _ => 0.0,
+                })
+                .collect();
             state.members[index].log.push(ActiveQuest {
                 id,
                 accepted_at: state.time,
+                finished: false,
+                found: false,
                 progress,
             });
         }
@@ -1599,6 +1630,9 @@ impl<'w> Simulator<'w> {
         if character.has(id) {
             return Err(StepError::AlreadyActive(id));
         }
+        if quest.has_tag(model::QuestTag::UnknownWork) {
+            return Err(StepError::UnknownWork(id));
+        }
         if character.log.len() >= QUEST_LOG_SIZE {
             return Err(StepError::LogFull);
         }
@@ -1662,6 +1696,9 @@ impl<'w> Simulator<'w> {
         let (Some(quest), Some(active)) = (self.world.data.quest(id), character.active(id)) else {
             return false;
         };
+        if quest.has_tag(model::QuestTag::UnknownWork) {
+            return active.finished;
+        }
         quest
             .objectives
             .iter()
@@ -1728,6 +1765,9 @@ impl<'w> Simulator<'w> {
         let quest = self.quest(id)?;
         if !state.members.iter().any(|character| character.has(id)) {
             return Err(StepError::NotActive(id));
+        }
+        if quest.has_tag(model::QuestTag::UnknownWork) {
+            return Err(StepError::UnknownWork(id));
         }
         tally.took_part = Some(state.members.iter().map(|c| c.has(id)).collect());
         let pending: Vec<usize> = quest
@@ -2747,6 +2787,8 @@ impl<'w> Simulator<'w> {
                     state.members[index].log.push(ActiveQuest {
                         id: quest,
                         accepted_at: state.time,
+                        finished: false,
+                        found: false,
                         progress: vec![0.0; objectives],
                     });
                     if !tally.started.contains(&quest) {

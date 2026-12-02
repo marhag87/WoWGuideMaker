@@ -499,6 +499,12 @@ fn character_card(props: &CardProps) -> Html {
                         <a href={file} download={file}>{ "get the new one" }</a>
                     </div>
                 }
+                if web::planning::flights_missing(snapshot) {
+                    <div class="warning small no-flights"
+                        title="The addon records your flight paths when a flight master's map opens. Without them the plan walks, and sends you for flight paths you already have.">
+                        { "No flight paths: open a flight master, then copy again" }
+                    </div>
+                }
             </>
         },
         (None, character) if props.open => html! {

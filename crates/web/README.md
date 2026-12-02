@@ -43,7 +43,8 @@ professions, no improvement toggle), planning, the tabs (Guide and Steps & map w
 plan, a plan opens the Guide, a Skip re-plans in place), the Guide tab's figures and copy
 icons (the clipboard caught in the page), Steps & map (the page never scrolls, the step picked
 sits a quarter down the list, the wheel over the list and the map, Ctrl + wheel zooming, the
-keys, the last step reaching the line), the map (a group per step, lines, areas, zone names,
+keys, the last step reaching the line, the bar beside the list dragged to the top and clicked
+half way, each quest step's Wowhead link), the map (a group per step, lines, areas, zone names,
 and selection both ways between list and map), the default target, a target of 60 (the Plan
 button doesn't move), the progress shown while planning, both downloads (caught in the page and
 checked), the guide string, a pasted character string (a bad one and a good one with a
@@ -152,6 +153,15 @@ minutes.
   wide as the Plan tab's settings (1320 px, centred) on every tab, Steps & map too, with the
   scrollbar's room kept whether a tab scrolls or not, so it stays put (the player: "The header
   width should match the Plan tab, and stay when you switch to Guide or Steps & map").
+  Beside the list, a bar with a handle where the step picked is among them all: dragged, or
+  the bar clicked, it moves through the steps fast, the list jumping to each, with the level
+  there beside the handle while dragged (the player: "add a scrollbar in the steps window so
+  you can drag quickly and see where you are"). The handle lights up when it is hovered or
+  dragged, not when the pointer is elsewhere on the bar. Each quest step has a link to the
+  quest on Wowhead's WoW Forever database by its Skip button, both at the end of the step's
+  place line, so they never widen the time's column under a long title. The steps stay left
+  of the map at any width: the page is for desktops (the old phone layout put the map first
+  below 900 px).
 - **Guide tab** (`src/result.rs`): the plan's name, four figures (predicted time, levels,
   quests, steps), then the guide strings as a grid: a row per guide (Everyone, the character
   alone, or a row per character), a column per part headed by its levels ("Alone" over a split
@@ -227,7 +237,10 @@ minutes.
   it instead of `v1`: "Tauren Hunter 1-16 (from level 11) b9d50ff".
 - **Releases** (`wgm release`, docs/distribution.md): every file fetched by its content's name,
   and "New version: reload" in the header when the server has a newer release; "Get the addon"
-  on the Characters panel, and a warning on a card copied with an older addon.
+  on the Characters panel, and a warning on a card copied with an older addon. A card of
+  level 10 or more with no flight paths recorded says "No flight paths: open a flight master,
+  then copy again" (the addon records them when a flight map opens; without them the plan
+  walks).
 - **Copy report** (the header): one string for the developer with the page's version, the
   settings, the characters as pasted (with the addon's log), the plan and any error; `wgm
   report` reads it.

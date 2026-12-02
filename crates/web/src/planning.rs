@@ -215,6 +215,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_flight_paths_are_told_from_a_new_characters() {
+        let at = |level: u8, flights: &[u16]| Snapshot {
+            level,
+            flights: flights.iter().copied().map(model::TaxiNodeId).collect(),
+            ..Snapshot::default()
+        };
+        assert!(
+            flights_missing(&at(42, &[])),
+            "a level 42 with none recorded"
+        );
+        assert!(!flights_missing(&at(42, &[2])));
+        assert!(
+            !flights_missing(&at(5, &[])),
+            "a new character has none yet"
+        );
+    }
+
+    #[test]
     fn quests_to_skip_are_found_by_name_or_id() {
         let data = model::fixture::thornvale();
         let mut form = Form::new(BTreeSet::new());
@@ -376,6 +394,18 @@ pub struct Form {
 pub struct Companion {
     pub race: Race,
     pub class: Class,
+}
+
+/// From this level a character has flight paths: a pasted one with none recorded is warned.
+const FLIGHTS_EXPECTED_LEVEL: u8 = 10;
+
+/// Whether a pasted character's flight paths are missing: none recorded, at a level that has
+/// some. The addon records them when a flight master's map opens; without them the plan walks
+/// and sends the character for flight paths it has (the player, of a tester's level 42 guide:
+/// "the player had not opened a flight master with the addon enabled. We should have a
+/// warning for that").
+pub fn flights_missing(snapshot: &Snapshot) -> bool {
+    snapshot.flights.is_empty() && snapshot.level >= FLIGHTS_EXPECTED_LEVEL
 }
 
 /// The lowest target level the page suggests.
@@ -626,6 +656,7 @@ fn plannable(form: &Form, quest: &Quest) -> bool {
     quest.requirements.skill.is_none()
         && !quest.has_tag(QuestTag::Pvp)
         && !quest.has_tag(QuestTag::Raid)
+        && !quest.has_tag(QuestTag::UnknownWork)
         && std::iter::once((form.race, form.class))
             .chain(form.others.iter().map(|other| (other.race, other.class)))
             .any(|(race, class)| quest.requirements.allows(race, class))

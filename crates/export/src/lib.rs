@@ -1127,6 +1127,7 @@ impl Guide<'_> {
     fn report_chunks(&self, range: std::ops::Range<usize>) -> Vec<String> {
         let header = Header {
             name: "",
+            subgroup: None,
             next: None,
             shown_for: "",
             meet: None,
@@ -1244,6 +1245,11 @@ impl Guide<'_> {
             .map(|(_, (low, high))| format!("{low}-{high}"))
             .collect();
         let tag = self.tag();
+        let whole = (
+            named.first().map_or(0, |(_, (low, _))| *low),
+            named.last().map_or(0, |(_, (_, high))| *high),
+        );
+        let plan = naming.plan(whole);
         ranges
             .into_iter()
             .enumerate()
@@ -1253,6 +1259,7 @@ impl Guide<'_> {
                 let set = set_line(self.name, &tag, &labels[index], &labels);
                 let header = Header {
                     name: &name,
+                    subgroup: Some(&plan),
                     next,
                     shown_for,
                     meet,
@@ -1285,12 +1292,15 @@ impl Guide<'_> {
             .reports
             .last()
             .map_or(start, |report| self.level_after(report));
-        let name = self.naming().name((start, end), None);
+        let naming = self.naming();
+        let name = naming.name((start, end), None);
+        let plan = naming.plan((start, end));
         let shown_for = self.shown_for();
         let label = format!("{start}-{end}");
         let set = set_line(self.name, &self.tag(), &label, std::slice::from_ref(&label));
         let header = Header {
             name: &name,
+            subgroup: Some(&plan),
             next: None,
             shown_for: &shown_for,
             meet: None,
@@ -1311,7 +1321,10 @@ impl Guide<'_> {
                 title: self.title.map(clean),
             }
         } else {
-            Naming::Solo(format!("{} {tag}", clean(self.name)))
+            Naming::Solo {
+                name: clean(self.name),
+                tag,
+            }
         }
     }
 
@@ -1358,6 +1371,9 @@ impl Guide<'_> {
     fn write_header(&self, out: &mut String, header: &Header<'_>) {
         let _ = writeln!(out, "#classic\n#forever\n<< {}", header.shown_for);
         let _ = writeln!(out, "#group WoWGuideMaker");
+        if let Some(subgroup) = header.subgroup {
+            let _ = writeln!(out, "#subgroup {subgroup}");
+        }
         let _ = writeln!(out, "#name {}", header.name);
         if let Some(next) = header.next {
             let _ = writeln!(out, "#next {next}");
@@ -1447,7 +1463,7 @@ impl Guide<'_> {
                                 let _ = writeln!(
                                     out,
                                     "    .zone {} >>{}",
-                                    zone_name(&zone.name),
+                                    zone.id.0,
                                     clean(&self.ride_text(ride))
                                 );
                             }
@@ -1462,7 +1478,7 @@ impl Guide<'_> {
                             let _ = writeln!(
                                 out,
                                 "    .zone {} >>{}",
-                                zone_name(&zone.name),
+                                zone.id.0,
                                 clean(&self.ride_text(ride))
                             );
                         }
@@ -1961,9 +1977,18 @@ impl Guide<'_> {
         parts.join(" → ")
     }
 
+    /// A point as RestedXP's own Forever guides give one: the zone's map number and the
+    /// continent, then world coordinates (y before x, as RestedXP reads them): `.goto
+    /// 1439/1,533.43,6399.55` is Laird in Auberdine. Not the zone's name: RestedXP looks names
+    /// up in a table of its own, which lacks Forever's Riverglades, Mount Hyjal and Shen'dralas,
+    /// and skipped a step there it couldn't place (the player: "Step 20 was to go to
+    /// riverglades, but restedxp skipped it").
     fn goto(&self, position: &Position) -> String {
         match self.dataset.zone_at(position) {
-            Some((zone, x, y)) => format!(".goto {},{x:.2},{y:.2}", zone_name(&zone.name)),
+            Some((zone, ..)) => format!(
+                ".goto {}/{},{:.2},{:.2}",
+                zone.id.0, position.map.0, position.y, position.x
+            ),
             None => "-- (no zone map for this position)".to_owned(),
         }
     }
@@ -1979,9 +2004,25 @@ impl Guide<'_> {
                     self.timed(*id)
                 );
                 match self.start_item(*id) {
-                    // Get the item, then use it: that opens the quest to accept.
-                    Some(item) => vec![
-                        format!(
+                    // Get the item, then use it: that opens the quest to accept. The mobs it
+                    // was hunted from are listed to target (the player: "Mirage Mirror doesn't
+                    // have a target").
+                    Some(item) => {
+                        let found: Vec<NpcId> = self.reports[index]
+                            .hunted
+                            .iter()
+                            .map(|(npc, _)| *npc)
+                            .filter(|npc| {
+                                item.sources.iter().any(|source| {
+                                    matches!(source, ItemSource::Drop { npc: from, .. } if from == npc)
+                                })
+                            })
+                            .collect();
+                        let wanted = Objective::Collect {
+                            item: item.id,
+                            count: model::Sourced::new(1, model::Source::Heuristic),
+                        };
+                        let mut lines = vec![format!(
                             ".collect {},1,{} >>Get {}{}",
                             item.id.0,
                             id.0,
@@ -1989,14 +2030,16 @@ impl Guide<'_> {
                             self.item_source(item, None)
                                 .map(|source| format!(" ({})", clean(&source)))
                                 .unwrap_or_default()
-                        ),
-                        format!(
+                        )];
+                        lines.extend(self.mob_lines(&wanted, &found));
+                        lines.push(format!(
                             ".use {} >>Use {} to start the quest",
                             item.id.0,
                             clean(&item.name)
-                        ),
-                        accept,
-                    ],
+                        ));
+                        lines.push(accept);
+                        lines
+                    }
                     None => vec![accept],
                 }
             }
@@ -2125,6 +2168,9 @@ fn rxp_race(race: model::Race) -> Option<&'static str> {
 /// What a RestedXP guide text is called and where it goes on to.
 struct Header<'h> {
     name: &'h str,
+    /// The plan the part belongs to (`#subgroup`): RestedXP lists a plan's parts in a submenu
+    /// of their own, and shows it as the guide window's title.
+    subgroup: Option<&'h str>,
     /// The guide after it (`#next`).
     next: Option<&'h str>,
     /// Whom it shows for (`<<`).
@@ -2139,7 +2185,7 @@ struct Header<'h> {
 /// keeps its progress by name, and `#next` points to one.
 enum Naming {
     /// Alone: the guide's name and tag, and ", part 2/3 (4-7)" for a part.
-    Solo(String),
+    Solo { name: String, tag: String },
     /// In a group, short enough for RestedXP's header: "Paladin & Mage 14-19 7c4fc4b+", the
     /// levels this character's own, and " (1/2)" for a part. With a title, it instead of the
     /// levels: "Paladin & Mage: Wailing Caverns now 7c4fc4b+".
@@ -2155,9 +2201,12 @@ impl Naming {
     /// many there are, when there are several.
     fn name(&self, levels: (u8, u8), part: Option<(usize, usize)>) -> String {
         match (self, part) {
-            (Naming::Solo(base), None) => base.clone(),
-            (Naming::Solo(base), Some((number, of))) => {
-                format!("{base}, part {number}/{of} ({}-{})", levels.0, levels.1)
+            (Naming::Solo { name, tag }, None) => format!("{name} {tag}"),
+            (Naming::Solo { name, tag }, Some((number, of))) => {
+                format!(
+                    "{name} {tag}, part {number}/{of} ({}-{})",
+                    levels.0, levels.1
+                )
             }
             (
                 Naming::Group {
@@ -2176,6 +2225,25 @@ impl Naming {
             (Naming::Group { who, tag, .. }, Some((number, of))) => {
                 format!("{who} {}-{} {tag} ({number}/{of})", levels.0, levels.1)
             }
+        }
+    }
+}
+
+impl Naming {
+    /// The plan its parts belong to, for RestedXP's submenu (`#subgroup`), from level
+    /// `levels.0` to `levels.1`: "Paladin & Mage 27-37", "Paladin & Mage: Wailing Caverns now",
+    /// the guide's name alone. Without the version tag: the parts' names keep it, and a new
+    /// plan for the same characters joins the same submenu until the old one goes (the player:
+    /// "A way to clean up guides, this gets very confusing").
+    fn plan(&self, levels: (u8, u8)) -> String {
+        match self {
+            Naming::Solo { name, .. } => name.clone(),
+            Naming::Group {
+                who,
+                title: Some(title),
+                ..
+            } => format!("{who}: {title}"),
+            Naming::Group { who, .. } => format!("{who} {}-{}", levels.0, levels.1),
         }
     }
 }
@@ -2294,11 +2362,6 @@ fn clean(text: &str) -> String {
     text
 }
 
-/// A zone name for `.goto` and `.zone`, whose arguments are separated by commas.
-fn zone_name(name: &str) -> String {
-    clean(name).replace(',', "")
-}
-
 /// The `.toc` for a small addon that loads a RestedXP guide file.
 pub fn restedxp_toc(title: &str, guide_file: &str) -> String {
     format!(
@@ -2393,7 +2456,7 @@ mod tests {
         // No .goto first: it's cast right where the group is.
         let lua = guide.restedxp_text();
         assert!(
-            lua.contains("step\n    .zone Highport >>Cast Teleport: Highport\n"),
+            lua.contains("step\n    .zone 9002 >>Cast Teleport: Highport\n"),
             "{lua}"
         );
     }
@@ -2446,7 +2509,7 @@ mod tests {
         let lua = guide.restedxp_text();
         assert!(
             lua.contains(
-                ".zone Highport >>Take the portal to Highport
+                ".zone 9002 >>Take the portal to Highport
 "
             ),
             "{lua}"
@@ -2502,7 +2565,7 @@ mod tests {
         let turn_in = lua.find(".turnin 90014").expect("the turn-in");
         assert!(fly < turn_in, "{lua}");
         assert!(
-            lua[..fly].ends_with("step\n    .goto Thornvale,69.00,28.00\n    "),
+            lua[..fly].ends_with("step\n    .goto 9001/0,280.00,1380.00\n    "),
             "{lua}"
         );
     }
@@ -2882,7 +2945,10 @@ mod tests {
             group.name((14, 24), None),
             "Warrior, Mage & Priest 14-24 7c4fc4b+"
         );
-        let solo = Naming::Solo("Tauren Hunter 1-60 v3".to_owned());
+        let solo = Naming::Solo {
+            name: "Tauren Hunter 1-60".to_owned(),
+            tag: "v3".to_owned(),
+        };
         assert_eq!(
             solo.name((12, 20), Some((2, 5))),
             "Tauren Hunter 1-60 v3, part 2/5 (12-20)"
@@ -2988,7 +3054,7 @@ mod tests {
             .find(|step| step.contains("run The Hollow Barrow"))
             .ok_or_else(|| text.clone())?;
         for line in [
-            ".goto Thornvale,10.00,80.00",
+            ".goto 9001/0,800.00,200.00",
             ">>Find a group of five and run The Hollow Barrow all the way (about 60 minutes)",
             ".complete 90030,1 --Kill Old Grimtusk\n    .unitscan +Old Grimtusk\n",
             ".complete 90031,1 --",
@@ -3097,7 +3163,7 @@ mod tests {
             .ok_or(text.clone())?;
         let step = text.find(".turnin 90001").ok_or(text.clone())?;
         assert!(into < out && out < step, "{text}");
-        assert!(text.contains(".goto Thornhold,"), "{text}");
+        assert!(text.contains(".goto 9003/0,"), "{text}");
         // Only just over the border and back (less than 60 yards in the town): none.
         let text = guide(&data, &walk(&[(575.0, 400.0)], false));
         assert!(!text.contains("Out of"), "{text}");
@@ -3133,8 +3199,14 @@ mod tests {
         assert!(lua.contains("#name 1-2 Thornvale v1"));
         assert_eq!(version_of(&lua), Some(1));
         assert!(lua.contains("#group WoWGuideMaker"));
+        // The plan's parts in a submenu of their own.
+        assert!(
+            lua.contains("#group WoWGuideMaker\n#subgroup 1-2 Thornvale\n#name 1-2 Thornvale v1\n")
+        );
         assert!(lua.contains("<< Alliance"));
-        assert!(lua.contains(".goto Thornvale,20.00,40.00"));
+        // A point as RestedXP's own Forever guides give one: the zone's map number and the
+        // continent, then world y and x (Thornvale 20, 40 is world (400, 400) here).
+        assert!(lua.contains(".goto 9001/0,400.00,400.00"));
         assert!(lua.contains(".accept 90001 >>Accept Welcome to Thornvale"));
         assert!(lua.contains(".complete 90002,1 --Kill Young Wolf (x8)"));
         assert!(lua.contains(".turnin 90002 >>Turn in Wolves at the Fence"));
@@ -3708,6 +3780,14 @@ mod tests {
             item.0
         )));
         assert!(lua.contains(".accept 90019"));
+        // The bandits it is hunted from, to target, tied to the line getting it.
+        assert!(
+            lua.contains(&format!(
+                ".collect {},1,90019 >>Get Folded Plans (dropped by Ashgrove Bandit)\n    .mob +Ashgrove Bandit\n",
+                item.0
+            )),
+            "{lua}"
+        );
     }
 
     #[test]
@@ -3739,10 +3819,6 @@ mod tests {
         assert_eq!(clean("x]=]y"), "x] = ]y");
         assert_eq!(clean("a---b"), "a-b", "runs of dashes too");
         assert_eq!(clean("]=]=]"), "] = ] = ]");
-        assert_eq!(
-            zone_name("Hillsbrad, the Foothills"),
-            "Hillsbrad the Foothills"
-        );
         assert!(!restedxp_toc("Name\n## Evil: 1", "Guide.lua").contains("\n## Evil"));
     }
 }

@@ -1202,6 +1202,36 @@ fn a_quest_starting_drop_mostly_drops_for_everyone() -> TestResult {
 }
 
 #[test]
+fn a_starting_item_the_quest_asks_for_is_held() -> TestResult {
+    // Mysterious Plans asking for the Folded Plans that start it, as Mirage Mirror does ("Find
+    // someone in the Badlands that would be interested in this discovery"): taken, it is done.
+    let mut data = thornvale();
+    let plans = data.quests.get_mut(&q(90019)).ok_or("Mysterious Plans")?;
+    plans.objectives = vec![model::Objective::Collect {
+        item: model::ItemId(90308),
+        count: model::Sourced::new(1, model::Source::Fixture),
+    }];
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(BROOKMERE, 5));
+    let mut state = sim.start();
+    let report = sim.step(&mut state, &Step::Accept(q(90019)))?;
+    assert!(
+        sim.is_complete(&state, q(90019)),
+        "the plans are in the bag"
+    );
+    assert_eq!(
+        report
+            .hunted
+            .iter()
+            .map(|(npc, _)| *npc)
+            .collect::<Vec<_>>(),
+        [NpcId(90124)],
+        "the bandits hunted for them, for the guide's target"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_sure_quest_starter_drops_for_everyone() -> TestResult {
     // The Folded Plans as a named mob's starter would be: every kill gives them, to everyone
     // in the group (the player: "All of those quest items have 100% and drop for everyone in
@@ -1276,6 +1306,48 @@ fn a_drop_is_farmed_from_every_kind_at_its_camp() -> TestResult {
         "both kinds, for the guide's list"
     );
     assert!(both < alone, "{both} s with the diggers, {alone} s without");
+    Ok(())
+}
+
+#[test]
+fn work_the_data_doesnt_list_is_never_planned() -> TestResult {
+    // Wolves at the Fence as QuestieDB would give one of Forever's own quests: no objectives,
+    // handed in where taken (the player: "my tester didn't see it as a task to do").
+    let mut data = thornvale();
+    let wolves = data
+        .quests
+        .get_mut(&q(90002))
+        .ok_or("Wolves at the Fence")?;
+    wolves.objectives.clear();
+    wolves.tags.push(model::QuestTag::UnknownWork);
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 2));
+    let mut state = sim.start();
+    state.main_mut().completed.insert(q(90001));
+    assert_eq!(
+        sim.step(&mut state, &Step::Accept(q(90002))),
+        Err(StepError::UnknownWork(q(90002)))
+    );
+    // Taken in game: not done until the game says so, and never worked on.
+    let taken = |finished: bool| crate::ActiveQuest {
+        id: q(90002),
+        progress: Vec::new(),
+        accepted_at: 0.0,
+        finished,
+        found: true,
+    };
+    state.main_mut().log.push(taken(false));
+    assert_eq!(
+        sim.step(&mut state.clone(), &Step::Complete(q(90002))),
+        Err(StepError::UnknownWork(q(90002)))
+    );
+    assert_eq!(
+        sim.step(&mut state.clone(), &Step::TurnIn(q(90002))),
+        Err(StepError::ObjectivesIncomplete(q(90002)))
+    );
+    state.main_mut().log[0] = taken(true);
+    sim.step(&mut state, &Step::TurnIn(q(90002)))?;
+    assert!(state.main().completed.contains(&q(90002)));
     Ok(())
 }
 

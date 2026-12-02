@@ -163,7 +163,7 @@ li.step {
   grid-template-columns: 3em 1fr auto;
   grid-template-areas:
     "number text time"
-    "number place skip"
+    "number sub sub"
     "number note note";
   gap: 0 12px;
   padding: 8px;
@@ -186,8 +186,17 @@ li.step {
   font-variant-numeric: tabular-nums;
 }
 
+/* The place, and the step's buttons at the end of its line. */
+.step-sub {
+  grid-area: sub;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .place {
-  grid-area: place;
+  flex: 1;
+  min-width: 0;
   color: var(--muted);
   font-size: 0.9rem;
 }
@@ -225,9 +234,11 @@ button.skip {
   padding: 2px 8px;
 }
 
-button.skip {
-  grid-area: skip;
-  justify-self: end;
+/* The quest on Wowhead, and Skip. */
+.step-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 button.skip:hover:not(:disabled) {
@@ -436,21 +447,6 @@ li.step.selected {
 .legend .dot.turnin { background: var(--turnin); }
 .legend .dot.service { background: var(--service); }
 
-@media (max-width: 900px) {
-  .guide-body {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .map {
-    position: static;
-    order: -1;
-  }
-
-  .map svg {
-    height: 60vh;
-  }
-}
-
 .warning {
   color: var(--accent);
   font-weight: 400;
@@ -544,17 +540,6 @@ button.show-all {
   font-weight: 600;
 }
 
-@media (max-width: 900px) {
-  .map-column {
-    position: static;
-    order: -1;
-  }
-
-  .map-column .map svg {
-    height: 60vh;
-  }
-}
-
 /* The guide uses the whole width of the window: a column of steps, and the map filling the
    rest and the window's height. The header and settings stay centred. */
 main {
@@ -593,21 +578,6 @@ main > footer {
 
 .map-tools button.show-all {
   margin-left: 6px;
-}
-
-@media (max-width: 900px) {
-  .guide-body {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .map-column {
-    height: auto;
-  }
-
-  .map-column .map svg {
-    flex: none;
-    height: 60vh;
-  }
 }
 
 /* The current step: a bar above the map, a pulsing ring, bright lines and a callout on the
@@ -933,7 +903,8 @@ main > .old-guide {
   margin-right: 12px;
 }
 
-.older-addon {
+.older-addon,
+.no-flights {
   margin-top: 4px;
 }
 
@@ -1757,12 +1728,65 @@ button.copy.copied {
   margin: 0;
 }
 
+.steps-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 14px;
+  min-height: 0;
+}
+
 .steps-list {
   position: relative;
   min-height: 0;
   margin: 0;
-  padding: 0 12px 0 0;
+  padding: 0 8px 0 0;
   overflow: hidden;
+}
+
+/* The bar beside the steps: a handle where the step picked is among them all, dragged (or the
+   bar clicked) to move through them fast. Its label, the level there, shows while dragging. */
+.step-bar {
+  position: relative;
+  margin: 4px 4px 4px 0;
+  border-radius: 5px;
+  background: var(--level);
+  cursor: pointer;
+  touch-action: none;
+}
+
+.step-thumb {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 36px;
+  border-radius: 5px;
+  background: var(--muted);
+  opacity: 0.7;
+}
+
+.step-thumb:hover,
+.step-bar.dragging .step-thumb {
+  background: var(--accent);
+  opacity: 1;
+}
+
+.step-thumb-label {
+  display: none;
+  position: absolute;
+  right: 18px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 0.85rem;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.step-bar.dragging .step-thumb-label {
+  display: block;
 }
 
 /* Room below the last step, so it can reach the line too. */

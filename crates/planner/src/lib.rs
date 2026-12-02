@@ -749,15 +749,24 @@ impl Planner<'_, '_> {
     /// wherever it is, its trip there counted, so the route moves on to a new area rather
     /// than stop. A zone's flight point isn't known before the first visit, so the first trip
     /// there is a long run, which no quest is worth on its own; the quests after it are close.
+    ///
+    /// The log's quests count here too, on what they are worth like any other, gray ones as
+    /// well: quest XP on Forever falls to half, never below.
     fn travel_on(&mut self) -> bool {
         let stretched = self.stretch;
         self.stretch = (0, group::lowest_level(&self.state));
-        let best = self
+        let mut options: Vec<(f32, Step)> = self
             .worth(0.0)
             .into_iter()
-            .filter(|(_, efficiency)| *efficiency > 0.0)
-            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)));
-        let moved = best.is_some_and(|(id, _)| self.apply(Step::Accept(id)));
+            .map(|(id, efficiency)| (efficiency, Step::Accept(id)))
+            .collect();
+        options.extend(self.log_trips());
+        options.retain(|(efficiency, _)| *efficiency > 0.0);
+        let moved = match best_option(options) {
+            Some(step @ Step::Accept(_)) => self.apply(step),
+            Some(step) => self.go_do(step),
+            None => false,
+        };
         if !moved {
             self.stretch = stretched;
         }
@@ -1630,10 +1639,7 @@ impl Planner<'_, '_> {
         // A dungeon's quests along the way, elite or not, within the level window.
         let along = &self.dungeons.along;
         let fits = |difficulty: u8, quest_level: u8, level: u8| {
-            difficulty <= level.saturating_add(above)
-                // 10 or more levels below gives half XP on Forever, in a zone the character
-                // has left behind: not worth the search.
-                && u16::from(quest_level) + 10 > u16::from(level)
+            difficulty <= level.saturating_add(above) && !left_behind(quest_level, level)
         };
         data.quests
             .values()
@@ -1643,7 +1649,7 @@ impl Planner<'_, '_> {
                     && !self.unusable.contains(&quest.id)
                     // Quick first: for someone in the group's range of levels.
                     && difficulty <= highest.saturating_add(above)
-                    && u16::from(quest.level) + 10 > u16::from(lowest)
+                    && !left_behind(quest.level, lowest)
                     && (!quest.has_tag(QuestTag::Dungeon) || along.contains(&quest.id))
                     && !quest.has_tag(QuestTag::Raid)
                     && (!quest.has_tag(QuestTag::Elite)
@@ -1887,8 +1893,6 @@ impl Planner<'_, '_> {
         turned_in
     }
 
-    /// Nothing nearby: take the most efficient action anywhere. Below-threshold actions are
-    /// still better than stopping, so they count when nothing else is left.
     /// Whether to hearth before `step`: the hearthstone is set and ready, and hearthing first
     /// gets the step done at least `hearth_min_saving_seconds` sooner.
     fn hearth_first(&self, step: &Step) -> bool {
@@ -2033,30 +2037,68 @@ impl Planner<'_, '_> {
         }
     }
 
+    /// Nothing nearby: the most efficient trip anywhere, to a new quest, to a quest's
+    /// objectives in the log or to hand quests in. New quests have to beat the threshold. The
+    /// plan sees the quests it took on through, whatever the trip is worth, so the guide never
+    /// has one taken and left. The quests found in the log when planning began
+    /// ([`Planner::found`]) were never judged, so they have to beat the threshold too. Before
+    /// 2026-12-02 they needed only to be worth something. An Undead pair at 29, with nothing
+    /// else worth a trip from Undercity, spent an hour on the level 11 to 22 quests they had
+    /// carried for levels (The Family Crypt, level 13: 460 XP for 12 minutes). Those wait until
+    /// the route passes them, or until nothing anywhere is worth a trip
+    /// ([`Planner::travel_on`]).
     fn move_on(&mut self) -> bool {
-        let mut options: Vec<(f32, Step)> = Vec::new();
-        for (id, efficiency) in self.worthwhile() {
-            options.push((efficiency, Step::Accept(id)));
+        let threshold = self.threshold();
+        let mut options: Vec<(f32, Step)> = self
+            .worthwhile()
+            .into_iter()
+            .map(|(id, efficiency)| (efficiency, Step::Accept(id)))
+            .collect();
+        options.extend(self.log_trips().into_iter().filter(|(efficiency, step)| {
+            *efficiency >= threshold || !quest_of(step).is_some_and(|id| self.found(id))
+        }));
+        options.retain(|(efficiency, _)| *efficiency > 0.0);
+        match best_option(options) {
+            Some(step) => self.go_do(step),
+            None => false,
         }
+    }
+
+    /// Trips for the quests in the log, each with what it is worth: working one's objectives
+    /// (judged as [`Planner::judged`] does) and handing it in, or handing in a finished one
+    /// with the others a short walk from there ([`Planner::turn_in_trip`]). Class quests
+    /// (`class_quests`) are always worth it.
+    fn log_trips(&self) -> Vec<(f32, Step)> {
+        let threshold = self.threshold();
+        let mut trips = Vec::new();
         for id in self.unfinished() {
             if let Some(trial) = self.trial(&[Step::Complete(id), Step::TurnIn(id)]) {
-                options.push((self.judged(id, trial.efficiency()), Step::Complete(id)));
+                trips.push((self.judged(id, trial.efficiency()), Step::Complete(id)));
             }
         }
         for id in self.finished() {
             if let Some(trial) = self.turn_in_trip(id) {
-                options.push((trial.efficiency(), Step::TurnIn(id)));
+                let efficiency = if self.pinned(id) {
+                    trial.efficiency().max(threshold)
+                } else {
+                    trial.efficiency()
+                };
+                trips.push((efficiency, Step::TurnIn(id)));
             }
         }
-        options.retain(|(efficiency, _)| *efficiency > 0.0);
-        let best = options.into_iter().max_by(|a, b| {
-            a.0.total_cmp(&b.0)
-                .then_with(|| quest_of(&b.1).cmp(&quest_of(&a.1)))
-        });
-        match best {
-            Some((_, step)) => self.go_do(step),
-            None => false,
-        }
+        trips
+    }
+
+    /// Whether everyone with `id` in the log had it when planning began, from their snapshot
+    /// ([`sim::ActiveQuest::found`]): no plan took it on. A plan in segments, or a group's
+    /// plan from its meeting, carries the quests it took on with the mark off.
+    fn found(&self, id: QuestId) -> bool {
+        self.state
+            .members
+            .iter()
+            .flat_map(|character| &character.log)
+            .filter(|active| active.id == id)
+            .all(|active| active.found)
     }
 
     /// In a dungeon block, when nothing is nearby: its nearest step, whatever it is worth.
@@ -2158,6 +2200,26 @@ fn quest_of(step: &Step) -> Option<QuestId> {
         Step::Accept(id) | Step::Complete(id) | Step::TurnIn(id) | Step::Abandon(id) => Some(*id),
         _ => None,
     }
+}
+
+/// The most efficient of `options`; on a tie, the step for the lowest quest.
+fn best_option(options: Vec<(f32, Step)>) -> Option<Step> {
+    options
+        .into_iter()
+        .max_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| quest_of(&b.1).cmp(&quest_of(&a.1)))
+        })
+        .map(|(_, step)| step)
+}
+
+/// A quest this many levels or more below a character gives half XP on Forever, in a zone the
+/// character has left behind: not worth the search.
+const LEFT_BEHIND_LEVELS: u16 = 10;
+
+/// Whether a quest of `quest_level` is from a zone a character at `level` has left behind.
+fn left_behind(quest_level: u8, level: u8) -> bool {
+    u16::from(quest_level) + LEFT_BEHIND_LEVELS <= u16::from(level)
 }
 
 #[cfg(test)]
@@ -2385,6 +2447,8 @@ mod tests {
             id: QuestId(90014),
             progress: Vec::new(),
             accepted_at: 0.0,
+            finished: false,
+            found: false,
         });
         let mut planner = Planner {
             simulator: &simulator,
@@ -3052,6 +3116,8 @@ mod tests {
                 id,
                 progress: vec![0.0; objectives],
                 accepted_at: 0.0,
+                finished: false,
+                found: false,
             });
         }
         assert_eq!(hub.hub_innkeepers(), [model::NpcId(90108)]);
@@ -3072,6 +3138,8 @@ mod tests {
                 id,
                 progress: vec![0.0; objectives],
                 accepted_at: 0.0,
+                finished: false,
+                found: false,
             });
         }
         assert!(settled.hub_innkeepers().is_empty());
@@ -3102,6 +3170,8 @@ mod tests {
             id: QuestId(90017),
             progress: vec![2.0],
             accepted_at: 0.0,
+            finished: false,
+            found: false,
         });
         let planned = plan(&simulator, state, &options);
         assert!(planned.steps.contains(&Step::Abandon(QuestId(90017))));
@@ -3113,6 +3183,67 @@ mod tests {
                 .count()
                 == 0
         );
+    }
+
+    /// A quest found in the snapshot's log is no reason to move on to it when the trip isn't
+    /// worth it: Kobold Camp (level 3) at 18, from Highport. Before 2026-12-02 the log's quests
+    /// needed only to be worth something, and an Undead pair at 29 went back to Tirisfal for
+    /// The Family Crypt. With nothing anywhere worth more, it is still better than stopping:
+    /// gray quests give half their XP on Forever.
+    #[test]
+    fn a_quest_found_in_the_log_has_to_be_worth_a_trip() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let highport = Position::new(MapId(0), 6000.0, 2000.0);
+        let simulator = Simulator::new(
+            &world,
+            Settings::solo(
+                Member {
+                    start_level: 18,
+                    ..member(Class::Warrior)
+                },
+                highport,
+            ),
+            TimeModel::default(),
+        );
+        let options = PlanOptions {
+            target_level: 20,
+            ..PlanOptions::default()
+        };
+        let worked = |found: bool, fallback: bool| {
+            let mut state = simulator.start();
+            state.main_mut().log.push(sim::ActiveQuest {
+                id: QuestId(90005),
+                progress: vec![0.0],
+                accepted_at: 0.0,
+                finished: false,
+                found,
+            });
+            let mut planner = Planner {
+                simulator: &simulator,
+                options: &options,
+                state,
+                steps: Vec::new(),
+                reports: Vec::new(),
+                unusable: BTreeSet::new(),
+                on_the_way: false,
+                stretch: (0, 0),
+                on_level: None,
+                dungeons: Dungeons::default(),
+            };
+            if fallback {
+                planner.travel_on();
+            } else {
+                planner.move_on();
+            }
+            planner.steps.contains(&Step::Complete(QuestId(90005)))
+        };
+        // Moving on: found in the snapshot's log, left; taken on by the plan (an earlier
+        // segment), seen through whatever the trip is worth.
+        assert!(!worked(true, false));
+        assert!(worked(false, false));
+        // Nothing else anywhere: the found one too.
+        assert!(worked(true, true));
     }
 
     #[test]
@@ -3268,6 +3399,8 @@ mod tests {
                 id: bread,
                 progress: Vec::new(),
                 accepted_at,
+                finished: false,
+                found: false,
             });
             plan(&simulator, state, &options())
         };
@@ -3313,6 +3446,8 @@ mod tests {
             id: grain,
             progress: vec![6.0],
             accepted_at: 0.0,
+            finished: false,
+            found: false,
         });
         assert!((planner.judged(grain, 1.0) - 1.0).abs() < 1e-6);
     }
@@ -3486,6 +3621,8 @@ mod tests {
             id: QuestId(90017),
             progress: vec![8.0],
             accepted_at: 0.0,
+            finished: false,
+            found: false,
         });
         let planner = Planner {
             simulator: &simulator,

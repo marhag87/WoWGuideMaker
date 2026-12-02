@@ -38,6 +38,9 @@ const STEP_LINE: f64 = 0.25;
 /// Page Up and Page Down move this many steps.
 const PAGE_STEPS: isize = 10;
 
+/// The height of the handle on the bar beside the steps, in pixels (as in the stylesheet).
+const THUMB_PX: f64 = 36.0;
+
 /// Whether a key press is typing into a field, not for the page.
 fn typing(event: &web_sys::KeyboardEvent) -> bool {
     event
@@ -551,6 +554,17 @@ fn scroll_list(list: &NodeRef, number: usize, smooth: bool) {
     list.scroll_to_with_scroll_to_options(&options);
 }
 
+/// The step at height `client_y` on the bar beside the list: the bar's top is the first step
+/// shown, its bottom the last, the handle centred on the pointer.
+fn bar_step(bar: &NodeRef, shown: &Shown, client_y: i32) -> Option<usize> {
+    let rect = bar.cast::<web_sys::Element>()?.get_bounding_client_rect();
+    let span = (rect.height() - THUMB_PX).max(1.0);
+    let fraction = ((f64::from(client_y) - rect.top() - THUMB_PX / 2.0) / span).clamp(0.0, 1.0);
+    let last = shown.numbers.len().checked_sub(1)?;
+    let at = (fraction * last as f64).round() as usize;
+    shown.numbers.get(at).copied()
+}
+
 /// Give the keyboard to the steps view: its keys go to the window's listener all the same, and
 /// whatever had it (the tab's button, a button clicked) no longer shows a focus ring.
 fn take_keys(root: &NodeRef) {
@@ -625,8 +639,30 @@ fn step_row(props: &StepRowProps) -> Html {
                 onclick={select} onmouseenter={enter} onmouseleave={leave}>
                 <span class="number">{ row.number }</span>
                 <span class="text">{ rich(&row.text) }</span>
-                <span class="place">{ &row.place }</span>
                 <span class="time">{ &row.time }</span>
+                // The place and the step's buttons on one line under the text: the buttons
+                // don't widen the time's column (the player: "The formatting for the wowhead
+                // link made things look messy if there is a long header and short time").
+                <span class="step-sub">
+                    <span class="place">{ &row.place }</span>
+                    { row.quest.map(|id| {
+                        let set_skip = props.set_skip.clone();
+                        html! {
+                            <span class="step-actions">
+                                // The quest on Wowhead (the player: "Add the wowhead link").
+                                { crate::inputs::wowhead_link(id, &format!("Quest {}", id.0)) }
+                                <button class="skip" data-quest={id.0.to_string()} disabled={props.busy}
+                                    title="Never plan this quest (not available, or not wanted) and re-plan"
+                                    onclick={Callback::from(move |event: MouseEvent| {
+                                        event.stop_propagation();
+                                        set_skip.emit((id, true));
+                                    })}>
+                                    { "Skip" }
+                                </button>
+                            </span>
+                        }
+                    }).unwrap_or_default() }
+                </span>
                 if row.travel.is_some() || row.on_the_way.is_some() {
                     // One cell for both notes, one under the other.
                     <span class="notes">
@@ -638,19 +674,6 @@ fn step_row(props: &StepRowProps) -> Html {
                         }).unwrap_or_default() }
                     </span>
                 }
-                { row.quest.map(|id| {
-                    let set_skip = props.set_skip.clone();
-                    html! {
-                        <button class="skip" data-quest={id.0.to_string()} disabled={props.busy}
-                            title="Never plan this quest (not available, or not wanted) and re-plan"
-                            onclick={Callback::from(move |event: MouseEvent| {
-                                event.stop_propagation();
-                                set_skip.emit((id, true));
-                            })}>
-                            { "Skip" }
-                        </button>
-                    }
-                }).unwrap_or_default() }
             </li>
         </>
     }
@@ -687,6 +710,10 @@ pub fn steps_view(props: &StepsProps) -> Html {
     };
     let list = use_node_ref();
     let root = use_node_ref();
+    // The bar beside the list, and whether its handle is being dragged.
+    let bar = use_node_ref();
+    let dragging = use_state_eq(|| false);
+    let held = use_mut_ref(|| false);
     // The same callback from render to render, so the rows that get it don't re-render.
     let pick = {
         let selected = selected.clone();
@@ -699,9 +726,11 @@ pub fn steps_view(props: &StepsProps) -> Html {
         let list = list.clone();
         let on_step = props.on_step.clone();
         let opened = use_mut_ref(|| false);
+        // Dragged along the bar, the list jumps rather than glides.
+        let dragged = *dragging;
         use_effect_with(*selected, move |&selected| {
             if let Some(number) = selected {
-                let smooth = std::mem::replace(&mut *opened.borrow_mut(), true);
+                let smooth = std::mem::replace(&mut *opened.borrow_mut(), true) && !dragged;
                 scroll_list(&list, number, smooth);
                 on_step.emit(number);
             }
@@ -817,6 +846,65 @@ pub fn steps_view(props: &StepsProps) -> Html {
             }
         })
     };
+    // The bar beside the list: a handle where the step picked is among all of them, to drag
+    // (or click along the bar) through them fast (the player: "add a scrollbar in the steps
+    // window so you can drag quickly and see where you are"). While dragged, a label says the
+    // level there.
+    let on_bar_down = {
+        let bar = bar.clone();
+        let shown = shown.clone();
+        let pick = pick.clone();
+        let dragging = dragging.clone();
+        let held = held.clone();
+        let root = root.clone();
+        Callback::from(move |event: PointerEvent| {
+            if event.button() != 0 {
+                return;
+            }
+            event.prevent_default();
+            if let Some(element) = bar.cast::<web_sys::Element>() {
+                let _ = element.set_pointer_capture(event.pointer_id());
+            }
+            *held.borrow_mut() = true;
+            dragging.set(true);
+            take_keys(&root);
+            if let Some(number) = bar_step(&bar, &shown, event.client_y()) {
+                pick.emit(number);
+            }
+        })
+    };
+    let on_bar_move = {
+        let bar = bar.clone();
+        let shown = shown.clone();
+        let pick = pick.clone();
+        let held = held.clone();
+        Callback::from(move |event: PointerEvent| {
+            if *held.borrow()
+                && let Some(number) = bar_step(&bar, &shown, event.client_y())
+            {
+                pick.emit(number);
+            }
+        })
+    };
+    let on_bar_up = {
+        let dragging = dragging.clone();
+        Callback::from(move |_: PointerEvent| {
+            *held.borrow_mut() = false;
+            dragging.set(false);
+        })
+    };
+    let at = shown.position(current).saturating_sub(1);
+    let fraction = at as f64 / shown.numbers.len().saturating_sub(1).max(1) as f64;
+    let level_here = guide
+        .rows
+        .binary_search_by_key(&current, |row| row.number)
+        .ok()
+        .map(|index| {
+            let row = &guide.rows[index];
+            member
+                .and_then(|member| row.levels.get(member).copied())
+                .unwrap_or(row.level)
+        });
     let window = (*follow).then(|| (current, shown.ahead(current, FOLLOW_STEPS)));
     // Showing another character's steps: the step picked stays if it is theirs too, else the
     // next of theirs.
@@ -862,18 +950,31 @@ pub fn steps_view(props: &StepsProps) -> Html {
                         format!("{} of {}", shown.position(current), shown.numbers.len())
                     }</span>
                 </div>
-                <ol ref={list} class="steps-list">
-                    { for shown.indices.iter().enumerate().map(|(at, &index)| {
-                        let row = &guide.rows[index];
-                        let previous = at.checked_sub(1).map(|at| shown.indices[at]);
-                        html! {
-                            <StepRow key={row.number} guide={guide.clone()} {index} {previous}
-                                member={*member}
-                                selected={current == row.number} {busy} pick={pick.clone()}
-                                hover={hover.clone()} set_skip={set_skip.clone()} />
-                        }
-                    }) }
-                </ol>
+                <div class="steps-body">
+                    <ol ref={list} class="steps-list">
+                        { for shown.indices.iter().enumerate().map(|(at, &index)| {
+                            let row = &guide.rows[index];
+                            let previous = at.checked_sub(1).map(|at| shown.indices[at]);
+                            html! {
+                                <StepRow key={row.number} guide={guide.clone()} {index} {previous}
+                                    member={*member}
+                                    selected={current == row.number} {busy} pick={pick.clone()}
+                                    hover={hover.clone()} set_skip={set_skip.clone()} />
+                            }
+                        }) }
+                    </ol>
+                    <div ref={bar} class={classes!("step-bar", dragging.then_some("dragging"))}
+                        title="Drag, or click along, to move through the steps"
+                        onpointerdown={on_bar_down} onpointermove={on_bar_move}
+                        onpointerup={on_bar_up.clone()} onpointercancel={on_bar_up}>
+                        <div class="step-thumb"
+                            style={format!("top: calc((100% - {THUMB_PX}px) * {fraction:.5})")}>
+                            if let Some(level) = level_here {
+                                <span class="step-thumb-label">{ format!("Level {level}") }</span>
+                            }
+                        </div>
+                    </div>
+                </div>
             </div>
             <div class="map-column">
                 <map::GuideMapView map={route} selected={Some(current)} hovered={*hovered}
