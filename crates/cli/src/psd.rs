@@ -4,8 +4,8 @@
 //! (`wgm stitch-maps`).
 //!
 //! Layout (Adobe's "Photoshop File Formats Specification"): the header, empty color mode data
-//! and image resources, the layer and mask section (layer records bottom to top, then each
-//! layer's channels), and the merged image. Channels are PackBits-compressed row by row
+//! and image resources, the layer and mask section (layer records bottom to top, each with its
+//! Unicode name and locks, then each layer's channels), and the merged image. Channels are PackBits-compressed row by row
 //! (compression 1), which shrinks the transparency and the empty canvas to almost nothing.
 
 use std::io::Result;
@@ -24,6 +24,9 @@ pub struct Layer {
     pub top: i32,
     pub image: RgbaImage,
     pub visible: bool,
+    /// Position locked: the move tool leaves the layer where it is; painting and masks still
+    /// work.
+    pub locked: bool,
 }
 
 /// Write a PSD of `composite`'s size with `layers` listed bottom to top. `composite` is the
@@ -137,6 +140,12 @@ fn layer_record(out: &mut Vec<u8>, layer: &Layer, channels: &[Vec<u8>; 4]) {
     extra.extend_from_slice(&u32::try_from(units.len()).unwrap_or(0).to_be_bytes());
     for unit in units {
         extra.extend_from_slice(&unit.to_be_bytes());
+    }
+    if layer.locked {
+        // Protection flags ("lspf"): bit 2 locks the position.
+        extra.extend_from_slice(b"8BIMlspf");
+        extra.extend_from_slice(&4u32.to_be_bytes());
+        extra.extend_from_slice(&4u32.to_be_bytes());
     }
     out.extend_from_slice(&u32::try_from(extra.len()).unwrap_or(u32::MAX).to_be_bytes());
     out.extend_from_slice(&extra);
@@ -280,6 +289,7 @@ mod tests {
                 top: 0,
                 image: first.clone(),
                 visible: true,
+                locked: true,
             },
             Layer {
                 name: "Shen'dralas — ü".into(),
@@ -287,6 +297,7 @@ mod tests {
                 top: 1,
                 image: second,
                 visible: false,
+                locked: false,
             },
         ];
         let composite = RgbImage::from_pixel(6, 5, Rgb([9, 8, 7]));
@@ -326,11 +337,24 @@ mod tests {
             while !(reader.at - (extra_end - extra)).is_multiple_of(4) {
                 reader.bytes(1);
             }
-            assert_eq!(reader.bytes(8), b"8BIMluni");
-            reader.u32();
-            let units: Vec<u16> = (0..reader.u32()).map(|_| reader.u16()).collect();
+            // Additional layer information: the Unicode name, and the locks if any.
+            let mut units = Vec::new();
+            let mut locks = None;
+            while reader.at < extra_end {
+                assert_eq!(reader.bytes(4), b"8BIM");
+                let key = reader.bytes(4).to_vec();
+                let length = reader.u32() as usize;
+                let end = reader.at + length;
+                match key.as_slice() {
+                    b"luni" => units = (0..reader.u32()).map(|_| reader.u16()).collect(),
+                    b"lspf" => locks = Some(reader.u32()),
+                    _ => unreachable!(),
+                }
+                assert_eq!(reader.at, end);
+            }
             assert_eq!(reader.at, extra_end);
-            records.push((rect, channels, flags, ascii, String::from_utf16(&units)?));
+            let name = String::from_utf16(&units)?;
+            records.push((rect, channels, flags, ascii, name, locks));
         }
         assert_eq!(records[0].0, [0, 1, 2, 4]);
         assert_eq!(records[1].0, [1, 4, 5, 6]);
@@ -338,6 +362,7 @@ mod tests {
         assert_eq!(records[0].3, "Durotar");
         assert_eq!(records[1].3, "Shen'dralas ? ?");
         assert_eq!(records[1].4, "Shen'dralas — ü");
+        assert_eq!((records[0].5, records[1].5), (Some(4), None));
         // The first layer's channels: transparency, red, green, blue.
         let ids: Vec<i16> = records[0].1.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, [-1, 0, 1, 2]);

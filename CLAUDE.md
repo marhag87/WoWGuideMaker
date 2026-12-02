@@ -161,8 +161,8 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   `cargo clippy -p web --target wasm32-unknown-unknown -- -D warnings`.
 - **Continent maps:** `cargo run --release -p cli -- stitch-maps --dataset out/dataset.ron`
   lays the `zones/` art out where each zone lies, one layered PSD per continent in
-  `out/continents/` (a few seconds), for merging by hand in Photopea; see
-  docs/data-sources.md#continent-maps.
+  `out/continents/` (a few seconds; it won't write over PSDs already there without
+  `--overwrite`), for merging by hand in Photopea; see docs/data-sources.md#continent-maps.
 - **Release:** `cargo run --release -p cli -- release` (after `web-data`, with everything
   committed, or `--allow-dirty`) builds the site for hosting into `out/release/<id>/`, every
   file named by its content, with the addon zip; see docs/distribution.md. `cargo run

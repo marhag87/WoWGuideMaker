@@ -64,6 +64,14 @@ pub struct StitchMapsArgs {
     /// Pixels per yard on every continent.
     #[arg(long, default_value_t = DEFAULT_SCALE)]
     scale: f32,
+    /// Leave the layers' positions unlocked. By default each is locked, so a stray drag with
+    /// the move tool can't shift a zone off its place.
+    #[arg(long)]
+    unlocked: bool,
+    /// Replace PSDs already in the folder. Without it the command stops rather than write over
+    /// a file that may hold merging done by hand.
+    #[arg(long)]
+    overwrite: bool,
 }
 
 /// Where a continent's canvas lies in the world, as a zone map's is given: the world
@@ -133,6 +141,25 @@ pub fn run(args: StitchMapsArgs) -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    // Before anything is written: never over a file that may hold merging done by hand.
+    let existing: Vec<String> = continents
+        .iter()
+        .filter(|(_, zones)| zones.len() >= 2)
+        .map(|(map, _)| {
+            args.out
+                .join(format!("{}.psd", slug(&continent_name(*map))))
+        })
+        .filter(|path| path.exists())
+        .map(|path| path.display().to_string())
+        .collect();
+    if !existing.is_empty() && !args.overwrite {
+        return Err(format!(
+            "already there, and may hold merging done by hand: {}. Move them away first, or \
+             pass --overwrite to replace them",
+            existing.join(" and ")
+        )
+        .into());
+    }
     create_dir_all(&args.out)?;
     for (map, zones) in &continents {
         let name = continent_name(*map);
@@ -163,6 +190,7 @@ pub fn run(args: StitchMapsArgs) -> Result<(), Box<dyn Error>> {
                 top: rect.top,
                 image: resize(&art, rect.width, rect.height, FilterType::Lanczos3),
                 visible: true,
+                locked: !args.unlocked,
             });
         }
         // Bottom to top: larger zones first, so cities lie on top of the zones around them.
@@ -379,6 +407,7 @@ mod tests {
             top: 0,
             image: RgbaImage::from_pixel(2, 2, Rgba([200, 0, 0, 255])),
             visible: true,
+            locked: true,
         };
         let above = Layer {
             name: "Above".into(),
@@ -386,6 +415,7 @@ mod tests {
             top: -1,
             image: RgbaImage::from_pixel(3, 2, Rgba([0, 0, 255, 128])),
             visible: true,
+            locked: true,
         };
         let merged = merge(3, 2, &[below, above]);
         assert_eq!(merged.get_pixel(0, 0).0, [200, 0, 0]);

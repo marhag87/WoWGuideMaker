@@ -506,6 +506,8 @@ Zephras has a single zone and nothing to stitch.
   - Kalimdor comes to 4137 × 6692 pixels (162 MB), the Eastern Kingdoms to 3058 × 5779
     (91 MB).
   - Larger zones lie lower, so cities sit on top of the zones around them.
+  - Each layer's position is locked (`--unlocked` to leave them free), so a stray drag with
+    the move tool can't shift a zone; painting and masks still work.
   - The art is opaque out to its parchment edges: where zones overlap, the upper one covers
     the lower until its edges are faded.
 - **Beside each file:**
@@ -514,8 +516,11 @@ Zephras has a single zone and nothing to stitch.
     as for a zone map). An image exported from the whole canvas lines up with the zones
     through it, resized or not, as long as it isn't cropped.
 - **The file:** `crates/cli/src/psd.rs` writes a minimal PSD: RGB at 8 bits, a pixel layer
-  per image with its transparency, PackBits-compressed rows, and the merged image for readers
-  that don't read layers.
+  per image with its transparency and position lock, PackBits-compressed rows, and the merged
+  image for readers that don't read layers. Opened in Photopea 2026-12-02: every layer named
+  and in place.
+- **Hand work kept:** the command stops if a continent's PSD is already in the folder, as it
+  may hold merging done by hand; `--overwrite` replaces it.
 - **Not built yet:** the web map drawing the finished images.
 - **Hosting:** a merged map changes the art (faded and joined), which goes further than the
   JPEG conversion above.
