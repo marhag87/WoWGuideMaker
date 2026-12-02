@@ -159,6 +159,10 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   keep the dataset's navigation graphs); then `trunk serve --release --port 8080`
   from `crates/web` (Trunk must run from that folder). Check it with
   `cargo clippy -p web --target wasm32-unknown-unknown -- -D warnings`.
+- **Continent maps:** `cargo run --release -p cli -- stitch-maps --dataset out/dataset.ron`
+  lays the `zones/` art out where each zone lies, one layered PSD per continent in
+  `out/continents/` (a few seconds), for merging by hand in Photopea; see
+  docs/data-sources.md#continent-maps.
 - **Release:** `cargo run --release -p cli -- release` (after `web-data`, with everything
   committed, or `--allow-dirty`) builds the site for hosting into `out/release/<id>/`, every
   file named by its content, with the addon zip; see docs/distribution.md. `cargo run

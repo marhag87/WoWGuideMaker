@@ -1,10 +1,12 @@
 mod import;
 mod plan;
+mod psd;
 mod questie;
 mod release;
 mod replan;
 mod report;
 mod simulate;
+mod stitch_maps;
 mod terrain;
 mod terrain_graph;
 mod terrain_path;
@@ -39,6 +41,9 @@ enum Command {
     Replan(replan::ReplanArgs),
     /// Write the dataset in the compact form the web app loads.
     WebData(web_data::WebDataArgs),
+    /// Lay out every zone's map art where the zone lies, one layered Photoshop file per
+    /// continent, for merging by hand into one continent map.
+    StitchMaps(stitch_maps::StitchMapsArgs),
     /// Build the web app as a release: a folder of files named by their content, ready to
     /// upload (docs/distribution.md).
     Release(release::ReleaseArgs),
@@ -70,6 +75,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Command::Plan(args) => plan::run(args),
         Command::Replan(args) => replan::run(args),
         Command::WebData(args) => web_data::run(args),
+        Command::StitchMaps(args) => stitch_maps::run(args),
         Command::Release(args) => release::run(args),
         Command::Report(args) => report::run(args),
         Command::Upload(args) => upload::run(args),

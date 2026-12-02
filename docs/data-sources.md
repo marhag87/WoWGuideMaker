@@ -493,6 +493,33 @@ and a licence Blizzard may revoke at any time. So the art is credited ("Map art 
 Entertainment") wherever it is shown, shown as it is (only converted to JPEG), and the site
 stays non-commercial. If Blizzard asks, the art goes; the map works without it.
 
+### Continent maps
+
+The aim is one map per continent behind the web map, rather than each zone's art on its own.
+`wgm stitch-maps --dataset out/dataset.ron` lays every zone's art out where the zone lies:
+one layered Photoshop file per continent (`out/continents/kalimdor.psd`,
+`eastern-kingdoms.psd`), to fade and merge by hand in Photopea and export as one image.
+Zephras has a single zone and nothing to stitch.
+
+- **Layers:** one per zone map, named after it, scaled to one common 0.3 pixels a yard
+  (`--scale`) and placed on the zone's map rectangle.
+  - Kalimdor comes to 4137 × 6692 pixels (162 MB), the Eastern Kingdoms to 3058 × 5779
+    (91 MB).
+  - Larger zones lie lower, so cities sit on top of the zones around them.
+  - The art is opaque out to its parchment edges: where zones overlap, the upper one covers
+    the lower until its edges are faded.
+- **Beside each file:**
+  - `<continent>.jpg`, the layers merged as they lie;
+  - `<continent>.ron`, the world rectangle the canvas covers (`origin`, `right` and `down`,
+    as for a zone map). An image exported from the whole canvas lines up with the zones
+    through it, resized or not, as long as it isn't cropped.
+- **The file:** `crates/cli/src/psd.rs` writes a minimal PSD: RGB at 8 bits, a pixel layer
+  per image with its transparency, PackBits-compressed rows, and the merged image for readers
+  that don't read layers.
+- **Not built yet:** the web map drawing the finished images.
+- **Hosting:** a merged map changes the art (faded and joined), which goes further than the
+  JPEG conversion above.
+
 ## Licensing
 
 This project is **GPL-3.0**, so we can distribute a dataset derived from QuestieDB.
