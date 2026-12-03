@@ -5,7 +5,8 @@ browser, read it, and download it as Markdown or as a RestedXP guide addon (a zi
 into `Interface/AddOns/WoWGuideMaker_Guide`).
 
 Everything runs client-side. The page fetches the dataset as a static file and plans in the
-browser, so it can be hosted anywhere static (GitHub Pages, Cloudflare Pages).
+browser, so it can be hosted anywhere static: the testers' site is on Cloudflare R2 (see
+[docs/distribution.md](../../docs/distribution.md)).
 
 ## Build and run
 
@@ -15,6 +16,13 @@ serve the app from this folder (add `--navigation` to keep the navigation graphs
 
 ```powershell
 cargo run --release -p cli -- web-data --dataset out\dataset.ron --maps zones
+```
+
+A continent's map merged by hand (docs/data-sources.md#continent-maps) goes in with
+`--continent`; without `--dataset`, only the map art is written and the datasets stay:
+
+```powershell
+cargo run --release -p cli -- web-data --continent out\continents\kalimdor.psd
 ```
 
 ```powershell
@@ -40,7 +48,7 @@ cargo test -p e2e -- --ignored
 
 One scenario covers loading the data, the settings as redesigned (a Main card, no
 professions, no improvement toggle), planning, the tabs (Guide and Steps & map wait for a
-plan, a plan opens the Guide, a Skip re-plans in place), the Guide tab's figures and copy
+plan, a plan opens the Guide, a Skip waits for Plan), the Guide tab's figures and copy
 icons (the clipboard caught in the page), Steps & map (the page never scrolls, the step picked
 sits a quarter down the list, the wheel over the list and the map, Ctrl + wheel zooming, the
 keys, the last step reaching the line, the bar beside the list dragged to the top and clicked
@@ -49,7 +57,8 @@ and selection both ways between list and map), the default target, a target of 6
 button doesn't move), the progress shown while planning, both downloads (caught in the page and
 checked), the guide string, a pasted character string (a bad one and a good one with a
 surname, re-planned from; with the clipboard readable, taken without the paste box opening),
-a second race, skipping a quest (re-planned without it, kept across a reload, then unskipped;
+a second race, skipping a quest (no plan until Plan, then planned without it, kept across a
+reload, then unskipped;
 from the Plan tab by id and by name, without planning, and taken back),
 and what the page keeps across a reload (the settings, the character, the guide and its tab;
 a guide from another version marked, Plan again, one it can't read; Reset, cancelled then
@@ -142,10 +151,12 @@ minutes.
 - **Tabs** (`src/main.rs`, the result redesigned on the canvas with the player: "a tab thing
   for the steps/map view you can swap to and only generate it if the user clicks it"): Plan
   (the settings), Guide and Steps & map, the last two waiting for a plan. Plan opens the Guide
-  once it's planned; a Skip re-plans in place, on Steps & map. The settings stay in the page
-  while another tab shows. Steps & map is built only once opened (a 1-60 guide has over 2,000
-  steps), then kept in the page, hidden on the other tabs, so coming back is instant (the
-  player: "There is a notable delay when you swap to Steps & map"): fixed under the header on
+  once it's planned; a Skip on Steps & map waits for Plan, counted on the Plan tab. The
+  settings stay in the page while another tab shows. Steps & map is built out of sight half a
+  second after the guide shows (a 1-60 guide has over 2,000 steps; at first it was built only
+  once opened), its continent maps fetched while planning, then kept in the page, hidden on
+  the other tabs, so coming back is instant (the player: "There is a notable delay when you
+  swap to Steps & map"): fixed under the header on
   every tab and hidden with `content-visibility`, which keeps its layout (laying a 1-40
   guide's rows out again took 130 ms; coming back now takes about 20 ms, the first opening
   about 210). Its keys are off while hidden. It opens on the step last picked rather than scrolling down to it (the player: "Make
@@ -188,12 +199,15 @@ minutes.
   `export::GuideMap`. Lines for the way to each step (running solid, flying dashed, boats
   dotted, hearthing dash-dot), dashed circles for the camps and spots each step worked, and a
   marker where each step ends, coloured by kind (accept, do, turn in, trainer or inn). Under
-  it, the world map of each zone the guide has steps in (a step ends or works there;
+  it, the continent's map merged by hand where there is one (`maps/continents.json`, from
+  `wgm web-data --continent`; docs/data-sources.md#continent-maps), the whole continent at
+  once. Else the world map of each zone the guide has steps in (a step ends or works there;
   Blizzard's art, from `wgm web-data --maps`, credited on the map; see
   docs/data-sources.md#zone-map-art). Zones without art are outlined and named instead; the
-  art shows its zone's shape and name itself, so outlines would only cut across it. Each zone's art paints some of the
-  land around it, so the current step's zone is drawn on top, then the zones of the other steps
-  shown, then the rest. Without the art, just the outlines.
+  art shows its zone's shape and name itself, so outlines would only cut across it. Each
+  zone's art paints some of the land around it, so the current step's zone is drawn on top,
+  then the zones of the other steps shown, then the rest. Without the art, just the
+  outlines.
   Ctrl + wheel to zoom, drag to pan, ± and Fit; a tab per continent or separate map (Forever's Zephras
   Isle) the route visits. It is there to check a generated guide at a glance, without
   loading it in the game.
@@ -214,8 +228,10 @@ minutes.
 - **Your character:** paste the string from the addon (`/wgm`, Copy my character) into a
   card; the page plans from where you are, with race, class and progress from it.
 - **Skipping quests:** each quest step has a Skip button: the quest is never planned (and
-  abandoned if it's in your log) and the page re-plans. On the Plan tab, the Skipped quests
-  panel has a search box ("Skip a quest…"): two letters or more of a name, or a quest id, list
+  abandoned if it's in your log) from the next Plan; the button says "Skipped" (click again to
+  take it back) and the Plan tab counts the skips waiting for Plan. On the Plan tab, the
+  Skipped quests panel has a search box ("Skip a quest…"): two letters or more of a name, or
+  a quest id, list
   up to eight quests the group could be planned (its faction and classes, no profession, PvP or
   raid quests, none skipped or done by every pasted character), the guide's own first and
   tagged "in the guide", each with its level, the zone it starts in and a link to Wowhead's
@@ -258,9 +274,10 @@ minutes.
 ## Sizes
 
 - `dataset.cbor` (the worker's): 6.8 MB, about 1.4 MB gzipped, without the navigation
-  graphs; 82.3 MB with all three (`wgm web-data --navigation`). Static hosts compress it.
+  graphs; 82.3 MB with all three (`wgm web-data --navigation`). `wgm upload` sends it
+  gzipped (about 40 MB).
 - `page.cbor` (the page's): always without the graphs, so 6.8 MB.
-- The app: about 1.5 MB of WebAssembly for the page, and 1.7 MB for the worker.
+- The app: about 1.9 MB of WebAssembly for the page, and 1.7 MB for the worker.
 
 ## Not yet
 

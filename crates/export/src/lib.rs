@@ -733,6 +733,30 @@ impl Guide<'_> {
         })
     }
 
+    /// The book a quest only hands in ([`model::QuestTag::HandIn`]): its accept is picking it
+    /// up.
+    fn hand_in_book(&self, id: QuestId) -> Option<&model::Item> {
+        let quest = self.dataset.quest(id)?;
+        if !quest.has_tag(model::QuestTag::HandIn) {
+            return None;
+        }
+        quest
+            .provided_items
+            .first()
+            .and_then(|item| self.dataset.item(*item))
+    }
+
+    /// "Pick up **The Lessons of Ta'zo** (from Mural of Ta'zo) to hand in": a book's accept.
+    fn pick_up_text(&self, book: &model::Item, near: &Position) -> String {
+        format!(
+            "Pick up **{}**{} to hand in",
+            book.name,
+            self.item_source(book, Some(near))
+                .map(|source| format!(" ({source})"))
+                .unwrap_or_default()
+        )
+    }
+
     /// Where an item comes from, e.g. "dropped by Bristleback Quilboar": the source with a
     /// spawn nearest `near` (where the route got it), else the first.
     fn item_source(&self, item: &model::Item, near: Option<&Position>) -> Option<String> {
@@ -787,6 +811,13 @@ impl Guide<'_> {
 
     fn describe(&self, index: usize) -> String {
         let step = self.reports[index].step.inner();
+        // Nothing to accept: the book is picked up and handed in (the player: "This is a book
+        // you only pick up and hand in, you don't accept anything").
+        if let Step::Accept(id) = step
+            && let Some(book) = self.hand_in_book(*id)
+        {
+            return self.pick_up_text(book, &self.reports[index].position);
+        }
         match step {
             Step::Accept(id) => match self.start_item(*id) {
                 Some(item) => format!(
@@ -888,6 +919,9 @@ impl Guide<'_> {
                     }
                 }
                 text
+            }
+            Step::Grind(npc, level) => {
+                format!("Grind to level {level}: **{}**", self.npc_name(*npc))
             }
             // (`inner` has unwrapped steps done alone.)
             Step::Alone(..) => String::new(),
@@ -1127,6 +1161,7 @@ impl Guide<'_> {
     fn report_chunks(&self, range: std::ops::Range<usize>) -> Vec<String> {
         let header = Header {
             name: "",
+            display: None,
             subgroup: None,
             next: None,
             shown_for: "",
@@ -1239,6 +1274,13 @@ impl Guide<'_> {
                 (name, levels)
             })
             .collect();
+        let shown: Vec<String> = named
+            .iter()
+            .enumerate()
+            .map(|(index, (_, levels))| {
+                naming.display(*levels, (of > 1).then_some((index + 1, of)))
+            })
+            .collect();
         // Each part's label for the addon: its levels.
         let labels: Vec<String> = named
             .iter()
@@ -1259,6 +1301,7 @@ impl Guide<'_> {
                 let set = set_line(self.name, &tag, &labels[index], &labels);
                 let header = Header {
                     name: &name,
+                    display: Some(&shown[index]),
                     subgroup: Some(&plan),
                     next,
                     shown_for,
@@ -1294,12 +1337,14 @@ impl Guide<'_> {
             .map_or(start, |report| self.level_after(report));
         let naming = self.naming();
         let name = naming.name((start, end), None);
+        let display = naming.display((start, end), None);
         let plan = naming.plan((start, end));
         let shown_for = self.shown_for();
         let label = format!("{start}-{end}");
         let set = set_line(self.name, &self.tag(), &label, std::slice::from_ref(&label));
         let header = Header {
             name: &name,
+            display: Some(&display),
             subgroup: Some(&plan),
             next: None,
             shown_for: &shown_for,
@@ -1375,6 +1420,9 @@ impl Guide<'_> {
             let _ = writeln!(out, "#subgroup {subgroup}");
         }
         let _ = writeln!(out, "#name {}", header.name);
+        if let Some(display) = header.display {
+            let _ = writeln!(out, "#displayname {display}");
+        }
         if let Some(next) = header.next {
             let _ = writeln!(out, "#next {next}");
         }
@@ -1455,6 +1503,22 @@ impl Guide<'_> {
                             clean(&self.flight_point(*to)),
                             clean(&self.ride_text(ride))
                         );
+                    }
+                    // An NPC's teleport may stay in the zone: done on arriving, as RestedXP's
+                    // own guides write a teleport ahead.
+                    sim::Ride::Transport { route, from, to }
+                        if self.transport_npc(route).is_some() =>
+                    {
+                        let _ = writeln!(out, "    {}", self.goto(from));
+                        let _ = writeln!(
+                            out,
+                            "    {},20 >>{}",
+                            self.goto(to),
+                            clean(&self.ride_text(ride))
+                        );
+                        if let Some(npc) = self.transport_npc(route) {
+                            let _ = writeln!(out, "    .target {}", clean(&npc));
+                        }
                     }
                     sim::Ride::Transport { from, to, .. } => {
                         let _ = writeln!(out, "    {}", self.goto(from));
@@ -1919,6 +1983,17 @@ impl Guide<'_> {
             .map_or(model::TransportKind::Boat, |transport| transport.kind)
     }
 
+    /// The NPC talked to for a transport route, where no portal is stepped into
+    /// ([`model::Transport::npc`]): their name.
+    fn transport_npc(&self, route: &str) -> Option<String> {
+        self.dataset
+            .transports
+            .iter()
+            .find(|transport| transport.route == route)
+            .and_then(|transport| transport.npc)
+            .map(|npc| self.npc_name(npc))
+    }
+
     /// "Fly from Crossroads to Thunder Bluff", "Take the Grom'gol - Orgrimmar zeppelin".
     fn ride_text(&self, ride: &sim::Ride) -> String {
         match ride {
@@ -1932,8 +2007,11 @@ impl Guide<'_> {
                     model::TransportKind::Boat => "boat",
                     model::TransportKind::Zeppelin => "zeppelin",
                     model::TransportKind::Airship => "airship",
-                    // Step in: it goes one place only.
+                    // Step in: it goes one place only. Or ask its NPC.
                     model::TransportKind::Portal => {
+                        if let Some(npc) = self.transport_npc(route) {
+                            return format!("Talk to {npc} to be teleported to {route}");
+                        }
                         return match self.dataset.zone_at(to) {
                             Some((zone, ..)) => format!("Take the portal to {}", zone.name),
                             None => format!("Take the portal ({route})"),
@@ -1995,6 +2073,21 @@ impl Guide<'_> {
 
     fn rxp_lines(&self, index: usize) -> Vec<String> {
         let step = self.reports[index].step.inner();
+        // The book in the bags, without the quest's id: RestedXP would offer it as an item to
+        // use to start a quest.
+        if let Step::Accept(id) = step
+            && let Some(book) = self.hand_in_book(*id)
+        {
+            return vec![format!(
+                ".collect {},1 >>{}",
+                book.id.0,
+                clean(
+                    &self
+                        .pick_up_text(book, &self.reports[index].position)
+                        .replace("**", "")
+                )
+            )];
+        }
         match step {
             Step::Accept(id) => {
                 let accept = format!(
@@ -2107,6 +2200,11 @@ impl Guide<'_> {
                 id.0,
                 clean(&self.quest_name(*id))
             )],
+            // As RestedXP's own guides grind: done at the level, the mob listed beside it.
+            Step::Grind(npc, level) => vec![
+                format!(".xp {level} >>Grind to level {level}"),
+                format!(".mob {}", clean(&self.npc_name(*npc))),
+            ],
             // Done once every objective inside is, and the quests its drops start are taken.
             Step::Dungeon(id) => {
                 let report = &self.reports[index];
@@ -2168,6 +2266,9 @@ fn rxp_race(race: model::Race) -> Option<&'static str> {
 /// What a RestedXP guide text is called and where it goes on to.
 struct Header<'h> {
     name: &'h str,
+    /// What RestedXP shows for it (`#displayname`, [`Naming::display`]): in its header, over
+    /// the plan, and in the plan's submenu.
+    display: Option<&'h str>,
     /// The plan the part belongs to (`#subgroup`): RestedXP lists a plan's parts in a submenu
     /// of their own, and shows it as the guide window's title.
     subgroup: Option<&'h str>,
@@ -2246,6 +2347,21 @@ impl Naming {
             Naming::Group { who, .. } => format!("{who} {}-{}", levels.0, levels.1),
         }
     }
+
+    /// What RestedXP shows for a part (`#displayname`), in its header over the plan
+    /// ([`Naming::plan`]) and in the plan's submenu: its levels and tag, and " (1/3)" for a
+    /// part: "27-31 5ce1b3a (1/3)". The plan below it says whose guide it is (the player, of
+    /// "Paladin & Mage 27-31 5ce1b3a (1/3)" over "Paladin & Mage 27-37": "The guide names are
+    /// really long again"). The `#name` stays whole: RestedXP keeps its progress by it, and
+    /// `#next` and the addon find a part by it.
+    fn display(&self, levels: (u8, u8), part: Option<(usize, usize)>) -> String {
+        let (Naming::Solo { tag, .. } | Naming::Group { tag, .. }) = self;
+        let (low, high) = levels;
+        match part {
+            None => format!("{low}-{high} {tag}"),
+            Some((number, of)) => format!("{low}-{high} {tag} ({number}/{of})"),
+        }
+    }
 }
 
 /// Guide rows as Markdown, with a heading (`heading`, e.g. "##") at each new level.
@@ -2283,8 +2399,8 @@ enum Passage {
 const ELEVATOR_YARDS: u16 = 8;
 /// The same for a zone border's step.
 const BORDER_YARDS: u16 = 20;
-/// Zones are looked up along a walk at least this often (yards). Zones are told by the
-/// spawns of 50-yard cells.
+/// Zones are looked up along a walk at least this often (yards), by [`Dataset::zone_at`]: the
+/// terrain's areas where the import read them, else the spawns of 50-yard cells.
 const BORDER_SAMPLE: f32 = 10.0;
 /// A walk crosses into a zone when it stays there this far (yards).
 const BORDER_STAY: f32 = 60.0;
@@ -2472,6 +2588,7 @@ mod tests {
             to: Position::new(MapId(0), 6000.0, 2010.0),
             faction: None,
             faction_source: None,
+            npc: None,
         });
         let settings = Settings::solo(
             Member {
@@ -2523,6 +2640,58 @@ mod tests {
             "{legs:?}"
         );
         assert!(!legs.iter().any(|leg| leg.kind == map::LegKind::Sail));
+    }
+
+    #[test]
+    fn an_npc_teleport_says_whom_to_talk_to() {
+        let mut data = model::fixture::thornvale();
+        // Tinker Fizzwick at the abbey teleports to Highport's docks.
+        data.transports.push(model::Transport {
+            kind: model::TransportKind::Portal,
+            route: "Highport's docks".to_owned(),
+            from: Position::new(MapId(0), 420.0, 420.0),
+            to: Position::new(MapId(0), 6000.0, 2010.0),
+            faction: None,
+            faction_source: None,
+            npc: Some(model::NpcId(90127)),
+        });
+        let settings = Settings::solo(
+            Member {
+                class: Class::Warrior,
+                flights: FlightAccess::None,
+                start_level: 5,
+                ..route().1.main().clone()
+            },
+            Position::new(MapId(0), 400.0, 400.0),
+        );
+        let world = World::new(&data);
+        let reports = Simulator::new(&world, settings.clone(), TimeModel::default())
+            .run(&[Step::GoTo(Position::new(MapId(0), 6000.0, 2010.0))])
+            .expect("route runs")
+            .1;
+        let guide = Guide {
+            dataset: &data,
+            name: "Teleport test",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        let text = "Talk to Tinker Fizzwick to be teleported to Highport's docks";
+        assert!(guide.markdown().contains(text), "{}", guide.markdown());
+        // To the NPC, then done on arriving.
+        let lua = guide.restedxp_text();
+        let step = lua
+            .split("\nstep\n")
+            .find(|step| step.contains(text))
+            .ok_or_else(|| lua.clone())
+            .expect("a step for the teleport");
+        let lines: Vec<&str> = step.lines().map(str::trim).collect();
+        assert!(lines[0].starts_with(".goto "), "{step}");
+        assert!(lines[1].ends_with(&format!(",20 >>{text}")), "{step}");
+        assert!(lines.contains(&".target Tinker Fizzwick"), "{step}");
     }
 
     #[test]
@@ -2697,6 +2866,8 @@ mod tests {
         // RestedXP: the group's one guide, shown for both, named short with the main first.
         let lua = guide.restedxp();
         assert!(lua.contains("#name Warrior & Mage 4-4 v1\n"), "{lua}");
+        assert!(lua.contains("#displayname 4-4 v1\n"), "{lua}");
+        assert!(lua.contains("#subgroup Warrior & Mage 4-4\n"), "{lua}");
         assert!(lua.contains("<< Alliance Warrior/Alliance Mage\n"));
         assert_eq!(lua.matches("RXPGuides.RegisterGuide").count(), 1);
         let parts = guide.group_parts().ok_or("one guide for both")?;
@@ -2953,6 +3124,13 @@ mod tests {
             solo.name((12, 20), Some((2, 5))),
             "Tauren Hunter 1-60 v3, part 2/5 (12-20)"
         );
+        // Shown short: the plan above says whose.
+        assert_eq!(
+            group.display((14, 19), Some((1, 2))),
+            "14-19 7c4fc4b+ (1/2)"
+        );
+        assert_eq!(group.display((14, 24), None), "14-24 7c4fc4b+");
+        assert_eq!(solo.display((12, 20), Some((2, 5))), "12-20 v3 (2/5)");
         Ok(())
     }
 
@@ -3009,6 +3187,52 @@ mod tests {
         for objective in 1..=3 {
             assert!(text.contains(&format!(".complete 90028,{objective} --Talk to ")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_grind_says_the_level_and_the_mob() -> TestResult {
+        let (data, settings, _) = route();
+        let settings = Settings::solo(
+            Member {
+                start_level: 3,
+                ..settings.main().clone()
+            },
+            settings.start,
+        );
+        let kobolds = model::NpcId(90121);
+        let reports = {
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+            simulator
+                .run(&[Step::Grind(kobolds, 4)])
+                .map_err(|error| format!("{error:?}"))?
+                .1
+        };
+        let guide = Guide {
+            dataset: &data,
+            name: "Kobolds",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        let text = guide.restedxp_text();
+        let grind = text
+            .split("\nstep\n")
+            .find(|step| step.contains(".xp 4"))
+            .ok_or_else(|| text.clone())?;
+        for line in [".xp 4 >>Grind to level 4", ".mob Kobold Laborer"] {
+            assert!(grind.contains(line), "{line} missing from {grind}");
+        }
+        assert!(grind.contains(".goto "), "{grind}");
+        let markdown = guide.markdown();
+        assert!(
+            markdown.contains("Grind to level 4: **Kobold Laborer**"),
+            "{markdown}"
+        );
         Ok(())
     }
 
@@ -3203,6 +3427,8 @@ mod tests {
         assert!(
             lua.contains("#group WoWGuideMaker\n#subgroup 1-2 Thornvale\n#name 1-2 Thornvale v1\n")
         );
+        // Shown short, over the plan's name.
+        assert!(lua.contains("#name 1-2 Thornvale v1\n#displayname 1-2 v1\n"));
         assert!(lua.contains("<< Alliance"));
         // A point as RestedXP's own Forever guides give one: the zone's map number and the
         // continent, then world y and x (Thornvale 20, 40 is world (400, 400) here).
@@ -3563,6 +3789,64 @@ mod tests {
             "    .xp 3 >>Reach level 3 first
     .accept 90015"
         ));
+    }
+
+    #[test]
+    fn a_book_is_picked_up_not_accepted() {
+        let (mut data, settings, _) = route();
+        let settings = Settings {
+            members: Members::solo(Member {
+                start_level: 5,
+                ..settings.main().clone()
+            }),
+            ..settings
+        };
+        // The Thornvale Chronicle, without the chain before it.
+        let book = QuestId(90037);
+        if let Some(quest) = data.quests.get_mut(&book) {
+            quest.prerequisites = model::Prerequisites::default();
+        }
+        let reports = {
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+            simulator
+                .run(&[Step::Accept(book), Step::TurnIn(book)])
+                .expect("route runs")
+                .1
+        };
+        let guide = Guide {
+            dataset: &data,
+            name: "Book",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        let markdown = guide.markdown();
+        assert!(
+            markdown.contains(
+                "1. Pick up **The Thornvale Chronicle** (from Dusty Lectern) to hand in (needs"
+            ),
+            "{markdown}"
+        );
+        assert!(!markdown.contains("Accept"), "{markdown}");
+        let lua = guide.restedxp_text();
+        assert!(
+            lua.contains(
+                "    .collect 90319,1 >>Pick up The Thornvale Chronicle (from Dusty Lectern) to hand in\n"
+            ),
+            "{lua}"
+        );
+        assert!(!lua.contains(".accept"), "{lua}");
+        assert!(lua.contains(".turnin 90037"), "{lua}");
+        let map = guide.map();
+        assert_eq!(map.steps[0].kind, MarkKind::Complete);
+        assert_eq!(
+            map.steps[0].label,
+            "Pick up The Thornvale Chronicle (from Dusty Lectern) to hand in"
+        );
     }
 
     #[test]

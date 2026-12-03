@@ -14,6 +14,11 @@ use crate::position::Position;
 use crate::source::DropChance;
 use crate::source::Sourced;
 
+/// The most spawn points a named mob has: one of it, seen at any of them. Owatanka and the
+/// Barrens' other hunted beasts roam between four; a mob with more is a kind of mob (Lost
+/// Watchers have 79).
+pub const NAMED_SPAWNS: usize = 4;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Npc {
     pub id: NpcId,

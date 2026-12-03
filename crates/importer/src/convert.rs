@@ -20,6 +20,7 @@ use model::ItemId;
 use model::ItemSource;
 use model::LevelRange;
 use model::MapId;
+use model::NAMED_SPAWNS;
 use model::Npc;
 use model::NpcId;
 use model::ObjectId;
@@ -46,6 +47,7 @@ use model::Transport;
 use model::TransportKind;
 use model::UiMapId;
 use model::Zone;
+use model::ZoneChunks;
 use model::ZoneHints;
 
 use crate::dump::ClientDump;
@@ -79,10 +81,6 @@ const ESCORT_WORDS: [&str; 7] = [
 /// player: "There is a named mob you usually kill while doing that. Why isn't that in the
 /// plan?").
 const GUESSED_DROP_CHANCE: f32 = 0.25;
-/// The most spawn points a named mob has: Owatanka and the Barrens' other hunted beasts roam
-/// between four. A dropper with more is a kind of mob (Lost Watchers have 79), whose quest
-/// starter is a chance drop.
-const NAMED_SPAWNS: usize = 4;
 /// Quests added by Forever use ids from here up (Classic ids stay below).
 const FOREVER_QUEST_IDS: u32 = 90_000;
 /// How close (yards) a flight master must stand to a flight node to be matched to it.
@@ -90,12 +88,52 @@ const FLIGHT_MASTER_RANGE: f32 = 60.0;
 /// Cell size for zone hints, in yards.
 const ZONE_HINT_CELL: f32 = 50.0;
 
+/// Zones with spawns on a continent whose terrain was read that no chunk of it is: under
+/// ground or indoors ([`ZoneHints::indoors`]), sorted.
+fn indoors(terrain: &[ZoneChunks], samples: &[(UiMapId, Position)]) -> Vec<UiMapId> {
+    let seen: BTreeSet<UiMapId> = terrain
+        .iter()
+        .flat_map(|chunks| chunks.rows.iter().flatten())
+        .filter_map(|(_, zone)| *zone)
+        .collect();
+    let maps: BTreeSet<MapId> = terrain.iter().map(|chunks| chunks.map).collect();
+    let indoors: BTreeSet<UiMapId> = samples
+        .iter()
+        .filter(|(zone, position)| maps.contains(&position.map) && !seen.contains(zone))
+        .map(|(zone, _)| *zone)
+        .collect();
+    indoors.into_iter().collect()
+}
+
+/// One continent's terrain, read from the client's map data (`wgm import --client`): the area
+/// each chunk is part of.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainAreas {
+    pub map: MapId,
+    /// World `x` of the grid's north edge and `y` of its west edge: rows run south, columns
+    /// east (as in [`ZoneChunks`]).
+    pub north: f32,
+    pub west: f32,
+    /// Chunk size in yards.
+    pub size: f32,
+    /// Chunks per row.
+    pub columns: u16,
+    /// Each chunk's area (AreaTable id), row by row from the north west; 0 where there's no
+    /// terrain.
+    pub areas: Vec<u32>,
+}
+
 pub struct Inputs<'a> {
     pub questie: &'a QuestieDb,
     pub questie_version: Option<&'a str>,
     pub quest_xp: &'a BTreeMap<u32, QuestXp>,
     pub drops: &'a DropRates,
     pub area_to_ui_map: &'a BTreeMap<u16, u32>,
+    /// Sub-area → the area it is part of (`subZoneToParentZone`), for terrain areas
+    /// `area_to_ui_map` doesn't list.
+    pub sub_zones: &'a BTreeMap<u16, u16>,
+    /// The client's terrain, by continent; empty unless imported with `--client`.
+    pub terrain: &'a [TerrainAreas],
     pub dungeons: &'a BTreeMap<u16, Dungeon>,
     /// Instance map id → AreaTable id (`Zones/instanceIdToAreaId.lua`), to match OpenMap's
     /// entrances to the dungeons.
@@ -107,6 +145,9 @@ pub struct Inputs<'a> {
     pub openmap: Option<&'a OpenMapData>,
     /// Quests Questie hides on Forever (its quest blacklist): not in the game.
     pub hidden: &'a BTreeSet<u32>,
+    /// NPCs to keep though no quest needs them: those hand-made portals name (Nyrill, who
+    /// teleports down from Archmage Xylem's tower), for guides to name.
+    pub keep_npcs: &'a BTreeSet<u32>,
 }
 
 /// OpenMap's MIT licence, which must travel with any dataset that includes its flight
@@ -125,6 +166,10 @@ enum Role {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ImportReport {
     pub quests_imported: usize,
+    /// Repeatable quests kept as a step of another quest ([`Quest::parent`]): Witch Doctor
+    /// Unbagwa's Stranglethorn Fever, for Mokk the Savage.
+    pub child_quests: usize,
+    /// Repeatable quests left out, steps of a quest left out among them.
     pub skipped_repeatable: usize,
     pub skipped_unplayable: usize,
     /// Event quests (holidays, world events that aren't running), and quests that need one
@@ -187,6 +232,10 @@ pub struct ImportReport {
     pub observed_counts_applied: usize,
     /// Observed counts that matched no objective that has a count: stale entries.
     pub observed_counts_unused: Vec<String>,
+    /// Quest XP from elsewhere (`data/forever/quest_xp.ron`) applied, and entries naming no
+    /// quest in the dataset.
+    pub xp_corrections_applied: usize,
+    pub xp_corrections_unused: Vec<String>,
     /// Questie zones whose spawns couldn't be placed, with spawn counts.
     pub unplaced_zones: BTreeMap<u16, usize>,
     /// Droppers without a rate, given the item's lowest known rate.
@@ -225,10 +274,26 @@ pub struct ImportReport {
     pub zone_lookup_checked: usize,
     pub zone_lookup_agreed: usize,
     pub zone_hint_cells: usize,
+    /// The terrain's zones (`--client`): continents read, and the runs of chunks kept.
+    pub terrain_continents: usize,
+    pub terrain_zone_runs: usize,
+    /// Placed spawns on a terrain chunk with a zone, and how many of them QuestieDB puts in
+    /// that zone.
+    pub terrain_zone_checked: usize,
+    pub terrain_zone_agreed: usize,
+    /// Terrain areas no zone map owns, with their chunks, commonest first (a few).
+    pub terrain_areas_unowned: Vec<(u32, usize)>,
+    /// Zones the terrain doesn't see (under ground or indoors): [`ZoneHints::indoors`].
+    pub zones_indoors: Vec<String>,
+    /// Where the held-out check finds another zone than QuestieDB's: QuestieDB's zone, the one
+    /// found, and how many spawns, commonest first (a few).
+    pub zone_lookup_disagreements: Vec<(String, String, usize)>,
     /// Quests whose text gives a time limit: id, name, seconds.
     pub timed_quests: Vec<(u32, String, f32)>,
     /// Forever's quests asking for work QuestieDB doesn't list ([`QuestTag::UnknownWork`]).
     pub unknown_work: Vec<(u32, String)>,
+    /// Books picked up and handed in, nothing accepted ([`QuestTag::HandIn`]).
+    pub hand_ins: Vec<(u32, String)>,
     /// Quests whose end trigger is an escort (see `is_escort`): id, name.
     pub escorts: Vec<(u32, String)>,
     /// Breadcrumbs made unavailable by the quest they lead to (`exclusive_with`).
@@ -239,10 +304,11 @@ impl fmt::Display for ImportReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "quests: {} imported, {} repeatable skipped, {} unplayable skipped, {} event \
-             skipped, {} hidden by Questie's blacklist, {} levels raised to their min level, {} \
-             kept to one faction by their reputation",
+            "quests: {} imported ({} of them steps of another quest), {} repeatable skipped, {} \
+             unplayable skipped, {} event skipped, {} hidden by Questie's blacklist, {} levels \
+             raised to their min level, {} kept to one faction by their reputation",
             self.quests_imported,
+            self.child_quests,
             self.skipped_repeatable,
             self.skipped_unplayable,
             self.skipped_events,
@@ -286,7 +352,7 @@ impl fmt::Display for ImportReport {
             "objectives: {} talk to a friendly NPC ({} friendly but to kill, {} friendly to use \
              on several), {} use an item on a creature, {} visit a marker; counts (all \
              heuristic): {} from name, {} from the only number, {} defaulted to 1; {} \
-             reputation/spell objectives skipped",
+             reputation objectives skipped",
             self.talk_objectives,
             self.friendly_kills,
             self.friendly_uses,
@@ -365,6 +431,17 @@ impl fmt::Display for ImportReport {
                 format!(" ({})", self.observed_counts_unused.join("; "))
             }
         )?;
+        writeln!(
+            f,
+            "quest XP from elsewhere: {} applied, {} unused{}",
+            self.xp_corrections_applied,
+            self.xp_corrections_unused.len(),
+            if self.xp_corrections_unused.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", self.xp_corrections_unused.join(", "))
+            }
+        )?;
         if !self.escorts.is_empty() {
             let names: Vec<String> = self
                 .escorts
@@ -393,6 +470,20 @@ impl fmt::Display for ImportReport {
                 names.join(", ")
             )?;
         }
+        if !self.hand_ins.is_empty() {
+            let names: Vec<String> = self
+                .hand_ins
+                .iter()
+                .take(5)
+                .map(|(id, name)| format!("{name} ({id})"))
+                .collect();
+            writeln!(
+                f,
+                "books picked up and handed in, nothing accepted: {}, e.g. {}",
+                self.hand_ins.len(),
+                names.join(", ")
+            )?;
+        }
         if !self.timed_quests.is_empty() {
             let names: Vec<String> = self
                 .timed_quests
@@ -416,6 +507,49 @@ impl fmt::Display for ImportReport {
                 self.zone_lookup_checked,
                 100.0 * self.zone_lookup_agreed as f64 / self.zone_lookup_checked as f64
             )?;
+            if !self.zone_lookup_disagreements.is_empty() {
+                let pairs: Vec<String> = self
+                    .zone_lookup_disagreements
+                    .iter()
+                    .map(|(questie, found, spawns)| format!("{questie} → {found} ({spawns})"))
+                    .collect();
+                writeln!(
+                    f,
+                    "    QuestieDB's zone → the one found (spawns), commonest first: {}",
+                    pairs.join(", ")
+                )?;
+            }
+        }
+        if self.terrain_continents > 0 {
+            writeln!(
+                f,
+                "  terrain zones: {} continents, {} runs of chunks; QuestieDB agrees for {} of {} \
+                 spawns on them ({:.1}%)",
+                self.terrain_continents,
+                self.terrain_zone_runs,
+                self.terrain_zone_agreed,
+                self.terrain_zone_checked,
+                100.0 * self.terrain_zone_agreed as f64 / self.terrain_zone_checked.max(1) as f64
+            )?;
+            if !self.terrain_areas_unowned.is_empty() {
+                let areas: Vec<String> = self
+                    .terrain_areas_unowned
+                    .iter()
+                    .map(|(area, chunks)| format!("{area} ({chunks})"))
+                    .collect();
+                writeln!(
+                    f,
+                    "    areas no zone map owns (chunks), commonest first: {}",
+                    areas.join(", ")
+                )?;
+            }
+            if !self.zones_indoors.is_empty() {
+                writeln!(
+                    f,
+                    "    zones no chunk is (under ground or indoors), by their spawns: {}",
+                    self.zones_indoors.join(", ")
+                )?;
+            }
         }
         if !self.unplaced_zones.is_empty() {
             let mut zones: Vec<(&u16, &usize)> = self.unplaced_zones.iter().collect();
@@ -595,6 +729,26 @@ impl<'a> Converter<'a> {
         }
         self.drop_follow_ups(&mut dataset, &mut events);
         self.drop_follow_ups(&mut dataset, &mut hidden);
+        // A step of a quest left out (Hallow's End's tricks, for its treats) goes with it.
+        let orphans: Vec<QuestId> = dataset
+            .quests
+            .values()
+            .filter(|quest| {
+                quest
+                    .parent
+                    .is_some_and(|parent| !dataset.quests.contains_key(&parent))
+            })
+            .map(|quest| quest.id)
+            .collect();
+        for id in &orphans {
+            dataset.quests.remove(id);
+        }
+        self.report.skipped_repeatable += orphans.len();
+        self.report.child_quests = dataset
+            .quests
+            .values()
+            .filter(|quest| quest.parent.is_some())
+            .count();
         self.report.skipped_events = events.len();
         self.report.skipped_hidden = hidden.len();
         self.report.quests_imported = dataset.quests.len();
@@ -602,6 +756,7 @@ impl<'a> Converter<'a> {
 
         let (npc_ids, object_ids, item_ids) = referenced(&dataset);
         let mut npc_ids = npc_ids;
+        npc_ids.extend(self.inputs.keep_npcs.iter().copied());
         let mut object_ids = object_ids;
 
         for &item in &item_ids {
@@ -658,8 +813,23 @@ impl<'a> Converter<'a> {
             .filter(|(zone, _)| dataset.zones.contains_key(zone))
             .copied()
             .collect();
-        self.check_zone_lookup(&dataset, &samples);
-        dataset.zone_hints = ZoneHints::from_samples(ZONE_HINT_CELL, samples);
+        let terrain = self.terrain_zones(&dataset.zones);
+        let indoors = indoors(&terrain, &samples);
+        self.report.zones_indoors = indoors
+            .iter()
+            .map(|id| {
+                dataset
+                    .zones
+                    .get(id)
+                    .map_or_else(|| id.to_string(), |z| z.name.clone())
+            })
+            .collect();
+        self.check_zone_lookup(&dataset, &samples, &terrain, &indoors);
+        dataset.zone_hints = ZoneHints {
+            terrain,
+            indoors,
+            ..ZoneHints::from_samples(ZONE_HINT_CELL, samples)
+        };
         self.report.zone_hint_cells = dataset.zone_hints.cells.len();
         self.dungeons(&mut dataset);
         dataset
@@ -877,9 +1047,71 @@ impl<'a> Converter<'a> {
         self.report.dungeons = dataset.dungeons.len();
     }
 
+    /// Each terrain chunk's zone, by continent: its area's zone map, or its parent area's
+    /// (QuestieDB's `areaIdToUiMapId` and `subZoneToParentZone`), among the dataset's zones.
+    fn terrain_zones(&mut self, zones: &BTreeMap<UiMapId, Zone>) -> Vec<ZoneChunks> {
+        let mut owners: BTreeMap<u32, Option<UiMapId>> = BTreeMap::new();
+        let mut unowned: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut found = Vec::new();
+        for terrain in self.inputs.terrain {
+            let grid: Vec<Option<UiMapId>> = terrain
+                .areas
+                .iter()
+                .map(|&area| {
+                    let zone = *owners
+                        .entry(area)
+                        .or_insert_with(|| self.area_zone(area, zones));
+                    if zone.is_none() && area != 0 {
+                        *unowned.entry(area).or_default() += 1;
+                    }
+                    zone
+                })
+                .collect();
+            let chunks = ZoneChunks::from_grid(
+                terrain.map,
+                [terrain.north, terrain.west],
+                terrain.size,
+                terrain.columns,
+                &grid,
+            );
+            self.report.terrain_zone_runs += chunks.runs();
+            found.push(chunks);
+        }
+        self.report.terrain_continents = found.len();
+        let mut unowned: Vec<(u32, usize)> = unowned.into_iter().collect();
+        unowned.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        unowned.truncate(12);
+        self.report.terrain_areas_unowned = unowned;
+        found
+    }
+
+    /// The zone map an area belongs to: its own, or its parent's, among `zones`.
+    fn area_zone(&self, area: u32, zones: &BTreeMap<UiMapId, Zone>) -> Option<UiMapId> {
+        let mut area = u16::try_from(area).ok()?;
+        for _ in 0..8 {
+            if let Some(&map) = self.inputs.area_to_ui_map.get(&area)
+                && zones.contains_key(&UiMapId(map))
+            {
+                return Some(UiMapId(map));
+            }
+            match self.inputs.sub_zones.get(&area) {
+                Some(&parent) if parent != area => area = parent,
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// How well `Dataset::zone_at` finds QuestieDB's zone, measured on held-out spawns: hints
-    /// built from every other spawn are checked against the rest, and the other way round.
-    fn check_zone_lookup(&mut self, dataset: &Dataset, samples: &[(UiMapId, Position)]) {
+    /// built from every other spawn are checked against the rest, and the other way round. The
+    /// terrain's zones, learned from no spawn, are checked against them all.
+    fn check_zone_lookup(
+        &mut self,
+        dataset: &Dataset,
+        samples: &[(UiMapId, Position)],
+        terrain: &[ZoneChunks],
+        indoors: &[UiMapId],
+    ) {
         let half = |parity: usize| {
             samples
                 .iter()
@@ -891,18 +1123,52 @@ impl<'a> Converter<'a> {
             zones: dataset.zones.clone(),
             ..Dataset::default()
         };
+        let mut disagreements: BTreeMap<(UiMapId, UiMapId), usize> = BTreeMap::new();
         for parity in 0..2 {
-            trial.zone_hints = ZoneHints::from_samples(ZONE_HINT_CELL, half(1 - parity));
+            trial.zone_hints = ZoneHints {
+                terrain: terrain.to_vec(),
+                indoors: indoors.to_vec(),
+                ..ZoneHints::from_samples(ZONE_HINT_CELL, half(1 - parity))
+            };
             for (zone, position) in half(parity) {
                 self.report.zone_lookup_checked += 1;
-                if trial
-                    .zone_at(&position)
-                    .is_some_and(|(found, _, _)| found.id == zone)
-                {
-                    self.report.zone_lookup_agreed += 1;
+                match trial.zone_at(&position) {
+                    Some((found, _, _)) if found.id == zone => {
+                        self.report.zone_lookup_agreed += 1;
+                    }
+                    Some((found, _, _)) => {
+                        *disagreements.entry((zone, found.id)).or_default() += 1;
+                    }
+                    None => {}
                 }
             }
         }
+        let chunks = ZoneHints {
+            terrain: terrain.to_vec(),
+            ..ZoneHints::default()
+        };
+        for (zone, position) in samples {
+            if let Some(found) = chunks.terrain_zone(position) {
+                self.report.terrain_zone_checked += 1;
+                if found == *zone {
+                    self.report.terrain_zone_agreed += 1;
+                }
+            }
+        }
+        let mut disagreements: Vec<((UiMapId, UiMapId), usize)> =
+            disagreements.into_iter().collect();
+        disagreements.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let name = |id: UiMapId| {
+            dataset
+                .zones
+                .get(&id)
+                .map_or_else(|| id.to_string(), |zone| zone.name.clone())
+        };
+        self.report.zone_lookup_disagreements = disagreements
+            .into_iter()
+            .take(12)
+            .map(|((questie, terrain), spawns)| (name(questie), name(terrain), spawns))
+            .collect();
     }
 
     /// Quests whose objectives can only be done by killing elites are elite quests, whatever
@@ -938,7 +1204,16 @@ impl<'a> Converter<'a> {
     }
 
     fn quest(&mut self, quest: &QuestieQuest) -> Option<Quest> {
-        if quest.is_repeatable() {
+        // A repeatable step of another quest is kept, done once with that quest: Witch Doctor
+        // Unbagwa's Stranglethorn Fever takes the Gorilla Fangs he summons Mokk the Savage
+        // with, for Fin Fizracket's (the player: "Heart of Mokk needs fangs to summon"). Other
+        // repeatable quests are left out. QuestieDB's other children, not repeatable (The Green
+        // Hills of Stranglethorn's chapters), are quests of their own.
+        let parent = quest
+            .parent_quest
+            .filter(|_| quest.is_repeatable())
+            .map(QuestId);
+        if quest.is_repeatable() && parent.is_none() {
             self.report.skipped_repeatable += 1;
             return None;
         }
@@ -1027,7 +1302,7 @@ impl<'a> Converter<'a> {
                 .map(|&id| Endpoint::Object(ObjectId(id))),
         );
 
-        let objectives = self.objectives(quest);
+        let mut objectives = self.objectives(quest);
         let mut tags = Vec::new();
         let elite = objectives.iter().any(|objective| match objective {
             Objective::Kill { npc, .. } => self.is_elite(*npc),
@@ -1063,6 +1338,21 @@ impl<'a> Converter<'a> {
             self.report
                 .unknown_work
                 .push((quest.id, quest.name.clone()));
+        }
+        // A book picked up from an object and handed in to a librarian, with nothing to accept
+        // (the player: "This is a book you only pick up and hand in, you don't accept
+        // anything"). QuestieDB gives the book's object and the librarians as its starters and
+        // the book as its one objective: taking it is looting the book there, and the
+        // librarians offer it only to whoever carries one, so they start nothing.
+        let mut provided_items: Vec<ItemId> = quest.source_item.map(ItemId).into_iter().collect();
+        if let Some((book, objects)) = self.hand_in_book(&starts, &ends, &objectives) {
+            starts.retain(
+                |start| matches!(start, Endpoint::Object(object) if objects.contains(&object.0)),
+            );
+            objectives.clear();
+            provided_items.push(book);
+            tags.push(QuestTag::HandIn);
+            self.report.hand_ins.push((quest.id, quest.name.clone()));
         }
 
         let time_limit = crate::questie::timer::time_limit(&quest.objectives_text).map(|seconds| {
@@ -1110,12 +1400,43 @@ impl<'a> Converter<'a> {
                     .into_iter()
                     .collect(),
             },
-            provided_items: quest.source_item.map(ItemId).into_iter().collect(),
+            parent,
+            provided_items,
             rewards: Rewards::default(),
             suggested_group: if elite { 2 } else { 0 },
             tags,
             time_limit,
         })
+    }
+
+    /// The book a quest only hands in ([`QuestTag::HandIn`]) and the objects it is looted from:
+    /// its one objective is one of an item that only objects among its starters give, and the
+    /// NPCs that also start it are those that end it.
+    fn hand_in_book(
+        &self,
+        starts: &[Endpoint],
+        ends: &[Endpoint],
+        objectives: &[Objective],
+    ) -> Option<(ItemId, Vec<u32>)> {
+        let [Objective::Collect { item, count }] = objectives else {
+            return None;
+        };
+        let book = self.inputs.questie.items.get(&item.0)?;
+        let only_from_starts = !book.object_drops.is_empty()
+            && book.npc_drops.is_empty()
+            && book.item_drops.is_empty()
+            && book.vendors.is_empty()
+            && book
+                .object_drops
+                .iter()
+                .all(|&object| starts.contains(&Endpoint::Object(ObjectId(object))));
+        let mut npcs = starts
+            .iter()
+            .filter(|start| matches!(start, Endpoint::Npc(_)))
+            .peekable();
+        let offered_where_handed_in = npcs.peek().is_some() && npcs.all(|npc| ends.contains(npc));
+        (count.value == 1 && only_from_starts && offered_where_handed_in)
+            .then(|| (*item, book.object_drops.clone()))
     }
 
     fn objectives(&mut self, quest: &QuestieQuest) -> Vec<Objective> {
@@ -1640,6 +1961,7 @@ impl<'a> Converter<'a> {
                     .faction
                     .and_then(faction)
                     .map(|_| model::Source::OpenMap),
+                npc: None,
             });
         }
         self.report.transports = dataset.transports.len();
@@ -2139,6 +2461,7 @@ mod tests {
     use crate::questie::records::ObjectiveTarget;
     use crate::questie::records::Objectives;
     use crate::questie::records::QuestieItem;
+    use crate::questie::records::QuestieObject;
     use crate::questie::records::SpawnPoint;
     use crate::questie::support::DropRate;
 
@@ -2315,10 +2638,13 @@ mod tests {
             quest_xp: &quest_xp,
             drops: &drops,
             area_to_ui_map: &area_to_ui_map,
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &dungeons,
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2406,10 +2732,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2456,10 +2785,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2469,6 +2801,89 @@ mod tests {
         assert!(!unknown(8), "Classic's data lists its work");
         assert!(!unknown(7), "it has objectives");
         assert_eq!(report.unknown_work.len(), 1);
+    }
+
+    #[test]
+    fn a_book_handed_in_has_nothing_to_accept() {
+        let (mut questie, dump) = inputs_fixture();
+        // The Lessons of Ta'zo's shape: the librarian (197) and the mural (300) start it, the
+        // librarian ends it, and the book, from the mural only, is its one objective. A quest
+        // from an NPC asking for an item from that same object is no such thing.
+        questie.objects.insert(
+            300,
+            QuestieObject {
+                id: 300,
+                name: "Mural of Ta'zo".to_owned(),
+                quest_starts: vec![90102],
+                quest_ends: Vec::new(),
+                spawns: spawns(12, &[(30.0, 40.0)]),
+                zone_id: 12,
+            },
+        );
+        questie.items.insert(
+            900,
+            QuestieItem {
+                id: 900,
+                name: "The Lessons of Ta'zo".to_owned(),
+                npc_drops: Vec::new(),
+                object_drops: vec![300],
+                item_drops: Vec::new(),
+                start_quest: None,
+                vendors: Vec::new(),
+            },
+        );
+        for (id, objects) in [(90102, vec![300]), (90103, Vec::new())] {
+            let mut quest = questie.quests[&7].clone();
+            quest.id = id;
+            quest.pre_quest_group = Vec::new();
+            quest.name = if objects.is_empty() {
+                "Kobold Lore"
+            } else {
+                "The Lessons of Ta'zo"
+            }
+            .to_owned();
+            quest.objectives_text = vec!["Bring the book to the librarian.".to_owned()];
+            quest.started_by.objects = objects;
+            quest.objectives = Objectives {
+                items: vec![ObjectiveTarget {
+                    id: 900,
+                    text: None,
+                    icon: None,
+                }],
+                ..Objectives::default()
+            };
+            questie.quests.insert(id, quest);
+        }
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: Some("1.0"),
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
+            dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
+            hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
+            dump: &dump,
+            openmap: None,
+        });
+        let book = &dataset.quests[&QuestId(90102)];
+        assert!(book.has_tag(QuestTag::HandIn));
+        assert_eq!(book.starts, vec![Endpoint::Object(ObjectId(300))]);
+        assert_eq!(book.ends, vec![Endpoint::Npc(NpcId(197))]);
+        assert!(book.objectives.is_empty(), "looted as it is taken");
+        assert_eq!(book.provided_items, vec![ItemId(900)]);
+        assert!(dataset.items.contains_key(&ItemId(900)));
+        let asked = &dataset.quests[&QuestId(90103)];
+        assert!(!asked.has_tag(QuestTag::HandIn));
+        assert_eq!(asked.objectives.len(), 1);
+        assert_eq!(
+            report.hand_ins,
+            vec![(90102, "The Lessons of Ta'zo".to_owned())]
+        );
     }
 
     #[test]
@@ -2500,10 +2915,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2543,10 +2961,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::new(),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2668,10 +3089,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &dungeons,
             instance_areas: &BTreeMap::from([(43, 718)]),
             dungeon_runs: &runs,
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: Some(&openmap),
         });
@@ -2769,10 +3193,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &dungeons,
             instance_areas: &BTreeMap::from([(43, 718)]),
             dungeon_runs: &runs,
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: Some(&openmap),
         });
@@ -2807,10 +3234,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &dungeons,
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2821,6 +3251,37 @@ mod tests {
         assert_eq!(caverns.run, None);
         assert_eq!(dataset.npcs[&NpcId(30)].spawns, vec![entrance]);
         assert_eq!(report.dungeon_portals, 0);
+    }
+
+    #[test]
+    fn npcs_portals_name_are_kept() {
+        let (mut questie, dump) = inputs_fixture();
+        // No quest needs Nyrill; a portal names them.
+        questie
+            .npcs
+            .insert(40, npc(40, "Nyrill", 1, spawns(12, &[(26.5, 46.3)])));
+        let inputs = |keep_npcs: &BTreeSet<u32>| {
+            convert(&Inputs {
+                questie: &questie,
+                questie_version: None,
+                quest_xp: &BTreeMap::new(),
+                drops: &BTreeMap::new(),
+                area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+                sub_zones: &BTreeMap::new(),
+                terrain: &[],
+                dungeons: &BTreeMap::new(),
+                instance_areas: &BTreeMap::new(),
+                dungeon_runs: &[],
+                hidden: &BTreeSet::new(),
+                keep_npcs,
+                dump: &dump,
+                openmap: None,
+            })
+            .0
+        };
+        assert!(!inputs(&BTreeSet::new()).npcs.contains_key(&NpcId(40)));
+        let kept = inputs(&BTreeSet::from([40]));
+        assert_eq!(kept.npcs[&NpcId(40)].name, "Nyrill");
     }
 
     #[test]
@@ -2874,10 +3335,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::new(),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: Some(&openmap),
         });
@@ -2925,10 +3389,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2958,10 +3425,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3004,10 +3474,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3085,10 +3558,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3148,10 +3624,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3160,6 +3639,52 @@ mod tests {
             [QuestId(7)]
         );
         assert_eq!(report.skipped_events, 4);
+    }
+
+    #[test]
+    fn repeatable_steps_of_a_quest_are_kept_with_it() {
+        let (mut questie, dump) = inputs_fixture();
+        let base = questie.quests[&7].clone();
+        // Stranglethorn Fever's fang hand-in, a step of quest 7; a step of a quest that isn't
+        // there; and a repeatable quest of its own.
+        let repeatable = |id: u32, parent: Option<u32>| QuestieQuest {
+            id,
+            special_flags: QuestieQuest::SPECIAL_REPEATABLE,
+            parent_quest: parent,
+            pre_quest_group: Vec::new(),
+            ..base.clone()
+        };
+        for quest in [
+            repeatable(349, Some(7)),
+            repeatable(8353, Some(8311)),
+            repeatable(5, None),
+        ] {
+            questie.quests.insert(quest.id, quest);
+        }
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
+            dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
+            hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
+            dump: &dump,
+            openmap: None,
+        });
+        assert_eq!(
+            dataset.quests.keys().copied().collect::<Vec<_>>(),
+            [QuestId(7), QuestId(349)]
+        );
+        assert_eq!(dataset.quests[&QuestId(349)].parent, Some(QuestId(7)));
+        assert_eq!(dataset.quests[&QuestId(7)].parent, None);
+        assert_eq!(report.child_quests, 1);
+        assert_eq!(report.skipped_repeatable, 2);
     }
 
     #[test]
@@ -3190,10 +3715,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::from([81730]),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3230,10 +3758,13 @@ mod tests {
             quest_xp: &BTreeMap::new(),
             drops: &BTreeMap::new(),
             area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
             dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });

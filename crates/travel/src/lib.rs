@@ -1278,6 +1278,7 @@ mod tests {
             to: docks,
             faction: None,
             faction_source: None,
+            npc: None,
         });
         let params = TravelParams::default();
         let network = Network::new(&data, params, &traveller(FlightAccess::None));
@@ -1542,6 +1543,7 @@ mod tests {
             to: point(75.0, 125.0),
             faction: None,
             faction_source: None,
+            npc: None,
         });
         let network = Network::new(&data, TravelParams::default(), &walking);
         let route = network.route(&from, &to).expect("through the portal");

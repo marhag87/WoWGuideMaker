@@ -43,13 +43,13 @@ pub struct Names {
 }
 
 /// FNV-1a: enough to tell versions apart, no dependency (as `crates/web/build.rs`).
-fn fnv(hash: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn fnv(hash: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(hash, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
-const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// The hash of named contents, in the order given: each name, then its bytes.
 fn hash_of<'a>(parts: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> u64 {

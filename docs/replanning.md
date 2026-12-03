@@ -21,10 +21,12 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
 
 ## What's built (milestone 6, part 1)
 
-- **Addon** `addon/WoWGuideMaker`: a snapshot per character on every `/reload` and logout,
-  and every minute while you play (everything in the table below), the hearthstone's position when you set it, known flight
-  points when you open a flight map, and an event log of accepts, turn-ins and level-ups with
-  timestamps. See its README.
+- **Addon** `addon/WoWGuideMaker`: a snapshot per character on `/reload`, every minute while
+  you play, and after turn-ins and level-ups (everything in the table below; a reading at
+  logout, where the game gives no XP or position, never replaces a good one), the
+  hearthstone's position when you set it, known flight points when you open a flight map, and
+  an event log of accepts, turn-ins, level-ups and binds, each with its time and /played. See
+  its README.
 - **Reading it:** `importer::snapshot::parse` reads the SavedVariables file into
   `model::Snapshot`, one per character.
 - **Restoring:** `Simulator::restore` turns a snapshot into a `State`. Quest log objectives
@@ -142,10 +144,10 @@ apply to every later re-plan, until removed.
 
 | Adjustment | Effect |
 |---|---|
-| Skip a quest | Never planned again; abandoned at the start when it's in the log. In the web app: the Skip button on any step re-plans at once, and the skipped list (kept in the browser) has Unskip. Showing what else a skip removes (follow-ups in the chain) is still to do |
+| Skip a quest | Never planned again; abandoned at the start when it's in the log. In the web app: the Skip button on any step, or the Skipped quests search on the Plan tab, puts it on the skipped list (kept in the browser) without planning; the Plan tab counts the skips waiting for Plan (the player: "When you press skip on the map view, there is no indication that a plan is running"), and the step's button (then "Skipped") or the list's pill takes it back. Showing what else a skip removes (follow-ups in the chain) is still to do |
 | Too slow here | A time multiplier for a quest's objectives, an NPC or a zone (e.g. ×2 for a crowded camp) |
 | Rarer than expected | An override for a drop chance, from what you've seen |
-| Settings changed | Group size, dungeons, class quests: any planner setting |
+| Settings changed | The group's characters, dungeons, class quests: any planner setting |
 | Must do | Pin a quest you want regardless (e.g. a class quest reward) |
 
 Built (`planner::Adjustments`): skips (`PlanOptions::skip`) and time multipliers per NPC
@@ -159,8 +161,9 @@ mandatory.
 
 1. Play with the current guide. The logging addon records timestamps per step.
 2. Something goes wrong, or you just want a check-in. `/reload` (or copy the export string).
-3. In the app, load the snapshot. It shows where you stand against the plan, for example
-   "level 23, 14 minutes behind; *The Defias Brotherhood* took 2× the predicted time".
+3. In the app, load the snapshot. Still to do: showing where you stand against the plan,
+   for example "level 23, 14 minutes behind; *The Defias Brotherhood* took 2× the predicted
+   time" (`wgm replan` prints the pace and the level at the last step matched so far).
 4. Add adjustments if needed, then re-plan. The done part stays. The planner plans from the
    snapshot state to the target level.
 5. Load the new guide in game (`/reload`).

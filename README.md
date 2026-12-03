@@ -4,7 +4,7 @@ Generate your own leveling guide for **World of Warcraft: Forever**.
 
 Pre-made guides assume one setup. WoWGuideMaker builds a route for *yours*:
 
-- how many players are in your group;
+- who levels together: you alone, or a group of your characters;
 - your starting zone;
 - which dungeons you want to run;
 - which class quests are worth it to you.
@@ -17,9 +17,10 @@ CLI, web app and the addons run, and guides load in RestedXP (in-game testing go
 [docs/roadmap.md](docs/roadmap.md) for what's done and next, and [docs/](docs/README.md) for
 the design.
 
-## Planned distribution
+## Distribution
 
-- A hosted web app (Rust + Yew). The planner runs in your browser, so no server is involved.
+- A hosted web app (Rust + Yew), open to testers for now. The planner runs in your browser, so
+  no server is involved.
 - A downloadable standalone application. How it is packaged will be decided once we know how
   heavy the planner gets.
 
@@ -33,8 +34,11 @@ test paths for checking the pathfinding.
 - The flight network and transports come from
   [OpenMap](https://github.com/openmap-world/openmap): MIT licence, Copyright (c) 2026 OpenMap
   contributors.
+- Some quest XP and objective counts QuestieDB lacks were read from
+  [Wowhead](https://www.wowhead.com/forever) by hand.
+- The web app's map art and icon are Blizzard Entertainment's.
 
-This project is not affiliated with Questie or OpenMap.
+This project is not affiliated with Blizzard Entertainment, Questie, OpenMap or Wowhead.
 
 ## License
 

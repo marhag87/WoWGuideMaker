@@ -292,6 +292,21 @@ pub fn print_straight(dataset: &model::Dataset, reports: &[sim::StepReport]) {
     }
 }
 
+/// Grinds in a route (`Step::Grind`): the planner found no quest left worth doing at that
+/// level, which usually means quests are missing from the data. Each with its step.
+pub fn print_grinds(dataset: &model::Dataset, reports: &[sim::StepReport]) {
+    for (index, report) in reports.iter().enumerate() {
+        if let sim::Step::Grind(_, level) = report.step.inner() {
+            println!(
+                "warning: no quests left at {}: step {} ({})",
+                level.saturating_sub(1),
+                index + 1,
+                simulate::describe(dataset, &report.step)
+            );
+        }
+    }
+}
+
 /// Print a plan and write its Markdown and RestedXP guides; `title` for a guide that isn't
 /// leveling (see [`now_title`]).
 #[allow(clippy::too_many_arguments)]
@@ -328,6 +343,7 @@ pub fn write_outputs(
         None => println!("greedy route (improvement pass off, or its route didn't replay)"),
     }
     print_straight(dataset, &plan.reports);
+    print_grinds(dataset, &plan.reports);
     // Number guide versions: one more than the guide already in the addon folder, unless
     // nothing changed.
     let previous = outputs
@@ -626,6 +642,7 @@ fn journey(
             planned.state.main().completed.len(),
         );
         print_straight(dataset, &planned.reports);
+        print_grinds(dataset, &planned.reports);
     }
     println!("\n{}", guides.together_title());
     if !outputs.quiet {
@@ -640,6 +657,7 @@ fn journey(
         together.state.main().completed.len(),
     );
     print_straight(dataset, &together.reports);
+    print_grinds(dataset, &together.reports);
     println!("\n{}", guides.summary());
     println!(
         "stopped: {:?}; planned in {:.1} s",

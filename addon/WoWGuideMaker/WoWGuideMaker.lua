@@ -12,7 +12,7 @@
 -- The snapshot is refreshed every minute while playing and after turn-ins and level-ups.
 -- Everything is written to SavedVariables on /reload or logout:
 --   WTF/Account/<account>/SavedVariables/WoWGuideMaker.lua
--- `/wgm` prints what the next snapshot will hold.
+-- `/wgm` opens the window; `/wgm status` prints what the next snapshot will hold.
 
 local VERSION = 1
 local HEARTHSTONE = 6948

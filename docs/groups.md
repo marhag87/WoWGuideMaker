@@ -57,7 +57,7 @@ who that was. A step that applies to no one is an error, like any impossible ste
 | Accept | Everyone who can accept it: race, class, level, prerequisites, log space, not done yet |
 | Complete | Everyone with it in their log. The group works the objectives together |
 | Turn in | Everyone who has it complete |
-| Train | Characters of the trainer's class with ranks due |
+| Train | Characters of the trainer's class |
 | Flight path | Everyone who doesn't know it yet |
 | Set hearth | Everyone |
 | Hearth | Everyone. Needs one shared bind and every hearthstone ready. After one went off alone, only that one when the others wait no further from the inn than a hearth takes: they walk over and keep their hearthstones |
@@ -100,7 +100,8 @@ side by side can check the XP split: both log the XP of each kill.
   does its own, one after the other: accepts, turn-ins, Talk objectives, Cast objectives,
   vendor buys, class training, flight paths and
   setting the hearthstone. Each character after the first adds `switch_seconds` (2 s,
-  **(verify)**) for changing windows. Hearthing is one cast each, side by side.
+  **(verify)**) for changing windows. Hearthing is one cast each, side by side, a window
+  switch apart.
 - **Travel:** at the slowest character's speed, so no riding until everyone has a mount.
 - **Flights:** only between flight points every character knows. A flight path step teaches
   the flight point to whoever is missing it.
@@ -171,9 +172,10 @@ were, byte for byte.
   parts) and the web page one row, "Everyone", in its Guide tab **(verify in game)**.
 - **RestedXP, a guide each**, when two can't be told apart (two Orc Rogues), and for a split
   group's parts alone: `Guide.lua` registers every character's guide, shown only for its class
-  (`<< Horde Rogue`) when no one else in the group has it. Each is named short for RestedXP's header, the
-  character first and its own levels: "Rogue & Druid 14-19 v1", " (1/2)" after it for a part; a
-  split group's guide alone is "Rogue alone 1-6 v1". The plan's own name is in the Markdown
+  (`<< Horde Rogue`) when no one else in the group has it. Each is named with the character
+  first and its own levels: "Rogue & Druid 14-19 v1", " (1/2)" after it for a part; a split
+  group's guide alone is "Rogue alone 1-6 v1". RestedXP shows only "14-19 v1 (1/2)"
+  (`#displayname`) over the plan ("Rogue & Druid 14-24"). The plan's own name is in the Markdown
   guide and the files. Each character gets its own guide strings: `guide-string-rogue-1.txt`
   and so on, and the web page a row each in its Guide tab ("Copy Rogue 1's guide").
 
@@ -201,16 +203,18 @@ were, byte for byte.
   `orc-rogue-1-6.ron`, meeting at Razor Hill's inn. `wgm plan --out` refuses such a plan, as
   `wgm simulate` replays routes from a fresh start.
 - **Web app:** a card per character, the main first, up to five: race (the main's faction
-  only), class, an optional pasted string, remove, and Add a character. Pasted characters
-  start as they are, new ones at level 1, all where the main is (`sim::group_settings_from`
-  and `restore_group` take an optional snapshot per character). The guide is named for
-  everyone ("Tauren Hunter and Tauren Warrior 1-20"), with one copy button for the group's
-  guide, or one per character when RestedXP can't tell them apart (see Guides).
+  only), class, an optional pasted string (a newer copy pasted over it takes its place, in
+  the same card; one that doesn't read leaves it), remove, and Add a character. Pasted
+  characters start as they are, new ones at level 1, all where the main is
+  (`sim::group_settings_from` and `restore_group` take an optional snapshot per character).
+  The guide is named for everyone ("Tauren Hunter and Tauren Warrior 1-20"), with one copy
+  button for the group's guide, or one per character when RestedXP can't tell them apart
+  (see Guides).
 
 ## Hard cases, for later
 
-- **Route quality for mixed pairs.** The 6-12 pair takes 4:54:44 (the baseline, without
-  navigation graphs), training at 6, 8, 9 and 12 between them. Each trains at its own class's
+- **Route quality for mixed pairs.** The 6-12 pair takes 4:58:56 (the baseline, without
+  navigation graphs), training at 6, 8, 10 and 10 between them. Each trains at its own class's
   trainers, now with trips when overdue (planner.md, class training). The route goes back and
   forth between Durotar and Mulgore, and visits Zephras Isle for its quests. Before training trips it took 4:39, but the druid never trained, and nothing counted
   what that costs. Some of the rest is real (the druid hasn't done the Valley of Trials chain,
@@ -309,7 +313,7 @@ Valley of Trials.
   no steps alone has only that. Steps & map has one list numbered on from section to section
   (each character alone, then together) and one map of it all. The progress bar counts the
   meetings tried.
-- **Effect:** the Tauren Druid and Orc Rogue 1-12 take 8:15:33 in all on the dataset without
+- **Effect:** the Tauren Druid and Orc Rogue 1-12 take 8:05:41 in all on the dataset without
   navigation graphs (the baseline), meeting at level 10 in Durotar, the druid running to the
   rogue. Over the graphs (2026-11-29) they meet at level 8 in Thunder Bluff instead, the rogue
   running there, 7:29:41 in all: the druid's run to Durotar had been a straight line over the

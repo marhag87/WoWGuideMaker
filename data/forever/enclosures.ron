@@ -29,7 +29,8 @@
         name: "Thunder Bluff",
         zone: 1456, // Thunder Bluff
         // No outline: the whole city, which sits on its mesas. Where the zone lookup says
-        // Thunder Bluff (QuestieDB's zone of each spawn), you are on top.
+        // Thunder Bluff (the terrain's area: the mesas and the ground at their feet, the
+        // elevators' bottoms too), you are taken to be on top.
         // The bottoms of the two elevators, pinned in game: the west one (Thunder Bluff 29.9,
         // 64.7) and the north one (Mulgore 41.1, 31.2, which is Thunder Bluff 54.3, 23.5).
         exits: [(29.9, 64.7), (54.3, 23.5)],

@@ -1,6 +1,7 @@
 //! The guide on a map: every step's way there as lines (running, flying, sailing, hearthing),
-//! the areas its work covered, and a marker where it ends, over the world map art of the zones
-//! that have steps (when the site has it; see `docs/data-sources.md`). Drawn as SVG, north up,
+//! the areas its work covered, and a marker where it ends, over the continent's map, or else
+//! the world map art of the zones that have steps (when the site has them; see
+//! `docs/data-sources.md`). Drawn as SVG, north up,
 //! in world yards. Wheel to zoom, drag to pan.
 //!
 //! Two ways to look at it: following the list (a window of steps from the selected one, the
@@ -198,8 +199,8 @@ pub struct MapProps {
     pub only: Option<Rc<BTreeSet<usize>>>,
     /// A step clicked on the map.
     pub on_select: Callback<usize>,
-    /// Zone maps that have art in `maps/`, by UiMap id.
-    pub art: Rc<BTreeSet<u32>>,
+    /// The map art in `maps/`: zone maps and continent maps.
+    pub art: Rc<web::planning::Art>,
     /// More buttons for the toolbar (the page's Show all steps).
     #[prop_or_default]
     pub children: Html,
@@ -688,6 +689,24 @@ pub fn guide_map_view(props: &MapProps) -> Html {
         })
     };
 
+    // A continent's map merged by hand lies under everything on its continent, instead of the
+    // zones' own art.
+    let continent = props
+        .art
+        .continents
+        .iter()
+        .find(|art| art.map == shown_map.0)
+        .and_then(|art| {
+            let fourth = [
+                art.right[0] + art.down[0] - art.origin[0],
+                art.right[1] + art.down[1] - art.origin[1],
+            ];
+            // North up, as `project`: the screen is (−y, −x).
+            let corners = [art.origin, art.right, art.down, fourth].map(|[x, y]| (-y, -x));
+            Some((art, View::bounds(corners.into_iter())?))
+        });
+    let zone_art =
+        |zone: &export::MapZone| continent.is_none() && props.art.zones.contains(&zone.id.0);
     // Zone art in view, for the zones that have steps. Each zone's art paints its
     // surroundings too, so what is on top matters: the current step's zone over everything,
     // then the zones of the other steps shown, then the rest; within each, the largest first,
@@ -696,7 +715,7 @@ pub fn guide_map_view(props: &MapProps) -> Html {
         .map
         .zones
         .iter()
-        .filter(|zone| zone.has_steps && on(&zone.corners[0]) && props.art.contains(&zone.id.0))
+        .filter(|zone| zone.has_steps && on(&zone.corners[0]) && zone_art(zone))
         .filter_map(|zone| Some((zone, View::bounds(zone.corners.iter().map(project))?)))
         .filter(|(_, bounds)| current.overlaps(bounds))
         .collect();
@@ -728,7 +747,17 @@ pub fn guide_map_view(props: &MapProps) -> Html {
             .then(area(&b.1).total_cmp(&area(&a.1)))
             .then(a.0.id.cmp(&b.0.id))
     });
-    let with_art = !art.is_empty();
+    let has_continent = continent.is_some();
+    let with_art = has_continent || !art.is_empty();
+    let continent = continent.map(|(art, bounds)| {
+        html! {
+            <image class="continent-art" data-map={art.map.to_string()}
+                href={web::planning::map_art(&art.file)}
+                x={bounds.x.to_string()} y={bounds.y.to_string()}
+                width={bounds.width.to_string()} height={bounds.height.to_string()}
+                preserveAspectRatio="none" />
+        }
+    });
     let art = art.into_iter().map(|(zone, bounds)| {
         html! {
             <image class="zone-art" data-zone={zone.id.0.to_string()}
@@ -745,7 +774,10 @@ pub fn guide_map_view(props: &MapProps) -> Html {
         .iter()
         // Zones with art show their shape and name already: an outline would cut across it.
         .filter(|zone| {
-            zone.has_steps && on(&zone.corners[0]) && !props.art.contains(&zone.id.0)
+            zone.has_steps
+                && on(&zone.corners[0])
+                && !has_continent
+                && !props.art.zones.contains(&zone.id.0)
         })
         .map(|zone| {
             let points: Vec<String> = zone
@@ -862,6 +894,7 @@ pub fn guide_map_view(props: &MapProps) -> Html {
             <svg ref={svg} viewBox={format!("{} {} {} {}", current.x, current.y, current.width, current.height)}
                 style={format!("--unit: {unit}")} onwheel={on_wheel} onmousedown={on_down} onmousemove={on_move} onmouseup={on_up}
                 role="img" aria-label="Map of the guide's route">
+                { continent.unwrap_or_default() }
                 { for art }
                 { for zones }
                 { for others }

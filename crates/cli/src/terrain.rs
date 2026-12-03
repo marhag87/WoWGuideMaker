@@ -109,7 +109,8 @@ pub enum TerrainCommand {
     Attach(crate::terrain_graph::AttachArgs),
     /// Give a navigation graph a spot on each zeppelin's and airship's boarding floor (a
     /// tower's top, a platform off a cliff), so routes to the dock go up to it rather than to
-    /// the ground below.
+    /// the ground below; and one on the floor at each NPC teleport's spots (Sanath Lim-yo's
+    /// up Archmage Xylem's tower), so routes start and end there.
     Docks(crate::terrain_graph::DocksArgs),
     /// Compare the navigation graph's lengths with the walk grid's, for the check routes.
     Compare(crate::terrain_graph::CompareArgs),

@@ -418,19 +418,27 @@ struct CardProps {
     remove: Callback<usize>,
 }
 
-/// One character: the Main badge and its buttons (paste or clear, remove); its name and level
-/// once pasted, else "New character"; its race and class.
+/// One character: the Main badge and its buttons (paste, clear once pasted, remove); its name
+/// and level once pasted, else "New character"; its race and class. A newer copy pasted over a
+/// character takes its place (the player: "You should be able to overwrite an existing
+/// character with a new paste without removing it").
 #[function_component(CharacterCard)]
 fn character_card(props: &CardProps) -> Html {
     let index = props.index;
     let main = index == 0;
-    // The paste box takes the keyboard as it opens.
+    // Why a paste over a character couldn't be read: the character stays.
+    let error = use_state_eq(|| None::<String>);
+    // The paste box takes the keyboard as it opens, and opens without an old error.
     let paste_box = use_node_ref();
     {
         let paste_box = paste_box.clone();
+        let error = error.clone();
         use_effect_with(props.open, move |&open| {
             if open && let Some(area) = paste_box.cast::<HtmlTextAreaElement>() {
                 let _ = area.focus();
+            }
+            if !open {
+                error.set(None);
             }
             || ()
         });
@@ -445,9 +453,18 @@ fn character_card(props: &CardProps) -> Html {
     };
     let on_paste = {
         let set_character = props.set_character.clone();
+        let error = error.clone();
+        let over = pasted.is_some();
         Callback::from(move |event: InputEvent| {
             if let Some(area) = event.target_dyn_into::<HtmlTextAreaElement>() {
-                set_character.emit((index, Character::read(&area.value())));
+                match Character::read(&area.value()) {
+                    Character::Invalid(why, _) if over => error.set(Some(why)),
+                    Character::None if over => error.set(None),
+                    character => {
+                        error.set(None);
+                        set_character.emit((index, character));
+                    }
+                }
             }
         })
     };
@@ -486,8 +503,12 @@ fn character_card(props: &CardProps) -> Html {
     let races = starts::STARTS
         .iter()
         .filter(|(race, ..)| main || race.faction() == props.faction);
-    let name_row = match (&pasted, &props.character) {
-        (Some(snapshot), _) => html! {
+    let why = (*error).clone().or_else(|| match &props.character {
+        Character::Invalid(why, _) => Some(why.clone()),
+        _ => None,
+    });
+    let name_row = match &pasted {
+        Some(snapshot) => html! {
             <>
                 <div class="name-row" title={summary_of(snapshot)}>
                     <span class="name">{ character_name(snapshot) }</span>
@@ -507,16 +528,22 @@ fn character_card(props: &CardProps) -> Html {
                 }
             </>
         },
-        (None, character) if props.open => html! {
-            <div class="paste">
-                <textarea ref={paste_box} class="paste-box" rows="2"
-                    placeholder="Ctrl+V the string from /wgm" oninput={on_paste} />
-                if let Character::Invalid(error, _) = character {
-                    <span class="error small">{ error }</span>
-                }
-            </div>
-        },
-        _ => html! { <div class="muted new">{ "New character" }</div> },
+        None if props.open => html! {},
+        None => html! { <div class="muted new">{ "New character" }</div> },
+    };
+    let paste_row = html! {
+        <div class="paste">
+            <textarea ref={paste_box} class="paste-box" rows="2"
+                placeholder="Ctrl+V the string from /wgm" oninput={on_paste} />
+            if let Some(why) = why {
+                <span class="error small">{ why }</span>
+            }
+        </div>
+    };
+    let paste_title = if pasted.is_some() {
+        "Paste a newer copy from game: in game, /wgm, Copy my character"
+    } else {
+        "Paste from game: in game, /wgm, Copy my character"
     };
     html! {
         <div class={classes!("card", if main { "main" } else { "companion" })}
@@ -526,18 +553,16 @@ fn character_card(props: &CardProps) -> Html {
                     <span class="badge">{ "Main" }</span>
                 }
                 <span class="spacer" />
+                <button type="button" class={classes!("icon", "paste", (props.open || props.reading).then_some("active"))}
+                    aria-label="Paste from game" title={paste_title}
+                    onclick={emit(&props.open_paste)}>
+                    { icon(CLIPBOARD) }
+                </button>
                 if let Some(snapshot) = &pasted {
                     <button type="button" class="icon clear"
                         aria-label={format!("Clear {}", character_name(snapshot))}
                         title="Clear the pasted character" onclick={on_clear}>
                         { icon(CROSS) }
-                    </button>
-                } else {
-                    <button type="button" class={classes!("icon", "paste", (props.open || props.reading).then_some("active"))}
-                        aria-label="Paste from game"
-                        title="Paste from game: in game, /wgm, Copy my character"
-                        onclick={emit(&props.open_paste)}>
-                        { icon(CLIPBOARD) }
                     </button>
                 }
                 if !main {
@@ -548,6 +573,9 @@ fn character_card(props: &CardProps) -> Html {
                 }
             </div>
             { name_row }
+            if props.open {
+                { paste_row }
+            }
             <div class="card-fields">
                 <label>{ "Race" }
                     <select onchange={on_race} disabled={pasted.is_some()}>
@@ -613,9 +641,19 @@ fn suggested_dungeon(dataset: &Dataset, level: u8) -> Option<DungeonId> {
 
 /// "Wailing Caverns (15–24)".
 fn dungeon_label(dungeon: &model::Dungeon) -> String {
+    let name = short_name(&dungeon.name);
     match dungeon.levels {
-        Some(levels) => format!("{} ({}–{})", dungeon.name, levels.min, levels.max),
-        None => dungeon.name.clone(),
+        Some(levels) => format!("{name} ({}–{})", levels.min, levels.max),
+        None => name,
+    }
+}
+
+/// A dungeon's name as the page lists it: Scarlet Monastery's wings as "SM - Graveyard" and so
+/// on (the player: "Abbreviate Scarlet Monastery to SM so they're on one line").
+fn short_name(name: &str) -> String {
+    match name.strip_prefix("Scarlet Monastery") {
+        Some(rest) => format!("SM{rest}"),
+        None => name.to_owned(),
     }
 }
 
@@ -834,7 +872,7 @@ pub fn view_dungeons(
                         <label class={classes!("check", "dungeon", ticked.then_some("ticked"))}
                             data-dungeon={dungeon.id.0.to_string()}>
                             <input type="checkbox" checked={ticked} onchange={toggle(dungeon.id)} />
-                            <span class="dungeon-name">{ &dungeon.name }</span>
+                            <span class="dungeon-name" title={dungeon.name.clone()}>{ short_name(&dungeon.name) }</span>
                             <span class="dungeon-levels">{ dungeon.levels.map(|levels| format!("{}–{}", levels.min, levels.max)).unwrap_or_default() }</span>
                         </label>
                     }
@@ -865,7 +903,7 @@ pub fn view_dungeons(
                         let times = planned_times(output, dungeon.dungeon);
                         let name = dataset
                             .dungeon(dungeon.dungeon)
-                            .map_or(dungeon.dungeon.to_string(), |found| found.name.clone());
+                            .map_or(dungeon.dungeon.to_string(), |found| short_name(&found.name));
                         let when = match dungeon.level {
                             0 => "now".to_owned(),
                             level => format!("run at {level}"),
@@ -1344,8 +1382,14 @@ pub fn view_plan_bar(
     }
 }
 
+/// How many quests were skipped or taken back since the guide shown was planned: the count on
+/// the Plan tab.
+pub fn skip_changes(skip: &BTreeSet<QuestId>, planned: &BTreeSet<QuestId>) -> usize {
+    skip.symmetric_difference(planned).count()
+}
+
 /// What the Plan bar says when the skipped quests have changed since the guide shown was
-/// planned: skipping on the Plan tab waits for Plan.
+/// planned: skipping waits for Plan.
 pub fn skip_note(skip: &BTreeSet<QuestId>, planned: &BTreeSet<QuestId>) -> Option<String> {
     let added = skip.difference(planned).count();
     let taken_back = planned.difference(skip).count();
@@ -1379,6 +1423,19 @@ mod tests {
             skip_note(&set(&[2]), &set(&[1])).as_deref(),
             Some("Skipped quests changed since the guide was planned")
         );
+        // The Plan tab's count: each skipped or taken back.
+        assert_eq!(skip_changes(&set(&[1, 2]), &set(&[1, 2])), 0);
+        assert_eq!(skip_changes(&set(&[2, 3]), &set(&[1])), 3);
+    }
+
+    #[test]
+    fn scarlet_monastery_is_sm_on_the_page() {
+        assert_eq!(
+            short_name("Scarlet Monastery - Graveyard"),
+            "SM - Graveyard"
+        );
+        assert_eq!(short_name("Wailing Caverns"), "Wailing Caverns");
+        assert_eq!(short_name("Dire Maul - North"), "Dire Maul - North");
     }
 
     #[test]

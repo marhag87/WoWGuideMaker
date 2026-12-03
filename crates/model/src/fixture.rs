@@ -11,7 +11,7 @@ use crate::dataset::Dataset;
 /// Source of the Thornvale fixture (RON), see `fixtures/thornvale.ron`.
 pub const THORNVALE_RON: &str = include_str!("../fixtures/thornvale.ron");
 
-/// Thornvale: a fictional starting area with 34 quests, covering every model feature.
+/// Thornvale: a fictional starting area with 39 quests, covering every model feature.
 ///
 /// # Panics
 ///
@@ -35,7 +35,7 @@ mod tests {
     #[test]
     fn thornvale_parses_and_validates() {
         let data = thornvale();
-        assert_eq!(data.quests.len(), 36);
+        assert_eq!(data.quests.len(), 39);
         let issues: Vec<String> = data.validate().iter().map(ToString::to_string).collect();
         assert!(issues.is_empty(), "fixture has issues: {issues:#?}");
     }

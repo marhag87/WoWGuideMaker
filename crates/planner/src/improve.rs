@@ -591,7 +591,11 @@ fn first_stays(
 }
 
 /// The state before each step, as far as the route replays.
-fn states_before(simulator: &Simulator<'_>, start: &State, steps: &[Step]) -> Vec<State> {
+pub(crate) fn states_before(
+    simulator: &Simulator<'_>,
+    start: &State,
+    steps: &[Step],
+) -> Vec<State> {
     let mut states = Vec::with_capacity(steps.len() + 1);
     let mut state = start.clone();
     states.push(state.clone());
@@ -641,6 +645,20 @@ fn is_errand(step: &Step) -> bool {
         step,
         Step::Train(_) | Step::FlightPath(_) | Step::Abandon(_)
     )
+}
+
+/// Drop the grinds (`Step::Grind`) that moves have left with nothing to do: everyone is at
+/// their level by then. `before` holds the states before each step.
+pub(crate) fn drop_idle_grinds(steps: &mut Vec<Step>, before: &[State]) {
+    let mut index = 0;
+    steps.retain(|step| {
+        let idle = match (step, before.get(index)) {
+            (Step::Grind(_, level), Some(state)) => group::lowest_level(state) >= *level,
+            _ => false,
+        };
+        index += 1;
+        !idle
+    });
 }
 
 /// Errands done at the level-up that reaches the target (training for the new level) stay

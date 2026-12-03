@@ -1682,6 +1682,57 @@ pub fn anchor_boarding<F: FnMut(TileId) -> Option<TileGrid>>(
     place: (f32, f32),
     radius: f32,
 ) -> Option<(f32, f32, f32)> {
+    anchor(grids, graph, rules, place, Floor::Boarding { radius })
+}
+
+/// Where an NPC who teleports whoever asks stands, or where their teleport puts you: the one
+/// floor of `place`'s own cell, whether or not the rest of the graph walks there. Sanath
+/// Lim-yo's teleport in Azshara puts you on a ledge up Archmage Xylem's tower that no walk
+/// reaches, left by Nyrill's teleport or a jump; without its anchor a spot only dropped from
+/// stands in for the nearest one the rest of the graph reaches, at the foot of the cliff, and
+/// routes walked up from there. Its spot becomes the graph's anchor for `place`, with its costs
+/// to and from its cluster's portals, as [`anchor_boarding`]'s.
+///
+/// Returns the floor (x, y, height), or `None` where the cell has no floor to stand on, or
+/// more than one (the place keeps its block's spot, and any anchor it had goes).
+pub fn anchor_standing<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    graph: &mut NavGraph,
+    rules: &WalkRules,
+    place: (f32, f32),
+) -> Option<(f32, f32, f32)> {
+    anchor(grids, graph, rules, place, Floor::Standing)
+}
+
+/// Which floor at or near a place gets its anchor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Floor {
+    /// The highest raised floor within `radius` yards, joined both ways to a main part of the
+    /// graph ([`anchor_boarding`]).
+    Boarding { radius: f32 },
+    /// The one floor of the place's own cell ([`anchor_standing`]).
+    Standing,
+}
+
+impl Floor {
+    /// How far from the place to look, in yards.
+    fn radius(self) -> f32 {
+        match self {
+            Self::Boarding { radius } => radius,
+            Self::Standing => 0.0,
+        }
+    }
+}
+
+/// [`anchor_boarding`] and [`anchor_standing`]: the `floor` for `place`, made its anchor.
+fn anchor<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    graph: &mut NavGraph,
+    rules: &WalkRules,
+    place: (f32, f32),
+    floor: Floor,
+) -> Option<(f32, f32, f32)> {
+    let radius = floor.radius();
     // The clusters the circle touches.
     let mut indices = Vec::new();
     for (dx, dy) in [
@@ -1701,7 +1752,7 @@ pub fn anchor_boarding<F: FnMut(TileId) -> Option<TileGrid>>(
     let mut best: Option<(f32, f32, u32, NavSample)> = None;
     for index in indices {
         let Some((height, distance, sample)) =
-            boarding_in(grids, graph, &main, rules, index, place, radius)
+            floor_in(grids, graph, &main, rules, index, place, floor)
         else {
             continue;
         };
@@ -1725,17 +1776,18 @@ pub fn anchor_boarding<F: FnMut(TileId) -> Option<TileGrid>>(
     Some((x, y, height))
 }
 
-/// [`anchor_boarding`] in one cluster: the best floor there (its height and distance from
-/// `place`) and its spot.
-fn boarding_in<F: FnMut(TileId) -> Option<TileGrid>>(
+/// [`anchor`] in one cluster: the best `floor` there (its height and distance from `place`)
+/// and its spot.
+fn floor_in<F: FnMut(TileId) -> Option<TileGrid>>(
     grids: &mut Grids<F>,
     graph: &NavGraph,
     (reached, leaves): &(Vec<bool>, Vec<bool>),
     rules: &WalkRules,
     index: u32,
     place: (f32, f32),
-    radius: f32,
+    floor: Floor,
 ) -> Option<(f32, f32, NavSample)> {
+    let (radius, standing) = (floor.radius(), floor == Floor::Standing);
     let cluster = graph.clusters.get(&index)?;
     let side = graph.clusters_per_side;
     let (cx, cy) = (index % side, index / side);
@@ -1756,7 +1808,7 @@ fn boarding_in<F: FnMut(TileId) -> Option<TileGrid>>(
         let (row, column) = (gy.checked_sub(gy0)? as usize, gx.checked_sub(gx0)? as usize);
         (row < CLUSTER_CELLS as usize && column < CLUSTER_CELLS as usize).then_some((row, column))
     };
-    // The raised floors within reach, before any search: most clusters have none.
+    // The floors within reach, before any search: most clusters have none raised.
     let (centre_gx, centre_gy) = crate::grid::cell_at(place.0, place.1)?;
     let reach = (radius / CELL_SIZE).ceil() as i64;
     let mut floors = Vec::new();
@@ -1773,11 +1825,12 @@ fn boarding_in<F: FnMut(TileId) -> Option<TileGrid>>(
             };
             let (x, y) = cell_centre(gx, gy);
             let distance = (x - place.0).hypot(y - place.1);
-            if distance > radius {
+            if distance > radius && !standing {
                 continue;
             }
-            // Raised floors only: the cell's lowest surface is the ground.
-            for layer in 1..area.layers(row, column) {
+            // To board from, raised floors only: the cell's lowest surface is the ground. To
+            // stand on, the cell's own.
+            for layer in usize::from(!standing)..area.layers(row, column) {
                 if let Some(cell) = area.cell(row, column, layer)
                     && !cell.steep
                     && !cell.swims(rules)
@@ -1787,7 +1840,8 @@ fn boarding_in<F: FnMut(TileId) -> Option<TileGrid>>(
             }
         }
     }
-    if floors.is_empty() {
+    // Standing where there are two floors, which one isn't known.
+    if floors.is_empty() || (standing && floors.len() > 1) {
         return None;
     }
     let moves = Moves::new(&area);
@@ -1828,7 +1882,7 @@ fn boarding_in<F: FnMut(TileId) -> Option<TileGrid>>(
         .into_iter()
         .filter(|(.., spot)| {
             let slot = moves.of(&area, *spot);
-            joined(slot, true) && joined(slot, false)
+            standing || (joined(slot, true) && joined(slot, false))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)))?;
     let slot = moves.of(&area, spot);
@@ -2680,6 +2734,73 @@ mod tests {
         let open = cell(200, 30);
         assert_eq!(
             super::anchor_boarding(&mut grids, &mut graph, &rules, open, 15.0),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_teleport_spot_is_anchored_on_its_own_floor() -> TestResult {
+        // In the north-west cluster: a mesa 30 yards up behind cliffs (rows 100..120, columns
+        // 100..140), and a platform 20 yards over the ground (rows 200..220, the same columns).
+        let mut grids = Grids::new(|id| {
+            (id == TILE).then(|| {
+                TileGrid::from_fn(id, |row, column| {
+                    let across = (100..140).contains(&column);
+                    if across && (100..120).contains(&row) {
+                        Cell::ground(30.0)
+                    } else if across && (200..220).contains(&row) {
+                        Cell {
+                            ceiling: 20.0,
+                            ..Cell::ground(0.0)
+                        }
+                    } else {
+                        Cell::ground(0.0)
+                    }
+                })
+            })
+        });
+        let rules = WalkRules::default();
+        let mut graph = build(
+            &mut grids,
+            model::MapId(1),
+            &[TILE],
+            &rules,
+            super::MAX_OPENING,
+            super::MIN_PART,
+            |_, _| {},
+        );
+        let cell = |row: u32, column: u32| {
+            crate::grid::cell_centre(
+                u32::from(TILE.x) * CELLS_PER_TILE as u32 + column,
+                u32::from(TILE.y) * CELLS_PER_TILE as u32 + row,
+            )
+        };
+        // On the mesa: its top, though no walk gets there.
+        let place = cell(110, 120);
+        let (x, y, height) = super::anchor_standing(&mut grids, &mut graph, &rules, place)
+            .ok_or("a floor to stand on")?;
+        assert!((height - 30.0).abs() < 0.01, "{height}");
+        assert!(
+            (x - place.0).abs() < 0.01 && (y - place.1).abs() < 0.01,
+            "{x}, {y}"
+        );
+        let (index, _) = graph.locate(place.0, place.1).ok_or("on the graph")?;
+        let cluster = &graph.clusters[&index];
+        assert_eq!(cluster.anchors, vec![[place.0, place.1]]);
+        let spot = cluster
+            .anchor_at(place.0, place.1, 64)
+            .map(|sample| &cluster.samples[sample])
+            .ok_or("the anchor's spot")?;
+        assert!(spot.has_ground());
+        assert!(
+            (0..cluster.portals.len()).all(|portal| spot.from_portal(portal).is_none()),
+            "nothing walks up"
+        );
+        // Under the platform or on it: two floors, so no anchor.
+        let platform = cell(210, 120);
+        assert_eq!(
+            super::anchor_standing(&mut grids, &mut graph, &rules, platform),
             None
         );
         Ok(())

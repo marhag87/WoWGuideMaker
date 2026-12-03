@@ -181,20 +181,43 @@ pub async fn load_dataset(url: &str) -> Result<Dataset, String> {
 /// fetched with it, so new art is never hidden by a cached old file.
 pub const MAPS_HASH: &str = env!("WGM_MAPS_HASH");
 
-/// The zone maps that have art (`maps/maps.json` from `wgm web-data --maps`), by UiMap id.
-/// Empty when there is no list, or what came back isn't one: the map then draws without art.
-pub async fn load_art() -> std::collections::BTreeSet<u32> {
-    let Ok(response) = get(&map_art("maps.json")).send().await else {
-        return Default::default();
+/// The map art the site has (`wgm web-data`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Art {
+    /// Zone maps with art, by UiMap id.
+    pub zones: BTreeSet<u32>,
+    /// Continents' maps merged by hand, drawn instead of the zones' art on their continent.
+    pub continents: Vec<ContinentArt>,
+}
+
+/// A continent's map: its file among the map art, and where it lies, as a zone map's corners
+/// are given (the world positions of its (0, 0), (1, 0) and (0, 1)).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ContinentArt {
+    pub map: u16,
+    pub file: String,
+    pub origin: [f32; 2],
+    pub right: [f32; 2],
+    pub down: [f32; 2],
+}
+
+/// The map art: the zone maps (`maps/maps.json` from `wgm web-data --maps`) and the continent
+/// maps (`maps/continents.json`, `--continent`). Either is empty when its list is missing or
+/// what came back isn't one: the map then draws without it.
+pub async fn load_art() -> Art {
+    let zones = match get(&map_art("maps.json")).send().await {
+        Ok(response) if response.ok() => parse_art(&response.text().await.unwrap_or_default()),
+        _ => BTreeSet::new(),
     };
-    if !response.ok() {
-        return Default::default();
-    }
-    parse_art(&response.text().await.unwrap_or_default())
+    let continents = match get(&map_art("continents.json")).send().await {
+        Ok(response) if response.ok() => response.json().await.unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    Art { zones, continents }
 }
 
 /// `[1411,1412,…]`, or nothing when the text isn't such a list (a server's fallback page).
-fn parse_art(text: &str) -> std::collections::BTreeSet<u32> {
+fn parse_art(text: &str) -> BTreeSet<u32> {
     let Some(list) = text
         .trim()
         .strip_prefix('[')

@@ -285,6 +285,7 @@ impl Dataset {
             .iter()
             .chain(&prerequisites.any_of)
             .chain(&prerequisites.exclusive_with)
+            .chain(&quest.parent)
         {
             if self.quest(other).is_none() {
                 issues.push(Issue::UnknownReference {
@@ -490,6 +491,7 @@ mod tests {
             objectives: Vec::new(),
             requirements: Default::default(),
             prerequisites: Default::default(),
+            parent: None,
             provided_items: Vec::new(),
             rewards: Default::default(),
             tags: Vec::new(),

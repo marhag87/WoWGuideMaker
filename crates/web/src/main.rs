@@ -10,9 +10,12 @@ mod kept;
 mod map;
 mod result;
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use gloo::timers::callback::Timeout;
 use gloo::worker::Spawnable;
 use gloo::worker::WorkerBridge;
 use inputs::Character;
@@ -35,8 +38,44 @@ use web::planning::Response;
 use web::planning::default_target;
 use web::planning::load_dataset;
 use web_sys::HtmlElement;
+use web_sys::HtmlImageElement;
 use web_sys::HtmlInputElement;
 use yew::prelude::*;
+
+/// A guide's Steps & map is built this long after the guide shows: hidden, ready for when it is
+/// opened, without holding up the guide.
+const PREBUILD_MS: u32 = 500;
+
+thread_local! {
+    /// The continent maps fetched ahead ([`preload_art`]), by address, kept for the page's life.
+    static PRELOADED: RefCell<BTreeMap<String, HtmlImageElement>> = RefCell::default();
+}
+
+/// Fetch and decode the continent maps ahead, each once, so Steps & map shows them at once when
+/// opened (the player: "Preload the map. It takes a little while for it to load when you swap
+/// to the map tab, it should be instant"). Kalimdor's map, 36 megapixels, took a moment to come
+/// and be decoded.
+fn preload_art(art: &web::planning::Art) {
+    PRELOADED.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        for continent in &art.continents {
+            let address = web::planning::map_art(&continent.file);
+            if kept.contains_key(&address) {
+                continue;
+            }
+            let Ok(image) = HtmlImageElement::new() else {
+                continue;
+            };
+            image.set_src(&address);
+            let decoded = image.decode();
+            yew::platform::spawn_local(async move {
+                // A map that can't be decoded is drawn without, as before.
+                let _ = wasm_bindgen_futures::JsFuture::from(decoded).await;
+            });
+            kept.insert(address, image);
+        }
+    });
+}
 
 /// The dataset's absolute address, next to the page.
 fn dataset_address() -> String {
@@ -130,9 +169,10 @@ fn app() -> Html {
         let step = restored.step;
         use_mut_ref(move || step)
     };
-    // The plan whose Steps & map has been opened: kept in the page from then on, hidden on the
-    // other tabs, so coming back is instant (the player: "There is a notable delay when you
-    // swap to Steps & map"); still built only once opened.
+    // The plan whose Steps & map is built: kept in the page from then on, hidden on the other
+    // tabs, so coming back is instant (the player: "There is a notable delay when you swap to
+    // Steps & map"). Built a moment after its guide shows, or when opened before that, so even
+    // the first opening is instant (the player: "Preload the map").
     let steps_built = use_mut_ref(|| None::<u32>);
     // How far the worker has got with the newest request.
     let progress = use_state(|| None::<Progress>);
@@ -156,8 +196,8 @@ fn app() -> Html {
     let old = use_state(|| None::<kept::Old>);
     // The kept guide has been looked for: the browser tests wait for it.
     let looked = use_state(|| false);
-    // Zone maps with art, for the guide map's background.
-    let art = use_state(|| Rc::new(BTreeSet::<u32>::new()));
+    // The map art there is, for the guide map's background.
+    let art = use_state(|| Rc::new(web::planning::Art::default()));
     {
         let art = art.clone();
         use_effect_with((), move |_| {
@@ -503,28 +543,12 @@ fn app() -> Html {
             run.emit((*form).clone());
         })
     };
-    // Skip a quest, or take it back, and re-plan when a guide is showing.
+    // Skip a quest, or take it back, without planning: that waits for Plan, and the Plan tab
+    // counts what waits. From the Skipped quests panel, a dungeon's quests, or a step's Skip
+    // button (the player: "When you press skip on the map view, there is no indication that a
+    // plan is running. I'm thinking we should add it to the skip list and add a pill on the
+    // plan menu tab to indicate there is a change that needs replanning").
     let set_skip = {
-        let form = form.clone();
-        let output = output.clone();
-        let run = run.clone();
-        Callback::from(move |(id, skip): (QuestId, bool)| {
-            let mut next = (*form).clone();
-            if skip {
-                next.skip.insert(id);
-            } else {
-                next.skip.remove(&id);
-            }
-            kept::save_skips(&next.skip);
-            form.set(next.clone());
-            if output.is_some() {
-                run.emit(next);
-            }
-        })
-    };
-
-    // Pick a dungeon's quest or leave it out: skipped like any other, without re-planning.
-    let pick = {
         let form = form.clone();
         Callback::from(move |(id, skip): (QuestId, bool)| {
             let mut next = (*form).clone();
@@ -728,6 +752,32 @@ fn app() -> Html {
     if shown == View::Steps && output.is_some() {
         *steps_built.borrow_mut() = Some(planned);
     }
+    // Ahead of Steps & map: the continent maps, once a guide is on its way or here.
+    {
+        let wanted = busy || output.is_some();
+        use_effect_with((wanted, (*art).clone()), |(wanted, art)| {
+            if *wanted {
+                preload_art(art);
+            }
+            || ()
+        });
+    }
+    // And the view itself, hidden, a moment after its guide shows.
+    {
+        let steps_built = steps_built.clone();
+        let rebuild = use_force_update();
+        use_effect_with(planned, move |&planned| {
+            let timeout = (planned > 0).then(|| {
+                Timeout::new(PREBUILD_MS, move || {
+                    if *steps_built.borrow() != Some(planned) {
+                        *steps_built.borrow_mut() = Some(planned);
+                        rebuild.force_update();
+                    }
+                })
+            });
+            move || drop(timeout)
+        });
+    }
     let keep_steps = *steps_built.borrow() == Some(planned);
     let plan_again = on_plan.clone();
     let dataset = match &*data {
@@ -737,6 +787,11 @@ fn app() -> Html {
     let plan_note = output
         .as_ref()
         .and_then(|guide| inputs::skip_note(&current.skip, &guide.skip));
+    // The skips waiting for Plan, counted on the Plan tab, with the Plan bar's note as hover.
+    let waiting = output
+        .as_ref()
+        .map_or(0, |guide| inputs::skip_changes(&current.skip, &guide.skip));
+    let waiting_note = plan_note.clone().unwrap_or_default();
 
     html! {
         <main class={classes!(old.is_some().then_some("noticed"))}
@@ -745,7 +800,12 @@ fn app() -> Html {
                 <h1>{ "WoWGuideMaker" }</h1>
                 <nav class="tabs" aria-label="Views">
                     <button type="button" aria-current={(shown == View::Settings).then_some("page")}
-                        onclick={tab(View::Settings)}>{ "Plan" }</button>
+                        onclick={tab(View::Settings)}>
+                        { "Plan" }
+                        if waiting > 0 {
+                            <span class="count waiting" title={waiting_note}>{ waiting }</span>
+                        }
+                    </button>
                     <button type="button" aria-current={(shown == View::Guide).then_some("page")}
                         disabled={output.is_none()} title={output.is_none().then_some("Plan first")}
                         onclick={tab(View::Guide)}>{ "Guide" }</button>
@@ -821,12 +881,12 @@ fn app() -> Html {
                     }
                 </div>
                 if current.dungeon_now.is_some() {
-                    { inputs::view_dungeon_now_quests(&data, &current, choices.as_deref(), output.as_deref(), &pick) }
+                    { inputs::view_dungeon_now_quests(&data, &current, choices.as_deref(), output.as_deref(), &set_skip) }
                 } else {
-                    { inputs::view_dungeons(&data, &form, choices.as_deref(), output.as_deref(), &pick) }
+                    { inputs::view_dungeons(&data, &form, choices.as_deref(), output.as_deref(), &set_skip) }
                 }
                 <inputs::SkippedPanel dataset={dataset.clone()} form={current.clone()}
-                    done={done.clone()} in_guide={in_guide.clone()} on_skip={pick.clone()} />
+                    done={done.clone()} in_guide={in_guide.clone()} on_skip={set_skip.clone()} />
                 { inputs::view_plan_bar(ready, busy, progress.as_ref(), plan_note, on_plan) }
             </div>
             if let Some(guide) = &*output {
@@ -834,9 +894,11 @@ fn app() -> Html {
                     <GuideTab key={guide.number} guide={guide.clone()}
                         copied={(*copied).clone()} {on_copied} />
                 </div>
-                // Built when first opened (a long guide has thousands of steps), then kept.
+                // Built a moment after the guide shows (a long guide has thousands of steps),
+                // or when opened first, then kept.
                 if keep_steps {
-                    <StepsView key={guide.number} guide={guide.clone()} set_skip={set_skip.clone()} {busy}
+                    <StepsView key={guide.number} guide={guide.clone()} set_skip={set_skip.clone()}
+                        skipped={current.skip.clone()}
                         art={(*art).clone()} start={*last_step.borrow()} on_step={remember}
                         active={shown == View::Steps} />
                 }
@@ -847,7 +909,8 @@ fn app() -> Html {
                     <a href="https://github.com/openmap-world/openmap">{ "OpenMap" }</a>
                     { ", Copyright (c) 2026 OpenMap contributors (" }
                     <a href="OpenMap-MIT.txt">{ "MIT licence" }</a>
-                    { "). Not affiliated with Blizzard Entertainment, Questie or OpenMap." }
+                    { "). Icon and map art © Blizzard Entertainment. Not affiliated with \
+                       Blizzard Entertainment, Questie or OpenMap." }
                 </p>
             </footer>
         </main>

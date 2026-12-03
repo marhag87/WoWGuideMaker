@@ -11,6 +11,7 @@ use model::Endpoint;
 use model::ItemId;
 use model::ItemSource;
 use model::MapId;
+use model::NAMED_SPAWNS;
 use model::NpcId;
 use model::ObjectId;
 use model::Objective;
@@ -79,6 +80,11 @@ pub struct World<'a> {
     /// Quests started by an item that drops inside each dungeon (The Glowing Shard, from
     /// Mutanus): taken during the run.
     dungeon_starts: BTreeMap<DungeonId, Vec<QuestId>>,
+    /// Named mobs roaming between a few spawn points, one alive at a time: where to look for
+    /// each (see [`World::roaming`]).
+    roaming: BTreeMap<NpcId, Vec<Position>>,
+    /// The quests that are steps of each quest ([`model::Quest::parent`]), in id order.
+    children: BTreeMap<QuestId, Vec<QuestId>>,
 }
 
 impl<'a> World<'a> {
@@ -113,6 +119,13 @@ impl<'a> World<'a> {
             .map(|npc| {
                 let spawns = outside(&npc.spawns, inside_npcs.get(&npc.id));
                 (npc.id, clusters(&spawns))
+            })
+            .collect();
+        let roaming = roaming_npcs(data)
+            .into_iter()
+            .filter_map(|npc| {
+                let spots = apart(&outside(&data.npc(npc)?.spawns, inside_npcs.get(&npc)));
+                (spots.len() > 1).then_some((npc, spots))
             })
             .collect();
         let object_hotspots = data
@@ -166,6 +179,12 @@ impl<'a> World<'a> {
                 if let Some(camps) = drop_camps(*npc, hotspots, &droppers) {
                     item_camps.insert((id, *npc), camps);
                 }
+            }
+        }
+        let mut children: BTreeMap<QuestId, Vec<QuestId>> = BTreeMap::new();
+        for quest in data.quests.values() {
+            if let Some(parent) = quest.parent {
+                children.entry(parent).or_default().push(quest.id);
             }
         }
         let mut npc_drops: BTreeMap<NpcId, Vec<(ItemId, f32)>> = BTreeMap::new();
@@ -230,7 +249,29 @@ impl<'a> World<'a> {
                 .collect(),
             inside_npcs,
             dungeon_starts,
+            roaming,
+            children,
         }
+    }
+
+    /// The quests that are steps of `quest` ([`model::Quest::parent`]), in id order.
+    pub fn children(&self, quest: QuestId) -> &[QuestId] {
+        self.children.get(&quest).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the work of `quest` waits for a step of it not among `completed`: Mokk the
+    /// Savage comes only once Witch Doctor Unbagwa has the fangs.
+    pub fn waits(&self, completed: &BTreeSet<QuestId>, quest: QuestId) -> bool {
+        self.children(quest)
+            .iter()
+            .any(|child| !completed.contains(child))
+    }
+
+    /// Where to look for a named mob roaming between a few spawn points, one alive at a time
+    /// (Owatanka; the player: "Owatanka can spawn in many places"): its spots, more than one,
+    /// when it is one (see `roaming_npcs`).
+    pub fn roaming(&self, npc: NpcId) -> Option<&[Position]> {
+        self.roaming.get(&npc).map(Vec::as_slice)
     }
 
     /// Whether this spawn of an NPC stands for one inside a dungeon (placed at its entrance).
@@ -564,6 +605,63 @@ fn difficulty(data: &Dataset, quest: &model::Quest) -> u8 {
     mobs.fold(quest.level, u8::max)
 }
 
+/// A mob carrying a quest's one item at least this often is the one wanted, a named mob.
+const NAMED_DROP: f32 = 0.5;
+/// Spawn points of a roaming mob closer than this (yards) are one spot to look at.
+const SAME_SPOT: f32 = 30.0;
+
+/// Named mobs that roam between a few spawn points with one alive at a time: the only source
+/// of an item a quest wants one of (its starter, or one to collect), carried at least
+/// [`NAMED_DROP`] of the time, with at most [`NAMED_SPAWNS`] spawn points, as Owatanka is of
+/// Owatanka's Tailspike. A quest's kill of one isn't enough: its count is often a guess, and
+/// kinds of mob (Venture Co. Lookouts) come up.
+fn roaming_npcs(data: &Dataset) -> BTreeSet<NpcId> {
+    let mut items = BTreeSet::new();
+    for quest in data.quests.values() {
+        items.extend(
+            quest
+                .objectives
+                .iter()
+                .filter_map(|objective| match objective {
+                    Objective::Collect { item, count } if count.value == 1 => Some(*item),
+                    _ => None,
+                }),
+        );
+        items.extend(quest.starts.iter().filter_map(|start| match start {
+            Endpoint::Item(item) => Some(*item),
+            _ => None,
+        }));
+    }
+    let mut wanted: BTreeSet<NpcId> = items
+        .iter()
+        .filter_map(|item| match data.item(*item)?.sources.as_slice() {
+            [ItemSource::Drop { npc, chance }] if expected_chance(&chance.value) >= NAMED_DROP => {
+                Some(*npc)
+            }
+            _ => None,
+        })
+        .collect();
+    wanted.retain(|npc| {
+        data.npc(*npc)
+            .is_some_and(|npc| (2..=NAMED_SPAWNS).contains(&npc.spawns.len()))
+    });
+    wanted
+}
+
+/// Spawn points at least [`SAME_SPOT`] apart: each the first of those near it.
+fn apart(spawns: &[Position]) -> Vec<Position> {
+    let mut spots: Vec<Position> = Vec::new();
+    for spawn in spawns {
+        let near = spots
+            .iter()
+            .any(|spot| spot.distance(spawn).is_some_and(|d| d < SAME_SPOT));
+        if !near {
+            spots.push(*spawn);
+        }
+    }
+    spots
+}
+
 /// Quest XP, with the median XP of quests at the same level for quests the data has none for
 /// (XP 0 from a heuristic source).
 fn estimate_quest_xp(data: &Dataset) -> BTreeMap<QuestId, (u32, bool)> {
@@ -590,7 +688,11 @@ fn estimate_quest_xp(data: &Dataset) -> BTreeMap<QuestId, (u32, bool)> {
     data.quests
         .values()
         .map(|quest| {
-            let known = quest.xp.source != Source::Heuristic || quest.xp.value > 0;
+            // A step of another quest isn't guessed: QuestieDB has XP for few (they are
+            // repeatable), and the quest they are a step of is what's worth doing.
+            let known = quest.xp.source != Source::Heuristic
+                || quest.xp.value > 0
+                || quest.parent.is_some();
             let xp = if known {
                 (quest.xp.value, false)
             } else {

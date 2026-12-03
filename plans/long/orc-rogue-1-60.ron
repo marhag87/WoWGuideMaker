@@ -1,0 +1,25 @@
+// Plan request: a solo Orc Rogue from the Valley of Trials to level 60 (in 10-level segments, the
+// default). With the other plans here, for comparing ways of planning over a whole route
+// (crates/planner/tests/travel_costs.rs).
+//
+// Kept out of plans/ itself: the baseline test plans every file there, and this one takes
+// minutes.
+(
+    name: "Orc Rogue 1-60",
+    settings: (
+        // The characters, the main first: one for solo.
+        members: [
+            (
+                race: Orc,
+                class: Rogue,
+                flights: Known([]),
+                start_level: 1,
+            ),
+        ],
+        start: (map: 1, x: -618.52, y: -4251.67),
+    ),
+    options: (
+        target_level: 60,
+        segment_levels: 10,
+    ),
+)

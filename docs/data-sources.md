@@ -11,11 +11,12 @@ records where it came from (`model::Source`), and guesses are marked `Heuristic`
 | **QuestieDB support files** | Quest XP (Classic table plus in-game QuestieTrace measurements), drop rates (Wowhead, cmangos, manual), zone ids, dungeon entrances | ✅ Imported |
 | **WoWGuideMakerDump (our addon)** | Where every UiMap sits in the world, flight node positions, direct flight hops | ✅ Imported |
 | **OpenMap (MIT)** | Full flight network with real path lengths, boats and zeppelins, flight times measured in game | ✅ Imported (optional) |
-| **Wowhead (`/forever`)** | Objective counts, better drop rates with sample counts, rewards | Not yet; see below |
+| **The client's map data** | Terrain for walking (docs/pathfinding.md); each terrain chunk's area, for zone borders (`wgm import --client`) | ✅ Read locally, never committed |
+| **Wowhead (`/forever`)** | Quest XP QuestieDB lacks, objective counts, better drop rates with sample counts, rewards | By hand so far: XP from saved NPC pages, one tooltip count; see below |
 | **WarcraftDB (Lexicon)** | Second opinion on spawns and drops | Investigate later |
 | **forever-db (Polestar, GPL-3.0)** | Objective counts, map frames in world yards, spawns with heights; players' recorded escort times | Not yet; see [polestar.md](polestar.md) |
 | **warcraft.wiki.gg** | Game rules: mob XP, quest XP falloff, group bonus, rested XP | Manual reference |
-| **Our logging addon** | Real kill times, travel and flight times, drop counts | Milestone 6 |
+| **Our logging addon** | Real kill times, travel and flight times, drop counts | In progress (milestone 6): objective counts from snapshots applied, a player's pace |
 
 The Blizzard Web API has little Classic data and no quest-giver locations. A client DB2 export
 is no longer needed: the dump addon asks the client directly, and that also covers Forever's
@@ -83,6 +84,15 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
   (Night Elf: Elune's Light and Shadowmeld) and Falling With Style (Skyborne: Walk on Air from
   a watchtower). Before, they were skipped, and The Goddess Provides looked like a quest to
   accept and hand straight back. Reputation objectives are still skipped.
+- **Repeatable quests** are left out, except steps of another quest. QuestieDB's `parentQuest`
+  marks a quest offered only while another is in the log, whose work waits for it: Witch
+  Doctor Unbagwa's Stranglethorn Fever takes 10 Gorilla Fangs to summon Mokk the Savage, whose
+  heart Fin Fizracket's Stranglethorn Fever asks for (the player: "Heart of Mokk needs fangs to
+  summon"); Bride of the Embalmer's grave, Proving Allegiance's candles and The Demon Seed's
+  power stone are others. Those repeatable ones are kept, as `Quest::parent`, and done once
+  with their quest; a step of a quest left out goes with it (Hallow's End's tricks). QuestieDB's
+  XP table has few of them, and none is guessed. Its other children, not repeatable (The Green
+  Hills of Stranglethorn's chapters), stay quests of their own. 24 steps in the current build.
 - **Event quests** are left out. Holidays are only there while their event runs. QuestieDB
   files them by quest category (`zoneOrSort`, its `constants.sortKeys`): Winter Veil, Harvest
   Festival, Children's Week, Love is in the Air, Pilgrim's Bounty, Noblegarden, Brewfest,
@@ -107,10 +117,11 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
   repeatable and unplayable ones). Without the file the import warns, and keeps them all.
   Quests Forever has but that can't be done as QuestieDB describes them are kept out by hand
   the same way, from `data/forever/hidden_quests.ron` (`--hidden-quests`), each with why:
-  Friend of the Library and Greater Friend of the Library, Season of Discovery's, for which
-  books are handed in that QuestieDB doesn't list (the player: "Those quests require books to
-  be handed in, so they're not available"); planned, they looked like a free accept and
-  turn-in.
+  Friend of the Library and the two Greater Friend of the Library quests (the level-58 one
+  too), Season of Discovery's, for which books are handed in that QuestieDB doesn't list (the
+  player: "Those quests require books to be handed in, so they're not available"); planned,
+  they looked like a free accept and turn-in (the level-58 one, with no objectives in
+  QuestieDB, like a free hand-in at Jennea Cannon).
 - **Work QuestieDB doesn't list.** Some of Forever's own quests (ids from 90000) have no
   objectives in QuestieDB, though they ask for work: "Collect 10 Dried Hanging Herbs", "Slay
   10 Lost Ones". Planned, they looked like a free accept and turn-in, and a tester was told
@@ -122,6 +133,19 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
   character who did one still gets its follow-ups. The import report lists them. QuestieDB
   1.1.9 gave 32 of the 75 such quests their objectives or end trigger (Upstream Contamination
   among them: "Contaminant eliminated" at its spot); 45 are left.
+- **Books handed in.** Season of Discovery's librarians' books (The Lessons of Ta'zo, from the
+  Mural of Ta'zo in Orgrimmar, to Owen Thadd or Garion Wendell) are picked up and handed in,
+  nothing accepted (the player: "This is a book you only pick up and hand in, you don't
+  accept anything"). QuestieDB lists the book's object and the librarians as starters and the
+  book as the one objective, so guides said "Accept" at the object. A quest whose one
+  objective is one of an item only objects among its starters give, and whose NPC starters
+  are its enders, is tagged `QuestTag::HandIn`: it starts only at the object, the book is its
+  provided item instead of an objective, and guides say "Pick up **The Lessons of Ta'zo**
+  (from Mural of Ta'zo) to hand in" (`.collect`, no `.accept`) and then hand it in. The
+  import report counts them (39 in QuestieDB 1.1.9). QuestieDB has no XP for them, and the
+  simulator would guess it from the quest's level (20, 35, 45 or 60), which made them look
+  worth a detour; 38 have Wowhead's XP in `data/forever/quest_xp.ron` (see
+  [Quest XP from elsewhere](#quest-xp-from-elsewhere)).
 - **Rewards.** Not in Questie, apart from reputation (read only to tell a quest's faction, see
   below). Empty for now.
 - **Elite and dungeon tags.** Not stored as such:
@@ -140,10 +164,10 @@ log's timer (in game) or Wowhead's "Time limit" could fill those later.
 ### Elite quests
 
 QuestieDB doesn't mark every elite quest. The importer also marks a quest elite (for groups of
-2) when its objectives can only be done by killing elites: every kill target elite, or every
-dropper of a needed item elite. Ceasing Operations is one: its key drops from an elite deep in
-the Venture Co. mine. The current build marks 497 quests this way, 403 of them outside
-dungeons.
+2) when one of its objectives can only be done by killing elites: an elite to kill, every NPC of
+a kill-any elite, or every dropper of a needed item elite. Ceasing Operations is one: its key
+drops from an elite deep in the Venture Co. mine. The current build marks 497 quests this way,
+403 of them outside dungeons.
 
 ### Race and class bits
 
@@ -173,6 +197,7 @@ built on `full_moon`). It never runs code.
 | `DropTables/itemDropCorrections.lua` | Manual drop % corrections |
 | `Zones/areaIdToUiMapId.lua` | Questie zone (AreaTable id) → UiMap id |
 | `Zones/dungeons.lua` | Dungeon areas and entrance locations |
+| `Zones/subZoneToParentZone.lua` | Sub-area → parent area: dungeon parts folded into their dungeon, wing ids, the zone of a terrain chunk's sub-area |
 | `Zones/instanceIdToAreaId.lua` | Instance map id → area id (zone names from `src/corrections/enum/zones.lua`), to match OpenMap's dungeon entrances |
 
 - **Drop priority:** manual correction, then Wowhead, then cmangos.
@@ -224,15 +249,16 @@ and one per dungeon the group finder lists that it lacks:
   its areas, so its quests and what is found inside go with the dungeon. The import report
   counts them (7 in the current build).
 - **Forever's own dungeons** (The Drowned City, Krol'dok Stronghold, Alcaz Prison, Blackmaw
-  Hold, Shaper's Terrace) are in OpenMap's instances (the group finder's) but not in
-  `dungeons.lua`, nor in `instanceIdToAreaId.lua`. Their area is the one QuestieDB's zone names
-  (`src/corrections/enum/zones.lua`) give the same name, ignoring case, punctuation and a
-  leading "The" ("Shaper's Terrace" is `THE_SHAPERS_TERRACE`; "Krol'dok Stronghold" is
-  `KROLDOK_STRONGHOLD`, not the outdoor `KROL_DOK_STRONGHOLD`), when exactly one does; QuestieDB
-  files their quests under it. A dungeon is added for it, with the group finder's name. The
-  import report lists the dungeons added and the instances whose area wasn't found (none in the
-  current build). Shaper's Terrace has no quests: QuestieDB files its one (Crystalline
-  Elements) under the zone outside.
+  Hold, The Shaper's Terrace) are in OpenMap's instances (the group finder's) and, since
+  QuestieDB 1.1.9, in `dungeons.lua`, but not in `instanceIdToAreaId.lua`. Their area is the
+  one QuestieDB's zone names (`src/corrections/enum/zones.lua`) give the same name, ignoring
+  case, punctuation and a leading "The" ("Shaper's Terrace" is `THE_SHAPERS_TERRACE`;
+  "Krol'dok Stronghold" is `KROLDOK_STRONGHOLD`, not the outdoor `KROL_DOK_STRONGHOLD`), when
+  exactly one does; QuestieDB files their quests under it. That matches OpenMap's entrance and
+  levels to the dungeon; one `dungeons.lua` lacks would be added, with the group finder's name
+  (none since 1.1.9). The import report lists the dungeons added and the instances whose area
+  wasn't found (none in the current build). The Shaper's Terrace has no quests: QuestieDB
+  files its one (Crystalline Elements) under the zone outside.
 - Entries the group finder doesn't list (the Deeprun Tram, the PvP halls, later expansions'
   dungeons) stay, without levels or a run: they are never offered or planned.
 
@@ -250,7 +276,8 @@ and one per dungeon the group finder lists that it lacks:
   five kills, and their levels. All rough guesses (`Heuristic`) for now. How long a run takes
   isn't data: it's the player's setting, an hour unless set (the player: "assume all dungeons
   take 1 hour by default, make it an input field"). The name there must match QuestieDB's; the
-  import report lists runs that match no dungeon.
+  import report lists runs that match no dungeon (QuestieDB 1.1.9 renamed Shaper's Terrace
+  The Shaper's Terrace, which left it without a run until the file followed).
 - **Wings run on their own** (Scarlet Monastery, Dire Maul, Blackrock Spire, Stratholme):
   QuestieDB has one dungeon, with everything inside in its areas (Scarlet Monastery's bosses'
   spawns are all `[796] = {{-1, -1}}`), but the wings are run on their own, and Scarlet
@@ -281,7 +308,7 @@ replace the dump's partial flight network.
 | File | Gives |
 |---|---|
 | `Data/Forever/FlightData.lua` | Every flight node and every direct path, with its length along the actual flight curve (`Source::OpenMap`) |
-| `Data/Forever/Places.lua` | Boats, zeppelins and airships, dock to dock, with a faction when one-sided. Docks have no height: where a zeppelin or airship is boarded comes from the client's geometry (`wgm terrain docks`, see pathfinding.md). Also dungeon entrances with their wings and level ranges (see [Dungeons](#dungeons)) |
+| `Data/Forever/Places.lua` | Boats, zeppelins and airships, dock to dock (a `faction` field OpenMap leaves unset: factions come from `data/forever/transport_factions.ron`, see below). Docks have no height: where a zeppelin or airship is boarded comes from the client's geometry (`wgm terrain docks`, see pathfinding.md). Also dungeon entrances with their wings and level ranges (see [Dungeons](#dungeons)) |
 | `SavedVariables/OpenMap.lua` (`--openmap-saved`) | Flight times OpenMap measured for direct legs you flew, keyed by node names |
 
 - **Cross-check:** the dump's recorded hops must all appear in OpenMap's network. The report
@@ -302,7 +329,8 @@ game, so they're easy to measure and correct.
   stands (Mulgore 39.2, 81.2). The outline is a rough guess **(verify)**. A measured run from
   Camp Narache to Bloodhoof matches the model within 5%.
 - **Thunder Bluff:** no outline; the enclosure is the whole zone, as the zone lookup decides it
-  (QuestieDB labels every spawn on the mesas Thunder Bluff). Exits are the bottoms of the two
+  (the terrain's area: the mesas and the ground at their feet, the elevators' bottoms too; the
+  hint cells from QuestieDB's spawns on the mesas reached them as well). Exits are the bottoms of the two
   elevators, pinned in game, with 20 s for the elevator **(verify)**. Travel precomputes a
   25-yard grid of the city for fast lookups.
 - **To add:** other mesas and walled areas as they come up.
@@ -338,17 +366,18 @@ trainer) **(verify in game)**.
 ## In-world portals
 
 `data/forever/portals.ron` (ours, committed) lists portals in the world anyone can step into:
-Rut'theran Village's up to Darnassus, and Darnassus' back down. The client's map data doesn't
-have them (where a portal leads is the server's), and neither does OpenMap, so without them
-the only way from Rut'theran's flight master up the tree was a straight line over the trunk
-(9 straight runs in the Night Elf Hunter 1-60). `wgm import` reads it (`--portals` for another
-file) and adds each direction as a transport of its own kind (`TransportKind::Portal`), its two
-spots turned from zone percentages into world positions; a portal whose zone map the dataset
-lacks is left out and reported. Stepping through costs `TravelParams::world_portal_seconds`,
-1 s of loading screen (timed in game), with no boat's wait. Guides say "Take the portal to
-Darnassus" (in RestedXP, `.goto` the portal, then `.zone`), and the map draws it as a jump.
-Spots pinned in game (2026-11-30): Rut'theran's portal at Teldrassil 55.9, 89.5 leaves you at
-Darnassus 30.7, 41.4; Darnassus' at 30.0, 41.4 leaves you at Teldrassil 55.9, 89.7.
+Rut'theran Village's up to Darnassus, and Darnassus' back down; and NPCs who teleport (below).
+The client's map data doesn't have them (where a portal leads is the server's), and neither does
+OpenMap, so without them the only way from Rut'theran's flight master up the tree was a straight
+line over the trunk (9 straight runs in the Night Elf Hunter 1-60). `wgm import` reads it
+(`--portals` for another file) and adds each direction as a transport of its own kind
+(`TransportKind::Portal`), its two spots turned from zone percentages into world positions; a
+portal whose zone map the dataset lacks is left out and reported. Stepping through costs
+`TravelParams::world_portal_seconds`, 1 s of loading screen (timed in game), with no boat's
+wait. Guides say "Take the portal to Darnassus" (in RestedXP, `.goto` the portal, then `.zone`),
+and the map draws it as a jump. Spots pinned in game (2026-11-30): Rut'theran's portal at
+Teldrassil 55.9, 89.5 leaves you at Darnassus 30.7, 41.4; Darnassus' at 30.0, 41.4 leaves you at
+Teldrassil 55.9, 89.7.
 
 With the portals, and real ways preferred over straight lines (pathfinding.md), the Night Elf
 Hunter 1-60 has no straight run left (9 before), takes a portal 13 times, and finishes in
@@ -358,6 +387,17 @@ nearby, it now takes two boats and the portal to Teldrassil's quests (17 minutes
 widening the level window to eastern Elwynn. Teldrassil was further away before only because
 of the straight line up the trunk; the choice is the planner's level-window rule (an in-level
 quest anywhere before one level above next door).
+
+The same file has NPCs who teleport whoever asks (`npc`, an `NpcId`; no portal to step into):
+Sanath Lim-yo, at the foot of the cliffs under Archmage Xylem's tower in Azshara, teleports you
+to the top, and Nyrill, where you arrive, back down (or jump: the graph has that). The player
+pointed them out on 2026-12-03 and pinned the arrivals in game: up at Azshara 26.3, 46.2, down
+at 28.1, 50.3, with Nyrill at 26.5, 46.3; Sanath's spot is QuestieDB's (28.1, 50.1). Without
+them, the Orc Rogue 1-60 ran in a straight line up to Xylem twice. `wgm import` keeps the NPCs
+portals name even when no quest needs them (Nyrill), for guides to name. Guides say "Talk to
+Sanath Lim-yo to be teleported to the top of Archmage Xylem's tower"; RestedXP points at the
+NPC, then completes the step on arriving (a `.goto` of the arrival with a radius, as its own
+guides write a teleport ahead), with `.target` for the NPC.
 
 ## Professions
 
@@ -370,15 +410,35 @@ minutes from 1) and found profession trainers by subtitle; see the git history f
 
 ## Observed objective counts
 
-`data/forever/objective_counts.ron` (ours, committed) holds objective counts the game
-reported in character snapshots, written by `wgm replan --save-counts`. `wgm import` applies
-them over the counts guessed from quest text, as `Source::Log`. Entries are keyed by the
-objective's index in the dataset; the import report lists any that no longer match an
-objective with a count, so a stale entry shows up instead of vanishing.
+`data/forever/objective_counts.ron` (ours, committed) holds objective counts read elsewhere:
+the game's, reported in character snapshots and written by `wgm replan --save-counts`
+(`Source::Log`, left out of the file), and Wowhead's quest tooltips (`source: Wowhead`: Witch
+Doctor Unbagwa's 10 Gorilla Fangs, which QuestieDB has neither a count nor text for). `wgm
+import` applies them over the counts guessed from quest text, with their source. Entries are
+keyed by the objective's index in the dataset; the import report lists any that no longer
+match an objective with a count, so a stale entry shows up instead of vanishing.
 
-## Wowhead (not yet)
+## Quest XP from elsewhere
 
-Wowhead could fill:
+`data/forever/quest_xp.ron` (ours, committed) holds the XP of quests QuestieDB has none for,
+read elsewhere: `Wowhead` for wowhead.com/forever, `Log` for the game's own. `wgm import`
+(`--quest-xp` for another file) applies each with its source; the import report lists any
+naming no quest. The XP is the base before the game's rounding, as QuestieDB's is: Wowhead's
+quest lists give it, its quest pages the rounded XP (The Lessons of Ta'zo's 155 shows as 160;
+the player: "The Lessons of Ta'zo gives 160 xp according to wowhead").
+
+So far the librarians' books, read from saved Wowhead pages of the NPCs who end them (each
+page's "Ends" list, with each quest's XP): Owen Thadd (Horde) and Garion Wendell (Alliance) for
+155 XP at quest level 20, 275 at 35 and 390 at 45; Jennea Cannon (Alliance) and Oran
+Snakewrithe (Horde) for 660 at 60. Pages ending the same books agree: 38 books. From the same
+pages, Forever's Crest of Lordaeron (2600). Every quest on those pages that QuestieDB has XP for
+has the same XP there, so the pages and QuestieDB agree where both have it.
+
+## Wowhead
+
+Read by hand so far: quest XP from saved NPC pages ([Quest XP from
+elsewhere](#quest-xp-from-elsewhere)) and one objective count from the tooltip. Wowhead could
+fill:
 
 - objective counts;
 - drop rates with sample counts;
@@ -386,9 +446,11 @@ Wowhead could fill:
 
 Automated crawling is not an option. Use these two methods, in this order:
 
-1. **Tooltip check.** Wowhead's tooltip endpoint (the JSON its tooltip script loads) is
-   lightweight. **(verify)** which fields it has for Forever quests: objectives, rewards. If
-   it covers what we need, query it gently, with a cache and a rate limit.
+1. **Tooltip check.** Wowhead's tooltip endpoint (the JSON its tooltip script loads,
+   `nether.wowhead.com/forever/tooltip/quest/<id>`) is lightweight. For Forever quests it has
+   the requirements with their counts ("Gorilla Fang x 10"), but no XP or rewards (checked by
+   hand on Stranglethorn Fever, 2026-12-03). If we automate it, query it gently, with a cache
+   and a rate limit.
 2. **Saved-page workflow**, as in `gathermate2_data_wowhead`:
    1. The importer writes the list of pages it needs.
    2. `watch` mode opens each URL in the browser and waits.
@@ -422,11 +484,14 @@ rates have no sample sizes.
 `wgm import` prints two reports.
 
 - **Import report:**
-  - quests skipped (repeatable, unplayable or from events), and quests without XP;
+  - quests skipped (repeatable, unplayable, from events, or hidden by Questie's blacklist or
+    `hidden_quests.ron`), steps of another quest kept, and quests without XP;
   - how each objective count was found;
   - spawns placed, placed at dungeon entrances, or unplaced, with the zones that couldn't be
     placed;
-  - zone hints, and how often `Dataset::zone_at` finds QuestieDB's zone for held-out spawns
+  - zone hints, and how often `Dataset::zone_at` finds QuestieDB's zone for held-out spawns,
+    with the commonest disagreements; with `--client`, the terrain's zones: how often they
+    agree with QuestieDB's, the areas no zone map owns, and the zones no chunk is (indoors)
     (see [data-model.md](data-model.md#which-zone-a-position-is-in));
   - guessed drop rates;
   - flight masters matched to flight nodes.
@@ -490,14 +555,27 @@ dataset's 51 zone maps; battlegrounds and Darkspear Islands go unused).
 Blizzard's Legal FAQ allows fan sites to use its images "within certain limits": home,
 non-commercial and personal use, with all copyright notices kept, the content not altered,
 and a licence Blizzard may revoke at any time. So the art is credited ("Map art © Blizzard
-Entertainment") wherever it is shown, shown as it is (only converted to JPEG), and the site
-stays non-commercial. If Blizzard asks, the art goes; the map works without it.
+Entertainment") wherever it is shown, and the site stays non-commercial. If Blizzard asks,
+the art goes; the map works without it.
+
+"Not altered" is about misusing the art, such as making offensive images from it; joining the
+zone maps into one continent map for the guide, faded into each other and credited, is fine
+(the player's reading, 2026-12-03). So the continent maps below may be hosted like the zone
+maps.
+
+The page's icon is the game's too: the spyglass (`Interface/Icons/INV_Misc_Spyglass_03`) on
+the addon's minimap button (the player: "Can we make the addon icon also be the website
+favicon?"). `wgm web-data --client <install>` cuts it from the client, its frame trimmed as
+the button trims it, to `crates/web/data/favicon.png` (64 × 64, not committed), and the
+page's footer credits it with the maps ("Icon and map art © Blizzard Entertainment").
+Without `--client` an icon already there is kept, or a blank one written for the build.
 
 ### Continent maps
 
 The aim is one map per continent behind the web map, rather than each zone's art on its own.
-`wgm stitch-maps --dataset out/dataset.ron` lays every zone's art out where the zone lies:
-one layered Photoshop file per continent (`out/continents/kalimdor.psd`,
+The hosted ones are composed by program ([below](#composed-by-program-wgm-compose-maps)); by
+hand instead, `wgm stitch-maps --dataset out/dataset.ron` lays every zone's art out where the
+zone lies: one layered Photoshop file per continent (`out/continents/kalimdor.psd`,
 `eastern-kingdoms.psd`), to fade and merge by hand in Photopea and export as one image.
 Zephras has a single zone and nothing to stitch.
 
@@ -521,9 +599,95 @@ Zephras has a single zone and nothing to stitch.
   and in place.
 - **Hand work kept:** the command stops if a continent's PSD is already in the folder, as it
   may hold merging done by hand; `--overwrite` replaces it.
-- **Not built yet:** the web map drawing the finished images.
-- **Hosting:** a merged map changes the art (faded and joined), which goes further than the
-  JPEG conversion above.
+- **On the web map:** `wgm web-data --continent out/continents/kalimdor.psd` reads the
+  merged image the PSD was saved with (Photopea saves one, with its transparency), or an image
+  exported from the whole canvas, and places it by the `.ron` beside it.
+  - It is written as `maps/continent-<map id>-<hash>.jpg` (quality 82; Kalimdor 5.9 MB),
+    its transparent parts filled with the map's background under art (`#1b1a16`), and listed
+    with its corners in `maps/continents.json`.
+  - The guide map draws it under everything on its continent, instead of the zones' own art
+    and outlines.
+  - Without `--dataset`, web-data writes only the continent art and leaves the datasets as
+    they are (the testers' carries the navigation graphs); `--maps` needs `--dataset`.
+- **Hosting:** fine, credited as above: joining the maps isn't the altering the terms mean.
+
+#### Composed by program (`wgm compose-maps`)
+
+Our own continent maps, with none of OpenMap's assets: `wgm compose-maps --dataset
+out/dataset.ron --client <install> --questie <QuestieDB dir>` composes the `zones/` art over
+the client's terrain into one image per continent, with the `.ron` that places it
+(`out/composed/kalimdor.png` and `eastern-kingdoms.png`), for `wgm web-data --continent`.
+About 15 seconds for both. At 0.3 pixels a yard (`--scale`) with 1200 yards of sea round the
+zones (`--margin`), Kalimdor is 4857 × 7412 pixels (5.6 MB as the web's JPEG) and the Eastern
+Kingdoms 3778 × 6499 (4.3 MB). `--owners` also writes whose land each pixel is
+(`<continent>-owners.png`). The code is `crates/cli/src/compose_maps.rs`.
+
+- **Whose land:** every terrain chunk names its area, and QuestieDB's `areaIdToUiMapId` gives
+  its zone map (through `subZoneToParentZone` for areas it lacks). The owners are blurred over
+  45 yards, so neighbouring zones' art fades into each other along their real border, not
+  along the maps' rectangles.
+- **Frames:** a zone map's burnt paper edge never shows, and its art fades in over a band
+  whose start wobbles with noise, so no straight frame lines show. Where a zone's own map
+  stops, or on land nobody owns, the other maps that show the spot fill in, the one deepest
+  inside its frame foremost. A city is drawn from its zone's map where that reaches, else from
+  its own (Orgrimmar, north of Durotar's frame, shows its city plan).
+- **The sea:** the continent's commonest liquid (1250 on both). The zone maps' own sea is kept
+  to 80 yards off the coasts and gone by 220. Past that the sea is painted:
+  - its colour the maps' own sea 100 to 500 yards off the coasts, carried outward;
+  - in large blotches, bluer near the coasts and warmer farther out;
+  - on mottled, grainy paper, with wave strokes along the coasts.
+
+  Flat dry ground at exactly 0 counts as sea: the world's last tiles have a dry band along
+  their outer edge.
+- **Land no map shows** is painted in the colours of the maps round it, shaded by the
+  terrain's heights (lit from the north west, 35° up). So far that's the land with no area
+  south of Mount Hyjal, the Gates of Ahn'Qiraj south of Silithus's map, and in the Eastern
+  Kingdoms the areas no zone map has (17065, 17066, 408, 16757 and a few small ones).
+- **Left:** the image's rectangle still ends hard against the page; painted land is plainer
+  than the art; Winterspring's purple sea tints the painted sea off its coast. On the
+  testers' site since 2026-12-03: these are the continent maps the web map hosts.
+
+#### OpenMap's world tiles (trial, closed)
+
+Closed 2026-12-03: our composed maps (above) are hosted instead, so this stays a local trial.
+
+The OpenMap addon already draws every zone's map onto the world map with the edges blended,
+and ships it baked: `Media/Textures/Forever/MapZones/<i>_<j>.blp`, 223 tiles of 512 pixels
+(BLP2, DXT5), laid out in `Data/Forever/ZoneArt.lua`. `wgm openmap-tiles --openmap <OpenMap
+dir> --dataset out/dataset.ron` (`--maps zones` for the zone art) stitches them into one image
+per continent with the `.ron` that places it (`out/openmap/kalimdor.png` and
+`eastern-kingdoms.png`), ready for `wgm web-data --continent`. Tried 2026-12-03 on the local
+dev site only.
+
+- **Placement:** 16 pixels a world map unit; tile (i, j) covers 510 / 16 units from i and j
+  times that across and down the world map's art (1002 × 668 units), its edge pixel on each
+  side repeating its neighbours'. The world map's place on each continent is the classic
+  clients' (HereBeDragons' table, and the dump's map 947 corners agree). Laid over our own
+  stitched zones, roads and names line up to a few yards.
+- **Size:** Kalimdor 5100 × 8670 pixels (0.357 a yard), the Eastern Kingdoms 4590 × 8160; as
+  web JPEGs 6.8 and 5.6 MB.
+- **What the tiles hold:** Blizzard's zone art as OpenMap's map draws it, with Quel'Thalas
+  and Gilneas drawn in from Blizzard's other maps, and Santiago Reyes's paintings of the gaps
+  between zones (`MapGapFill/`, baked in: Stitch.lua's "the baked tiles have them in"). Not
+  the sea, and not the cities: each city's map rectangle is left open (a black hole round
+  Orgrimmar once made a JPEG), and the zones' banners for Thunder Bluff and Undercity are cut
+  out.
+- **What's painted round them,** in OpenMap's own layers (`Map/Stitch.lua`), from its
+  textures: the sea (its colour `SEA`, the world's and continent's colour fields
+  `MapSeaField/` faded at their edges by `MapFeatherWide`, the crackled paper `MapSeaDark` and
+  `MapSeaLight`, the coastal wave strokes `MapHatch` through `MapCoast/`), the land's colour
+  field (`MapLand/`, tinted and greyed a little as OpenMap does) and the blank paper on land no
+  zone covers (`MapPaper` through `MapGapLand/`, `ns.MapGaps`). Where the tiles leave a hole,
+  each zone's own map from `zones/` fills the land (larger zones lower, only its outermost
+  edge faded, without its banner for a city: `MapBannerHole/`), then each city's own map cut
+  down to the city (`MapCityMask/`, `ns.MapCityCuts`). Over everything, the zones' banners for
+  the cities (`MapBanner/`, `ns.MapBanners`), as OpenMap draws them at every zoom.
+- **Permission:** the art is Blizzard's, the compositing and the textures it's painted with
+  are OpenMap's tools' work (`tools/map-preview/`, not shipped in the addon; the addon's
+  `Media/Textures/Forever/NOTICE.md` says where each comes from), and the gap paintings are
+  Santiago Reyes's, which he lets OpenMap use. Hosting it would have needed OpenMap's
+  author's permission, and through them Santiago Reyes's; the files stay in the ignored `out/`
+  folder.
 
 ## Licensing
 
@@ -545,8 +709,9 @@ OpenMap's code and data tables are **MIT**, which is compatible with GPL-3.0. A 
 dataset that includes its flight data must carry OpenMap's copyright notice and MIT licence
 text. The licence is committed verbatim in `licenses/OpenMap-MIT.txt`; `wgm import --openmap`
 puts it in the dataset's `meta.notices`, and the web app ships it next to the page and links
-it from the footer. Its map textures are Blizzard's, and we don't use them; the zone map art
-comes from the `zones/` images (above).
+it from the footer. Its map textures are Blizzard's (and one set a player's), and we don't host
+them; the zone map art comes from the `zones/` images (above), `wgm compose-maps` uses none of
+OpenMap's, and `wgm openmap-tiles` reads OpenMap's only locally, for a trial since closed (above).
 
 Wowhead content: ship only derived numbers (XP, drop rates), never page content.
 **(verify)** that this is acceptable to Wowhead before the first public release.

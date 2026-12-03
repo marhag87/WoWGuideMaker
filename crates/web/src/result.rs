@@ -433,9 +433,10 @@ pub fn guide_tab(props: &GuideTabProps) -> Html {
 pub struct StepsProps {
     pub guide: Rc<Output>,
     pub set_skip: Callback<(QuestId, bool)>,
-    pub busy: bool,
-    /// Zone maps with art.
-    pub art: Rc<BTreeSet<u32>>,
+    /// The quests skipped now: their steps' buttons say so, until Plan leaves them out.
+    pub skipped: BTreeSet<QuestId>,
+    /// The map art there is.
+    pub art: Rc<web::planning::Art>,
     /// The step to start on: the one last picked, kept while the tab is closed.
     pub start: usize,
     /// Told each step picked.
@@ -450,7 +451,7 @@ impl PartialEq for StepsProps {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.guide, &other.guide)
             && self.set_skip == other.set_skip
-            && self.busy == other.busy
+            && self.skipped == other.skipped
             && Rc::ptr_eq(&self.art, &other.art)
             && self.start == other.start
             && self.on_step == other.on_step
@@ -584,7 +585,8 @@ struct StepRowProps {
     /// Whose levels the headers show: a character of the group, or `None` for the group's.
     member: Option<usize>,
     selected: bool,
-    busy: bool,
+    /// Its quest is skipped now, waiting for Plan.
+    skipped: bool,
     pick: Callback<usize>,
     hover: Callback<Option<usize>>,
     set_skip: Callback<(QuestId, bool)>,
@@ -599,7 +601,7 @@ impl PartialEq for StepRowProps {
             && self.previous == other.previous
             && self.member == other.member
             && self.selected == other.selected
-            && self.busy == other.busy
+            && self.skipped == other.skipped
             && self.pick == other.pick
             && self.hover == other.hover
             && self.set_skip == other.set_skip
@@ -647,17 +649,26 @@ fn step_row(props: &StepRowProps) -> Html {
                     <span class="place">{ &row.place }</span>
                     { row.quest.map(|id| {
                         let set_skip = props.set_skip.clone();
+                        let skipped = props.skipped;
+                        // Skipping waits for Plan, as on the Plan tab, which counts it; a second
+                        // click takes it back.
+                        let title = if skipped {
+                            "Skipped: left out when you plan again. Click to take it back"
+                        } else {
+                            "Never plan this quest (not available, or not wanted): left out when you plan again"
+                        };
                         html! {
                             <span class="step-actions">
                                 // The quest on Wowhead (the player: "Add the wowhead link").
                                 { crate::inputs::wowhead_link(id, &format!("Quest {}", id.0)) }
-                                <button class="skip" data-quest={id.0.to_string()} disabled={props.busy}
-                                    title="Never plan this quest (not available, or not wanted) and re-plan"
+                                <button class={classes!("skip", skipped.then_some("skipped"))}
+                                    data-quest={id.0.to_string()} aria-pressed={skipped.to_string()}
+                                    title={title}
                                     onclick={Callback::from(move |event: MouseEvent| {
                                         event.stop_propagation();
-                                        set_skip.emit((id, true));
+                                        set_skip.emit((id, !skipped));
                                     })}>
-                                    { "Skip" }
+                                    { if skipped { "Skipped" } else { "Skip" } }
                                 </button>
                             </span>
                         }
@@ -687,7 +698,7 @@ fn step_row(props: &StepRowProps) -> Html {
 pub fn steps_view(props: &StepsProps) -> Html {
     let guide = &props.guide;
     let set_skip = &props.set_skip;
-    let busy = props.busy;
+    let skipped = &props.skipped;
     // Following the list (the default): the map shows the step picked and the next few. Or
     // the whole route.
     let follow = use_state(|| true);
@@ -958,7 +969,9 @@ pub fn steps_view(props: &StepsProps) -> Html {
                             html! {
                                 <StepRow key={row.number} guide={guide.clone()} {index} {previous}
                                     member={*member}
-                                    selected={current == row.number} {busy} pick={pick.clone()}
+                                    selected={current == row.number}
+                                    skipped={row.quest.is_some_and(|id| skipped.contains(&id))}
+                                    pick={pick.clone()}
                                     hover={hover.clone()} set_skip={set_skip.clone()} />
                             }
                         }) }

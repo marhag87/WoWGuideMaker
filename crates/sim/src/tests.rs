@@ -152,6 +152,56 @@ fn kills_count_for_overlapping_objectives() -> TestResult {
 }
 
 #[test]
+fn a_quests_step_is_offered_while_it_is_taken_and_comes_before_its_work() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(BROOKMERE, 6));
+    let mut state = sim.start();
+    let (horror, morwen) = (q(90038), q(90039));
+    // Hedge Witch Morwen's quest is a step of the magistrate's: offered only while it is in
+    // the log, as Witch Doctor Unbagwa's is while Fin Fizracket's is.
+    assert_eq!(
+        sim.step(&mut state, &Step::Accept(morwen)),
+        Err(StepError::ParentNotActive {
+            quest: morwen,
+            parent: horror
+        })
+    );
+    sim.step(&mut state, &Step::Accept(horror))?;
+    assert_eq!(sim.pending_steps(&state, horror), [morwen]);
+    // Nor is it hunted on the way to her, right beside where it comes.
+    let to_her = sim.step(
+        &mut state,
+        &Step::GoTo(Position::new(MapId(0), 1500.0, 560.0)),
+    )?;
+    assert!(
+        to_her
+            .en_route
+            .iter()
+            .all(|kills| kills.npc != NpcId(90133)),
+        "{:?}",
+        to_her.en_route
+    );
+    // The Marsh Horror only comes once she has the scales.
+    let waits = Err(StepError::StepPending {
+        quest: horror,
+        step: morwen,
+    });
+    assert_eq!(sim.step(&mut state, &Step::Complete(horror)), waits);
+    assert_eq!(sim.step(&mut state, &Step::TurnIn(horror)), waits);
+    sim.step(&mut state, &Step::Accept(morwen))?;
+    sim.step(&mut state, &Step::Complete(morwen))?;
+    let handed = sim.step(&mut state, &Step::TurnIn(morwen))?;
+    assert_eq!(handed.xp_gained, 0, "a step's XP isn't guessed");
+    assert_eq!(world.quest_xp(morwen), (0, false));
+    assert!(sim.pending_steps(&state, horror).is_empty());
+    sim.step(&mut state, &Step::Complete(horror))?;
+    let report = sim.step(&mut state, &Step::TurnIn(horror))?;
+    assert!(report.xp_gained > 0);
+    Ok(())
+}
+
+#[test]
 fn incomplete_quests_cant_be_turned_in() -> TestResult {
     let data = thornvale();
     let world = World::new(&data);
@@ -727,6 +777,64 @@ fn spread_out_mobs_are_hunted_camp_by_camp() -> TestResult {
     assert_eq!(report.waypoints.len(), 4, "{:?}", report.waypoints);
     // Waiting at one pair would take 3 respawns of 60 s at least; roaming is quicker.
     assert!(report.seconds < 8.0 * 60.0, "{}", report.seconds);
+    Ok(())
+}
+
+#[test]
+fn a_named_mob_roaming_between_spots_is_looked_for_round_them() -> TestResult {
+    // Mysterious Plans' Folded Plans carried by Bandit Captain Vex alone, as Owatanka's
+    // Tailspike: one of him, at any of three spots (the player: "Owatanka can spawn in many
+    // places").
+    let run = |spawns: Vec<Position>| -> Result<crate::StepReport, Box<dyn std::error::Error>> {
+        let mut data = thornvale();
+        let vex = data.npcs.get_mut(&NpcId(90125)).ok_or("Vex")?;
+        vex.spawns = spawns;
+        let plans = data
+            .items
+            .get_mut(&model::ItemId(90308))
+            .ok_or("Folded Plans")?;
+        plans.sources = vec![model::ItemSource::Drop {
+            npc: NpcId(90125),
+            chance: model::Sourced::new(
+                model::DropChance {
+                    chance: 1.0,
+                    samples: None,
+                },
+                model::Source::Fixture,
+            ),
+        }];
+        let world = World::new(&data);
+        let sim = simulator(&world, settings(BROOKMERE, 7));
+        let mut state = sim.start();
+        Ok(sim.step(&mut state, &Step::Accept(q(90019)))?)
+    };
+    let mine = Position::new(MapId(0), 100.0, 150.0);
+    let alone = run(vec![mine])?;
+    assert!(alone.waypoints.is_empty());
+    let spots = vec![
+        Position::new(MapId(0), 60.0, 450.0),
+        mine,
+        Position::new(MapId(0), 105.0, 160.0),
+        Position::new(MapId(0), 20.0, 0.0),
+    ];
+    let roaming = run(spots)?;
+    // From Brookmere: the nearest first, then the nearest not seen yet; the two a few yards
+    // apart are one.
+    assert_eq!(
+        roaming.waypoints,
+        vec![
+            mine,
+            Position::new(MapId(0), 20.0, 0.0),
+            Position::new(MapId(0), 60.0, 450.0),
+        ]
+    );
+    assert_eq!(roaming.areas.len(), 3);
+    assert_eq!(roaming.kills, 1);
+    // Looking round takes longer than walking up to one waiting at the nearest spot: on
+    // average, two thirds of the 170 yards to the next spot and a third of the 452 to the
+    // last.
+    let extra = roaming.seconds - alone.seconds;
+    assert!((20.0..60.0).contains(&extra), "{extra}");
     Ok(())
 }
 
@@ -1781,4 +1889,47 @@ fn whats_only_inside_a_dungeon_is_done_on_a_run_not_at_its_entrance() -> TestRes
         Err(StepError::UnknownDungeon(model::DungeonId(1)))
     );
     Ok(())
+}
+
+/// Grinding where no quest is left: the kobolds' camp near the abbey to the next level, then
+/// nothing more to do there.
+#[test]
+fn grinding_reaches_the_level() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 3));
+    let mut state = sim.start();
+    let candidates = sim.grind_candidates(&state, 4);
+    let mobs: Vec<NpcId> = candidates.iter().map(|(npc, _)| *npc).collect();
+    // Young Wolves (1-2) and Kobold Laborers (3-4) give XP at 3; Murk Fins (4-5) are above
+    // the character.
+    assert!(mobs.contains(&NpcId(90120)), "{candidates:?}");
+    assert!(mobs.contains(&NpcId(90121)), "{candidates:?}");
+    assert!(!mobs.contains(&NpcId(90122)), "{candidates:?}");
+    let report = sim.step(&mut state, &Step::Grind(NpcId(90121), 4))?;
+    assert_eq!(state.main().level, 4);
+    assert!(report.seconds > 60.0, "{}", report.seconds);
+    assert!(report.hunted.iter().any(|(npc, _)| *npc == NpcId(90121)));
+    assert!(!report.areas.is_empty(), "the camp, for guides");
+    let again = sim.step(&mut state, &Step::Grind(NpcId(90121), 4))?;
+    assert_eq!(again.seconds, 0.0);
+    Ok(())
+}
+
+/// Gray mobs give no XP: never a camp to grind at, and a grind there fails.
+#[test]
+fn gray_mobs_are_not_ground() {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 10));
+    let mut state = sim.start();
+    assert!(
+        sim.grind_candidates(&state, 11)
+            .iter()
+            .all(|(npc, _)| *npc != NpcId(90120))
+    );
+    assert_eq!(
+        sim.step(&mut state, &Step::Grind(NpcId(90120), 11)),
+        Err(StepError::NoXp(NpcId(90120)))
+    );
 }

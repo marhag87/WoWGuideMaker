@@ -251,6 +251,7 @@ fn content_type(key: &str) -> &'static str {
         Some("json") => "application/json",
         Some("cbor") => "application/cbor",
         Some("jpg") => "image/jpeg",
+        Some("png") => "image/png",
         Some("zip") => "application/zip",
         Some("txt" | "ron") => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
@@ -445,6 +446,7 @@ mod tests {
         assert_eq!(content_type("web-1.wasm"), "application/wasm");
         assert_eq!(content_type("index.html"), "text/html; charset=utf-8");
         assert_eq!(content_type("maps-2/1411.jpg"), "image/jpeg");
+        assert_eq!(content_type("favicon-3.png"), "image/png");
         assert!(compressible("dataset-1.cbor"));
         assert!(!compressible("maps-2/1411.jpg"));
         assert!(!compressible("WoWGuideMaker-v1-1.zip"));

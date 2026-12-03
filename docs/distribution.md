@@ -33,13 +33,15 @@ to `/index.html` **(verify)**. Every file sits at the bucket's root, as the page
 | The planning worker | `worker-<release>.js`, `worker-<release>_bg.wasm` | kept |
 | The worker's dataset | `dataset-<hash>.cbor` | kept |
 | The page's dataset | `page-<hash>.cbor` | kept |
-| Zone map art | `maps-<hash>/` | kept |
+| Map art: the zones, the continents and their lists | `maps-<hash>/` | kept |
+| The page's icon | `favicon-<hash>.png` (Trunk's name) | kept |
 | The addon | `WoWGuideMaker-v<version>-<hash>.zip` | kept |
 
 - `<hash>` is a hash of the file's content (FNV-1a), so a file that didn't change keeps its
   name, and browsers keep their copy, from one release to the next.
 - The release id (12 hex digits) is a hash of the commit, any uncommitted changes
-  (`--allow-dirty`; refused otherwise) and every file's hash.
+  (`--allow-dirty`; refused otherwise) and the hashes of the two datasets, the map art and the
+  addon (the code follows from the commit).
 - The page is built knowing these names: `wgm release` runs `trunk build --release` with
   `WGM_RELEASE_ID`, `WGM_DATASET_FILE`, `WGM_PAGE_FILE`, `WGM_MAPS_DIR`, `WGM_ADDON_FILE` and
   `WGM_ADDON_VERSION` set (`crates/web/build.rs`), then renames the files Trunk copied.
@@ -111,7 +113,7 @@ player and never written anywhere else:
   release once it all is.
 - **Headers:** content-named files `Cache-Control: public, max-age=31536000, immutable`, the
   three entry files `no-cache`; each its `Content-Type` (`application/wasm` for the wasm, so
-  browsers compile it as it streams in). Datasets, code and the map list go up gzipped with
+  browsers compile it as it streams in). Datasets, code, style and the map lists go up gzipped with
   `Content-Encoding: gzip`, which browsers undo by themselves. On r2.dev (first release,
   2026-12-01) the worker's dataset comes down as 39.6 MB instead of 82.2, the page's wasm as
   0.55 MB instead of 1.6, and the page plans from them.

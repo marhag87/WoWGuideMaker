@@ -98,7 +98,8 @@ below everyone who has them, as picking up does, made no difference to any plan.
   are left out while there's anything else to do. When nothing is left, the window widens
   one level at a time, up to `MAX_STRETCH` (4 above; red quests at 5 never), and narrows
   again at the next level-up. Starting zones need this: their first quests are level 2 to 4.
-  (Grinding isn't planned yet; it would be the alternative.)
+  When nothing is left anywhere, the route grinds to the next level
+  ([grinding as the fallback](#grinding-as-the-fallback)).
 - Quests whose difficulty is above the character's level count as less worth doing: their
   efficiency is multiplied by `above_level_factor` (0.8) per level above, when picking them
   up and when doing them. So the planner prefers same-level and lower quests and leaves
@@ -116,11 +117,11 @@ below everyone who has them, as picking up does, made no difference to any plan.
   reach 60, so a lower worth only moves them later. It moved the predicted time a few
   percent either way (alone 132:17, 127:22, 125:57; the pair 164:35 at 1, 168:29 at 0.7):
   the greedy route is sensitive to an early pick. Worth offering again once grinding is
-  planned, as the alternative to a quest.
+  an alternative to a quest (it is only the fallback so far).
 - Quests 10 or more levels below the character are left out: they give half XP on Forever,
   in a zone the character has left behind. Dropping this was compared on 2026-12-02 and
-  left out; grinding is to be the fallback when a route runs dry
-  ([the plan](#planned-grinding-as-the-fallback-not-built)).
+  left out; grinding is the fallback when a route runs dry
+  ([grinding as the fallback](#grinding-as-the-fallback)).
 - Dungeon quests only for a planned dungeon (see [Dungeons](#dungeons)): its block's quests,
   and before the block its quests and their chains within the level window; raid quests
   never.
@@ -128,6 +129,70 @@ below everyone who has them, as picking up does, made no difference to any plan.
   on alone too (`Some(true)`) or off for a group (`Some(false)`). The web page's "Group
   quests" box follows the group's size until it's clicked.
 - `skip` lists quests never to plan, for re-planning adjustments.
+
+### Travel costs
+
+`travel_cost` (`TravelCost`, `travel_cost.rs`) makes travel count for more than its time when
+quests and trips are judged by XP per second, everywhere the planner judges them (picking up,
+on the way, moving on). By default a step into another zone counts 2 minutes more, nothing
+else (see below); `TravelCost::none()` counts travel as its time alone. Simulated times don't
+change: only which quests look worth it, and so which the route takes; the improvement pass
+then orders those for the real time.
+
+- `factor`: every second travelled counts as this many.
+- `double_at`: long trips count for more than their time. A step's `t` seconds of travel
+  count `t × (1 + t / double_at)`, twice their time at `double_at`.
+- `zone_change`: a step that ends in another zone counts this many seconds more.
+- `ride`: each flight, boat or zeppelin counts this many seconds more.
+
+The player: "My intuition says that we are travelling too much." Compared on 2026-12-03 with
+`crates/planner/tests/travel_costs.rs`. It plans the six 1-60 plans in `plans/long/` (a solo
+character from each starting area) under each setting, with the navigation dataset, and writes
+`out/travel-costs.md`. Findings:
+
+- **The intuition is right about the predictions.** Travel is about half of every route's
+  predicted time (47-58%). A route changes zone 320 to 410 times, and nearly 9 in 10 of those
+  changes go back into a zone it was in before.
+- **Weighing travel more barely changes that.** Over the five plans that reached 60 then, the
+  mild settings did best:
+  - zone +2 minutes: 1.1% less time, 3.6% less travel, 10% fewer zone changes;
+  - long trips twice their time at 10 minutes: 0.4% less time, 6% less travel.
+
+  Each plan moved a few percent either way. A flight or boat at +1 minute, wider "nearby"
+  reaches and a lower bar for quests (45% of grinding, not 60%) made no gain.
+- **Stronger settings break routes.** Travel ×1.5 or ×2, long trips twice at 5 minutes, and
+  zone +5 minutes ran dry around level 30 on two or three plans each. Quests that no longer
+  look worth the trip are left, and with no grinding planned nothing else gives XP. Where they
+  did reach 60 they were 2-8% slower.
+- **Why:** with quests the only XP, a route has to do nearly every quest in its level window
+  (850 to 900 of them) to reach 60, so a cost on travel can only reorder them. Travel would
+  come down by trading far-off quests for grinding close by. That needs
+  [grinding as the fallback](#grinding-as-the-fallback) first (built since, the same day);
+  then this comparison is worth running again.
+- **The Orc Rogue 1-60 ran dry** then, stopping at level 31 after 38 hours (`NothingToDo`),
+  the first case for the grinding fallback (it reaches 60 since). Five of the settings got it
+  to 60, in 115 to 123 hours: which quests the route took before 30 decides whether it runs
+  dry.
+
+**The default: zone +2 minutes.** The player: "If we can cut the number of zone transfers and
+keep the same time it's still worth it in my eyes. Staying in a zone for longer feels better
+even if it's not faster". So the zone cost was compared again, at 1 to 4 minutes and with long
+trips at 10 minutes. Over the five plans that reach 60 with and without it:
+
+| Zone cost | Time | Zone changes |
+|---|---:|---:|
+| none | 585:34 | 1755 |
+| +1 min | +0.2% | −5% |
+| +2 min | −1.1% | −10% |
+| +3 min (the Undead Mage ran dry at 31: four plans) | +1.2% | −9% |
+| +4 min | +1.9% | −13% |
+
+At +2 minutes every plan reached what it did before (the Orc Rogue still runs dry at 31), and
+the route changes zone a tenth less often: Human Warrior 369 → 329 times, Undead Mage 412 →
+353. Each plan moved between −2.6% and +0.9% in time. +4 minutes cut a little more but cost
+time; adding long trips at 10 minutes to +2 cut zone changes further (−13% on the three plans
+it finished) but made two more plans run dry near 30, so it waits for grinding.
+Since 2026-12-03 the default is +2 minutes.
 
 ### Timed quests
 
@@ -138,6 +203,18 @@ training. Guides mark the accept step "(timed: 10 min, go straight there)".
 Re-planning from a snapshot can start with a timed quest already in the log. The planner
 deals with it first: it finishes the quest if the time left allows, and abandons it
 otherwise, so a clock that runs out can't block the rest of the plan.
+
+### Steps of a quest
+
+A step of another quest (`Quest::parent`: Witch Doctor Unbagwa's Stranglethorn Fever, whose
+Gorilla Fangs summon Mokk the Savage for Fin Fizracket's) is never offered on its own, nor as an
+errand. Working the quest it is a step of takes, works and hands in each step not handed in
+yet, then works the quest (`Planner::steps_first`): when the planner applies `Complete`, and in
+every trial that judges the quest, so it is weighed with its steps' time. Guides show the steps
+as quests of their own, before the quest's work.
+
+The improvement pass doesn't know they belong together: it can't drop a quest without its
+steps, nor a step without its quest, as either leaves a step the simulator refuses.
 
 ### Professions
 
@@ -209,14 +286,14 @@ Trainers are filtered by faction using QuestieDB's `friendlyToFaction`, stored o
 - **Speed:** a 1–10 route plans in 2 to 4 s natively, most of it the improvement pass; 1-60
   in about 3 minutes.
 - **Quality** is recorded in `plans/baseline.ron` and checked by
-  `crates/planner/tests/real_plans.rs` (see CLAUDE.md). The baseline now (on the dataset
-  without navigation graphs):
-  - Human Warrior: 2:21:55 with 39 quests, Northshire through Elwynn Forest (a few steps in
-    Stormwind and Westfall), training at 4, 6 and 8.
-  - Tauren Hunter: 2:57:55 with 30 quests, through Mulgore and Thunder Bluff, training at 4
-    and 6.
-  - Night Elf Priest: 2:37:42 with 36 quests, Shadowglen through Dolanaar, training at 5, 7
-    and 8.
+  `crates/planner/tests/real_plans.rs` (see CLAUDE.md). The baseline on 2026-12-03 (on the
+  dataset without navigation graphs):
+  - Human Warrior 1-10: 2:18:30 with 35 quests, training at 4, 6 and 8.
+  - Tauren Hunter 1-10: 2:55:52 with 29 quests, training at 4, 6 and 9.
+  - Night Elf Priest 1-10: 2:24:06 with 34 quests, training at 4, 7 and 8.
+  - Orc Rogue 1-6 and Tauren Druid 1-6: 43:22 and 47:13.
+  - The Tauren Druid and Orc Rogue together: 6-12 in 4:58:56, and 1-12 starting apart in
+    8:05:41 (see [groups.md](groups.md)).
   - All are slower than players manage (the Northshire reference route is too); the time
     model's defaults are still **(verify)**.
 
@@ -286,8 +363,9 @@ move" operator from the design below):
 - Repeat for up to `improve_passes` (3) passes.
 
 It fixes things like walking to the next village and back for turn-ins that could have been
-done before leaving. It saves 12 to 42 minutes on the 1–10 routes, and 10¾ hours on the
-Night Elf Hunter 1-60. Kept moves replay only from the moved step on.
+done before leaving. It saves about 16 to 21 minutes on the 1–10 routes (the baseline's
+`improved_by`), and 10¾ hours on the Night Elf Hunter 1-60. Kept moves replay only from the
+moved step on.
 
 **Late pickups, measured (Night Elf Hunter 1-60):** of the accepts the route could have taken
 at an earlier visit to the giver, 54 cost a trip of over a minute. Only 4 of those (10
@@ -297,8 +375,9 @@ picking quests up earlier has little left to gain on this route.
 
 ### Known limits
 
-- No grinding steps: a route with no quests left stops short (the plan:
-  [grinding as the fallback](#planned-grinding-as-the-fallback-not-built)). The hearthstone
+- Grinding only as the fallback, where no quest is left anywhere
+  ([grinding as the fallback](#grinding-as-the-fallback)), never instead of a far-off
+  quest, and one mob's camps at a time, not a camp of mixed mobs. The hearthstone
   is used for trips back to a hub (see [The hearthstone](#the-hearthstone)).
 - Flight paths are only got when the route passes or nears a flight master, never as a
   long trip of their own, even when one would pay off later.
@@ -447,7 +526,7 @@ snapshot.
 
 Not yet: improvement moves that add or drop a hearth (it moves like any step), choosing among
 the next trips with hearthing counted (only the chosen trip is tried with it), and grinding
-while it comes off cooldown (some guides say so), which needs grinding steps.
+while it comes off cooldown (some guides say so), which grinding steps could now do.
 
 ## Dungeons
 
@@ -579,7 +658,8 @@ warns about quests far from the main's level, "For now it should ignore level, b
 are high/low": 3 or more levels above ("3 levels above you"), or low enough to give less XP
 ("80% XP"), in the list (its chain's and follow-ups' once, "chain far from your level",
 each on hover) and in the guide's summary. The page's worker works the list out
-(`Request::choices_only`) whenever the dungeons or the characters change.
+(a request asking only for them, `Ask::Choices`) whenever the dungeons or the characters
+change.
 
 ### Scarlet Monastery, a wing at a time
 
@@ -602,60 +682,64 @@ chain goes through Razorfen Kraul, not planned.
 Quests given inside a dungeon are taken at the entrance, as nothing says where inside they are
 ("Quests inside is fine, we have no map access inside").
 
-## Planned: grinding as the fallback (not built)
+## Grinding as the fallback
 
 Agreed with the player on 2026-12-02 ("Keep the cutoff and lets plan to use grinding as a
-fallback if we can't find any suitable quests"); not started.
+fallback if we can't find any suitable quests"); built 2026-12-03.
 
 **Why.** With the cutoff for quests 10 or more levels below (see Filters), the Orc Rogue 1-60
-runs out of quests at level 31 and stops (`StopReason::NothingToDo`, 35:43 in). Dropping the
-cutoff was tried the same day: the Orc Rogue then reached 60 (115:10), but it was no answer.
-The other routes moved both ways: Night Elf Hunter 1-60 122:37 → 119:36, Human Warrior 1-60
-125:18 → 127:32, Tauren Hunter 1-60 111:49 → 111:45. The two real re-plans got slower: the
-Undead pair 27 → 37 27:28 → 28:08, and a tester's Night Elf Druid 42 → 46 8:05 → 8:41.
-Planning took 25–50% longer, and the plans 1-12 didn't change.
+ran out of quests at level 31 and stopped (`StopReason::NothingToDo`, 38 hours in). Dropping
+the cutoff was tried on 2026-12-02: the Orc Rogue then reached 60 (115:10), but it was no
+answer. The other routes moved both ways, the two real re-plans got slower and planning took
+25–50% longer.
 
-**When.** Only where the planner gives up today: nothing in the level window, even widened to
-`MAX_STRETCH`, and nothing anywhere for the new-area move ([`Planner::travel_on`]). Routes that
+**When.** Only where the planner gave up before: nothing in the level window, even widened to
+`MAX_STRETCH`, and nothing anywhere for the new-area move (`Planner::travel_on`). Routes that
 never run dry don't change. Grinding doesn't compete with the new-area move: that move judges
 one quest with the whole trip charged to it, so the first trip into a new zone would always
 lose to grinding, though it opens a dozen quests nearby.
 
-**Where.** Hostile normal (not elite) mobs from one level above gray to one above the group,
-whose spawns stand together in a camp, within reach. The camp with the most XP per hour, the
-trip there counted, is chosen; the few best by a quick estimate are simulated. Ties go to the
-lowest NPC id.
+**Where** (`Simulator::grind_candidates`, then `Planner::grind`). Hostile normal (not elite)
+mobs, friendly to no faction and offering no services, from one level above gray to one above
+the group's lowest character, with a camp of 3 or more spawns on this map. The mobs with the
+12 nearest camps are estimated (`kill_estimate`, the trip there counted); the 3 quickest are
+simulated, and the one with the most XP per second (the travel cost counted, as for quests)
+is chosen. Ties go to the lowest NPC id.
 
 **How long.** Until the lowest character reaches the next level, then the planner looks again:
 each level opens quests (min levels, the window).
 
-**Simulator.** A new step, `Grind(mob, level)`: kills at that mob's camps until everyone is at
-the level. It reuses what kill objectives have: the camp plan with waits for respawns
+**Simulator.** `Step::Grind(mob, level)` kills at that mob's camps until everyone is at the
+level. It reuses what kill objectives have: the camp plan with waits for respawns
 (`camp_plan`, `fight_many`), rested XP, XP shared by level, credit for kill objectives in the
-log, and the camps as work areas and targets for guides. Moved by the improvement pass, its
-kills follow from the levels; a grind with nothing left to do is dropped.
+log, and the camps as work areas and targets for guides. The kills come in rounds worked out
+from the XP still to go, as XP per kill falls with each level. A grind with nothing to do (the
+group is at the level) takes no time; one at a mob that gives someone no XP fails (`NoXp`).
+The improvement pass may move it; grinds that moves leave with nothing to do are dropped
+(`improve::drop_idle_grinds`).
 
 **Guides.**
 
-- **Web Steps & map and the Markdown guide:** "Grind to level 32: Jungle Stalker, Stranglethorn
-  Tiger — Stranglethorn Vale 40.2, 12.5", with the camp on the map and the step's time.
-- **RestedXP:** as its own Forever guides write it (`Alliance-1-13_Human.lua`). That is a loop
-  of `.goto` points around the camp (radius 30, the first with 0), then `.xp 5 >> Grind to
-  level 5` and `.mob Defias Thug`.
+- **Web Steps & map and the Markdown guide:** "Grind to level 32: **Torn Fin Muckdweller** —
+  Hillsbrad Foothills 28.2, 71.8", with the camp on the map and the step's time.
+- **RestedXP:** as its own Forever guides write it (`Alliance-1-13_Human.lua`): the camp's
+  `.goto` (a loop when the kills roam between camps), then `.xp 32 >>Grind to level 32` and
+  `.mob Torn Fin Muckdweller`.
 
-**Flagged.** `wgm plan` and `replan` warn with the level ("no quests left at 31"): as the first
-design said, it usually means quests are missing from the data. The Orc Rogue's 31 is the
-first case to look into.
+**Flagged.** `wgm plan` and `replan` warn with the level ("warning: no quests left at 31"):
+it usually means quests are missing from the data.
 
-**Checks.**
-
-- Thornvale fixture tests: the step in the simulator, the planner choosing it, and the export.
-- Browser tests for the new row.
-- The baseline, expected unchanged.
-- The same comparison: the four 1-60 plans (Night Elf Hunter, Human Warrior, Orc Rogue, Tauren
-  Hunter) and the two re-plans.
+**Result.** The Orc Rogue 1-60 now reaches 60 in 116:16 (nav dataset, zone cost +2 minutes).
+It grinds once, at 31: Torn Fin Muckdwellers in Hillsbrad Foothills to 32, about 10 minutes.
+That level is the case to look into for missing quests. The other plans don't run dry and
+don't change.
 
 ## Approach: level segments, not zones (milestone 5)
+
+Built so far: plain segments ([Long routes: segments](#long-routes-segments)), with the
+improvement pass's long moves over the whole route instead of the handoff mechanisms below,
+and the [grinding fallback](#grinding-as-the-fallback). The rest of this section and "Inside a
+segment" are design, not built.
 
 Forever quests send you all over the world, so planning zone by zone fails. Instead the route is
 split into **level segments**, e.g. 1–6, 6–10, 10–14 and so on. Shorter segments go where quests
@@ -663,7 +747,7 @@ are dense.
 
 - Each segment is planned over the **whole world**.
 - Segments are connected by the full simulator [`State`](simulation.md#state): position, bind
-  point, quest log with progress, items, gear, gold, flight paths.
+  point, quest log with progress, completed quests, training, flight paths.
 - A segment ends when its target level is reached.
 
 ### Handoff between segments
@@ -716,8 +800,8 @@ Each operator destroys part of the route and repairs it. Accept the result based
 | Area swap | Swap the order of two areas with overlapping levels |
 | Random removal | Remove k random quests, then re-insert by regret |
 
-Operator weights adapt to how often each operator succeeds, as in standard ALNS. Moves are
-evaluated in parallel with `rayon` on native.
+Operator weights adapt to how often each operator succeeds, as in standard ALNS. Moves could
+be evaluated in parallel on native.
 
 ## Output
 
@@ -754,7 +838,10 @@ guide without the game.
 - headers `#classic`, `#forever`, `<< Alliance` or `<< Horde`, `#group WoWGuideMaker`,
   `#subgroup` (the plan: "Paladin & Mage 27-37", so RestedXP lists its parts in a submenu of
   their own and shows the plan as the guide window's title; the parts' `#name`s keep the
-  version tag, as RestedXP tells guides apart by group and name only), `#name`, `#next`
+  version tag, as RestedXP tells guides apart by group and name only), `#name`,
+  `#displayname` (what RestedXP shows: the part's levels, tag and number, "27-31 5ce1b3a
+  (1/3)", in its header over the plan and in the plan's submenu, as RestedXP's own guides
+  have "1-6 Coldridge Valley"; the whole `#name` over the plan made three lines), `#next`
   (parts), `#version`;
 - one `step` per route step, with `.goto` and then `.accept id`, `.complete id,index`
   (one per objective), `.turnin id`, `.home`, `.hs`, `.trainer`, `.fp Crossroads` (a flight
@@ -779,17 +866,20 @@ guide without the game.
 - an item-started quest (a dropped map, a letter) says where the item comes from: `.collect
   item,1,quest >>Get Dirt-stained Map (from …)`, `.use item`, then `.accept`. The Markdown
   guide says "Get **Dirt-stained Map** (from …) and use it to accept …";
+- a book only handed in (`QuestTag::HandIn`, see data-sources.md) has nothing to accept: its
+  accept step is `.collect item,1 >>Pick up The Lessons of Ta'zo (from Mural of Ta'zo) to hand
+  in`, and the map marks it as work, not as a quest to accept;
 - flights and boat or zeppelin rides on the way (`StepReport::rides`; connecting flights are
   one) become steps before it: `.goto` the flight master and `.fly Thunder Bluff >>Fly from
-  Crossroads to Thunder Bluff`, or `.goto` the dock and `.zone Durotar >>Take the zeppelin
-  …`. Markdown and the web page show "Getting there: …" under the step;
+  Crossroads to Thunder Bluff`, or `.goto` the dock and `.zone 1411 >>Take the zeppelin
+  …` (Durotar's map number). Markdown and the web page show "Getting there: …" under the step;
 - a walk gets steps of its own before the step or ride it leads to where it passes from one
   place to another, each done on arrival: `.goto …,8 >>Take the elevator` where one is
   boarded (`StepReport::elevators`, from `travel::Network::ride`), and `.goto …,20 >>Out of
   Undercity into Tirisfal Glades` where it crosses into another zone (a city's gate, a pass)
-  and stays there for 60 yards, as `Dataset::zone_at` tells zones from spawns every 10 yards
-  along the trail (a way along a border wavers). A border within 40 yards of the walk's ends
-  or of an elevator gets none. Before a flight only the elevators: "Flying with flight master
+  and stays there for 60 yards, as `Dataset::zone_at` tells zones (the client's terrain areas
+  where the import read them, else spawns) every 10 yards along the trail (a way along a
+  border wavers). A border within 40 yards of the walk's ends or of an elevator gets none. Before a flight only the elevators: "Flying with flight master
   already has one" (the flight's own `.goto`). For a step at a camp, only the way there.
   The arrow alone points straight at the step, through walls: "I landed in undercity and was
   supposed to run to Brill, but since I just get an arrow … I didn't understand I should

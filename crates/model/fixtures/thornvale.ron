@@ -445,6 +445,45 @@
             prerequisites: (all_of: [90033]),
             provided_items: [90318],
         ),
+        (
+            // A book picked up from a lectern and handed in, nothing accepted: The Lessons of
+            // Ta'zo. After Laid to Rest, so plans of the fixture's first levels don't take it.
+            id: 90037,
+            name: "The Thornvale Chronicle",
+            level: 7,
+            min_level: 5,
+            xp: (value: 300, source: Fixture),
+            starts: [Object(90205)],
+            ends: [Npc(90101)],
+            prerequisites: (all_of: [90033]),
+            provided_items: [90319],
+            tags: [HandIn],
+        ),
+        // A beast only a summoner brings, for murloc scales, as Witch Doctor Unbagwa brings
+        // Mokk the Savage for Gorilla Fangs: the summoner's quest is a step of the
+        // magistrate's, offered while it is in the log and handed in before the heart drops.
+        (
+            id: 90038,
+            name: "The Marsh Horror",
+            level: 7,
+            min_level: 5,
+            xp: (value: 650, source: Fixture),
+            starts: [Npc(90107)],
+            ends: [Npc(90107)],
+            objectives: [Collect(item: 90320, count: (value: 1, source: Fixture))],
+        ),
+        (
+            id: 90039,
+            name: "The Marsh Horror",
+            level: 7,
+            min_level: 5,
+            // Repeatable steps have no XP in QuestieDB, and none is guessed.
+            xp: (value: 0, source: Heuristic),
+            starts: [Npc(90114)],
+            ends: [Npc(90114)],
+            objectives: [Collect(item: 90306, count: (value: 3, source: Fixture))],
+            parent: Some(90038),
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -649,6 +688,19 @@
             rank: Elite,
             spawns: [(map: 0, x: 200.0, y: 800.0)],
         ),
+        (
+            id: 90114,
+            name: "Hedge Witch Morwen",
+            level: (min: 12, max: 12),
+            spawns: [(map: 0, x: 1500.0, y: 560.0)],
+        ),
+        // Summoned by Hedge Witch Morwen: its spawn is where it comes.
+        (
+            id: 90133,
+            name: "The Marsh Horror",
+            level: (min: 7, max: 7),
+            spawns: [(map: 0, x: 1520.0, y: 580.0)],
+        ),
     ],
     objects: [
         (
@@ -687,6 +739,11 @@
             id: 90204,
             name: "Arcane Focus",
             spawns: [(map: 0, x: 720.0, y: 640.0)],
+        ),
+        (
+            id: 90205,
+            name: "Dusty Lectern",
+            spawns: [(map: 0, x: 430.0, y: 380.0)],
         ),
     ],
     items: [
@@ -777,6 +834,16 @@
             id: 90318,
             name: "Beacon Torch",
             sources: [],
+        ),
+        (
+            id: 90319,
+            name: "The Thornvale Chronicle",
+            sources: [Object(object: 90205, chance: (value: (chance: 1.0), source: Fixture))],
+        ),
+        (
+            id: 90320,
+            name: "Heart of the Marsh Horror",
+            sources: [Drop(npc: 90133, chance: (value: (chance: 1.0), source: Fixture))],
         ),
     ],
     taxi_nodes: [

@@ -1,12 +1,14 @@
 //! A minimal layered Photoshop file (PSD) writer: RGB, 8 bits a channel, one pixel layer per
 //! image with its own transparency, and the merged image every reader can show. Enough for
 //! Photopea, Photoshop, GIMP and Krita to open the layers where they were placed
-//! (`wgm stitch-maps`).
+//! (`wgm stitch-maps`). And a reader of the merged image alone, for a file merged by hand and
+//! saved again (`wgm web-data --continent`).
 //!
 //! Layout (Adobe's "Photoshop File Formats Specification"): the header, empty color mode data
 //! and image resources, the layer and mask section (layer records bottom to top, each with its
-//! Unicode name and locks, then each layer's channels), and the merged image. Channels are PackBits-compressed row by row
-//! (compression 1), which shrinks the transparency and the empty canvas to almost nothing.
+//! Unicode name and locks, then each layer's channels), and the merged image. Channels are
+//! PackBits-compressed row by row (compression 1), which shrinks the transparency and the empty
+//! canvas to almost nothing.
 
 use std::io::Result;
 use std::io::Write;
@@ -195,22 +197,129 @@ fn pack_bits(row: &[u8], out: &mut Vec<u8>) {
     flush(out, literal_start, row.len());
 }
 
-#[cfg(test)]
-pub(crate) fn unpack_bits(mut data: &[u8], out: &mut Vec<u8>) {
+/// Undo [`pack_bits`] onto the end of `out`.
+fn unpack_bits(mut data: &[u8], out: &mut Vec<u8>) -> std::result::Result<(), String> {
+    let short = || "a compressed row ends early".to_string();
     while let Some((&header, rest)) = data.split_first() {
         let header = header as i8;
         if header >= 0 {
             let count = header as usize + 1;
-            out.extend_from_slice(&rest[..count]);
+            out.extend_from_slice(rest.get(..count).ok_or_else(short)?);
             data = &rest[count..];
         } else if header > -128 {
-            let count = (1 - header as i16) as usize;
-            out.extend(std::iter::repeat_n(rest[0], count));
+            let count = (1 - i16::from(header)) as usize;
+            out.extend(std::iter::repeat_n(*rest.first().ok_or_else(short)?, count));
             data = &rest[1..];
         } else {
             data = rest;
         }
     }
+    Ok(())
+}
+
+/// Reads a file's bytes in order, big-endian as PSD stores them.
+struct Bytes<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Bytes<'a> {
+    fn take(&mut self, count: usize) -> std::result::Result<&'a [u8], String> {
+        let end = self
+            .at
+            .checked_add(count)
+            .filter(|&end| end <= self.data.len())
+            .ok_or("the file ends early")?;
+        let slice = &self.data[self.at..end];
+        self.at = end;
+        Ok(slice)
+    }
+
+    fn u16(&mut self) -> std::result::Result<u16, String> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+    }
+
+    fn u32(&mut self) -> std::result::Result<u32, String> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// A section given by its length.
+    fn skip_section(&mut self) -> std::result::Result<(), String> {
+        let length = self.u32()? as usize;
+        self.take(length).map(|_| ())
+    }
+}
+
+/// The merged image of a PSD saved in 8-bit RGB (raw or PackBits), as RGBA; the layers aren't
+/// read. A fourth channel is the transparency: Photopea and Photoshop save one when the canvas
+/// has transparent parts. Without one the image is opaque.
+pub fn read_merged(data: &[u8]) -> std::result::Result<RgbaImage, String> {
+    let mut bytes = Bytes { data, at: 0 };
+    if bytes.take(4)? != b"8BPS" {
+        return Err("not a Photoshop file".into());
+    }
+    if bytes.u16()? != 1 {
+        return Err("a large document (PSB): only PSD is read".into());
+    }
+    bytes.take(6)?;
+    let channels = usize::from(bytes.u16()?);
+    let height = bytes.u32()?;
+    let width = bytes.u32()?;
+    let depth = bytes.u16()?;
+    let mode = bytes.u16()?;
+    if depth != 8 || mode != 3 || channels < 3 {
+        return Err(format!(
+            "{channels} channels of {depth} bits in color mode {mode}: only 8-bit RGB is read"
+        ));
+    }
+    // Color mode data, image resources, layers and masks.
+    for _ in 0..3 {
+        bytes.skip_section()?;
+    }
+    let (columns, rows) = (width as usize, height as usize);
+    let kept = channels.min(4);
+    let mut planes: Vec<Vec<u8>> = Vec::new();
+    match bytes.u16()? {
+        0 => {
+            for _ in 0..kept {
+                planes.push(bytes.take(columns * rows)?.to_vec());
+            }
+        }
+        1 => {
+            let counts = (0..channels * rows)
+                .map(|_| bytes.u16().map(usize::from))
+                .collect::<std::result::Result<Vec<usize>, String>>()?;
+            for channel in 0..kept {
+                let mut plane = Vec::with_capacity(columns * rows);
+                for row in 0..rows {
+                    unpack_bits(bytes.take(counts[channel * rows + row])?, &mut plane)?;
+                    if plane.len() != (row + 1) * columns {
+                        return Err(format!(
+                            "row {row} of channel {channel} isn't {columns} wide"
+                        ));
+                    }
+                }
+                planes.push(plane);
+            }
+        }
+        other => {
+            return Err(format!(
+                "compression {other}: only raw and PackBits are read"
+            ));
+        }
+    }
+    let mut image = RgbaImage::new(width, height);
+    for (index, pixel) in image.pixels_mut().enumerate() {
+        pixel.0 = [
+            planes[0][index],
+            planes[1][index],
+            planes[2][index],
+            planes.get(3).map_or(255, |alpha| alpha[index]),
+        ];
+    }
+    Ok(image)
 }
 
 #[cfg(test)]
@@ -248,7 +357,7 @@ mod tests {
             let mut plane = Vec::new();
             for &count in counts {
                 let row = self.bytes(count).to_vec();
-                unpack_bits(&row, &mut plane);
+                unpack_bits(&row, &mut plane).expect("a whole row");
             }
             plane
         }
@@ -270,7 +379,7 @@ mod tests {
             pack_bits(&row, &mut packed);
             assert!(packed.len() <= row.len() + row.len().div_ceil(128));
             let mut unpacked = Vec::new();
-            unpack_bits(&packed, &mut unpacked);
+            unpack_bits(&packed, &mut unpacked).expect("a whole row");
             assert_eq!(unpacked, row);
         }
     }
@@ -391,6 +500,36 @@ mod tests {
         assert!(planes[..30].iter().all(|&b| b == 9));
         assert!(planes[60..].iter().all(|&b| b == 7));
         assert_eq!(reader.at, file.len());
+        // Read back, the merged image is the composite, opaque.
+        let merged = read_merged(&file)?;
+        assert_eq!(merged.dimensions(), (6, 5));
+        assert!(merged.pixels().all(|pixel| pixel.0 == [9, 8, 7, 255]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_merged_image_with_transparency_is_read() -> TestResult {
+        // As Photopea saves one: four channels, the fourth the transparency, here raw.
+        let mut file = b"8BPS".to_vec();
+        file.extend_from_slice(&1u16.to_be_bytes());
+        file.extend_from_slice(&[0; 6]);
+        file.extend_from_slice(&4u16.to_be_bytes());
+        file.extend_from_slice(&1u32.to_be_bytes()); // height
+        file.extend_from_slice(&2u32.to_be_bytes()); // width
+        file.extend_from_slice(&8u16.to_be_bytes());
+        file.extend_from_slice(&3u16.to_be_bytes());
+        file.extend_from_slice(&0u32.to_be_bytes());
+        file.extend_from_slice(&6u32.to_be_bytes());
+        file.extend_from_slice(b"skip!!");
+        file.extend_from_slice(&0u32.to_be_bytes());
+        file.extend_from_slice(&0u16.to_be_bytes());
+        file.extend_from_slice(&[10, 11, 20, 21, 30, 31, 255, 0]);
+        let merged = read_merged(&file)?;
+        assert_eq!(merged.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        assert_eq!(merged.get_pixel(1, 0).0, [11, 21, 31, 0]);
+        // Cut short, it says so.
+        assert!(read_merged(&file[..file.len() - 1]).is_err());
+        assert!(read_merged(b"GIF89a").is_err());
         Ok(())
     }
 }

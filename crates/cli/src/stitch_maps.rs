@@ -21,6 +21,7 @@ use std::fs::write;
 use std::io::BufWriter;
 use std::io::Cursor;
 use std::io::Write;
+use std::path::Path;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -32,6 +33,7 @@ use image::imageops::FilterType;
 use image::imageops::resize;
 use model::MapId;
 use model::Zone;
+use serde::Deserialize;
 use serde::Serialize;
 
 use crate::psd;
@@ -77,46 +79,48 @@ pub struct StitchMapsArgs {
 /// Where a continent's canvas lies in the world, as a zone map's is given: the world
 /// positions (yards) of its corners (0, 0), (1, 0) and (0, 1). A finished image placed with
 /// these lines up with the zones however it is resized, as long as it is not cropped.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-struct Canvas {
-    map: u16,
-    name: String,
-    width: u32,
-    height: u32,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Canvas {
+    pub(crate) map: u16,
+    pub(crate) name: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     /// Pixels per yard.
-    scale: f32,
-    origin: [f32; 2],
-    right: [f32; 2],
-    down: [f32; 2],
+    pub(crate) scale: f32,
+    pub(crate) origin: [f32; 2],
+    pub(crate) right: [f32; 2],
+    pub(crate) down: [f32; 2],
 }
 
 /// A zone map's rectangle on a canvas, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Rect {
-    left: i32,
-    top: i32,
-    width: u32,
-    height: u32,
+pub(crate) struct Rect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
-pub fn run(args: StitchMapsArgs) -> Result<(), Box<dyn Error>> {
-    if !args.scale.is_finite() || args.scale <= 0.0 {
-        return Err("--scale must be above 0".into());
-    }
-    let dataset = simulate::load_dataset(&args.dataset)?;
+/// Every continent's zone maps with their art, matched by name as `wgm web-data --maps` does;
+/// zone maps sharing an image and a map (Zephras Isle's two) are drawn once. Also the names
+/// of images for zones the dataset has no map for.
+pub(crate) type ArtByContinent<'a> = BTreeMap<MapId, Vec<(&'a Zone, PathBuf)>>;
+
+pub(crate) fn art_by_continent<'a>(
+    zones: impl Iterator<Item = &'a Zone>,
+    maps: &Path,
+) -> Result<(ArtByContinent<'a>, Vec<String>), Box<dyn Error>> {
     let mut by_name: BTreeMap<String, Vec<&Zone>> = BTreeMap::new();
-    for zone in dataset.zones.values() {
+    for zone in zones {
         by_name.entry(key(&zone.name)).or_default().push(zone);
     }
-    let mut files: Vec<PathBuf> = read_dir(&args.maps)
-        .map_err(|error| format!("{}: {error}", args.maps.display()))?
+    let mut files: Vec<PathBuf> = read_dir(maps)
+        .map_err(|error| format!("{}: {error}", maps.display()))?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .collect();
     files.sort();
-    // Every continent's zone maps with their art; zone maps sharing an image and a map
-    // (Zephras Isle's two) are drawn once.
-    let mut continents: BTreeMap<MapId, Vec<(&Zone, PathBuf)>> = BTreeMap::new();
+    let mut continents: ArtByContinent = BTreeMap::new();
     let mut unused = Vec::new();
     for file in files {
         let Some(name) = file
@@ -141,6 +145,15 @@ pub fn run(args: StitchMapsArgs) -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    Ok((continents, unused))
+}
+
+pub fn run(args: StitchMapsArgs) -> Result<(), Box<dyn Error>> {
+    if !args.scale.is_finite() || args.scale <= 0.0 {
+        return Err("--scale must be above 0".into());
+    }
+    let dataset = simulate::load_dataset(&args.dataset)?;
+    let (continents, unused) = art_by_continent(dataset.zones.values(), &args.maps)?;
     // Before anything is written: never over a file that may hold merging done by hand.
     let existing: Vec<String> = continents
         .iter()
@@ -168,7 +181,7 @@ pub fn run(args: StitchMapsArgs) -> Result<(), Box<dyn Error>> {
             continue;
         }
         let list: Vec<&Zone> = zones.iter().map(|(zone, _)| *zone).collect();
-        let canvas = canvas(*map, &name, &list, args.scale);
+        let canvas = canvas(*map, &name, &list, args.scale, 0.0);
         if canvas.width > psd::MAX_SIDE || canvas.height > psd::MAX_SIDE {
             return Err(format!(
                 "{name} would be {} × {} pixels, more than a PSD holds ({}): use a smaller --scale",
@@ -248,7 +261,7 @@ pub fn run(args: StitchMapsArgs) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn continent_name(map: MapId) -> String {
+pub(crate) fn continent_name(map: MapId) -> String {
     match map.0 {
         0 => "Eastern Kingdoms".into(),
         1 => "Kalimdor".into(),
@@ -258,33 +271,39 @@ fn continent_name(map: MapId) -> String {
 }
 
 /// "Eastern Kingdoms" → "eastern-kingdoms".
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     name.split_whitespace()
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join("-")
 }
 
-/// The canvas around all of `zones` at `scale` pixels per yard. World x grows to the north and
-/// y to the west, so the canvas's top left corner is the zones' largest x and y.
-fn canvas(map: MapId, name: &str, zones: &[&Zone], scale: f32) -> Canvas {
+/// The canvas around all of `zones` and `margin` yards past them, at `scale` pixels per yard.
+/// World x grows to the north and y to the west, so the canvas's top left corner is the
+/// zones' largest x and y.
+pub(crate) fn canvas(map: MapId, name: &str, zones: &[&Zone], scale: f32, margin: f32) -> Canvas {
     let scale_wide = f64::from(scale);
+    let margin = f64::from(margin);
     let north = zones
         .iter()
         .map(|zone| f64::from(zone.origin[0]))
-        .fold(f64::MIN, f64::max);
+        .fold(f64::MIN, f64::max)
+        + margin;
     let west = zones
         .iter()
         .map(|zone| f64::from(zone.origin[1]))
-        .fold(f64::MIN, f64::max);
+        .fold(f64::MIN, f64::max)
+        + margin;
     let south = zones
         .iter()
         .map(|zone| f64::from(zone.down[0]))
-        .fold(f64::MAX, f64::min);
+        .fold(f64::MAX, f64::min)
+        - margin;
     let east = zones
         .iter()
         .map(|zone| f64::from(zone.right[1]))
-        .fold(f64::MAX, f64::min);
+        .fold(f64::MAX, f64::min)
+        - margin;
     let width = ((west - east) * scale_wide).ceil().max(1.0) as u32;
     let height = ((north - south) * scale_wide).ceil().max(1.0) as u32;
     Canvas {
@@ -301,7 +320,7 @@ fn canvas(map: MapId, name: &str, zones: &[&Zone], scale: f32) -> Canvas {
 
 /// A zone map's rectangle on the canvas. Edges are rounded on their own, so zones that meet
 /// in the world meet on the canvas too.
-fn place(zone: &Zone, canvas: &Canvas) -> Rect {
+pub(crate) fn place(zone: &Zone, canvas: &Canvas) -> Rect {
     let scale = f64::from(canvas.scale);
     let across = |y: f32| ((f64::from(canvas.origin[1]) - f64::from(y)) * scale).round() as i32;
     let down = |x: f32| ((f64::from(canvas.origin[0]) - f64::from(x)) * scale).round() as i32;
@@ -373,7 +392,7 @@ mod tests {
         let east = zone("East", 950.0, 200.0, 400.0, 250.0);
         let city = zone("City", 900.0, 400.0, 50.0, 30.0);
         let zones = [&west, &east, &city];
-        let canvas = canvas(MapId(1), "Test", &zones, 0.5);
+        let canvas = canvas(MapId(1), "Test", &zones, 0.5, 0.0);
         // 500 to -200 across (700 yards), 1000 to 700 down (300 yards).
         assert_eq!((canvas.width, canvas.height), (350, 150));
         assert_eq!(canvas.origin, [1000.0, 500.0]);
@@ -397,6 +416,25 @@ mod tests {
             ]
         };
         assert_eq!(world(150.0, 25.0), [950.0, 200.0]);
+    }
+
+    #[test]
+    fn a_margin_widens_the_canvas_on_every_side() {
+        let west = zone("West", 1000.0, 500.0, 300.0, 200.0);
+        let east = zone("East", 950.0, 200.0, 400.0, 250.0);
+        let canvas = canvas(MapId(1), "Test", &[&west, &east], 0.5, 100.0);
+        assert_eq!((canvas.width, canvas.height), (450, 250));
+        assert_eq!(canvas.origin, [1100.0, 600.0]);
+        assert_eq!(canvas.down, [600.0, 600.0]);
+        assert_eq!(
+            place(&west, &canvas),
+            Rect {
+                left: 50,
+                top: 50,
+                width: 150,
+                height: 100,
+            }
+        );
     }
 
     #[test]

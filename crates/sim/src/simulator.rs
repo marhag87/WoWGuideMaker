@@ -49,6 +49,15 @@ pub const DUNGEON_GROUP: u8 = 5;
 const DONE_EPSILON: f32 = 1e-3;
 /// Yards between mobs assumed for the grinding baseline.
 const GRIND_SPACING: f32 = 30.0;
+/// Grinding ([`Step::Grind`]) is done at camps of at least this many spawns,
+const GRIND_CAMP: u16 = 3;
+/// and [`Simulator::grind_candidates`] estimates the mobs with the nearest this many camps.
+const GRIND_NEAREST: usize = 12;
+/// A grind's kills come in rounds, each worked out from the XP still to go (it falls as levels
+/// rise); at most this many.
+const GRIND_ROUNDS: usize = 50;
+/// Yards round each spot a roaming named mob is looked for in, for guide maps.
+const ROAM_RADIUS: f32 = 40.0;
 /// The flight points of a character that doesn't use flights.
 static NO_FLIGHTS: BTreeSet<TaxiNodeId> = BTreeSet::new();
 
@@ -223,6 +232,9 @@ pub enum Step {
     /// kills' XP, every objective in the log found inside done, and the quests its drops
     /// start taken.
     Dungeon(DungeonId),
+    /// Kill this mob at its camps until everyone is at this level: where no quest is left
+    /// worth doing. Nothing to do when everyone is there already.
+    Grind(NpcId, u8),
 }
 
 impl Step {
@@ -259,6 +271,14 @@ pub enum StepError {
     MissingPrerequisite { quest: QuestId, missing: QuestId },
     #[error("{quest} is excluded by {by}")]
     Excluded { quest: QuestId, by: QuestId },
+    /// A step of another quest ([`model::Quest::parent`]) is offered only while that quest is
+    /// in the log.
+    #[error("{quest} is offered only while {parent} is in the quest log")]
+    ParentNotActive { quest: QuestId, parent: QuestId },
+    /// A quest's work waits for its steps: Mokk the Savage comes only once Witch Doctor
+    /// Unbagwa has the fangs.
+    #[error("{quest} waits until {step} is handed in")]
+    StepPending { quest: QuestId, step: QuestId },
     #[error("{0} still has objectives to do")]
     ObjectivesIncomplete(QuestId),
     #[error("{0} can't be reached from here")]
@@ -291,6 +311,8 @@ pub enum StepError {
         "character {0} is away: only its own steps, or the hearth that brings everyone together"
     )]
     Apart(usize),
+    #[error("{0} gives no XP")]
+    NoXp(NpcId),
 }
 
 /// What one step did.
@@ -521,6 +543,18 @@ struct CampPlan {
     travel: f32,
 }
 
+/// Where to look for a named mob roaming between a few spawn points ([`World::roaming`]), from
+/// [`Simulator::search`].
+#[derive(Debug, Clone)]
+struct Search {
+    /// Its spots in the order looked at: the nearest, then the nearest not seen yet.
+    spots: Vec<Position>,
+    /// Seconds to the first.
+    to_first: f32,
+    /// Expected seconds walking on from the first until it is found, at any spot as likely.
+    onward: f32,
+}
+
 fn weights(amount: f32) -> impl Iterator<Item = f32> {
     let whole = amount.max(0.0).floor();
     let fraction = amount - whole;
@@ -663,6 +697,7 @@ impl<'w> Simulator<'w> {
             Step::Train(npc) => self.train(&mut next, *npc, &mut tally)?,
             Step::FlightPath(npc) => self.flight_path(&mut next, *npc, &mut tally)?,
             Step::Dungeon(id) => self.run_dungeon(&mut next, *id, &mut tally)?,
+            Step::Grind(npc, level) => self.grind(&mut next, *npc, *level, &mut tally)?,
             // Handled above.
             Step::Alone(..) => {}
             Step::Abandon(id) => {
@@ -1151,6 +1186,11 @@ impl<'w> Simulator<'w> {
             if npc.rank.is_elite() && self.settings.members.len() < 2 {
                 continue;
             }
+            // A named mob roaming between its spots isn't met on the way: it is looked for
+            // ([`Self::search`]).
+            if self.world.roaming(npc.id).is_some() {
+                continue;
+            }
             for (index, spawn) in npc.spawns.iter().enumerate() {
                 let Some(bounds) = boxes.get(&spawn.map) else {
                     continue;
@@ -1379,7 +1419,8 @@ impl<'w> Simulator<'w> {
         Ok(())
     }
 
-    /// NPCs that could advance an unfinished objective of a quest in the log.
+    /// NPCs that could advance an unfinished objective of a quest in the log. Not one waiting
+    /// for its steps: Mokk the Savage isn't there before Witch Doctor Unbagwa has the fangs.
     fn wanted_npcs(&self, state: &State) -> BTreeSet<NpcId> {
         let mut wanted = BTreeSet::new();
         for (character, active) in state
@@ -1390,6 +1431,9 @@ impl<'w> Simulator<'w> {
             let Some(quest) = self.world.data.quest(active.id) else {
                 continue;
             };
+            if self.world.waits(&character.completed, active.id) {
+                continue;
+            }
             for (index, objective) in quest.objectives.iter().enumerate() {
                 if self.left(character, active.id, index, objective) <= DONE_EPSILON {
                     continue;
@@ -1427,6 +1471,9 @@ impl<'w> Simulator<'w> {
             let Some(quest) = self.world.data.quest(active.id) else {
                 continue;
             };
+            if self.world.waits(&character.completed, active.id) {
+                continue;
+            }
             for (index, objective) in quest.objectives.iter().enumerate() {
                 if self.left(character, active.id, index, objective) <= DONE_EPSILON {
                     continue;
@@ -1677,7 +1724,28 @@ impl<'w> Simulator<'w> {
         {
             return Err(StepError::Excluded { quest: id, by });
         }
+        if let Some(parent) = quest.parent
+            && !character.has(parent)
+        {
+            return Err(StepError::ParentNotActive { quest: id, parent });
+        }
         Ok(quest)
+    }
+
+    /// The steps of a quest ([`model::Quest::parent`]) someone who has it hasn't handed in yet,
+    /// in id order: its work waits for them.
+    pub fn pending_steps(&self, state: &State, id: QuestId) -> Vec<QuestId> {
+        self.world
+            .children(id)
+            .iter()
+            .copied()
+            .filter(|child| {
+                state
+                    .members
+                    .iter()
+                    .any(|character| character.has(id) && !character.completed.contains(child))
+            })
+            .collect()
     }
 
     /// Whether someone has the quest in their log, and everyone who has it has done all its
@@ -1691,11 +1759,15 @@ impl<'w> Simulator<'w> {
         holders.peek().is_some() && holders.all(|character| self.member_complete(character, id))
     }
 
-    /// Whether every objective of a quest in this character's log is done.
+    /// Whether every objective of a quest in this character's log is done, and its steps
+    /// handed in.
     fn member_complete(&self, character: &MemberState, id: QuestId) -> bool {
         let (Some(quest), Some(active)) = (self.world.data.quest(id), character.active(id)) else {
             return false;
         };
+        if self.world.waits(&character.completed, id) {
+            return false;
+        }
         if quest.has_tag(model::QuestTag::UnknownWork) {
             return active.finished;
         }
@@ -1768,6 +1840,9 @@ impl<'w> Simulator<'w> {
         }
         if quest.has_tag(model::QuestTag::UnknownWork) {
             return Err(StepError::UnknownWork(id));
+        }
+        if let Some(&step) = self.pending_steps(state, id).first() {
+            return Err(StepError::StepPending { quest: id, step });
         }
         tally.took_part = Some(state.members.iter().map(|c| c.has(id)).collect());
         let pending: Vec<usize> = quest
@@ -2180,6 +2255,12 @@ impl<'w> Simulator<'w> {
             return f32::INFINITY;
         };
         let fight = self.fight_seconds(state, data);
+        if let Some(search) = self.search(state, npc) {
+            return search.to_first
+                + search.onward
+                + kills * fight
+                + (kills - 1.0).max(0.0) * self.respawn(npc);
+        }
         self.camp_plan(
             state,
             self.world.npc_hotspots(npc),
@@ -2190,6 +2271,90 @@ impl<'w> Simulator<'w> {
         .map_or(f32::INFINITY, |plan| {
             Self::plan_seconds(&plan, |spot| fight + self.walk(spot))
         })
+    }
+
+    /// Where to look for a named mob roaming between a few spawn points, one alive at a time
+    /// (the player: "Owatanka can spawn in many places"), and the walk expected: round its
+    /// spots, nearest first, until it is found. `None` for any other mob, or when none of its
+    /// spots can be reached.
+    fn search(&self, state: &State, npc: NpcId) -> Option<Search> {
+        let mut left = self.world.roaming(npc)?.to_vec();
+        let network = self.network(state);
+        let mut spots = Vec::new();
+        let mut legs = Vec::new();
+        let mut at = state.position;
+        while let Some((index, seconds)) = left
+            .iter()
+            .enumerate()
+            .filter_map(|(index, spot)| Some((index, network.time(&at, spot)?)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            at = left.remove(index);
+            spots.push(at);
+            legs.push(seconds);
+        }
+        let to_first = *legs.first()?;
+        // The leg to the spot after the i-th is walked unless it was at one of the first i.
+        let count = legs.len() as f32;
+        let onward = legs
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(seen, seconds)| seconds * (count - seen as f32) / count)
+            .sum();
+        Some(Search {
+            spots,
+            to_first,
+            onward,
+        })
+    }
+
+    /// Kills of a roaming named mob: looked for round its spots, nearest first, then fought
+    /// where found; kills beyond the first wait for it to come back. It is up at none of its
+    /// spots until it does. Guides walk the spots in a loop.
+    fn kill_roaming(
+        &self,
+        state: &mut State,
+        npc: &Npc,
+        search: &Search,
+        kills: f32,
+        tally: &mut Tally,
+    ) -> Result<(), StepError> {
+        tally.hunt(npc.id);
+        if let Some(first) = search.spots.first() {
+            self.go_unless_here(state, *first, tally)?;
+        }
+        state.time += search.onward;
+        state.time += self.fight_many(state, npc, kills, 0.0, tally);
+        state.time += (kills - 1.0).max(0.0) * self.respawn(npc.id);
+        let now = state.time;
+        for spawn in 0..npc.spawns.len() {
+            match state
+                .cleared
+                .iter_mut()
+                .find(|cleared| cleared.npc == npc.id && cleared.spawn == spawn)
+            {
+                Some(cleared) => cleared.at = now,
+                None => state.cleared.push(Cleared {
+                    npc: npc.id,
+                    spawn,
+                    at: now,
+                }),
+            }
+        }
+        for spot in &search.spots {
+            let area = WorkArea {
+                center: *spot,
+                radius: ROAM_RADIUS,
+            };
+            if !tally.areas.contains(&area) {
+                tally.areas.push(area);
+            }
+        }
+        if search.spots.len() > 1 {
+            tally.waypoints.extend(&search.spots);
+        }
+        Ok(())
     }
 
     /// Expected seconds for `uses` uses of an object, travel included.
@@ -2394,6 +2559,137 @@ impl<'w> Simulator<'w> {
         self.model.npc_factor.get(&npc).copied().unwrap_or(1.0)
     }
 
+    /// Kill `npc` at its camps until everyone is at least at `level` ([`Step::Grind`]). The
+    /// kills come in rounds worked out from the XP still to go, each camp by camp with waits
+    /// for respawns, as for a kill objective; they credit quests in the log as usual.
+    fn grind(
+        &self,
+        state: &mut State,
+        npc: NpcId,
+        level: u8,
+        tally: &mut Tally,
+    ) -> Result<(), StepError> {
+        let data = self
+            .world
+            .data
+            .npc(npc)
+            .ok_or_else(|| StepError::Unreachable(npc.to_string()))?;
+        for _ in 0..GRIND_ROUNDS {
+            let Some(kills) = self.grind_kills(state, data, level) else {
+                return Ok(());
+            };
+            if !kills.is_finite() {
+                return Err(StepError::NoXp(npc));
+            }
+            self.kill(state, npc, kills, tally)?;
+        }
+        match self.grind_kills(state, data, level) {
+            None => Ok(()),
+            Some(_) => Err(StepError::NoXp(npc)),
+        }
+    }
+
+    /// Kills of `npc` for everyone to reach `level` at the XP a kill gives now, rested XP
+    /// counted (at least one); infinite when it gives someone no XP, `None` when everyone is
+    /// there.
+    fn grind_kills(&self, state: &State, npc: &Npc, level: u8) -> Option<f32> {
+        let highest = state
+            .members
+            .iter()
+            .map(|character| character.level)
+            .max()
+            .unwrap_or(1);
+        let level_sum: u32 = state
+            .members
+            .iter()
+            .map(|character| u32::from(character.level))
+            .sum();
+        let expected = xp::mob_xp_expected(highest, npc.level.min, npc.level.max, false);
+        let size = self.size();
+        let mut kills: Option<f32> = None;
+        for character in &state.members {
+            if character.level >= level {
+                continue;
+            }
+            let needed = (character.level..level)
+                .filter_map(xp::to_next_level)
+                .map(|xp| xp as f32)
+                .sum::<f32>()
+                - character.xp as f32;
+            let per_kill = xp::group_share_expected(expected, size, character.level, level_sum);
+            let own = if per_kill <= 0.0 {
+                f32::INFINITY
+            } else {
+                // Rested XP doubles a kill's while it lasts.
+                let rested = (character.rested as f32 / per_kill).min(needed / (2.0 * per_kill));
+                rested + (needed - 2.0 * per_kill * rested) / per_kill
+            };
+            kills = Some(kills.map_or(own, |most| most.max(own)));
+        }
+        kills.map(|kills| kills.max(1.0))
+    }
+
+    /// Mobs to grind to `level` from here ([`Step::Grind`]), with the seconds each is expected
+    /// to take, the trip there counted, quickest first (on a tie, the lowest id). Hostile normal
+    /// mobs (friendly to no faction, offering no services) from one level above gray to one
+    /// above the group's lowest character, in camps of at least `GRIND_CAMP` spawns on this
+    /// map; the mobs with the `GRIND_NEAREST` nearest camps are estimated. For a planner with
+    /// no quest left worth doing.
+    pub fn grind_candidates(&self, state: &State, level: u8) -> Vec<(NpcId, f32)> {
+        let lowest = state
+            .members
+            .iter()
+            .map(|character| character.level)
+            .min()
+            .unwrap_or(1);
+        let highest = state
+            .members
+            .iter()
+            .map(|character| character.level)
+            .max()
+            .unwrap_or(1);
+        // Kill XP is worked out at the highest level: mobs gray to it give nothing.
+        let gray = xp::gray_level(highest);
+        let top = lowest.saturating_add(1);
+        let here = state.position;
+        let mut near: Vec<(f32, NpcId)> = self
+            .world
+            .data
+            .npcs
+            .values()
+            .filter(|npc| {
+                npc.rank == model::Rank::Normal
+                    && npc.friendly_to.is_empty()
+                    && npc.services.is_empty()
+                    && npc.level.min > gray
+                    && npc.level.max <= top
+            })
+            .filter_map(|npc| {
+                let distance = self
+                    .world
+                    .npc_hotspots(npc.id)
+                    .iter()
+                    .filter(|spot| spot.count >= GRIND_CAMP)
+                    .filter_map(|spot| spot.center.distance(&here))
+                    .min_by(f32::total_cmp)?;
+                Some((distance, npc.id))
+            })
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        near.truncate(GRIND_NEAREST);
+        let mut rated: Vec<(NpcId, f32)> = near
+            .into_iter()
+            .filter_map(|(_, npc)| {
+                let data = self.world.data.npc(npc)?;
+                let kills = self.grind_kills(state, data, level)?;
+                let seconds = self.kill_estimate(state, npc, kills);
+                seconds.is_finite().then_some((npc, seconds))
+            })
+            .collect();
+        rated.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        rated
+    }
+
     /// `kills` is an expected number and can be fractional (1.03 kills for a 97% drop).
     fn kill(
         &self,
@@ -2407,6 +2703,9 @@ impl<'w> Simulator<'w> {
             .data
             .npc(npc)
             .ok_or_else(|| StepError::Unreachable(npc.to_string()))?;
+        if let Some(search) = self.search(state, npc) {
+            return self.kill_roaming(state, data, &search, kills, tally);
+        }
         let plan = self
             .camp_plan(
                 state,
@@ -2611,14 +2910,20 @@ impl<'w> Simulator<'w> {
         let needers = self.needers(state);
         let share = |item: &ItemId| needers.items.get(item).copied().unwrap_or(1) as f32;
         let drops = self.world.npc_drops(npc);
-        for active in state
-            .members
-            .iter_mut()
-            .flat_map(|character| &mut character.log)
-        {
+        let logs = state.members.iter_mut().flat_map(|character| {
+            character
+                .log
+                .iter_mut()
+                .map(|active| (&character.completed, active))
+        });
+        for (completed, active) in logs {
             let Some(quest) = self.world.data.quest(active.id) else {
                 continue;
             };
+            // Mokk the Savage isn't there until the fangs are handed in.
+            if self.world.waits(completed, active.id) {
+                continue;
+            }
             for (objective, progress) in quest.objectives.iter().zip(active.progress.iter_mut()) {
                 let gained = match objective {
                     Objective::Kill { npc: target, .. } if *target == npc => 1.0,
@@ -2650,6 +2955,9 @@ impl<'w> Simulator<'w> {
                 let Some(quest) = self.world.data.quest(active.id) else {
                     continue;
                 };
+                if self.world.waits(&character.completed, active.id) {
+                    continue;
+                }
                 for (objective, progress) in quest.objectives.iter().zip(&active.progress) {
                     if *progress >= f32::from(objective.count()) - DONE_EPSILON {
                         continue;
@@ -2682,14 +2990,19 @@ impl<'w> Simulator<'w> {
         let share = |item: &ItemId| needers.items.get(item).copied().unwrap_or(1) as f32;
         let users = needers.objects.get(&object).copied().unwrap_or(1) as f32;
         let drops = self.world.object_drops(object);
-        for active in state
-            .members
-            .iter_mut()
-            .flat_map(|character| &mut character.log)
-        {
+        let logs = state.members.iter_mut().flat_map(|character| {
+            character
+                .log
+                .iter_mut()
+                .map(|active| (&character.completed, active))
+        });
+        for (completed, active) in logs {
             let Some(quest) = self.world.data.quest(active.id) else {
                 continue;
             };
+            if self.world.waits(completed, active.id) {
+                continue;
+            }
             for (objective, progress) in quest.objectives.iter().zip(active.progress.iter_mut()) {
                 let gained = match objective {
                     Objective::Interact { object: target, .. } if *target == object => 1.0 / users,
@@ -2760,6 +3073,9 @@ impl<'w> Simulator<'w> {
                 let Some(quest) = self.world.data.quest(active.id) else {
                     continue;
                 };
+                if self.world.waits(&character.completed, active.id) {
+                    continue;
+                }
                 let objectives = quest.objectives.iter().zip(&mut active.progress);
                 for (index, (objective, progress)) in objectives.enumerate() {
                     let count = f32::from(objective.count());
@@ -2809,6 +3125,9 @@ impl<'w> Simulator<'w> {
         let quest = self.quest(id)?;
         if !state.members.iter().any(|character| character.has(id)) {
             return Err(StepError::NotActive(id));
+        }
+        if let Some(&step) = self.pending_steps(state, id).first() {
+            return Err(StepError::StepPending { quest: id, step });
         }
         let done: Vec<usize> = (0..state.members.len())
             .filter(|&index| self.member_complete(&state.members[index], id))

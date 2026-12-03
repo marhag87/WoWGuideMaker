@@ -246,6 +246,13 @@ button.skip:hover:not(:disabled) {
   border-color: var(--muted);
 }
 
+/* Skipped, left out when Plan is pressed. */
+button.skip.skipped {
+  color: var(--text);
+  background: var(--notice);
+  border-color: var(--notice-line);
+}
+
 /* The guide's steps beside its map; the map stays in view while the list scrolls. */
 .guide-body {
   display: grid;
@@ -789,6 +796,11 @@ main > header h1 {
 .tabs button:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+/* Skips waiting for Plan, on the Plan tab. */
+.tabs .waiting {
+  margin-left: 6px;
 }
 
 .about {

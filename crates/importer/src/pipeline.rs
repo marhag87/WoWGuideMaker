@@ -84,8 +84,13 @@ pub struct Sources {
     /// Quests kept out by hand, as Questie's blacklist keeps out its own, from
     /// `data/forever/hidden_quests.ron`.
     pub hidden_quests: Vec<model::HiddenQuest>,
-    /// Hand-made dungeon runs (time, kills), from `data/forever/dungeons.ron`.
+    /// Hand-made dungeon runs (kills, wings), from `data/forever/dungeons.ron`.
     pub dungeon_runs: Vec<model::DungeonCorrection>,
+    /// Quest XP from elsewhere where QuestieDB has none, from `data/forever/quest_xp.ron`.
+    pub quest_xp: Vec<model::XpCorrection>,
+    /// Optional: the client's terrain areas by continent, for the game's own zone borders.
+    /// Without it, zones come from QuestieDB's spawns and the zone maps alone.
+    pub terrain: Vec<convert::TerrainAreas>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -211,6 +216,7 @@ pub fn add_portals(dataset: &mut model::Dataset, portals: &[model::WorldPortal])
             to,
             faction: portal.faction,
             faction_source: Some(portal.source),
+            npc: portal.npc,
         });
     }
     unknown
@@ -267,6 +273,8 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
         quest_xp: &quest_xp,
         drops: &drops,
         area_to_ui_map: &area_to_ui_map,
+        sub_zones: &sub_zones,
+        terrain: &sources.terrain,
         dungeons: &dungeons,
         instance_areas: &instance_areas,
         dungeon_runs: &sources.dungeon_runs,
@@ -277,6 +285,12 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
             .unwrap_or_default()
             .into_iter()
             .chain(sources.hidden_quests.iter().map(|hidden| hidden.quest.0))
+            .collect(),
+        keep_npcs: &sources
+            .portals
+            .iter()
+            .filter_map(|portal| portal.npc)
+            .map(|npc| npc.0)
             .collect(),
     });
     let mut dataset = dataset;
@@ -299,7 +313,7 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
             .get_mut(&observed.quest)
             .and_then(|quest| quest.objectives.get_mut(observed.objective))
             .is_some_and(|objective| {
-                objective.set_count(model::Sourced::new(observed.count, model::Source::Log))
+                objective.set_count(model::Sourced::new(observed.count, observed.source))
             });
         if applied {
             report.observed_counts_applied += 1;
@@ -308,6 +322,17 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
                 "{} objective {}",
                 observed.quest, observed.objective
             ));
+        }
+    }
+    for correction in &sources.quest_xp {
+        match dataset.quests.get_mut(&correction.quest) {
+            Some(quest) => {
+                quest.xp = model::Sourced::new(correction.xp, correction.source);
+                report.xp_corrections_applied += 1;
+            }
+            None => report
+                .xp_corrections_unused
+                .push(correction.quest.to_string()),
         }
     }
     let issues = dataset.validate();

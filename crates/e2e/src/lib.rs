@@ -337,11 +337,13 @@ impl Page {
         self.replanned_after("document.querySelector('button.plan').click()")
     }
 
-    /// Skip a quest with its Skip button in the steps, and return the re-planned guide.
-    pub fn skip(&self, quest: u32) -> Result<Guide, Error> {
+    /// Skip a quest with its Skip button in the steps: on the skipped list, waiting for Plan.
+    pub fn skip(&self, quest: u32) -> Result<(), Error> {
         self.tab("Steps & map")?;
-        self.replanned_after(&format!(
-            "document.querySelector('button.skip[data-quest=\"{quest}\"]').click()"
+        let button = format!("document.querySelector('button.skip[data-quest=\"{quest}\"]')");
+        self.eval(&format!("{button}.click()"))?;
+        self.wait_for(&format!(
+            "() => {button}?.classList.contains('skipped') === true"
         ))
     }
 

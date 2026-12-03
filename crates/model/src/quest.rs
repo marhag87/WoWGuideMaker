@@ -10,6 +10,7 @@ use crate::ids::QuestId;
 use crate::ids::SkillId;
 use crate::ids::SpellId;
 use crate::position::Position;
+use crate::source::Source;
 use crate::source::Sourced;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,7 +33,15 @@ pub struct Quest {
     pub requirements: Requirements,
     #[serde(default)]
     pub prerequisites: Prerequisites,
-    /// Items handed to the player on accept (letters, ledgers). They take bag space.
+    /// The quest this one is a step of (QuestieDB's parent quest): it is offered only while
+    /// that quest is in the log, and that quest's work and hand-in wait until it is handed in.
+    /// Witch Doctor Unbagwa's Stranglethorn Fever takes the Gorilla Fangs he summons Mokk the
+    /// Savage with, whose heart Fin Fizracket's Stranglethorn Fever asks for (the player:
+    /// "Heart of Mokk needs fangs to summon").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<QuestId>,
+    /// Items handed to the player on accept (letters, ledgers), or looted as it, for a
+    /// [`QuestTag::HandIn`]. They take bag space.
     #[serde(default)]
     pub provided_items: Vec<ItemId>,
     #[serde(default)]
@@ -162,14 +171,35 @@ impl Objective {
     }
 }
 
-/// An objective count the game reported (from a character snapshot), which replaces the
-/// count guessed from quest text (`data/forever/objective_counts.ron`).
+/// An objective count read elsewhere, which replaces the count guessed from quest text
+/// (`data/forever/objective_counts.ron`): the game's, from a character snapshot, or Wowhead's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ObservedCount {
     pub quest: QuestId,
     /// Index in the dataset's objectives.
     pub objective: usize,
     pub count: u16,
+    /// Where it was read: `Log` (left out) for the game's, `Wowhead` for its quest tooltip.
+    #[serde(default = "logged", skip_serializing_if = "is_logged")]
+    pub source: Source,
+}
+
+const fn logged() -> Source {
+    Source::Log
+}
+
+fn is_logged(source: &Source) -> bool {
+    *source == Source::Log
+}
+
+/// A quest's XP from elsewhere, for a quest QuestieDB has none for, whose XP would otherwise be
+/// guessed (`data/forever/quest_xp.ron`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XpCorrection {
+    pub quest: QuestId,
+    pub xp: u32,
+    /// Where it was read: `Wowhead` for its quest page, `Log` for the game's own.
+    pub source: Source,
 }
 
 /// A quest kept out of the dataset by hand: Forever has it, but it can't be done as QuestieDB
@@ -246,6 +276,11 @@ pub enum QuestTag {
     /// gives no objectives, handed in where it is taken (Herbs of the Hollow: "Collect 10
     /// Dried Hanging Herbs"). Never planned; in a log, done only when the game says so.
     UnknownWork,
+    /// Nothing to accept: a book looted from an object (its start) and handed in at its ender,
+    /// who offers it only to whoever carries one (Season of Discovery's librarians' books: The
+    /// Lessons of Ta'zo, from the Mural of Ta'zo). Its accept is the looting; the book is its
+    /// provided item.
+    HandIn,
 }
 
 #[cfg(test)]

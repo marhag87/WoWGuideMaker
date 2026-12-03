@@ -98,12 +98,14 @@ fn main() {
         file_hash("data/page.cbor")
     );
     println!("cargo:rerun-if-changed=data/page.cbor");
-    // The zone map list changes whenever the art does (`wgm web-data --maps` rewrites both).
+    // The map lists change whenever the art does (`wgm web-data` rewrites both): the zones'
+    // list, and the continents', whose files are named by their content.
     println!(
         "cargo:rustc-env=WGM_MAPS_HASH={}",
-        file_hash("data/maps/maps.json")
+        file_hash("data/maps/maps.json") + &file_hash("data/maps/continents.json")
     );
     println!("cargo:rerun-if-changed=data/maps/maps.json");
+    println!("cargo:rerun-if-changed=data/maps/continents.json");
     // A release's names for the files (`wgm release`).
     for name in [
         "WGM_RELEASE_ID",

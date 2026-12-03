@@ -5,13 +5,27 @@ use std::fs::read_to_string;
 use std::fs::write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use clap::Args;
+use importer::convert::TerrainAreas;
 use importer::pipeline;
 use importer::pipeline::IssueSummary;
 use importer::pipeline::OpenMapSources;
 use importer::pipeline::Sources;
 use importer::pipeline::files;
+use model::MapId;
+use terrain::adt::Tile;
+use terrain::casc::Storage;
+use terrain::coords::CHUNK_SIZE;
+use terrain::coords::CHUNKS;
+use terrain::coords::TILE_SIZE;
+use terrain::coords::TILES;
+use terrain::wdt::Wdt;
+use terrain::wdt::known_wdt;
+
+/// The continents whose terrain gives zones: map id and folder under `World/Maps`.
+const CONTINENTS: [(u16, &str); 3] = [(0, "Azeroth"), (1, "Kalimdor"), (2991, "Zephras")];
 
 #[derive(Debug, Args)]
 pub struct ImportArgs {
@@ -47,18 +61,31 @@ pub struct ImportArgs {
     /// Which faction may take each boat, zeppelin and airship route.
     #[arg(long, default_value = "data/forever/transport_factions.ron")]
     transport_factions: PathBuf,
-    /// Hand-made in-world portals: Rut'theran Village's up to Darnassus and back.
+    /// Hand-made in-world portals and NPC teleports: Rut'theran Village's up to Darnassus and
+    /// back, Sanath Lim-yo's up Archmage Xylem's tower and Nyrill's down.
     #[arg(long, default_value = "data/forever/portals.ron")]
     portals: PathBuf,
     /// Quests Forever has that can't be done as QuestieDB describes them, kept out.
     #[arg(long, default_value = "data/forever/hidden_quests.ron")]
     hidden_quests: PathBuf,
-    /// Objective counts the game reported (`wgm replan --save-counts` adds to it).
+    /// Objective counts the game reported (`wgm replan --save-counts` adds to it), or Wowhead's.
     #[arg(long, default_value = "data/forever/objective_counts.ron")]
     counts: PathBuf,
-    /// Hand-made dungeon runs: how long a full run takes and what it kills.
+    /// Hand-made dungeon runs: what a full clear kills, and the wings run on their own.
     #[arg(long, default_value = "data/forever/dungeons.ron")]
     dungeons: PathBuf,
+    /// Quest XP from elsewhere (Wowhead), for quests QuestieDB has none for.
+    #[arg(long, default_value = "data/forever/quest_xp.ron")]
+    quest_xp: PathBuf,
+    /// The Battle.net install (the folder with `.build.info` and `Data/`, e.g.
+    /// `D:\Games\World of Warcraft`): the continents' terrain names each spot's area, the
+    /// game's own zone borders. Without it, zones come from QuestieDB's spawns and the zone
+    /// maps alone.
+    #[arg(long)]
+    client: Option<PathBuf>,
+    /// The product in that install.
+    #[arg(long, default_value = "wowf")]
+    product: String,
 }
 
 pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
@@ -107,6 +134,11 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         counts: ron::from_str(&read_file(&args.counts)?)?,
         hidden_quests: ron::from_str(&read_file(&args.hidden_quests)?)?,
         dungeon_runs: ron::from_str(&read_file(&args.dungeons)?)?,
+        quest_xp: ron::from_str(&read_file(&args.quest_xp)?)?,
+        terrain: match &args.client {
+            Some(client) => terrain_areas(client, &args.product)?,
+            None => Vec::new(),
+        },
     };
     let imported = pipeline::import(&sources)?;
     let dataset = &imported.dataset;
@@ -152,6 +184,41 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         println!("wrote {}", out.display());
     }
     Ok(())
+}
+
+/// Every continent's terrain chunks and the area each is part of.
+fn terrain_areas(client: &Path, product: &str) -> Result<Vec<TerrainAreas>, Box<dyn Error>> {
+    let started = Instant::now();
+    let storage = Storage::open(client, product)?;
+    let grid = TILES * CHUNKS;
+    let edge = (TILES / 2) as f32 * TILE_SIZE;
+    let mut continents = Vec::new();
+    for (map, folder) in CONTINENTS {
+        let wdt = known_wdt(folder).ok_or_else(|| format!("don't know {folder}'s WDT"))?;
+        let wdt = Wdt::parse(&storage.read_file(wdt)?)?;
+        let mut areas = vec![0; grid * grid];
+        for entry in &wdt.tiles {
+            let tile = Tile::parse(entry.id, &storage.read_file(entry.root)?)?;
+            for row in 0..CHUNKS {
+                for column in 0..CHUNKS {
+                    let x = usize::from(entry.id.x) * CHUNKS + column;
+                    let y = usize::from(entry.id.y) * CHUNKS + row;
+                    areas[y * grid + x] = tile.chunk(row, column).area;
+                }
+            }
+        }
+        println!("terrain: {folder}, {} tiles", wdt.tiles.len());
+        continents.push(TerrainAreas {
+            map: MapId(map),
+            north: edge,
+            west: edge,
+            size: CHUNK_SIZE,
+            columns: u16::try_from(grid)?,
+            areas,
+        });
+    }
+    println!("terrain read in {:.1} s", started.elapsed().as_secs_f32());
+    Ok(continents)
 }
 
 fn read_file(path: &Path) -> Result<String, Box<dyn Error>> {

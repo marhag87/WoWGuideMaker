@@ -54,6 +54,22 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         "{licence}"
     );
     assert!(page.text("footer")?.contains("OpenMap"));
+    // The addon's icon, the game's spyglass, is the page's too (the player: "Can we make the
+    // addon icon also be the website favicon?"), and credited.
+    let icon = page.eval(
+        "new Promise(done => { const image = new Image(); \
+         image.onload = () => done(image.naturalWidth); image.onerror = () => done(0); \
+         image.src = document.querySelector('link[rel=icon]').href; })",
+    )?;
+    assert_eq!(
+        icon.as_u64(),
+        Some(64),
+        "the page's icon (wgm web-data --client makes it)"
+    );
+    assert!(
+        page.text("footer")?
+            .contains("Icon and map art © Blizzard Entertainment")
+    );
 
     // The settings as redesigned: a card for the main, no professions and no improvement toggle
     // (the player: "it should always be on").
@@ -132,8 +148,32 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     // Planned, the page shows the guide (the player: "a tab thing for the steps/map view").
     assert_eq!(page.current_tab()?, "Guide");
     assert_eq!(page.count(".tabs button:disabled")?, 0);
-    // Steps & map is built only once opened (a long guide has thousands of steps).
-    assert!(!page.exists(".steps-view")?, "built before it was opened");
+    // Steps & map is built a moment after the guide shows, hidden, and the continent maps are
+    // fetched ahead, so even opening it the first time is instant (the player: "Preload the
+    // map. It takes a little while for it to load when you swap to the map tab, it should be
+    // instant").
+    assert_eq!(page.current_tab()?, "Guide");
+    page.wait_for("() => document.querySelector('.steps-view.away') !== null")?;
+    let preloaded = page.eval(
+        "(async () => {
+            const response = await fetch('maps/continents.json');
+            const files = response.ok ? (await response.json()).map(art => art.file) : [];
+            for (let i = 0; i < 500; i++) {
+                const loaded = performance.getEntriesByType('resource')
+                    .filter(entry => entry.responseEnd > 0)
+                    .map(entry => entry.name);
+                const missing = files.filter(file => !loaded.some(name => name.includes(file)));
+                if (missing.length === 0) return [];
+                await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            return files;
+        })()",
+    )?;
+    assert_eq!(
+        preloaded,
+        serde_json::json!([]),
+        "continent maps not fetched ahead"
+    );
 
     // The rest plans without the improvement pass, to stay quick: `?quick` in the address, for
     // the tests alone. A Tauren Hunter from Camp Narache.
@@ -234,15 +274,34 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert_eq!(page.count(".map svg line.leg")?, 0);
     assert!(page.count(".map svg polyline.leg")? > 10);
     assert!(page.count(".map svg .area")? > 3);
-    // Mulgore is named: by its outline's label, or by its art.
+    // Mulgore is named: by its outline's label, or by its art (its own, or Kalimdor's map).
     assert!(
         page.text(".map svg")?.contains("Mulgore")
             || page.exists(".map image.zone-art[data-zone=\"1412\"]")?
+            || page.exists(".map image.continent-art[data-map=\"1\"]")?
     );
+    // With a map of Kalimdor merged by hand, it lies under the route, credited, instead of
+    // the zones' art and outlines.
+    let continents = page.eval(
+        "fetch('maps/continents.json').then(response => response.ok ? response.text() : '[]')",
+    )?;
     // With zone map art, Mulgore's map lies under the route, credited; only zones with steps
     // get art.
     let art = page.eval("fetch('maps/maps.json').then(response => response.text())")?;
-    if art.as_str().is_some_and(|list| list.contains("1412")) {
+    if continents
+        .as_str()
+        .is_some_and(|list| list.contains("\"map\":1,"))
+    {
+        page.wait_for(
+            "() => document.querySelector('.map image.continent-art[data-map=\"1\"]') !== null",
+        )?;
+        assert!(
+            page.text(".map .legend")?
+                .contains("Map art © Blizzard Entertainment")
+        );
+        assert_eq!(page.count(".map image.zone-art")?, 0, "no zone art over it");
+        assert_eq!(page.count(".map g.zone")?, 0, "no zone outlines over it");
+    } else if art.as_str().is_some_and(|list| list.contains("1412")) {
         page.wait_for(
             "() => document.querySelector('.map image.zone-art[data-zone=\"1412\"]') !== null",
         )?;
@@ -621,7 +680,8 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert!(!build.is_empty() && build != "unknown", "{build}");
     assert!(
         text.contains(&format!(
-            "#name Tauren Hunter 1-10 {build}\n#version 1\n-- WoWGuideMaker web app {build}\n"
+            "#name Tauren Hunter 1-10 {build}\n#displayname 1-10 {build}\n#version 1\n-- \
+             WoWGuideMaker web app {build}\n"
         )),
         "{text:.200}"
     );
@@ -717,7 +777,10 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         human.steps[0]
     );
 
-    // Skipping a quest re-plans without it, and the browser remembers it.
+    // Skipping a quest from the steps puts it on the skipped list without planning (the player:
+    // "When you press skip on the map view, there is no indication that a plan is running"):
+    // the Plan tab counts it, the button says so, and Plan plans without it. The browser
+    // remembers it.
     assert!(page.skipped()?.is_empty());
     let quest = human
         .steps
@@ -725,13 +788,27 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         .skip(10)
         .find_map(|step| step.quest)
         .ok_or("a step with a quest")?;
-    let without = page.skip(quest)?;
+    let plan_number = || page.eval("Number(document.querySelector('main').dataset.plan)");
+    let before = plan_number()?;
+    page.skip(quest)?;
+    assert_eq!(page.skipped()?, vec![quest]);
+    assert_eq!(page.text(".tabs .waiting")?, "1", "the Plan tab counts it");
+    assert_eq!(
+        page.text(&format!("button.skip[data-quest=\"{quest}\"]"))?,
+        "Skipped"
+    );
+    assert_eq!(plan_number()?, before, "a skip doesn't plan");
+    let without = page.plan()?;
     assert!(
         without.steps.iter().all(|step| step.quest != Some(quest)),
         "skipped quest {quest} is still planned"
     );
-    assert_eq!(without.opened, "Steps & map", "a skip re-plans in place");
+    assert!(
+        !page.exists(".tabs .waiting")?,
+        "nothing waits once planned"
+    );
     assert_eq!(page.skipped()?, vec![quest]);
+    page.tab("Steps & map")?;
     page.reload()?;
     assert_eq!(page.skipped()?, vec![quest], "kept across visits");
     page.unskip(quest)?;
@@ -768,6 +845,8 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     ))?;
     assert_eq!(page.current_tab()?, "Guide", "Plan again opens the Guide");
     page.skip(quest)?;
+    page.plan()?;
+    page.tab("Steps & map")?;
 
     // Quests are skipped from the Plan tab too, found by name or id, without planning (the
     // player: "It takes a long time to replan sometimes. Lets add it in the Plan tab"): the
@@ -895,6 +974,48 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert_eq!(pasted["opened"], false, "the paste box flashed open");
     page.reload()?;
     assert!(page.exists(".card.main .name")?, "the character is kept");
+    // A newer copy pasted over the character takes its place, without clearing it first (the
+    // player: "You should be able to overwrite an existing character with a new paste without
+    // removing it"); a paste that isn't a character leaves it.
+    let replaced = page.eval(&format!(
+        "(async () => {{
+            const card = () => document.querySelector('.card.main');
+            const wait = async (done) => {{
+                for (let i = 0; i < 500 && !done(); i++) {{
+                    await new Promise(resolve => setTimeout(resolve, 10));
+                }}
+            }};
+            const type = (text) => {{
+                const area = card().querySelector('.paste-box');
+                area.value = text;
+                area.dispatchEvent(new InputEvent('input', {{ bubbles: true }}));
+            }};
+            card().querySelector('button.paste').click();
+            await wait(() => card().querySelector('.paste-box'));
+            type('not a character');
+            await wait(() => card().querySelector('.error'));
+            const error = card().querySelector('.error')?.textContent ?? '';
+            const kept = card().querySelector('.level')?.textContent;
+            type({newer:?});
+            await wait(() => card().querySelector('.level')?.textContent === 'level 6');
+            return {{
+                error,
+                kept,
+                level: card().querySelector('.level')?.textContent,
+                open: card().querySelector('.paste-box') !== null,
+            }};
+        }})()",
+        newer = character_at(6, 3600, (-2337.5, -372.25))
+    ))?;
+    assert!(
+        replaced["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("not a character string")),
+        "{replaced}"
+    );
+    assert_eq!(replaced["kept"], "level 5", "{replaced}");
+    assert_eq!(replaced["level"], "level 6", "{replaced}");
+    assert_eq!(replaced["open"], false, "{replaced}");
     page.paste(0, "")?;
     page.wait_for("() => document.querySelector('.card.main .name') === null")?;
 
@@ -934,18 +1055,30 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
             .any(|name| name == "Wailing Caverns (15–24)"),
         "{dungeons:?}"
     );
-    // Scarlet Monastery a wing at a time.
+    // Scarlet Monastery a wing at a time, as SM so each is one line (the player: "Abbreviate
+    // Scarlet Monastery to SM so they're on one line").
     for wing in [
-        "Scarlet Monastery - Graveyard (30–38)",
-        "Scarlet Monastery - Library (33–41)",
-        "Scarlet Monastery - Armory (36–44)",
-        "Scarlet Monastery - Cathedral (38–46)",
+        "SM - Graveyard (30–38)",
+        "SM - Library (33–41)",
+        "SM - Armory (36–44)",
+        "SM - Cathedral (38–46)",
     ] {
         assert!(
             dungeons.iter().any(|name| name == wing),
             "{wing}: {dungeons:?}"
         );
     }
+    let wrapped = page.eval(
+        "(() => {
+            const names = [...document.querySelectorAll('.dungeon-name')];
+            const line = Math.min(...names.map(name => name.getBoundingClientRect().height));
+            return names
+                .filter(name => name.textContent.startsWith('SM'))
+                .filter(name => name.getBoundingClientRect().height > line + 1)
+                .map(name => name.textContent);
+        })()",
+    )?;
+    assert_eq!(wrapped, serde_json::json!([]), "SM's wings wrapped");
     // Dire Maul, Blackrock Spire and Stratholme a wing at a time too, and Forever's own
     // dungeons, which QuestieDB lacks (from the group finder's list).
     for dungeon in [

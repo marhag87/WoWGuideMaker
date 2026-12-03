@@ -16,7 +16,8 @@ what has been tried, so the decision starts from it.
 
 How heavy planning is decides how much this matters. A data point: the Night Elf Hunter 1-60
 (`plans/long/nightelf-hunter-1-60.ron`) over the navigation graphs took 14 minutes natively, at
-below-normal priority (about 3 minutes without the graphs). Where that time goes:
+below-normal priority (about 3 minutes without the graphs), on 2026-11-30; since the planning-time
+pass of 2026-12-01, about 4 to 6 minutes (six plans at once). Where that time goes:
 [architecture.md](architecture.md#where-planning-time-goes-profiled-2026-11-30).
 
 ## Planning on the GPU: no
@@ -88,7 +89,7 @@ nightly-built page.
 ### Decision
 
 Set aside. Needing nightly Rust is a big turnoff (the player, 2026-11-30). The web app stays
-in Yew, and its redesign goes ahead there.
+in Yew, and was redesigned there (2026-11-30).
 
 Worth looking at again if gpui's browser backend builds on stable Rust, or if the app should be
 native only, with its own UI next to the Yew page (two UIs to keep in step).

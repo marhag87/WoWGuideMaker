@@ -33,8 +33,10 @@ sync with the code: when a design decision changes, update the doc in the same c
   folders. Only commit small test fixtures. The client's map data is read locally and never
   committed; navigation data built from it ships only inside the dataset. Zone map images
   (Blizzard's art, in the ignored `zones/` folder) are never committed either; the web app
-  hosts JPEG copies made by `wgm web-data --maps`, credited "Map art © Blizzard
-  Entertainment" (see docs/data-sources.md#zone-map-art).
+  hosts JPEG copies made by `wgm web-data --maps`, and continent maps composed from them
+  (`--continent`), credited "Map art © Blizzard Entertainment" (see
+  docs/data-sources.md#zone-map-art). Likewise the page's icon, the game's spyglass cut from
+  the client by `wgm web-data --client`.
 
 ## Conventions
 
@@ -86,20 +88,23 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
 - **Full import:**
 
   ```
-  cargo run --release -p cli -- import --questie <QuestieDB dir> --dump <SavedVariables/WoWGuideMakerDump.lua> --openmap <OpenMap dir> --openmap-saved <SavedVariables/OpenMap.lua> --out out/dataset.ron
+  cargo run --release -p cli -- import --questie <QuestieDB dir> --dump <SavedVariables/WoWGuideMakerDump.lua> --openmap <OpenMap dir> --openmap-saved <SavedVariables/OpenMap.lua> --client "D:\Games\World of Warcraft" --out out/dataset.ron
   ```
 
   The dump comes from the in-game addon; see `addon/WoWGuideMakerDump/README.md`. The
-  OpenMap addon is at `Interface/AddOns/OpenMap`. Both OpenMap flags are optional. Questie's
+  OpenMap addon is at `Interface/AddOns/OpenMap`. Both OpenMap flags are optional. `--client`
+  reads the terrain's areas for zone borders (a few seconds); without it, zones come from
+  QuestieDB's spawns and the zone maps alone. Questie's
   quest blacklist (quests QuestieDB has that aren't in Forever, such as Season of Discovery's)
   is read from the `Questie` addon next to QuestieDB (`--questie-addon` for another). Hand-made
   enclosures (mesas), travel spells (teleports, portals), in-world portals (Rut'theran's up to
-  Darnassus), which faction may take each boat, zeppelin and airship, and dungeon runs (the
-  kills of a full clear, and the wings of Scarlet Monastery, Dire Maul, Blackrock Spire and
-  Stratholme) come from `data/forever/enclosures.ron`, `travel_spells.ron`, `portals.ron`,
-  `transport_factions.ron` and `dungeons.ron` by default, observed objective counts from
-  `objective_counts.ron`, quests kept out by hand from `hidden_quests.ron`; run from the repo
-  root.
+  Darnassus; Sanath Lim-yo's teleport up Xylem's tower), which faction may take each boat,
+  zeppelin and airship, and dungeon runs (the kills of a full clear, and the wings of Scarlet
+  Monastery, Dire Maul, Blackrock Spire and Stratholme) come from
+  `data/forever/enclosures.ron`, `travel_spells.ron`, `portals.ron`,
+  `transport_factions.ron` and `dungeons.ron` by default, objective counts (seen in game, or
+  Wowhead's) from `objective_counts.ron`, quests kept out by hand from `hidden_quests.ron`,
+  XP QuestieDB lacks from `quest_xp.ron`; run from the repo root.
   SavedVariables are in `D:\Games\World of Warcraft\_forever_\WTF\Account\<ACCOUNT>\SavedVariables`.
 - **Simulate a route:** `cargo run --release -p cli -- simulate --dataset out/dataset.ron
   --route routes/northshire-human-warrior.ron` prints the predicted timeline.
@@ -111,11 +116,17 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   instances can be walked to from a race's start (with boats, zeppelins and flights) and back,
   over the dataset's navigation graphs, and lists the ones that can't by zone. Run it after
   rebuilding the graphs.
-- **Plan quality baseline:** `WGM_DATASET=out/dataset.ron cargo test --release -p planner --
-  --ignored` plans every `plans/*.ron` and compares time, level, quests and training levels
-  with `plans/baseline.ron` (`crates/planner/tests/real_plans.rs`). Run it after planner or
-  simulator changes. When a change is meant to move the numbers, rerun with
-  `WGM_UPDATE_BASELINE=1` and say why in the commit.
+- **Plan quality baseline:** `WGM_DATASET=out/dataset.ron cargo test --release -p planner
+  --test real_plans -- --ignored` plans every `plans/*.ron` and compares time, level, quests
+  and training levels with `plans/baseline.ron` (`crates/planner/tests/real_plans.rs`). Run
+  it after planner or simulator changes. When a change is meant to move the numbers, rerun
+  with `WGM_UPDATE_BASELINE=1` and say why in the commit.
+- **Travel costs compared:** `WGM_DATASET=out/dataset-nav.ron cargo test --release -p planner
+  --test travel_costs -- --ignored --nocapture` plans every `plans/long/*.ron` (six 1-60s)
+  under each way of weighing travel (`PlanOptions::travel_cost` and others) and writes
+  `out/travel-costs.md`; see docs/planner.md#travel-costs. About an hour on 6 threads
+  (`WGM_THREADS`, 3 by default, 500 MB each; run it at below-normal priority);
+  `WGM_PLANS` and `WGM_VARIANTS` pick some.
 - **No straight runs:** with a dataset that has navigation graphs, `WGM_DATASET=out/dataset-nav.ron
   cargo test --release -p planner --test real_plans plans_never_run_straight -- --ignored`
   fails on any run of any `plans/*.ron` drawn as a straight line where a graph is (the
@@ -137,7 +148,7 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   2991`; run from the repo root, as it links the elevators in `data/forever/elevators.ron`),
   then `terrain docks --client ... --navigation out/kalimdor.nav --dataset
   out/dataset.ron` (same `--map`/`--wdt`; a few seconds) to put the zeppelins' and airships'
-  boarding floors on it, then `terrain attach --dataset out/dataset.ron --navigation
+  boarding floors and NPC teleports' spots on it, then `terrain attach --dataset out/dataset.ron --navigation
   out/kalimdor.nav` for each. `terrain way --navigation <graph> --from x,y --to x,y` shows one
   route; `terrain recode` rewrites an old graph in the current format (`--prune` also prunes
   it). A build works on each row's clusters with `--threads` threads (by default half the
@@ -156,13 +167,24 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
 - **Web app:** `cargo run --release -p cli -- web-data --dataset out/dataset.ron --maps zones`
   writes `crates/web/data/dataset.cbor` (the worker's), `page.cbor` (the page's, without
   navigation graphs) and the zone map art in `crates/web/data/maps/` (all ignored by git; leave out `--maps` to keep the art already there; add `--navigation` to
-  keep the dataset's navigation graphs); then `trunk serve --release --port 8080`
+  keep the dataset's navigation graphs, `--client "D:\Games\World of Warcraft"` for the
+  page's icon); then `trunk serve --release --port 8080`
   from `crates/web` (Trunk must run from that folder). Check it with
   `cargo clippy -p web --target wasm32-unknown-unknown -- -D warnings`.
-- **Continent maps:** `cargo run --release -p cli -- stitch-maps --dataset out/dataset.ron`
-  lays the `zones/` art out where each zone lies, one layered PSD per continent in
-  `out/continents/` (a few seconds; it won't write over PSDs already there without
-  `--overwrite`), for merging by hand in Photopea; see docs/data-sources.md#continent-maps.
+- **Continent maps** (the hosted ones): `cargo run --release -p cli -- compose-maps --dataset
+  out/dataset.ron --client "D:\Games\World of Warcraft" --questie <QuestieDB dir>` blends
+  the zone art over the client's terrain and paints the sea and the land between, into
+  `out/composed/<continent>.png` + `.ron` (about 15 seconds); `cargo run --release -p cli --
+  web-data --continent out/composed/kalimdor.png` puts one on the web map (no `--dataset`:
+  only the art is written); see docs/data-sources.md#continent-maps. By hand instead:
+  `cargo run --release -p cli -- stitch-maps --dataset out/dataset.ron` lays the `zones/` art
+  out where each zone lies, one layered PSD per continent in `out/continents/` (a few
+  seconds; it won't write over PSDs already there without `--overwrite`), for merging in
+  Photopea, then `web-data --continent out/continents/kalimdor.psd`. A closed trial, kept for
+  reference: `cargo run --release -p cli -- openmap-tiles --openmap <OpenMap dir> --dataset
+  out/dataset.ron` stitches the OpenMap addon's blended world tiles into
+  `out/openmap/<continent>.png` + `.ron`; local only, never hosted (it would need OpenMap's
+  permission, and Santiago Reyes's for his gap paintings in the tiles).
 - **Release:** `cargo run --release -p cli -- release` (after `web-data`, with everything
   committed, or `--allow-dirty`) builds the site for hosting into `out/release/<id>/`, every
   file named by its content, with the addon zip; see docs/distribution.md. `cargo run
@@ -177,8 +199,9 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   no driver to install). After `trunk build --release` (or with `trunk serve` running, which
   keeps `crates/web/dist` current), run `cargo test -p e2e -- --ignored`. Run them after every
   change to the web app, and extend `crates/e2e/tests/web.rs` with each new feature.
-- **Addon Lua:** can't run here; `crates/importer/tests/addon_syntax.rs` parses every file
-  under `addon/` with full_moon, so syntax errors fail `cargo test`.
+- **Addon Lua:** can't run here; `crates/importer/tests/addon_syntax.rs` parses every Lua
+  file under `addon/` with full_moon and checks file-level locals are declared before they're
+  used, so such mistakes fail `cargo test`.
 - **Read the client's terrain** (`crates/terrain`, see
   [docs/pathfinding.md](docs/pathfinding.md)): `cargo run --release -p cli -- terrain tiles
   --client "D:\Games\World of Warcraft"` lists Kalimdor's tiles (`--decode` decodes them

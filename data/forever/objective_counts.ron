@@ -10,6 +10,12 @@
         count: 12,
     ),
     (
+        quest: 349,
+        objective: 0,
+        count: 10,
+        source: Wowhead,
+    ),
+    (
         quest: 1087,
         objective: 0,
         count: 4,

@@ -94,8 +94,8 @@ client (CASC) ──terrain crate──▶ walk grid per continent ──▶ tra
 
 1. **Read the client** (new I/O crate `terrain`; `wgm terrain` in the CLI). Open the local
    CASC storage, find each continent's WDT and tiles, decode heights, holes, liquids and WMO
-   placements. First pick: an existing Rust CASC reader if one handles this client; otherwise
-   our own (the format is well documented and we only need reading local files).
+   placements. Our own CASC reader (`terrain::casc`): the format is well documented and we
+   only need to read local files.
 2. **Walk grid** (fine, about a yard per cell, built offline). Per cell: ground height, water
    depth, and whether it can be walked. A cell is blocked when the ground is too steep, or
    sits under or inside WMO collision outdoors. Neighbouring cells connect when the height step
@@ -160,7 +160,7 @@ play.
      sea, the bay east of it is ~50 yards deep, Durotar's shore across the bay is dry,
      and the Southfury River runs into the bay from the north. The chunk headers' own
      positions agree with ours. `crates/terrain/tests/client_real.rs` checks this when
-     `WGM_CLIENT` is set.
+     `WGM_CLIENT` is set (ignored tests: `-- --ignored`).
 2. **Walk grid for Kalimdor,** terrain and water only. Done when Ratchet to Sen'jin goes round
    by land or crosses the river where it's narrow, and Red Cloud Mesa needs no enclosure.
    ✅ Done (walked in game; Thunder Bluff's elevators came later, as links on the graph):
@@ -225,7 +225,8 @@ play.
      can be stood on (not steep, not under deep water): the ground beside a tent, the pier
      over the sea; else in the water there; else in the nearest cell within two that has
      either (a player beside a rock can be in a cell the rock fills). Zeppelin and airship
-     docks are the exception: they're boarded from high up (see the graph's anchors, step 3).
+     docks and NPC teleports' spots are the exception: they're boarded from high up, or stood
+     on a ledge (see the graph's anchors, step 3).
    - **Recorded runs** (`wgm terrain track`): the addon saves each run's positions every
      second; the command checks every step against the grid (is there a way no more than
      twice as long?) and draws the track, the grid's path and the disagreements on the zone
@@ -347,6 +348,15 @@ play.
      - The way up to Mulgore's platform goes round the ridge's south face, climbing 100 to
        188 yards at about 40° **(verify in game)**; the road round by the north is the way
        you'd take, so the climb may be steeper than it looks to the grid.
+     - **NPC teleports' spots** (2026-12-03) get anchors too, on the one floor of their own
+       cell (`navgraph::anchor_standing`; none where the cell has two). Sanath Lim-yo's
+       teleport puts you on a ledge at 227 yards up Archmage Xylem's tower, which no walk
+       reaches: a spot only dropped from. Unanchored, `travel` let the nearest spot the rest
+       of the graph reaches stand in for it, at the foot of the cliff in the same cluster, and
+       the cluster's straight-across shortcut (same part, joined by a move either way) then
+       climbed from there to Xylem: plans walked up instead of asking Sanath. `terrain
+       docks` anchors where each teleport's NPC stands and where it puts you; a rebuilt
+       area's anchors with no floor to board from are put back the same way.
    - **In the dataset:** `Dataset::navigation`, one graph per map behind an `Rc` (the
      networks share it and its cache), serialized as one binary block (base64 in RON).
      `wgm terrain attach --dataset ... --navigation out/kalimdor.nav` adds it.
@@ -444,7 +454,8 @@ play.
      instead of one straight line per step, which hadn't shown whether the way to Mulgore's
      Venture Co. camp went up the mountain or through the mine. (The RestedXP guide now takes
      its elevator and zone-border steps from it too.) Stored as 16-bit fractions of the cluster of
-     the edge's first node (`WGMNAV2`; `WGMNAV1` graphs still read, with no shapes):
+     the edge's first node (`WGMNAV2`, 8-bit since `WGMNAV3`; `WGMNAV1` graphs still read, with
+     no shapes):
      Kalimdor's graph grows from 27.6 to 37.4 MB, the web dataset to 44.5 MB. Plans:
      Tauren Hunter 1-10 2:40:56 (6.4 s), Night Elf Priest 1-10 2:10:17 (3.1 s), as kills on
      the way are now looked for along the real way.
@@ -472,7 +483,7 @@ play.
 8. **Touch-ups** where logs or play show problems.
 
 Tests use small hand-made grids (fixture), never client data. Real-data checks run locally,
-like the QuestieDB ones, when the client path is set.
+like the QuestieDB ones: ignored tests, run with `WGM_CLIENT` set and `-- --ignored`.
 
 ## Open ground and walls (survey, 2026-11-28)
 
@@ -626,7 +637,7 @@ Of 2,230: 207 not reachable on the graphs before this (Orgrimmar 55, Undercity 4
 Feralas 12 each, Darnassus 11), 151 with the floors and the elevators, 20 once cut-off spots
 give way. Left: 12 in Orgrimmar (the Drag, 55-60, 33-37, and the Valley of Honor, 80-81,
 23-32: a gap to find), Archmage Xylem on his tower in Azshara (reached in game by a
-teleport, a link the data doesn't have), two of Forever's NPCs in Ironforge (32-33, 44-48)
+teleport, a link the data didn't have then), two of Forever's NPCs in Ironforge (32-33, 44-48)
 and Piznik in the Venture Co. mine in Stonetalon (reached, no way back: a pit), Laird in
 Auberdine, two captains in the Riverglades (91, 40: maybe on a ship), and a mound of dirt off
 every zone map. With each floor's crossings and the spots moved onto the network
@@ -713,7 +724,7 @@ whole once it's right. Where the change reaches beyond the area (grid code does)
 at the area's edge joins the new to the old: fine for a check, not for keeping.
 
 The terrain crate's tests build and search whole tiles, so the workspace builds it optimized
-in dev and test profiles too (`[profile.dev.package.terrain]`): its 56 tests take 7 s, not a
+in dev and test profiles too (`[profile.dev.package.terrain]`): its tests take seconds, not a
 minute.
 
 ## Doorways at an angle, and the client's face flags (2026-11-29)
@@ -746,7 +757,8 @@ onto the network.
 - The continents built again with both: Kalimdor 40.4 MB in 19 minutes, the Eastern Kingdoms
   34.4 in 14, Zephras 0.8 (the grids built from the client again, 196 s of Kalimdor's); the
   web dataset 82.3 MB. Quest givers not reached both ways: 2 of 2,230 (6 before), Archmage
-  Xylem (a teleport) and the mound of dirt off every zone map. Against the walk grid: medians
+  Xylem (a teleport, in the data since 2026-12-03: see step 3) and the mound of dirt off
+  every zone map. Against the walk grid: medians
   0.99 and 0.98, and the walk grid against the straight line unchanged (medians 1.16 and
   1.21): no shortcuts through walls. Plans: Night Elf Priest, Human Warrior 1-10 and Undead
   Mage 1-16 within 1.5 minutes; Tauren Hunter 1-10 2:58:04 → 2:51:12, the same as before for

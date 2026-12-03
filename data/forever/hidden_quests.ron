@@ -10,4 +10,8 @@
         quest: 79536,
         why: "Greater Friend of the Library: the same",
     ),
+    (
+        quest: 84394,
+        why: "Greater Friend of the Library, the level-58 one: the same (QuestieDB gives it no objectives, so it looked like a free hand-in at Jennea Cannon)",
+    ),
 ]

@@ -18,8 +18,24 @@ fn hand_made_data_files_read() -> TestResult {
     let enclosures: Vec<model::Enclosure> =
         ron::from_str(&read_to_string(data("enclosures.ron"))?)?;
     assert!(!enclosures.is_empty());
-    let _: Vec<model::ObservedCount> =
+    let counts: Vec<model::ObservedCount> =
         ron::from_str(&read_to_string(data("objective_counts.ron"))?)?;
+    assert!(
+        counts.contains(&model::ObservedCount {
+            quest: model::QuestId(349),
+            objective: 0,
+            count: 10,
+            source: model::Source::Wowhead,
+        }),
+        "Witch Doctor Unbagwa's Gorilla Fangs, from Wowhead's tooltip"
+    );
+    assert!(
+        counts
+            .iter()
+            .filter(|observed| observed.quest == model::QuestId(216))
+            .all(|observed| observed.source == model::Source::Log),
+        "the game's counts are Log, left out of the file"
+    );
     let hidden: Vec<model::HiddenQuest> =
         ron::from_str(&read_to_string(data("hidden_quests.ron"))?)?;
     assert!(
@@ -96,6 +112,24 @@ fn hand_made_data_files_read() -> TestResult {
             dungeon.name
         );
     }
+    let xp: Vec<model::XpCorrection> = ron::from_str(&read_to_string(data("quest_xp.ron"))?)?;
+    assert!(
+        xp.contains(&model::XpCorrection {
+            quest: model::QuestId(84395),
+            xp: 660,
+            source: model::Source::Wowhead,
+        }),
+        "Undead Potatoes, a level-60 book, from Jennea Cannon's and Oran Snakewrithe's pages"
+    );
+    // The Lessons of Ta'zo: Wowhead's base XP, which the game rounds to 160.
+    assert!(xp.contains(&model::XpCorrection {
+        quest: model::QuestId(79094),
+        xp: 155,
+        source: model::Source::Wowhead,
+    }));
+    let quests: std::collections::BTreeSet<_> = xp.iter().map(|known| known.quest).collect();
+    assert_eq!(quests.len(), xp.len(), "a quest once");
+    assert!(xp.iter().all(|known| known.xp > 0));
     Ok(())
 }
 
@@ -115,6 +149,7 @@ fn transport_factions_apply_to_both_directions() {
         to: Position::new(MapId(to_map), -from, 0.0),
         faction: None,
         faction_source: None,
+        npc: None,
     };
     let mut dataset = model::Dataset {
         transports: vec![
@@ -195,6 +230,7 @@ fn portals_become_transports_at_their_zone_spots() {
             from: spot(9001, 10.0, 50.0),
             to: spot(9001, 90.0, 20.0),
             faction: Some(Faction::Alliance),
+            npc: Some(model::NpcId(90127)),
             source: Source::Manual,
             note: String::new(),
         },
@@ -203,6 +239,7 @@ fn portals_become_transports_at_their_zone_spots() {
             from: spot(4242, 10.0, 10.0),
             to: spot(9001, 50.0, 50.0),
             faction: None,
+            npc: None,
             source: Source::Manual,
             note: String::new(),
         },
@@ -218,4 +255,5 @@ fn portals_become_transports_at_their_zone_spots() {
     assert_eq!(portal.to, Position::new(MapId(0), 1800.0, 200.0));
     assert_eq!(portal.faction, Some(Faction::Alliance));
     assert_eq!(portal.faction_source, Some(Source::Manual));
+    assert_eq!(portal.npc, Some(model::NpcId(90127)), "the NPC to talk to");
 }

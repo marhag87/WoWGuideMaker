@@ -107,11 +107,15 @@ impl Dataset {
 
     /// The zone a position is in, with its map coordinates (0–100).
     ///
-    /// Zone maps are overlapping rectangles, and the game decides the real zone from area
-    /// polygons we don't have. So this asks, in order:
+    /// Zone maps are overlapping rectangles, and the game decides the real zone from the
+    /// terrain's areas. So this asks, in order:
     ///
-    /// 1. the [`ZoneHints`] near the position: the nearest cell whose zone map contains it;
-    /// 2. otherwise, of the zone maps containing it, the one it is furthest inside (see
+    /// 1. the terrain: the zone of the chunk under the position, if its zone map contains it
+    ///    (see [`crate::ZoneChunks`]; only where the client's map data was read at import),
+    ///    unless the spawns near it are in a zone the terrain doesn't see (under ground or
+    ///    indoors: [`ZoneHints::indoors`]);
+    /// 2. the [`ZoneHints`] near the position: the nearest cell whose zone map contains it;
+    /// 3. otherwise, of the zone maps containing it, the one it is furthest inside (see
     ///    [`Zone::margin`]).
     ///
     /// The import report says how often this agrees with QuestieDB's zone for spawns.

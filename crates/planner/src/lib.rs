@@ -26,6 +26,7 @@ mod group;
 mod improve;
 pub mod journey;
 pub mod reference;
+mod travel_cost;
 
 use std::collections::BTreeSet;
 
@@ -41,6 +42,7 @@ use sim::Simulator;
 use sim::State;
 use sim::Step;
 use sim::StepReport;
+pub use travel_cost::TravelCost;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -50,7 +52,7 @@ pub struct PlanOptions {
     /// Highest quest level accepted, relative to the character, while there is anything to
     /// do within it (by [`sim::World::quest_difficulty`]: the quest's mobs count too). When
     /// there isn't, the planner allows one level more at a time, up to
-    /// `MAX_STRETCH` above, rather than stop (grinding isn't planned yet).
+    /// `MAX_STRETCH` above, before it grinds.
     pub max_levels_above: u8,
     /// Quests above the character's level count as worth this much less per level (×0.8 at
     /// +1, ×0.64 at +2), so same-level and lower quests come first and higher ones wait until
@@ -123,6 +125,9 @@ pub struct PlanOptions {
     /// Dungeons to run, now (alone) or along the way, each with every quest for it and the
     /// chains leading there (see [`DungeonPlan`]).
     pub dungeons: Vec<DungeonPlan>,
+    /// Travel as the planner weighs it when judging quests and trips by XP per second, beyond
+    /// the time it takes (see [`TravelCost`]). Simulated times don't change.
+    pub travel_cost: TravelCost,
 }
 
 impl Default for PlanOptions {
@@ -153,6 +158,7 @@ impl Default for PlanOptions {
             improve_window: 12,
             segment_levels: 10,
             dungeons: Vec::new(),
+            travel_cost: TravelCost::default(),
         }
     }
 }
@@ -261,7 +267,7 @@ impl Adjustments {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StopReason {
     TargetLevel,
-    /// No quest is available or worth doing (grinding is not planned yet).
+    /// No quest is available or worth doing, and no camp to grind at.
     NothingToDo,
     StepLimit,
     /// A guide for dungeons alone ("now") is done.
@@ -460,7 +466,7 @@ fn plan_route(
     // Segments can't reach back across their ends: long moves over the whole route can take
     // an accept back to a giver passed in an earlier segment.
     let level = group::lowest_level(&whole.state);
-    let steps = improve::improve(
+    let mut steps = improve::improve(
         simulator,
         &start,
         whole.steps.clone(),
@@ -476,6 +482,10 @@ fn plan_route(
             });
         },
     );
+    if steps.iter().any(|step| matches!(step, Step::Grind(..))) {
+        let before = improve::states_before(simulator, &start, &steps);
+        improve::drop_idle_grinds(&mut steps, &before);
+    }
     if let Ok((state, reports)) = simulator.run_from(start, &steps) {
         whole.improved_by = whole
             .improved_by
@@ -565,6 +575,7 @@ fn plan_segment(
         before.push(state.clone());
     }
     improve::cut_after_target(&mut steps, &before, options.target_level);
+    improve::drop_idle_grinds(&mut steps, &before);
     match simulator.run_from(start, &steps) {
         Ok((state, reports)) => Plan {
             improved_by: Some(greedy.state.time - state.time),
@@ -636,6 +647,10 @@ pub const MAX_STRETCH: u8 = 4;
 /// The level cap.
 const MAX_LEVEL: u8 = 60;
 
+/// Camps simulated when the route grinds ([`Planner::grind`]): the quickest this many by the
+/// simulator's estimate.
+const GRIND_TRIALS: usize = 3;
+
 /// Simulated outcome of some steps.
 #[derive(Debug, Clone, Copy)]
 struct Trial {
@@ -644,11 +659,14 @@ struct Trial {
     xp: f32,
     /// Part of `seconds` spent travelling.
     travel: f32,
+    /// What the travel counts for beyond its time ([`PlanOptions::travel_cost`]): judged, not
+    /// spent.
+    penalty: f32,
 }
 
 impl Trial {
     fn efficiency(&self) -> f32 {
-        self.xp / self.seconds.max(1.0)
+        self.xp / (self.seconds + self.penalty).max(1.0)
     }
 }
 
@@ -738,6 +756,10 @@ impl Planner<'_, '_> {
                 // Nothing worth a trip from here, even higher: move on to the best quest
                 // within the level window, wherever it is.
                 if self.travel_on() {
+                    continue;
+                }
+                // Nothing anywhere: grind to the next level, which opens quests.
+                if self.grind() {
                     continue;
                 }
                 return StopReason::NothingToDo;
@@ -885,7 +907,42 @@ impl Planner<'_, '_> {
             .is_some_and(|focus| focus.quests.contains(&id))
     }
 
+    /// Apply `step`, after the steps of its quest it waits for ([`Planner::steps_first`]).
     fn apply(&mut self, step: Step) -> bool {
+        for first in self.steps_first(&self.state, &step) {
+            if !self.apply_one(first) {
+                return false;
+            }
+        }
+        self.apply_one(step)
+    }
+
+    /// What working a quest waits for, in `state`: each of its steps not handed in yet
+    /// ([`model::Quest::parent`]) taken, worked and handed in. Mokk the Savage, whose heart Fin
+    /// Fizracket's Stranglethorn Fever asks for, comes only once Witch Doctor Unbagwa has the
+    /// Gorilla Fangs his own Stranglethorn Fever asks for.
+    fn steps_first(&self, state: &State, step: &Step) -> Vec<Step> {
+        let Step::Complete(id) = step else {
+            return Vec::new();
+        };
+        let data = self.simulator.world().data;
+        let mut steps = Vec::new();
+        for child in self.simulator.pending_steps(state, *id) {
+            if !state.members.iter().any(|character| character.has(child)) {
+                steps.push(Step::Accept(child));
+            }
+            let work = data
+                .quest(child)
+                .is_some_and(|quest| !quest.objectives.is_empty());
+            if work && !self.simulator.is_complete(state, child) {
+                steps.push(Step::Complete(child));
+            }
+            steps.push(Step::TurnIn(child));
+        }
+        steps
+    }
+
+    fn apply_one(&mut self, step: Step) -> bool {
         // Nothing on the way of a step done alone, or while someone is away.
         let apart = matches!(step, Step::Alone(..)) || self.state.away.is_some();
         if !apart {
@@ -929,20 +986,29 @@ impl Planner<'_, '_> {
     /// are work for other quests, done a little earlier.
     fn trial(&self, steps: &[Step]) -> Option<Trial> {
         let weights = self.xp_weights();
+        let data = self.simulator.world().data;
+        let cost = &self.options.travel_cost;
         let mut state = self.state.clone();
         let mut seconds = 0.0;
         let mut xp = 0.0;
         let mut travel = 0.0;
+        let mut penalty = 0.0;
         for step in steps {
-            let report = self.simulator.step(&mut state, step).ok()?;
-            seconds += report.seconds - report.en_route_seconds;
-            xp += group::xp_value(&report, &weights);
-            travel += report.travel_seconds;
+            let first = self.steps_first(&state, step);
+            for step in first.iter().chain([step]) {
+                let from = state.position;
+                let report = self.simulator.step(&mut state, step).ok()?;
+                seconds += report.seconds - report.en_route_seconds;
+                xp += group::xp_value(&report, &weights);
+                travel += report.travel_seconds;
+                penalty += cost.extra(data, &from, &report);
+            }
         }
         Some(Trial {
             seconds,
             xp,
             travel,
+            penalty,
         })
     }
 
@@ -951,18 +1017,26 @@ impl Planner<'_, '_> {
     /// hand in at Thunder Bluff are worth the flight together, though none is alone.
     fn turn_in_trip(&self, id: QuestId) -> Option<Trial> {
         let weights = self.xp_weights();
+        let data = self.simulator.world().data;
+        let cost = &self.options.travel_cost;
         let mut state = self.state.clone();
         let mut trip = Trial {
             seconds: 0.0,
             xp: 0.0,
             travel: 0.0,
+            penalty: 0.0,
         };
-        let mut add = |report: &StepReport| {
+        let mut add = |from: &Position, report: &StepReport| {
             trip.seconds += report.seconds - report.en_route_seconds;
             trip.xp += group::xp_value(report, &weights);
             trip.travel += report.travel_seconds;
+            trip.penalty += cost.extra(data, from, report);
         };
-        add(&self.simulator.step(&mut state, &Step::TurnIn(id)).ok()?);
+        let from = state.position;
+        add(
+            &from,
+            &self.simulator.step(&mut state, &Step::TurnIn(id)).ok()?,
+        );
         let mut left: Vec<QuestId> = self
             .finished()
             .into_iter()
@@ -985,7 +1059,7 @@ impl Planner<'_, '_> {
             let Some((index, after, report)) = nearest else {
                 break;
             };
-            add(&report);
+            add(&state.position, &report);
             state = after;
             left.remove(index);
         }
@@ -1015,17 +1089,34 @@ impl Planner<'_, '_> {
             return None;
         }
         let weights = self.xp_weights();
+        let cost = &self.options.travel_cost;
         let mut seconds = extra;
+        let mut penalty = cost.extra_travel(extra);
         let mut xp = 0.0;
-        for step in [Step::Accept(id), Step::Complete(id)] {
+        let accept = Step::Accept(id);
+        let first = if self.simulator.world().children(id).is_empty() {
+            Vec::new()
+        } else {
+            let mut accepted = state.clone();
+            self.simulator.step(&mut accepted, &accept).ok()?;
+            self.steps_first(&accepted, &Step::Complete(id))
+        };
+        for step in [accept.clone()]
+            .into_iter()
+            .chain(first)
+            .chain([Step::Complete(id)])
+        {
+            let from = state.position;
             let report = self.simulator.step(&mut state, &step).ok()?;
             let own = report.seconds - report.en_route_seconds;
             // A detour to the giver: there and back, since the route continues from here.
-            seconds += if both_ways && matches!(step, Step::Accept(_)) {
-                2.0 * own
+            let ways = if both_ways && step == accept {
+                2.0
             } else {
-                own
+                1.0
             };
+            seconds += ways * own;
+            penalty += ways * cost.extra(data, &from, &report);
             xp += group::xp_value(&report, &weights);
         }
         let enders: Vec<_> = quest
@@ -1052,13 +1143,18 @@ impl Planner<'_, '_> {
                     .filter_map(|to| self.simulator.travel_time(&state, from, to))
             })
             .min_by(f32::total_cmp)?;
+        let from = state.position;
         let report = self.simulator.step(&mut state, &Step::TurnIn(id)).ok()?;
-        let turn_in = report
-            .seconds
-            .min(2.0 * detour + self.simulator.model().turn_in_seconds);
-        seconds += turn_in;
+        let as_detour = 2.0 * detour + self.simulator.model().turn_in_seconds;
+        if report.seconds <= as_detour {
+            seconds += report.seconds;
+            penalty += cost.extra(data, &from, &report);
+        } else {
+            seconds += as_detour;
+            penalty += cost.extra_travel(2.0 * detour);
+        }
         xp += group::xp_value(&report, &weights);
-        Some(xp / seconds.max(1.0))
+        Some(xp / (seconds + penalty).max(1.0))
     }
 
     /// Before a trip: accept quests whose giver is next to the path, when worth it as a detour
@@ -1427,6 +1523,7 @@ impl Planner<'_, '_> {
                 || !wanted(quest.id)
                 || self.unusable.contains(&quest.id)
                 || quest.time_limit.is_some()
+                || quest.parent.is_some()
                 || !near(&ends(&quest.starts))
                 || !self.simulator.can_accept_for(state, member, quest.id)
             {
@@ -1652,6 +1749,8 @@ impl Planner<'_, '_> {
                     && !left_behind(quest.level, lowest)
                     && (!quest.has_tag(QuestTag::Dungeon) || along.contains(&quest.id))
                     && !quest.has_tag(QuestTag::Raid)
+                    // A step of another quest comes with that quest's work.
+                    && quest.parent.is_none()
                     && (!quest.has_tag(QuestTag::Elite)
                         || along.contains(&quest.id)
                         || self.options.group_quests.unwrap_or(group >= 2))
@@ -2125,6 +2224,33 @@ impl Planner<'_, '_> {
         }
     }
 
+    /// When no quest is left worth doing, even for the new-area move: grind until the lowest
+    /// character's next level, at the camp with the most XP per second (its trip and travel
+    /// cost counted) of the `GRIND_TRIALS` the simulator estimates quickest; on a tie, the
+    /// lowest NPC id. Each level opens quests (min levels, the level window), so the planner
+    /// looks again after it. Routes that never run dry don't grind.
+    fn grind(&mut self) -> bool {
+        let lowest = group::lowest_level(&self.state);
+        if lowest >= MAX_LEVEL || lowest >= self.options.target_level {
+            return false;
+        }
+        let level = lowest + 1;
+        let best = self
+            .simulator
+            .grind_candidates(&self.state, level)
+            .into_iter()
+            .take(GRIND_TRIALS)
+            .filter_map(|(npc, _)| {
+                let trial = self.trial(&[Step::Grind(npc, level)])?;
+                Some((trial.efficiency(), npc))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+        match best {
+            Some((_, npc)) => self.go_do(Step::Grind(npc, level)),
+            None => false,
+        }
+    }
+
     /// Go and do `step`, from wherever the route is: back to a hub, hearth there when that
     /// saves enough, after any errands a character's own teleport reaches first. With such
     /// errands waiting (a druid's Moonglade), hearth even when it costs the step a little.
@@ -2334,6 +2460,51 @@ mod tests {
     }
 
     #[test]
+    fn grinds_to_the_next_level_where_no_quest_is_left() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(3), TimeModel::default());
+        let options = options();
+        let mut planner = Planner {
+            simulator: &simulator,
+            options: &options,
+            state: simulator.start(),
+            steps: Vec::new(),
+            reports: Vec::new(),
+            unusable: BTreeSet::new(),
+            on_the_way: false,
+            stretch: (0, 0),
+            on_level: None,
+            dungeons: Dungeons::default(),
+        };
+        assert!(planner.grind());
+        assert!(
+            matches!(planner.steps.last(), Some(Step::Grind(_, 4))),
+            "{:?}",
+            planner.steps
+        );
+        assert_eq!(group::lowest_level(&planner.state), 4);
+        // Never past the target.
+        planner.state.members[0].level = options.target_level;
+        let steps = planner.steps.len();
+        assert!(!planner.grind());
+        assert_eq!(planner.steps.len(), steps);
+    }
+
+    #[test]
+    fn idle_grinds_are_dropped() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(3), TimeModel::default());
+        let kobolds = model::NpcId(90121);
+        // The second grind has nothing left to do once the first is done.
+        let mut steps = vec![Step::Grind(kobolds, 4), Step::Grind(kobolds, 4)];
+        let before = improve::states_before(&simulator, &simulator.start(), &steps);
+        improve::drop_idle_grinds(&mut steps, &before);
+        assert_eq!(steps, [Step::Grind(kobolds, 4)]);
+    }
+
+    #[test]
     fn binds_never_hearthed_to_are_dropped() {
         let bind = |npc| Step::SetHearth(model::NpcId(npc));
         let quest = Step::Accept(QuestId(90001));
@@ -2441,7 +2612,12 @@ mod tests {
         // A Warrior and a Mage at the abbey, bound there; the mage has Shipment to Highport
         // done and teleports to Highport from level 4.
         let simulator = Simulator::new(&world, pair(5, 5), TimeModel::default());
-        let options = options();
+        // Worth it on its time alone: the trip into Highport's zone, counted 2 minutes more,
+        // leaves the hand-in just short of the bar.
+        let options = PlanOptions {
+            travel_cost: TravelCost::none(),
+            ..options()
+        };
         let mut state = simulator.start();
         state.members[1].log.push(sim::ActiveQuest {
             id: QuestId(90014),
@@ -3605,6 +3781,53 @@ mod tests {
         assert!(
             !timed.steps.contains(&Step::Accept(QuestId(90024))),
             "a minute is too short for the snow delivery"
+        );
+    }
+
+    #[test]
+    fn a_quests_steps_come_with_its_work_and_never_alone() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(6), TimeModel::default());
+        let options = options();
+        let mut planner = Planner {
+            simulator: &simulator,
+            options: &options,
+            state: simulator.start(),
+            steps: Vec::new(),
+            reports: Vec::new(),
+            unusable: BTreeSet::new(),
+            on_the_way: false,
+            stretch: (0, 0),
+            on_level: None,
+            dungeons: Dungeons::default(),
+        };
+        let (horror, morwen) = (QuestId(90038), QuestId(90039));
+        // The magistrate's quest is judged with Hedge Witch Morwen's step, done first.
+        let whole = [
+            Step::Accept(horror),
+            Step::Complete(horror),
+            Step::TurnIn(horror),
+        ];
+        assert!(planner.trial(&whole).is_some());
+        assert!(planner.apply(Step::Accept(horror)));
+        // Hers is never offered on its own, even with the magistrate's in the log.
+        assert!(!planner.available().contains(&morwen));
+        assert!(planner.apply(Step::Complete(horror)));
+        let theirs: Vec<&Step> = planner
+            .steps
+            .iter()
+            .filter(|step| quest_of(step).is_some_and(|id| id == horror || id == morwen))
+            .collect();
+        assert_eq!(
+            theirs,
+            [
+                &Step::Accept(horror),
+                &Step::Accept(morwen),
+                &Step::Complete(morwen),
+                &Step::TurnIn(morwen),
+                &Step::Complete(horror),
+            ]
         );
     }
 

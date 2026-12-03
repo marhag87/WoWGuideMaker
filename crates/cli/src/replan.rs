@@ -213,6 +213,7 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
                 quest: difference.quest,
                 objective: difference.objective,
                 count,
+                source: model::Source::Log,
             });
         }
         saved.sort();

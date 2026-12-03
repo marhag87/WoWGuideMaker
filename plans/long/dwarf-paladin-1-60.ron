@@ -1,0 +1,25 @@
+// Plan request: a solo Dwarf Paladin from Coldridge Valley to level 60 (in 10-level segments, the
+// default). With the other plans here, for comparing ways of planning over a whole route
+// (crates/planner/tests/travel_costs.rs).
+//
+// Kept out of plans/ itself: the baseline test plans every file there, and this one takes
+// minutes.
+(
+    name: "Dwarf Paladin 1-60",
+    settings: (
+        // The characters, the main first: one for solo.
+        members: [
+            (
+                race: Dwarf,
+                class: Paladin,
+                flights: Known([]),
+                start_level: 1,
+            ),
+        ],
+        start: (map: 0, x: -6240.32, y: 331.03),
+    ),
+    options: (
+        target_level: 60,
+        segment_levels: 10,
+    ),
+)

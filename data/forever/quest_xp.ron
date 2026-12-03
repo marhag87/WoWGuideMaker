@@ -1,0 +1,61 @@
+// Quest XP read elsewhere, for quests QuestieDB has no XP for, whose XP would otherwise be
+// guessed from their level (`wgm import`, `--quest-xp` for another file). `Wowhead` is
+// wowhead.com/forever, `Log` the game's own. The XP is the base, before the game rounds it
+// (sim::xp::quest_xp): Wowhead's quest lists give the base, its quest pages the rounded XP.
+//
+// The librarians' books (QuestTag::HandIn), from saved pages of Owen Thadd (Horde) and Garion
+// Wendell (Alliance), who end them, 2026-12-03; the two agree on every book both end (the
+// player: "The Lessons of Ta'zo gives 160 xp according to wowhead", which is 155 rounded).
+// QuestieDB has them at quest level 20, 35 and 45 with no XP, so they were guessed as those
+// levels' quests and looked worth a detour. The level-60 books (Undead Potatoes and others)
+// from saved pages of Jennea Cannon (Alliance) and Oran Snakewrithe (Horde), who end those;
+// the two agree.
+//
+// Other quests on those pages QuestieDB has no XP for: Forever's Crest of Lordaeron (Oran
+// Snakewrithe's). Every quest on the four pages QuestieDB has XP for has the same there.
+[
+    // 155 XP: quest level 20.
+    (quest: 78124, xp: 155, source: Wowhead), // Nar'thalas Almanac
+    (quest: 78127, xp: 155, source: Wowhead), // The Dalaran Digest
+    (quest: 78142, xp: 155, source: Wowhead), // Bewitchments and Glamours
+    (quest: 78143, xp: 155, source: Wowhead), // Secrets of the Dreamers
+    (quest: 78145, xp: 155, source: Wowhead), // Arcanic Systems Manual
+    (quest: 78146, xp: 155, source: Wowhead), // Goaz Scrolls
+    (quest: 78147, xp: 155, source: Wowhead), // Crimes Against Anatomy
+    (quest: 78148, xp: 155, source: Wowhead), // Runes of the Sorcerer-Kings
+    (quest: 78149, xp: 155, source: Wowhead), // Fury of the Land
+    (quest: 79091, xp: 155, source: Wowhead), // Archmage Antonidas: The Unabridged Autobiography (Alliance)
+    (quest: 79092, xp: 155, source: Wowhead), // Archmage Theocritus' Research Journal
+    (quest: 79093, xp: 155, source: Wowhead), // Rumi of Gnomeregan: The Collected Works
+    (quest: 79094, xp: 155, source: Wowhead), // The Lessons of Ta'zo
+    (quest: 79095, xp: 155, source: Wowhead), // The Apothecary's Metaphysical Primer
+    (quest: 79096, xp: 155, source: Wowhead), // Ataeric: On Arcane Curiosities (Horde)
+    (quest: 79097, xp: 155, source: Wowhead), // Baxtan: On Destructive Magics
+    // 275 XP: quest level 35.
+    (quest: 79535, xp: 275, source: Wowhead), // Basilisks: Should Petrification be Feared?
+    (quest: 79947, xp: 275, source: Wowhead), // Geomancy: The Stone-Cold Truth
+    (quest: 79948, xp: 275, source: Wowhead), // Defensive Magics 101
+    (quest: 79949, xp: 275, source: Wowhead), // A Web of Lies: Debunking Myths and Legends
+    (quest: 79950, xp: 275, source: Wowhead), // Demons and You
+    (quest: 79951, xp: 275, source: Wowhead), // Mummies: A Guide to the Unsavory Undead
+    (quest: 79952, xp: 275, source: Wowhead), // RwlRwlRwlRwl!
+    // 390 XP: quest level 45.
+    (quest: 81947, xp: 390, source: Wowhead), // Sanguine Sorcery
+    (quest: 81949, xp: 390, source: Wowhead), // Legends of the Tidesages
+    (quest: 81952, xp: 390, source: Wowhead), // Everyday Etiquette
+    (quest: 81953, xp: 390, source: Wowhead), // Stonewrought Design
+    (quest: 81954, xp: 390, source: Wowhead), // Venomous Journeys
+    (quest: 81955, xp: 390, source: Wowhead), // A Mind of Metal
+    (quest: 81956, xp: 390, source: Wowhead), // Conjurer's Codex
+    // 660 XP: quest level 60.
+    (quest: 84395, xp: 660, source: Wowhead), // Undead Potatoes
+    (quest: 84396, xp: 660, source: Wowhead), // Magma or Lava?
+    (quest: 84397, xp: 660, source: Wowhead), // Northern Kalimdor - A Comprehensive Guide
+    (quest: 84398, xp: 660, source: Wowhead), // A Study of the Light
+    (quest: 84399, xp: 660, source: Wowhead), // Ka-Boom!
+    (quest: 84400, xp: 660, source: Wowhead), // The Knight and the Lady
+    (quest: 84401, xp: 660, source: Wowhead), // Scourge: Undead Menace or Misunderstood?
+    (quest: 84402, xp: 660, source: Wowhead), // Necromancy 101
+
+    (quest: 95204, xp: 2600, source: Wowhead), // Crest of Lordaeron
+]

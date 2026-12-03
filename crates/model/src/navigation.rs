@@ -96,7 +96,8 @@ pub struct NavSample {
     from_portals: Vec<u16>,
     /// Joined to the graph once, but every portal it reached, or every one reaching it, was
     /// cut off from the rest of the graph both ways and pruned ([`NavGraph::prune`]): a
-    /// mountain top, a small place of its own. Routing treats it as joined, as before.
+    /// mountain top, a small place of its own. Routing passes it over for the nearest joined
+    /// spot (it counted as joined before the floors under the terrain).
     cut_off: bool,
 }
 
@@ -656,7 +657,8 @@ impl NavGraph {
     /// leads into one, never passes through such a node, so no answer changes but within such
     /// a place. Nodes cut off one way stay: a route can start on a ledge only dropped from, or
     /// end in a pit only dropped into. A spot that loses every portal it reached, or every
-    /// one reaching it, is marked [`NavSample::cut_off`], so routing still treats it as before.
+    /// one reaching it, is marked [`NavSample::cut_off`], and routing passes it over for the
+    /// nearest joined spot.
     pub fn prune(&mut self) -> Pruned {
         let (reached, leads) = self.main_reach();
         let keep: Vec<bool> = reached.iter().zip(&leads).map(|(r, l)| *r || *l).collect();

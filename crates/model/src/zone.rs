@@ -78,9 +78,10 @@ impl Zone {
     }
 }
 
-/// Which zone positions belong to, learned from positions with a known zone (QuestieDB gives
-/// every spawn's zone). The world is cut into square cells; each cell that has samples keeps
-/// its most common zone.
+/// Which zone positions belong to: the terrain's own zones where the client's map data was
+/// read ([`ZoneChunks`]), and zones learned from positions with a known zone (QuestieDB gives
+/// every spawn's zone). For the latter the world is cut into square cells; each cell that has
+/// samples keeps its most common zone.
 ///
 /// Zone maps alone can't decide this: they are rectangles that overlap their neighbours.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -89,6 +90,95 @@ pub struct ZoneHints {
     pub cell: f32,
     /// Sorted by `(map, x, y)`, one per cell.
     pub cells: Vec<ZoneCell>,
+    /// The terrain's zones, one per continent read from the client (`wgm import --client`).
+    #[serde(default)]
+    pub terrain: Vec<ZoneChunks>,
+    /// Zones the terrain doesn't see, sorted: QuestieDB has spawns in them on a continent whose
+    /// terrain was read, but no chunk of it is theirs. They lie under ground or indoors
+    /// (Undercity under Lordaeron's ruins, Ironforge inside its mountain), where the chunk
+    /// above names the zone outside; positions have no height to tell them apart, so where
+    /// the spawns near a position are in one, it wins over the terrain.
+    #[serde(default)]
+    pub indoors: Vec<UiMapId>,
+}
+
+/// Each terrain chunk's zone on one continent, from the client's own map data: every chunk of
+/// the terrain (33⅓ yards a side) names the area it is part of, and so its zone. These are the
+/// game's own borders, which the zone maps (overlapping rectangles) and QuestieDB's spawns
+/// (none along most roads) can only guess at: the road from the Barrens down to the Great Lift
+/// came out as Dustwallow Marsh.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZoneChunks {
+    pub map: MapId,
+    /// World `x` of the grid's north edge: row 0 is the northernmost, rows run south (towards
+    /// lower `x`).
+    pub north: f32,
+    /// World `y` of the grid's west edge: columns run east (towards lower `y`).
+    pub west: f32,
+    /// Chunk size in yards.
+    pub size: f32,
+    /// Chunks per row.
+    pub columns: u16,
+    /// Each row's runs of chunks with the same zone, west to east: the run's first column and
+    /// its zone (`None` where there's no terrain, or its area belongs to no zone map).
+    pub rows: Vec<Vec<(u16, Option<UiMapId>)>>,
+}
+
+impl ZoneChunks {
+    /// From every chunk's zone, row by row from the north west, `columns` to a row.
+    pub fn from_grid(
+        map: MapId,
+        [north, west]: [f32; 2],
+        size: f32,
+        columns: u16,
+        zones: &[Option<UiMapId>],
+    ) -> Self {
+        let rows = zones
+            .chunks(usize::from(columns.max(1)))
+            .map(|row| {
+                let mut runs: Vec<(u16, Option<UiMapId>)> = Vec::new();
+                for (column, zone) in (0..columns).zip(row) {
+                    if runs.last().is_none_or(|(_, last)| last != zone) {
+                        runs.push((column, *zone));
+                    }
+                }
+                runs
+            })
+            .collect();
+        Self {
+            map,
+            north,
+            west,
+            size,
+            columns,
+            rows,
+        }
+    }
+
+    /// The zone of the chunk under a position, if it has one.
+    pub fn zone(&self, position: &Position) -> Option<UiMapId> {
+        if position.map != self.map || self.size <= 0.0 {
+            return None;
+        }
+        let row = ((self.north - position.x) / self.size).floor();
+        let column = ((self.west - position.y) / self.size).floor();
+        if !(0.0..self.rows.len() as f32).contains(&row)
+            || !(0.0..f32::from(self.columns)).contains(&column)
+        {
+            return None;
+        }
+        let runs = &self.rows[row as usize];
+        let column = column as u16;
+        let run = runs
+            .partition_point(|(first, _)| *first <= column)
+            .checked_sub(1)?;
+        runs[run].1
+    }
+
+    /// How many runs the rows hold.
+    pub fn runs(&self) -> usize {
+        self.rows.iter().map(Vec::len).sum()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +214,21 @@ impl ZoneHints {
                 Some(ZoneCell { map, x, y, zone })
             })
             .collect();
-        Self { cell, cells }
+        Self {
+            cell,
+            cells,
+            terrain: Vec::new(),
+            indoors: Vec::new(),
+        }
+    }
+
+    /// The terrain's zone at a position, where the continent's terrain was read and its chunk
+    /// there has one.
+    pub fn terrain_zone(&self, position: &Position) -> Option<UiMapId> {
+        self.terrain
+            .iter()
+            .find(|chunks| chunks.map == position.map)?
+            .zone(position)
     }
 
     /// Zones of the cells near a position, nearest cell first (at most `REACH` cells away).
@@ -156,14 +260,19 @@ pub fn zone_of<'a>(
     hints: &ZoneHints,
     position: &Position,
 ) -> Option<&'a Zone> {
+    let terrain = hints
+        .terrain_zone(position)
+        .and_then(|id| zones.get(&id))
+        .filter(|zone| zone.margin(position).is_some());
     let hinted = hints
         .near(position)
         .into_iter()
         .filter_map(|id| zones.get(&id))
         .find(|zone| zone.margin(position).is_some());
-    match hinted {
-        Some(zone) => Some(zone),
-        None => zones
+    match (terrain, hinted) {
+        (Some(_), Some(hinted)) if hints.indoors.binary_search(&hinted.id).is_ok() => Some(hinted),
+        (Some(zone), _) | (None, Some(zone)) => Some(zone),
+        (None, None) => zones
             .values()
             .filter_map(|zone| Some((zone, zone.margin(position)?)))
             .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.id.cmp(&a.0.id)))
@@ -243,5 +352,105 @@ mod tests {
             hints.near(&Position::new(MapId(1), 5.0, 5.0)),
             Vec::<UiMapId>::new()
         );
+    }
+
+    #[test]
+    fn chunks_keep_their_zones_in_runs() {
+        // Three rows of four 10-yard chunks, the north-west corner at x 40, y 40.
+        let (a, b) = (Some(UiMapId(1)), Some(UiMapId(2)));
+        let chunks = ZoneChunks::from_grid(
+            MapId(1),
+            [40.0, 40.0],
+            10.0,
+            4,
+            &[a, a, b, b, None, a, a, a, b, b, b, b],
+        );
+        assert_eq!(
+            chunks.rows,
+            vec![vec![(0, a), (2, b)], vec![(0, None), (1, a)], vec![(0, b)]]
+        );
+        assert_eq!(chunks.runs(), 5);
+        let at = |x, y| chunks.zone(&Position::new(MapId(1), x, y));
+        // Row 0 is x 40 down to 30, column 0 y 40 down to 30.
+        assert_eq!(at(35.0, 35.0), a);
+        assert_eq!(at(35.0, 15.0), b);
+        assert_eq!(at(35.0, 0.5), b);
+        assert_eq!(at(25.0, 35.0), None);
+        assert_eq!(at(25.0, 25.0), a);
+        assert_eq!(at(15.0, 35.0), b);
+        // Off the grid, and on another map.
+        assert_eq!(at(45.0, 35.0), None);
+        assert_eq!(at(35.0, -1.0), None);
+        assert_eq!(at(5.0, 35.0), None);
+        assert_eq!(chunks.zone(&Position::new(MapId(0), 35.0, 35.0)), None);
+    }
+
+    #[test]
+    fn the_terrain_decides_before_spawns_and_margins() {
+        // Two zone maps overlapping over x 0..100, y 0..200: Left's middle at y 150, Right's at
+        // y 50. A spawn of Right's lies near the border, at y 110.
+        let zone = |id, name: &str, y: f32| Zone {
+            id: UiMapId(id),
+            name: name.to_owned(),
+            map: MapId(1),
+            origin: [100.0, y + 100.0],
+            right: [100.0, y - 100.0],
+            down: [0.0, y + 100.0],
+        };
+        let zones = BTreeMap::from([
+            (UiMapId(1), zone(1, "Left", 150.0)),
+            (UiMapId(2), zone(2, "Right", 50.0)),
+        ]);
+        let mut hints =
+            ZoneHints::from_samples(50.0, [(UiMapId(2), Position::new(MapId(1), 50.0, 110.0))]);
+        let found = |hints: &ZoneHints, y| {
+            zone_of(&zones, hints, &Position::new(MapId(1), 50.0, y)).map(|zone| zone.id.0)
+        };
+        assert_eq!(found(&hints, 120.0), Some(2));
+        assert_eq!(found(&hints, 190.0), Some(1));
+        // The terrain: Left's land west of y 100, Right's east of it (10-yard chunks, x 100
+        // down to 0, y 200 down to 0), but no zone in the westernmost column.
+        let (left, right) = (Some(UiMapId(1)), Some(UiMapId(2)));
+        let row: Vec<Option<UiMapId>> = [None]
+            .into_iter()
+            .chain([left; 9])
+            .chain([right; 10])
+            .collect();
+        hints.terrain = vec![ZoneChunks::from_grid(
+            MapId(1),
+            [100.0, 200.0],
+            10.0,
+            20,
+            &row.repeat(10),
+        )];
+        assert_eq!(found(&hints, 120.0), Some(1));
+        assert_eq!(found(&hints, 50.0), Some(2));
+        // Where the terrain has no zone, the spawns and margins decide.
+        assert_eq!(found(&hints, 195.0), Some(1));
+        // A city under Left's ground, round y 160, which no chunk is: the spawns there say it.
+        let city = Zone {
+            id: UiMapId(3),
+            name: "Under".to_owned(),
+            map: MapId(1),
+            origin: [100.0, 200.0],
+            right: [100.0, 120.0],
+            down: [0.0, 200.0],
+        };
+        let zones = BTreeMap::from([
+            (UiMapId(1), zone(1, "Left", 150.0)),
+            (UiMapId(2), zone(2, "Right", 50.0)),
+            (UiMapId(3), city),
+        ]);
+        let hints = ZoneHints {
+            terrain: hints.terrain,
+            indoors: vec![UiMapId(3)],
+            ..ZoneHints::from_samples(50.0, [(UiMapId(3), Position::new(MapId(1), 50.0, 160.0))])
+        };
+        let found =
+            |y| zone_of(&zones, &hints, &Position::new(MapId(1), 50.0, y)).map(|zone| zone.id.0);
+        assert_eq!(found(160.0), Some(3));
+        // Beyond its map, and far from its spawns, the terrain decides again.
+        assert_eq!(found(110.0), Some(1));
+        assert_eq!(found(50.0), Some(2));
     }
 }

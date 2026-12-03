@@ -4,10 +4,11 @@
 
 1. **CLI:** for development, CI and power users. It is the first product we build.
 2. **Hosted web app:** a Yew client-side app built with Trunk and served as a static site
-   (GitHub Pages, Cloudflare Pages). The planner is compiled to WebAssembly and runs in the
-   browser, so there is no backend. Keep it very lightweight to start: plain HTML/CSS, no
-   component library, and as few dependencies as possible. The planner runs in a Web Worker
-   (`gloo-worker`, already part of `gloo`), so the page stays responsive.
+   (Cloudflare R2, see [distribution.md](distribution.md)). The planner is compiled to
+   WebAssembly and runs in the browser, so there is no backend. Keep it very lightweight to
+   start: plain HTML/CSS, no component library, and as few dependencies as possible. The
+   planner runs in a Web Worker (`gloo-worker`, already part of `gloo`), so the page stays
+   responsive.
 3. **Standalone app:** to be decided later, depending on how heavy the planner gets. Options:
    - the web app in a native shell;
    - a native binary that runs the planner with `rayon` and serves the Yew UI locally;
@@ -28,18 +29,22 @@ crates/
   travel/     Hub network (flights, boats, zeppelins, running), walking and riding speeds,
               and running over the navigation graphs (A* with landmarks).
   sim/        Simulator: XP rules, time model, hotspots, steps; route files (RON).
-  planner/    Greedy planner (milestone 4); segments, beam search, ALNS later. See planner.md.
+  planner/    Greedy planner with an improvement pass, in level segments; groups, split
+              starts and dungeons. Beam search and ALNS later. See planner.md.
   export/     Guides from a simulated route: Markdown and a RestedXP guide addon.
   exchange/   What passes between the game and the app: guide and character strings, the
-              addon's snapshot tables (CBOR values of Lua tables). Pure, for the web app.
-  importer/   Data pipeline: QuestieDB (TOC store + support files), the in-game dump,
-              later the Wowhead cache and logs → dataset. See data-sources.md.
+              addon's snapshot tables (CBOR values of Lua tables), testers' reports. Pure,
+              for the web app.
+  importer/   Data pipeline: QuestieDB (TOC store + support files) and Questie's blacklist,
+              the in-game dump, OpenMap, the client's terrain areas, the hand-made files in
+              data/forever → dataset. See data-sources.md.
   terrain/    Reads the game client's map data (local CASC storage) and builds from it the
               walk grid, paths over it and the navigation graphs. Native only. See
               pathfinding.md.
   (calibrate) Fitting time-model parameters from the addon's logs lives in `sim::calibrate`
               for now (a player's pace); pooled calibration may become its own crate.
-  cli/        clap front end (`wgm`) over importer / planner / export.
+  cli/        clap front end (`wgm`): import, simulate, plan, replan, terrain, web data,
+              maps, release and upload, reports.
   web/        Yew app (Trunk build): settings, the guide, steps & map. Plans in a Web
               Worker (`src/bin/worker.rs`).
   e2e/        Browser tests: serves the built site and drives headless Chrome.
@@ -55,7 +60,8 @@ docs/
 ### Crate rules
 
 - `model`, `travel`, `sim`, `planner`, `export` and `exchange` are pure and WASM-compatible:
-  no I/O, no system time, no OS threads. Parallelism goes behind a feature flag:
+  no I/O, no system time, no OS threads. Parallelism, if it's ever needed, goes behind a
+  feature flag (none yet):
   - `rayon` on native;
   - a single thread on web at first, or `wasm-bindgen-rayon` later if needed.
 - `importer` runs on native only. It is a maintainer tool that produces the
@@ -64,11 +70,14 @@ docs/
 ## Data flow
 
 ```
-QuestieDB ─┐
-Wowhead    ├─► importer ─► dataset file (versioned)  ────────────┬─► web app (fetched)
-Dump addon ┤                                                    └─► CLI / standalone (bundled)
-OpenMap ───┤
-Logs ──────┘ (calibration: a player's pace today; shared time-model parameters planned)
+QuestieDB ────────┐
+Wowhead (by hand) ┤
+Dump addon ───────┤
+OpenMap ──────────┼─► importer ─► dataset file (versioned) ─┬─► web app (fetched)
+data/forever ─────┤                    ▲                     └─► CLI / standalone (bundled)
+Game client ──────┴─► terrain ─────────┘ (zone areas; navigation graphs, `wgm terrain attach`)
+Logs ─────────────► objective counts; calibration (a player's pace today; shared time-model
+                    parameters planned)
 
 settings + dataset ─► planner (uses sim) ─► route ─► export ─► guide file ─► game
                                                  └─► UI (steps, predicted level/time, map)
@@ -77,11 +86,13 @@ settings + dataset ─► planner (uses sim) ─► route ─► export ─► g
 - **Dataset:** one versioned file containing the model (calibrated parameters are planned;
   today the time model is the built-in default, and a player's pace comes from `wgm replan
   --use-pace`). It is RON, uncompressed; the web app
-  loads it as CBOR (`wgm web-data`): binary but self-describing, so optional fields that are
-  skipped when writing still read back (positional formats like `postcard` or `bincode` can't
-  do that). Static hosts gzip it; releases bundle it.
-- **Settings:** serde types: a plan file for the CLI. On the web they live in the page while
-  it is open (the skipped quests are kept in local storage); shareable URLs are planned.
+  loads it as CBOR (`wgm web-data`, two files: the worker's, and the page's without the
+  navigation graphs): binary but self-describing, so optional fields that are skipped when
+  writing still read back (positional formats like `postcard` or `bincode` can't do that).
+  `wgm upload` sends them gzipped; releases bundle them.
+- **Settings:** serde types: a plan file for the CLI. On the web they're kept in the browser
+  between visits (settings, characters and the view in local storage, the planned guide in
+  IndexedDB); shareable URLs are planned.
 
 ## UI framework
 

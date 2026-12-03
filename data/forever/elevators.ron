@@ -1,6 +1,6 @@
 // Elevators: rides the client's map data doesn't show (their cars move, so the walk grid has
 // only the shafts). `wgm terrain graph` puts each one's floors on the navigation graph and
-// links them both ways (docs/pathfinding.md, "Elevators").
+// links them both ways (docs/pathfinding.md, "Floors under the terrain and elevators").
 //
 // `top` and `bottom` are world points (x, y) with the height of the floor beside the shaft
 // where the car stops, read off the walk grid (`wgm terrain cells --at x,y`); each lands on

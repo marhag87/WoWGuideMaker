@@ -1,4 +1,7 @@
+mod blp;
+mod compose_maps;
 mod import;
+mod openmap_tiles;
 mod plan;
 mod psd;
 mod questie;
@@ -44,6 +47,14 @@ enum Command {
     /// Lay out every zone's map art where the zone lies, one layered Photoshop file per
     /// continent, for merging by hand into one continent map.
     StitchMaps(stitch_maps::StitchMapsArgs),
+    /// Compose one map per continent from the zone maps' art over the client's terrain: the
+    /// zones blended across their borders, the land between them and the sea painted.
+    #[command(name = "compose-maps")]
+    ComposeMaps(compose_maps::ComposeMapsArgs),
+    /// Stitch the OpenMap addon's world map tiles into one image per continent, placed for
+    /// the web map (`web-data --continent`): a closed trial, local only, never hosted.
+    #[command(name = "openmap-tiles")]
+    OpenMapTiles(openmap_tiles::OpenMapTilesArgs),
     /// Build the web app as a release: a folder of files named by their content, ready to
     /// upload (docs/distribution.md).
     Release(release::ReleaseArgs),
@@ -76,6 +87,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         Command::Replan(args) => replan::run(args),
         Command::WebData(args) => web_data::run(args),
         Command::StitchMaps(args) => stitch_maps::run(args),
+        Command::ComposeMaps(args) => compose_maps::run(args),
+        Command::OpenMapTiles(args) => openmap_tiles::run(args),
         Command::Release(args) => release::run(args),
         Command::Report(args) => report::run(args),
         Command::Upload(args) => upload::run(args),

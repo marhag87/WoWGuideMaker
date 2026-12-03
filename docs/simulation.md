@@ -15,13 +15,14 @@ A `Network` is built for one traveller situation:
 - which flight points can be used: `FlightAccess::All`, `None`, or a `Known` set.
 
 It collects **hubs** (usable flight nodes and transport docks) and precomputes the fastest
-time between every pair with Floyd–Warshall (60 to 90 hubs with the full flight network). Three kinds of link connect hubs:
+time between every pair with Floyd–Warshall (60 to 90 hubs with the full flight network). Four kinds of link connect hubs:
 
 | Link | Time |
 |---|---|
 | Running (same map) | over the dataset's navigation graph where it covers both ends (see [pathfinding.md](pathfinding.md)), else distance × `winding` through the enclosures' exits; ÷ speed. Speed is `run_speed`, plus `mount_bonus` when mounted |
 | Flight | the fastest chain of flight paths, connections included: measured times, or length ÷ `flight_speed`, plus `flight_overhead` once per flight (not per hop) |
 | Boat / zeppelin / airship | `transport_wait` + distance ÷ `transport_speed`, or `transport_crossing` between maps |
+| In-world portal, NPC teleport | `world_portal_seconds` (1 s: no cast, no wait, only the loading screen); Rut'theran Village's portal, Sanath Lim-yo's teleport up Xylem's tower |
 
 A query from A to B takes the best of two options:
 
@@ -130,18 +131,33 @@ see `routes/`.
 | `FlightPath(npc)` | Travels to a flight master and learns its flight point (`accept_seconds`) |
 | `Alone(character, step)` | That character does the step by itself, the others waiting; it stays away (`State::away`) until everyone hearths, and nothing else goes on meanwhile |
 | `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless a plan file sets it, the same for every dungeon), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level. Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. Quests started by an item dropped inside (The Glowing Shard, from Mutanus) are taken, by everyone who can. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
+| `Grind(npc, level)` | Kills the mob at its camps until everyone is at the level, as a kill objective does (camp by camp, waiting for respawns, rested XP, XP shared by level, credit for quests in the log), in rounds worked out from the XP still to go. Nothing to do when everyone is there already; `NoXp` when the mob gives someone no XP. `Simulator::grind_candidates` lists the mobs to grind at from here, quickest first: hostile normal mobs from one above gray to one above the lowest character, in camps of 3 or more on this map |
 
 `Accept` checks, in this order:
 
 1. not already done or in the log;
-2. log not full (40);
-3. minimum level;
-4. race and class;
-5. no profession needed (`MissingProfession`: professions aren't planned);
-6. `all_of` and `any_of` prerequisites;
-7. `exclusive_with`.
+2. not a quest whose work the data doesn't list (`QuestTag::UnknownWork`: `UnknownWork`, which
+   `Complete` refuses too; such a quest counts as done only when the snapshot says it's
+   finished);
+3. log not full (40);
+4. minimum level;
+5. race and class;
+6. no profession needed (`MissingProfession`: professions aren't planned);
+7. `all_of` and `any_of` prerequisites;
+8. `exclusive_with`;
+9. for a step of another quest (`Quest::parent`), that quest in the log (`ParentNotActive`).
 
 A failing step returns a `StepError` and leaves the state unchanged.
+
+**Steps of a quest** (`Quest::parent`): the quest's work waits for them. Witch Doctor Unbagwa
+summons Mokk the Savage, whose heart Fin Fizracket's Stranglethorn Fever asks for, only for the
+10 Gorilla Fangs his own Stranglethorn Fever asks for (the player: "Heart of Mokk needs fangs to
+summon"). Until everyone who has the quest has handed in its steps, `Complete` and `TurnIn` of
+it fail with `StepPending`, it doesn't count as complete, kills, uses and dungeon runs don't
+count for it, and its mobs aren't killed on the way (a guide once sent the player after Mokk on
+the way to Unbagwa). `Simulator::pending_steps` lists the steps still to hand in. A step's XP is
+never estimated (`World::quest_xp`): QuestieDB has XP for few of them, as they are repeatable,
+and the quest they are a step of is what's worth doing.
 
 **Professions** aren't planned: they give little XP and are done on the side. A quest with a
 skill requirement (every Camping 101 but Cooking's) is never accepted. Characters had
@@ -165,7 +181,7 @@ target").
 |---|---|
 | `Kill` | Kill at the best hotspot |
 | `KillAny` | The same, at the best hotspot among the NPCs |
-| `Collect` | Each source is costed separately, and the cheapest is used. A drop needs `remaining × group ÷ chance` expected kills; an object needs the same number of uses; a vendor is a trip plus `buy_seconds` |
+| `Collect` | Each source is costed separately, and the cheapest is used. A drop needs what everyone still needs (summed; the most anyone needs for an item a quest wants one of, which drops for everyone) ÷ chance expected kills; an object needs the same number of uses; a vendor is a trip plus `buy_seconds` |
 | `Interact` | Uses at the object's best hotspot |
 | `Explore` | Travel to the point, and use the quest's item there when it has one (`use_on_seconds`: Valuable Vantages' vials on each peak). Several spots (and talks) are visited nearest first, as below |
 | `Escort` | Travel to the quest giver's spot nearest the end (the escorted NPC sets off from there once asked), wait for them (`escort_wait_seconds`, 120 s: on a busy server someone else often has them), walk their way at their pace (`escort_speed`, 2.5 yards a second, over the same way a run takes), and their script (`escort_script_seconds`, 60 s: talk and ambushes, or a defended spot's waves). All verify; the group escorts together |
@@ -186,6 +202,18 @@ target").
   way as mobs. Spread-out mobs like Mulgore's swoops are hunted camp by camp. The camps visited
   are reported as waypoints, and guides show them: a `#loop` of `.goto` waypoints in RestedXP,
   "→" in Markdown.
+- **Named mobs roaming between spots:** the only source of an item a quest wants one of (its
+  starter, or one to collect), carrying it at least half the time, with two to four spawn
+  points (`model::NAMED_SPAWNS`), is one mob seen at any of them, not one waiting at each
+  (`World::roaming`; the player: "Owatanka can spawn in many places"). About 30 in the
+  current dataset, nearly all named (Owatanka, Washte Pawne, Lakota'mani, Isha Awak, Gobbler,
+  Tethis); a quest's kill of one isn't enough, as its count is often a guess and caught kinds
+  of mob (Venture Co. Lookouts). It is looked
+  for round its spots (those within 30 yards are one), nearest first and then the nearest not
+  seen yet, found at any as likely: the walk expected is the trip to the first, plus each
+  further leg times the chance it wasn't at the spots before. Kills beyond the first wait for
+  its respawn. Its spots are the step's waypoints, so guides walk them in a `#loop`, and its
+  map areas (40 yards round each). It isn't killed on the way to other work.
 - **Choosing a source:** an item's drop, object and vendor sources are costed with the same camp
   plan as the work itself (travel, roaming and respawn waits), and the cheapest is used. A
   `KillAny` objective picks its NPC the same way.
@@ -244,6 +272,7 @@ measured flights.
 | Run speed, mount bonus, winding | 7 yd/s, +60% at level 40, ×1.3 |
 | Flight speed, overhead | 29.7 yd/s (measured), 15 s |
 | Teleport, portal | 25 s, 30 s, from anywhere (travel spells the group can use; see groups.md) |
+| In-world portal, NPC teleport | 1 s |
 | Transport wait, crossing, speed | 150 s, 90 s between maps, 20 yd/s |
 | Accept, turn-in, buy, interact | 4 s, 4 s, 8 s, 3 s |
 | Kill (same level, normal, solo) | 14 s |
@@ -257,7 +286,7 @@ measured flights.
 | Kill on the way | mobs within 40 yd of a running leg |
 | Training | 10 s at the trainer |
 | Untrained ranks | kill time +5% per class spell rank reached but not trained (at most 4); ranks at 4, 6, 8, ... |
-| Switching characters | 2 s: in a group, each character after the first that talks, casts, buys or trains |
+| Switching characters | 2 s: in a group, each character after the first that talks, casts, buys, trains or hearths |
 | Pace | 1.0; a player's own factor on kill times, from calibration (`wgm replan --use-pace`) |
 | NPC factor | none; per-NPC kill time multipliers, from re-planning adjustments (`slower`) |
 
@@ -313,8 +342,8 @@ cargo run --release -p cli -- simulate --dataset out/dataset.ron --route routes/
 - Bag space, and gear effects of reward items. Training is a planner rule (see
   [planner.md](planner.md#class-training)); it costs time, and skipping it slows kills
   (untrained ranks); its gold cost isn't modelled.
-- Grinding steps. Dungeon runs are a hand-made kill count each and the player's time setting
-  (see data-sources.md), not simulated pull by pull, and drop chances inside aren't used: a
+- Dungeon runs are a hand-made kill count each and an hour at each (a plan file can set it;
+  see data-sources.md), not simulated pull by pull, and drop chances inside aren't used: a
   full run is taken to get every objective.
 - Mounts: there's no gold cost; the character simply rides from `mount_level`.
 - Deaths, and competition from other players.

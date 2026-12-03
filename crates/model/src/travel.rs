@@ -6,6 +6,7 @@ use serde::Serialize;
 use crate::character::Class;
 use crate::character::Faction;
 use crate::ids::MapId;
+use crate::ids::NpcId;
 use crate::ids::TaxiNodeId;
 use crate::ids::UiMapId;
 use crate::position::Position;
@@ -41,7 +42,8 @@ pub enum TransportKind {
     Zeppelin,
     Airship,
     /// An in-world portal, there for anyone to step into (Rut'theran Village's up to
-    /// Darnassus): no waiting, only the loading screen. Hand-made ([`WorldPortal`]).
+    /// Darnassus), or an NPC who teleports whoever asks (Sanath Lim-yo, up Archmage Xylem's
+    /// tower): no waiting, only the loading screen. Hand-made ([`WorldPortal`]).
     Portal,
 }
 
@@ -60,6 +62,10 @@ pub struct Transport {
     /// Where `faction` comes from; `None` when nothing says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub faction_source: Option<Source>,
+    /// The NPC talked to for it, where no portal is stepped into: Sanath Lim-yo teleports
+    /// whoever asks up Archmage Xylem's tower in Azshara. Guides say to talk to them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npc: Option<NpcId>,
 }
 
 /// Which faction may take a transport route: OpenMap's tables don't say. Hand-made, from
@@ -95,6 +101,10 @@ pub struct WorldPortal {
     /// Only this faction's characters may use it; `None` for both.
     #[serde(default)]
     pub faction: Option<Faction>,
+    /// The NPC talked to for it, where no portal is stepped into: Sanath Lim-yo teleports
+    /// whoever asks up Archmage Xylem's tower in Azshara. Guides say to talk to them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npc: Option<NpcId>,
     pub source: Source,
     /// How the spots were found.
     #[serde(default)]

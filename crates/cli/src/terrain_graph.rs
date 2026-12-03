@@ -216,23 +216,33 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
             pruned.nodes, pruned.edges, pruned.spots
         );
     }
-    // Docks in the rebuilt clusters, on their boarding floors again (as `terrain docks`).
+    // Docks in the rebuilt clusters, on their boarding floors again (as `terrain docks`). An
+    // anchor with no floor to board from was a teleport's spot (`terrain docks` gives a dock
+    // without one none): on its own floor again.
     for place in anchors {
-        match navgraph::anchor_boarding(
+        if let Some((x, y, z)) = navgraph::anchor_boarding(
             &mut grids,
             &mut graph,
             &rules,
             place,
             navgraph::BOARDING_YARDS,
         ) {
-            Some((x, y, z)) => println!(
+            println!(
                 "dock at {:.1}, {:.1}: boards at {x:.1}, {y:.1}, {z:.1}",
                 place.0, place.1
-            ),
-            None => println!(
-                "dock at {:.1}, {:.1}: no floor to board from",
+            );
+        } else if let Some((x, y, z)) =
+            navgraph::anchor_standing(&mut grids, &mut graph, &rules, place)
+        {
+            println!(
+                "teleport spot at {:.1}, {:.1}: stands at {x:.1}, {y:.1}, {z:.1}",
                 place.0, place.1
-            ),
+            );
+        } else {
+            println!(
+                "anchor at {:.1}, {:.1}: no floor to board from or stand on",
+                place.0, place.1
+            );
         }
     }
     let bytes = graph.encode();
@@ -312,7 +322,9 @@ pub struct DocksArgs {
 
 /// Every zeppelin's and airship's dock on the graph's map gets the graph's anchor on its
 /// boarding floor (`navgraph::anchor_boarding`); boats are boarded from piers, the lowest
-/// floor there, which a point stands on already.
+/// floor there, which a point stands on already. And every NPC teleport's two spots (where
+/// the NPC stands, where the teleport puts you) get one on the floor there
+/// (`navgraph::anchor_standing`), though the rest of the graph may not walk there.
 pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
     let rules = WalkRules::default();
     let mut graph = read_graph(&args.navigation)?;
@@ -337,12 +349,7 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
         })
         .filter(|(_, at)| at.map == graph.map)
         .collect();
-    docks.sort_by(|a, b| {
-        (a.1.x, a.1.y)
-            .partial_cmp(&(b.1.x, b.1.y))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    docks.dedup_by(|a, b| a.1 == b.1);
+    by_place(&mut docks);
     let mut anchored = 0;
     for (route, at) in &docks {
         // The ground under the stop, its cell's lowest surface.
@@ -369,14 +376,54 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
             ),
         }
     }
+    let mut spots: Vec<(&str, model::Position)> = dataset
+        .transports
+        .iter()
+        .filter(|transport| transport.npc.is_some())
+        .flat_map(|transport| {
+            [
+                (transport.route.as_str(), transport.from),
+                (transport.route.as_str(), transport.to),
+            ]
+        })
+        .filter(|(_, at)| at.map == graph.map)
+        .collect();
+    by_place(&mut spots);
+    let mut standing = 0;
+    for (route, at) in &spots {
+        match navgraph::anchor_standing(&mut grids, &mut graph, &rules, (at.x, at.y)) {
+            Some((x, y, z)) => {
+                standing += 1;
+                println!(
+                    "{route} at {:.1}, {:.1}: stands at {x:.1}, {y:.1}, {z:.1}",
+                    at.x, at.y
+                );
+            }
+            None => println!(
+                "{route} at {:.1}, {:.1}: no single floor to stand on; keeps its block's spot",
+                at.x, at.y
+            ),
+        }
+    }
     let out = args.out.unwrap_or(args.navigation);
     write(&out, graph.encode())?;
     println!(
-        "{anchored} of {} docks anchored; wrote {}",
+        "{anchored} of {} docks and {standing} of {} teleport spots anchored; wrote {}",
         docks.len(),
+        spots.len(),
         out.display()
     );
     Ok(())
+}
+
+/// Places in order, each once.
+fn by_place(places: &mut Vec<(&str, model::Position)>) {
+    places.sort_by(|a, b| {
+        (a.1.x, a.1.y)
+            .partial_cmp(&(b.1.x, b.1.y))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    places.dedup_by(|a, b| a.1 == b.1);
 }
 
 #[derive(Debug, Args)]
@@ -390,8 +437,8 @@ pub struct WayArgs {
     /// Goal, as a world point `x,y`.
     #[arg(long, value_parser = crate::terrain::parse_point, allow_hyphen_values = true)]
     to: (f32, f32),
-    /// Give up past this cost in yards; by default as the planner does (4 times the straight
-    /// line, plus 500).
+    /// Give up past this cost in yards; by default 4 times the straight line (at least 1000),
+    /// plus 500. The planner searches without a limit.
     #[arg(long)]
     limit: Option<f32>,
 }

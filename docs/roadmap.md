@@ -3,7 +3,7 @@
 ## Milestones
 
 1. **Workspace and model.** ✅ Done. Cargo workspace, the `model` crate with validation, and
-   the hand-made Thornvale fixture (34 quests now). See [data-model.md](data-model.md).
+   the hand-made Thornvale fixture (39 quests now). See [data-model.md](data-model.md).
 2. **Importer.** Mostly done; see [data-sources.md](data-sources.md).
    - ✅ QuestieDB (Forever) TOC store and support files: quest XP, drop rates, zones,
      dungeons.
@@ -17,15 +17,21 @@
      hops are added on import.
    - ✅ Full flight network, transports and measured flight times from OpenMap (optional
      input). The dump's hops all match it. Measured speed: 29.7 yd/s.
+   - ✅ Zones from the client's terrain (`wgm import --client`): every chunk's area, so
+     zone borders follow the game's, not the spawns'.
+   - ✅ Quest XP QuestieDB lacks, from saved Wowhead NPC pages (`data/forever/quest_xp.ron`:
+     the librarians' books and Crest of Lordaeron).
    - ⏳ Wowhead tooltip check, falling back to the saved-page workflow: objective counts,
-     drop sample sizes, rewards.
+     drop sample sizes, rewards. Looked at by hand once: the tooltip has objective counts but
+     no XP.
    - ⏳ QuestieDB dynamic corrections (character-dependent).
 3. **Simulator and travel.** ✅ Done; see [simulation.md](simulation.md).
    - `travel`: hub network over flights, boats and zeppelins, with walking and riding speeds.
    - `sim`: XP rules, time model, hotspots, and a deterministic step simulator with shared
      kill credit, group drop splitting and respawn limits.
    - `wgm simulate` and the Northshire reference route: 42:26 to Goldshire at level 5,
-     which is plausible. Grinding is still open (dungeons are planned: milestone 5); flight point discovery is
+     which is plausible. Grinding is a step since 2026-12-03, the fallback where no quest is
+     left (see [planner.md](planner.md#grinding-as-the-fallback)); flight point discovery is
      done (flight paths are learned at flight masters as the route passes them).
 4. **First planner and CLI.** ✅ Done; see [planner.md](planner.md).
    - Greedy planner: pick up, work and turn in nearby, else move on to the best action
@@ -52,7 +58,15 @@
    - ✅ Scarlet Monastery a wing at a time: each wing a dungeon of its own, a quest spanning
      wings carried from run to run. Dire Maul, Blackrock Spire and Stratholme too.
    - ✅ Every dungeon the group finder lists, Forever's own among them (The Drowned City,
-     Krol'dok Stronghold, Alcaz Prison, Blackmaw Hold, Shaper's Terrace), with a run (guesses).
+     Krol'dok Stronghold, Alcaz Prison, Blackmaw Hold, The Shaper's Terrace), with a run (guesses).
+   - ✅ Planning time: memos and kills on the way gathered once a trip (2026-12-01): a Tauren
+     Hunter 1-20 in the browser from 156 to 49 seconds, the guides the same
+     ([architecture.md](architecture.md#where-planning-time-goes-profiled-2026-11-30)).
+   - ✅ Travel costs: ways of weighing travel compared over six 1-60s; a step into another zone
+     counts 2 minutes more by default, for fewer zone changes
+     ([planner.md](planner.md#travel-costs)).
+   - ✅ Steps of a quest (`Quest::parent`): done first, while the quest is in the log
+     ([planner.md](planner.md#steps-of-a-quest)).
 6. **Snapshots, re-planning, logging and calibration.** In progress; see
    [replanning.md](replanning.md).
    - ✅ `addon/WoWGuideMaker`: per-character snapshot, hearthstone position, known flight
@@ -79,18 +93,22 @@
    - ✅ Planning in a Web Worker; the dataset fetched with a content hash; Try again when it
      fails to load; OpenMap's licence shipped and linked.
    - ✅ A map of the guide beside its steps (lines, worked areas, markers; linked to the list),
-     over the world map art of the zones with steps, following the list (or showing every
-     step).
+     over the continent's map (composed by `wgm compose-maps`) or else the zones' map art,
+     following the list (or showing every step).
    - ✅ The result in tabs: the Guide (figures, the guide strings as a grid of copy icons, where
-     to meet, the files) and Steps & map, built when opened and filling the window, the wheel
-     stepping through the list.
+     to meet, the files) and Steps & map, built in the background once the guide shows (its
+     continent maps fetched while planning, so it opens at once) and filling the window, the
+     wheel stepping through the list.
    - ✅ 1-60 plans, with a progress bar while planning and a step list that stays quick. The
      suggested target is 20, or 10 levels above the character when that's higher.
-   - ⏳ Shareable settings URLs, static hosting.
-8. **Pathfinding.** In progress, top priority; see [pathfinding.md](pathfinding.md). Navigation
-   data built from the client's own terrain, water and buildings (read locally, never
-   committed), with hand-made touch-ups and logged movement as backups. Guides get markers
-   for detours, swims and cave entrances.
+   - ✅ Hosted for testers on Cloudflare R2 (`wgm release`, `wgm upload`): files named by
+     their content, "New version: reload", "Get the addon", Copy report (`wgm report`); see
+     [distribution.md](distribution.md).
+   - ⏳ Shareable settings URLs.
+8. **Pathfinding.** Mostly done, quirks sorted out as play finds them; see
+   [pathfinding.md](pathfinding.md). Navigation data built from the client's own terrain,
+   water and buildings (read locally, never committed), with hand-made touch-ups and logged
+   movement as backups. Guides get markers for detours, swims and cave entrances.
    - ✅ Read the client: `crates/terrain` opens the local CASC storage and decodes a tile's
      heights, holes and water; `wgm terrain tiles` / `wgm terrain tile` (all 988 Kalimdor
      tiles decode; Ratchet's bay and shore check out).
@@ -138,6 +156,13 @@
 - **License:** GPL-3.0 ([LICENSE.md](../LICENSE.md)).
 - **Web UI:** Yew, kept lightweight.
 - **Guide format:** RestedXP's own, registered by our addon (`RXPGuides.RegisterGuide`).
+- **Hosting:** Cloudflare R2, built locally ([distribution.md](distribution.md)).
+- **Navmesh:** real pathfinding over the client's terrain, see
+  [pathfinding.md](pathfinding.md). Winding factors alone weren't enough (the guide sent a
+  player swimming across the Ratchet bay).
+- **Continent maps:** our own, composed from the zones' art over the client's terrain (`wgm
+  compose-maps`); OpenMap's stitched tiles were tried and set aside
+  ([data-sources.md](data-sources.md#continent-maps)).
 
 ## Open questions
 
@@ -151,14 +176,10 @@
   and recorded escort times? Write Polestar guides as well as, or instead of, RestedXP guides?
 - **Quests with no start or end.** About 130 in the current build. Drop them in the importer,
   or leave them for the planner to ignore?
-
 - **Standalone distribution.** Native shell around the web app, local server plus native
   planner, or CLI only. Decide after milestone 7. gpui was tried and set aside (its browser
   build needs nightly Rust); see [standalone-app.md](standalone-app.md).
-- **Wowhead tooltip coverage.** Does the tooltip JSON include quest XP and drop data for Forever?
-  This decides how much of the saved-page workflow we need.
+- **Wowhead tooltip coverage.** The tooltip has Forever's objective counts but no quest XP;
+  saved NPC pages have the XP of the quests they start and end. Drop data is still to check.
 - **Forever rule changes.** Mount level and cost, XP formulas, quest XP falloff, group bonus.
   Verify all of them from the wiki and logs.
-- **Navmesh.** Decided: real pathfinding over the client's terrain, see
-  [pathfinding.md](pathfinding.md). Winding factors alone weren't enough (the guide sent a
-  player swimming across the Ratchet bay).

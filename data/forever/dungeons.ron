@@ -1,9 +1,9 @@
 // Dungeon runs: what a full clear kills, for a group of five at the dungeon's level, clearing it
 // for every quest inside. `wgm import` adds these to the dungeons QuestieDB lists (by area id;
-// the name must match QuestieDB's, or the group finder's for Forever's own dungeons, which
-// QuestieDB lacks). Dungeons without a run here aren't planned. How long a run takes is the
-// player's setting, the same for every dungeon: an hour unless set (`sim::DungeonRuns`, the web
-// page's "Minutes at a dungeon").
+// the name must match QuestieDB's, Forever's own dungeons too since QuestieDB 1.1.9; a run whose
+// name doesn't is left out, under "runs matching no dungeon" in the import report). Dungeons
+// without a run here aren't planned. How long a run takes is a setting, the same for every
+// dungeon: an hour unless a plan file sets it (`sim::DungeonRuns`).
 //
 // All rough guesses (Heuristic) to start with: replace them with the kills of real runs. Dungeon
 // mobs are elites; `mob_levels` is the trash and bosses together.
@@ -305,7 +305,7 @@
     ),
     (
         id: 16667,
-        name: "Shaper's Terrace",
+        name: "The Shaper's Terrace",
         run: (
             kills: 120,
             mob_levels: (min: 57, max: 60),

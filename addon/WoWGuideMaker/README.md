@@ -9,7 +9,7 @@ actually are, and loads guides from the web app into RestedXP. See
 Addons can't use the clipboard on Forever (`CopyToClipboard` is blocked, and reading it was
 never possible), so the addon gets as close as it can with one window, redesigned on the
 canvas with the player ("The addon, redesigned"): no buttons, and the how-to in hover text. The
-minimap button (a book on the minimap's edge; drag it to move it) opens it:
+minimap button (a spyglass on the minimap's edge; drag it to move it) opens it:
 
 - **Your character** (left click): your full name, level, class and zone, how old the
   snapshot is, and your character as a string (`WGM1S:…`) in a one-line box, selected. Press
@@ -74,7 +74,9 @@ It keeps, per character:
 
 ## Install
 
-Link this folder into the game's addon folder:
+Testers get the addon as a zip from the web app ("Get the addon"), unpacked into
+`Interface/AddOns` (see [docs/distribution.md](../../docs/distribution.md#the-addon)). From a
+copy of the repository, link this folder into the game's addon folder instead:
 
 ```powershell
 # From the repo root:

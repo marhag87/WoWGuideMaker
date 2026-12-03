@@ -153,8 +153,17 @@ impl Guide<'_> {
             steps.push(MapStep {
                 number: index + 1,
                 kind: match *report.step.inner() {
+                    // A book's: picked up, nothing to accept.
+                    Step::Accept(id)
+                        if self
+                            .dataset
+                            .quest(id)
+                            .is_some_and(|quest| quest.has_tag(model::QuestTag::HandIn)) =>
+                    {
+                        MarkKind::Complete
+                    }
                     Step::Accept(_) => MarkKind::Accept,
-                    Step::Complete(_) | Step::Dungeon(_) => MarkKind::Complete,
+                    Step::Complete(_) | Step::Dungeon(_) | Step::Grind(..) => MarkKind::Complete,
                     Step::TurnIn(_) => MarkKind::TurnIn,
                     Step::Train(_) | Step::FlightPath(_) | Step::SetHearth(_) => MarkKind::Service,
                     // (`inner` has unwrapped steps done alone.)

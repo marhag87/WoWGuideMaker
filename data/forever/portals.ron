@@ -4,7 +4,8 @@
 // from zone percentages into world positions (docs/data-sources.md, "In-world portals").
 //
 // `from` is where the portal is stepped into, `to` where it leaves you; zones by UiMapId
-// (Teldrassil 1438, which shows Rut'theran Village; Darnassus 1457).
+// (Teldrassil 1438, which shows Rut'theran Village; Darnassus 1457; Azshara 1447). With `npc`,
+// there is no portal: that NPC, talked to at `from`, teleports whoever asks to `to`.
 [
     (
         route: "Rut'theran Village - Darnassus",
@@ -23,5 +24,26 @@
         faction: None,
         source: Manual,
         note: "Pinned in game 2026-11-30: stepped into at Darnassus 30.0, 41.4, arrived at Teldrassil 55.9, 89.7 after about a second of loading screen.",
+    ),
+    (
+        route: "the top of Archmage Xylem's tower",
+        // Sanath Lim-yo at the foot of the cliffs teleports you up to Archmage Xylem's tower,
+        // which no walk climbs. The way down is Nyrill's (below), or a jump (the graph has it).
+        from: (zone: 1447, at: (28.1, 50.1)),
+        to: (zone: 1447, at: (26.3, 46.2)),
+        npc: Some(8395),
+        faction: None,
+        source: Manual,
+        note: "The player, 2026-12-03: Sanath Lim-yo (wowhead.com/forever/npc=8395) teleports you to the top, arriving at Azshara 26.3, 46.2 (pinned in game). Sanath's spot is QuestieDB's (Azshara 28.11, 50.09).",
+    ),
+    (
+        route: "the foot of Archmage Xylem's tower",
+        // Nyrill, where Sanath's teleport arrives, teleports you back down beside Sanath.
+        from: (zone: 1447, at: (26.5, 46.3)),
+        to: (zone: 1447, at: (28.1, 50.3)),
+        npc: Some(8399),
+        faction: None,
+        source: Manual,
+        note: "The player, 2026-12-03: Nyrill stands at Azshara 26.5, 46.3 (QuestieDB: 26.47, 46.27); talk to Nyrill to be teleported down to 28.1, 50.3. Both pinned in game.",
     ),
 ]

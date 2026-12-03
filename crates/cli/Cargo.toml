@@ -16,7 +16,7 @@ clap.workspace = true
 exchange.workspace = true
 flate2.workspace = true
 export.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["tga"] }
 importer.workspace = true
 model.workspace = true
 planner.workspace = true
