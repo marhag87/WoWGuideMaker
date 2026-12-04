@@ -98,7 +98,7 @@
    - ✅ The result in tabs: the Guide (figures, the guide strings as a grid of copy icons, where
      to meet, the files) and Steps & map, built in the background once the guide shows (its
      continent maps fetched while planning, so it opens at once) and filling the window, the
-     wheel stepping through the list.
+     wheel stepping through the list; a search box finds a quest's steps by name or id.
    - ✅ 1-60 plans, with a progress bar while planning and a step list that stays quick. The
      suggested target is 20, or 10 levels above the character when that's higher.
    - ✅ Hosted for testers on Cloudflare R2 (`wgm release`, `wgm upload`): files named by

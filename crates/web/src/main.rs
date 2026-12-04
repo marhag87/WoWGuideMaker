@@ -873,7 +873,7 @@ fn app() -> Html {
                 </div>
             }
             <div class="form" hidden={shown != View::Settings}>
-                { inputs::view_characters(&form, &character, &companions, &pasting) }
+                { inputs::view_characters(&form, &character, &companions, &pasting, &target_edited) }
                 <div class="pair">
                     { inputs::view_goal(&data, &form, on_target, start_level) }
                     if current.dungeon_now.is_none() {
@@ -897,7 +897,8 @@ fn app() -> Html {
                 // Built a moment after the guide shows (a long guide has thousands of steps),
                 // or when opened first, then kept.
                 if keep_steps {
-                    <StepsView key={guide.number} guide={guide.clone()} set_skip={set_skip.clone()}
+                    <StepsView key={guide.number} guide={guide.clone()} dataset={dataset.clone()}
+                        set_skip={set_skip.clone()}
                         skipped={current.skip.clone()}
                         art={(*art).clone()} start={*last_step.borrow()} on_step={remember}
                         active={shown == View::Steps} />

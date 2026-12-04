@@ -148,7 +148,8 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   2991`; run from the repo root, as it links the elevators in `data/forever/elevators.ron`),
   then `terrain docks --client ... --navigation out/kalimdor.nav --dataset
   out/dataset.ron` (same `--map`/`--wdt`; a few seconds) to put the zeppelins' and airships'
-  boarding floors and NPC teleports' spots on it, then `terrain attach --dataset out/dataset.ron --navigation
+  boarding floors, NPC teleports' spots and the spawns in `data/forever/floors.ron` (on the
+  floor seen in game, where floors are stacked) on it, then `terrain attach --dataset out/dataset.ron --navigation
   out/kalimdor.nav` for each. `terrain way --navigation <graph> --from x,y --to x,y` shows one
   route; `terrain recode` rewrites an old graph in the current format (`--prune` also prunes
   it). A build works on each row's clusters with `--threads` threads (by default half the

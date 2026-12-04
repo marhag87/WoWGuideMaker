@@ -40,6 +40,7 @@ use crate::world::CLUSTER_RADIUS;
 use crate::world::DropCamps;
 use crate::world::Hotspot;
 use crate::world::World;
+use crate::world::sure_drop;
 use crate::xp;
 
 pub const QUEST_LOG_SIZE: usize = 40;
@@ -184,6 +185,12 @@ pub struct MemberState {
     /// Dungeons run (`Step::Dungeon`) on this route: a dungeon planned is run once, quests
     /// for it or not. A snapshot doesn't say; the planner reads it off the quests then.
     pub ran: BTreeSet<DungeonId>,
+    /// Items in the bags the plan counts on, not used yet. Quest starters a named mob drops at
+    /// every kill ([`World::sure_starters`]): killed for another quest (Broodmother Valraxx,
+    /// for The Broodmother), it leaves its starter (the Bloody Parchment) for its own quest,
+    /// taken with no kill of its own. And items a quest's work needs first
+    /// ([`model::Quest::needs`]), until the work uses them up. A snapshot doesn't say.
+    pub held: BTreeSet<ItemId>,
 }
 
 impl MemberState {
@@ -379,6 +386,11 @@ pub struct StepReport {
     /// A dungeon run: the quests its drops started, taken inside.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub started: Vec<QuestId>,
+    /// An accept: its starting item, when everyone taking it had it in the bags already
+    /// ([`MemberState::held`]), looted at an earlier kill. For guides to say to use it rather
+    /// than get it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_bags: Vec<ItemId>,
     /// What the step did for each character, in the settings' order. `xp_gained`, `level` and
     /// `xp` above are the main character's.
     #[serde(default)]
@@ -487,6 +499,7 @@ struct Tally {
     run_instead_seconds: Option<f32>,
     done_inside: Vec<(QuestId, usize)>,
     started: Vec<QuestId>,
+    from_bags: Vec<ItemId>,
     hunted: Vec<(NpcId, BTreeSet<(QuestId, usize)>)>,
 }
 
@@ -641,6 +654,7 @@ impl<'w> Simulator<'w> {
                     trained_level: member.start_level.max(1),
                     flights: self.starting_flights(member),
                     ran: BTreeSet::new(),
+                    held: BTreeSet::new(),
                 })
                 .collect(),
         }
@@ -762,6 +776,7 @@ impl<'w> Simulator<'w> {
             run_instead_seconds: tally.run_instead_seconds,
             done_inside: tally.done_inside,
             started: tally.started,
+            from_bags: tally.from_bags,
             hunted: tally
                 .hunted
                 .into_iter()
@@ -1541,13 +1556,27 @@ impl<'w> Simulator<'w> {
                     _ => None,
                 })
                 .ok_or_else(|| StepError::Unreachable(quest.name.clone()))?;
-            let for_all = if sure_drop(item) {
-                1.0
+            //
+            // Looted already (a named mob killed for another quest: the player: "I got this
+            // when killing the mob for "The Broodmother", the guide doesn't care about it"):
+            // used where the group is.
+            let in_bags = takers
+                .iter()
+                .all(|index| state.members[*index].held.contains(&item.id));
+            if in_bags {
+                tally.from_bags.push(item.id);
             } else {
-                self.model.starter_for_all
-            };
-            let amount = 1.0 + takers.len().saturating_sub(1) as f32 * (1.0 - for_all);
-            self.obtain(state, item, amount, takers.len(), tally)?;
+                let for_all = if sure_drop(item) {
+                    1.0
+                } else {
+                    self.model.starter_for_all
+                };
+                let amount = 1.0 + takers.len().saturating_sub(1) as f32 * (1.0 - for_all);
+                self.obtain(state, item, amount, takers.len(), tally)?;
+            }
+            for index in &takers {
+                state.members[*index].held.remove(&item.id);
+            }
         } else {
             let (position, _) = self
                 .nearest(state, &givers)
@@ -1856,6 +1885,12 @@ impl<'w> Simulator<'w> {
             .collect();
         // People to talk to (Touring the Grounds' four, around the Bulwark) and spots to reach
         // (Valuable Vantages' peaks): nearest first.
+        // What the work needs first, before any of it: The Sacred Flame's Etched Phial, from
+        // the Raynewood dryads, before the moonwell fills it (the player: "This one requires a
+        // drop before you can fill it").
+        if !pending.is_empty() {
+            self.get_needs(state, id, &quest.needs, tally)?;
+        }
         let order: Vec<usize> = match visit_order(self.world.data, quest, state.position, &pending)
         {
             Some(visits) => visits.into_iter().map(|(index, _)| index).collect(),
@@ -1871,6 +1906,48 @@ impl<'w> Simulator<'w> {
             // The expected work is done; close any rounding gap so the objective counts as
             // complete.
             self.finish_objective(state, id, index, objective);
+        }
+        // The work used them up (the phial is filled).
+        for character in &mut state.members {
+            if character.has(id) {
+                for item in &quest.needs {
+                    character.held.remove(item);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Get the items a quest's work needs first ([`model::Quest::needs`]): one each for those
+    /// taking part who haven't one, from its quickest source, kept in the bags until the work
+    /// uses them.
+    fn get_needs(
+        &self,
+        state: &mut State,
+        id: QuestId,
+        needs: &[ItemId],
+        tally: &mut Tally,
+    ) -> Result<(), StepError> {
+        for &need in needs {
+            let lacking: Vec<usize> = state
+                .members
+                .iter()
+                .enumerate()
+                .filter(|(_, character)| character.has(id) && !character.held.contains(&need))
+                .map(|(index, _)| index)
+                .collect();
+            if lacking.is_empty() {
+                continue;
+            }
+            let item = self
+                .world
+                .data
+                .item(need)
+                .ok_or_else(|| StepError::Unreachable(need.to_string()))?;
+            self.obtain(state, item, lacking.len() as f32, lacking.len(), tally)?;
+            for index in lacking {
+                state.members[index].held.insert(need);
+            }
         }
         Ok(())
     }
@@ -2133,7 +2210,7 @@ impl<'w> Simulator<'w> {
         let useful = (needed.max(1.0).ceil() as u16).saturating_sub(1).min(10);
         hotspots
             .iter()
-            .filter_map(|spot| Some((*spot, network.time(&state.position, &spot.center)?)))
+            .filter_map(|spot| Some((*spot, network.time(&state.position, &spot.at)?)))
             .min_by(|a, b| {
                 let score = |(spot, seconds): &(Hotspot, f32)| {
                     seconds - 60.0 * f32::from(spot.count.saturating_sub(1).min(useful))
@@ -2185,7 +2262,7 @@ impl<'w> Simulator<'w> {
                         .iter()
                         .any(|(seen, _)| seen.center == other.center)
                 })
-                .filter_map(|other| Some((*other, network.time(&current.center, &other.center)?)))
+                .filter_map(|other| Some((*other, network.time(&current.at, &other.at)?)))
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             match next {
                 Some((next, travel)) if travel / size(&next).min(remaining) < waiting => {
@@ -2197,7 +2274,7 @@ impl<'w> Simulator<'w> {
                     let back = if biggest.center == current.center {
                         Some(0.0)
                     } else {
-                        network.time(&current.center, &biggest.center)
+                        network.time(&current.at, &biggest.at)
                     };
                     let (spot, back) = match back {
                         Some(back) => (biggest, back),
@@ -2491,11 +2568,11 @@ impl<'w> Simulator<'w> {
             )
             .ok_or_else(|| StepError::Unreachable(item.to_owned()))?;
         for (spot, units) in &plan.visits {
-            self.go_unless_here(state, spot.center, tally)?;
+            self.go_unless_here(state, spot.at, tally)?;
             state.time += self.farm_camp(state, camps, spot, *units, tally);
         }
         if let Some((spot, units, wait)) = plan.wait {
-            self.go_unless_here(state, spot.center, tally)?;
+            self.go_unless_here(state, spot.at, tally)?;
             let fighting = self.farm_camp(state, camps, &spot, units, tally);
             state.time += fighting.max(units * wait);
         }
@@ -2717,12 +2794,12 @@ impl<'w> Simulator<'w> {
             .ok_or_else(|| StepError::Unreachable(data.name.clone()))?;
         tally.hunt(npc);
         for (spot, units) in &plan.visits {
-            self.go_unless_here(state, spot.center, tally)?;
+            self.go_unless_here(state, spot.at, tally)?;
             state.time += self.fight_many(state, data, *units, self.walk(spot), tally);
             self.clear_camp(state, data, spot);
         }
         if let Some((spot, units, wait)) = plan.wait {
-            self.go_unless_here(state, spot.center, tally)?;
+            self.go_unless_here(state, spot.at, tally)?;
             let fighting = self.fight_many(state, data, units, self.walk(&spot), tally);
             state.time += fighting.max(units * wait);
             self.clear_camp(state, data, &spot);
@@ -2789,14 +2866,15 @@ impl<'w> Simulator<'w> {
                 tally.areas.push(area);
             }
         }
-        let mut centers: Vec<Position> = plan.visits.iter().map(|(spot, _)| spot.center).collect();
+        // Where the walks between them end.
+        let mut camps: Vec<Position> = plan.visits.iter().map(|(spot, _)| spot.at).collect();
         if let Some((spot, _, _)) = plan.wait
-            && centers.last() != Some(&spot.center)
+            && camps.last() != Some(&spot.at)
         {
-            centers.push(spot.center);
+            camps.push(spot.at);
         }
-        if centers.len() > 1 {
-            tally.waypoints.extend(centers);
+        if camps.len() > 1 {
+            tally.waypoints.extend(camps);
         }
     }
 
@@ -2843,6 +2921,14 @@ impl<'w> Simulator<'w> {
         }
         tally.kills += weight;
         self.credit_kill(state, npc.id, weight);
+        // A named mob's quest starter: everyone loots one, kept for its quest.
+        if weight >= 1.0 {
+            for item in self.world.sure_starters(npc.id) {
+                for character in &mut state.members {
+                    character.held.insert(*item);
+                }
+            }
+        }
         seconds
     }
 
@@ -2866,14 +2952,14 @@ impl<'w> Simulator<'w> {
             .ok_or_else(|| StepError::Unreachable(object.to_string()))?;
         let per_use = |spot: &Hotspot| self.model.interact_seconds + self.walk(spot);
         for (spot, units) in &plan.visits {
-            self.go_unless_here(state, spot.center, tally)?;
+            self.go_unless_here(state, spot.at, tally)?;
             state.time += units * per_use(spot);
             for weight in weights(*units) {
                 self.credit_object(state, object, weight);
             }
         }
         if let Some((spot, units, wait)) = plan.wait {
-            self.go_unless_here(state, spot.center, tally)?;
+            self.go_unless_here(state, spot.at, tally)?;
             state.time += (units * per_use(&spot)).max(units * wait);
             for weight in weights(units) {
                 self.credit_object(state, object, weight);
@@ -2894,7 +2980,7 @@ impl<'w> Simulator<'w> {
         let (spot, _) = self
             .best_hotspot(state, self.world.npc_hotspots(npc), uses)
             .ok_or_else(|| StepError::Unreachable(npc.to_string()))?;
-        self.go(state, spot.center, tally)?;
+        self.go(state, spot.at, tally)?;
         state.time += uses * (self.model.use_on_seconds + self.walk(&spot));
         tally.areas.push(WorkArea {
             center: spot.center,
@@ -3241,15 +3327,6 @@ impl<'w> Simulator<'w> {
         }
         Ok(())
     }
-}
-
-/// Whether every kill of an item's droppers gives it: a named mob's quest starter (Tideress's
-/// Befouled Water Globe), which then drops for everyone in the group.
-fn sure_drop(item: &model::Item) -> bool {
-    !item.sources.is_empty()
-        && item.sources.iter().all(|source| {
-            matches!(source, ItemSource::Drop { chance, .. } if chance.value.chance >= 1.0)
-        })
 }
 
 /// Add XP to a character, levelling up as it fills.

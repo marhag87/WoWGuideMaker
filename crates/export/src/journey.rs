@@ -17,6 +17,7 @@ use crate::Naming;
 use crate::Row;
 use crate::clean;
 use crate::clock;
+use crate::fingerprint;
 use crate::set_line;
 use crate::write_rows;
 
@@ -429,7 +430,8 @@ impl Journey<'_> {
 
     /// The parts' set lines for the addon: one set for the journey, each character's guides
     /// alone listing all of its parts, alone and together ("alone 1-10; together 10-12"), and
-    /// a guide together shared by everyone its own.
+    /// a guide together shared by everyone its own; all signed with the journey's fingerprint
+    /// (see `crate::signed`), so the characters' guides alone and together are one plan.
     fn label_sets(&self, parts: JourneyParts) -> JourneyParts {
         let name = self.together.name;
         let tag = self.together.tag();
@@ -485,7 +487,21 @@ impl Journey<'_> {
                     .collect(),
             ),
         };
-        JourneyParts { alone, together }
+        let parts = JourneyParts { alone, together };
+        let plan = fingerprint(parts.all().map(|part| part.text.as_str()));
+        let sign = |parts: Vec<GuidePart>| -> Vec<GuidePart> {
+            parts
+                .into_iter()
+                .map(|part| part.with_plan(&plan))
+                .collect()
+        };
+        JourneyParts {
+            alone: parts.alone.into_iter().map(&sign).collect(),
+            together: match parts.together {
+                Together::Shared(shared) => Together::Shared(sign(shared)),
+                Together::Each(each) => Together::Each(each.into_iter().map(&sign).collect()),
+            },
+        }
     }
 
     /// This character's guides alone, named "Druid alone 1-6 v1", the last going on to `then`
@@ -727,11 +743,27 @@ mod tests {
         assert_eq!(all.alone[runner].len(), 1);
         // The addon's set lines: one set, each guide alone listing its character's parts,
         // alone then together; the guide together its own.
+        // Each ends with the journey's fingerprint, the same for all its guides: alone and
+        // together are one plan, so the characters aren't on different guides while apart.
+        let plans: Vec<String> = all
+            .all()
+            .map(|part| {
+                part.text
+                    .lines()
+                    .find_map(|line| line.strip_prefix(crate::SET_PREFIX))
+                    .and_then(|fields| fields.rsplit_once(" | "))
+                    .map(|(_, plan)| plan.to_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert!(plans[0].len() == 16, "{plans:?}");
+        assert!(plans.iter().all(|plan| *plan == plans[0]), "{plans:?}");
         let set = |text: &str| -> String {
             text.lines()
                 .find_map(|line| line.strip_prefix(crate::SET_PREFIX))
+                .and_then(|fields| fields.rsplit_once(" | "))
+                .map(|(fields, _)| fields.to_owned())
                 .unwrap_or_default()
-                .to_owned()
         };
         let alone_label = format!("alone {}", levels(&parts[0]));
         let together_label = format!("together {}", levels(together));

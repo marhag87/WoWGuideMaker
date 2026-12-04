@@ -188,7 +188,13 @@ were, byte for byte.
   race, class, level, XP, quests, flight points and hearthstone from its own
   snapshot. The group starts at the main's position; the others are assumed to be there, with
   a note when one is over 100 yards away. Notes name the character they are about.
-  Hearthstone binds can differ until the plan sets one for everyone.
+  Hearthstone binds can differ until the plan sets one for everyone. A snapshot's bind is
+  where the character stood when setting it; the inn is the innkeeper within 20 yards of
+  that (their spot, as the plan's own Set hearth takes it), so two characters bound at one
+  inn share it. Taken as recorded, they were a yard apart and the group never hearthed: from
+  Undercity a Paladin and Mage bound at Freewind Post were sent by zeppelin and flight (the
+  player: "I was told to zep and fly to Freewind Post from Undercity even though I have my HS
+  there"). Guides name that innkeeper too.
 - **Calibration from every log:** a group's guide writes predictions per character
   (`predictions-druid.ron`, `predictions-rogue.ron`: the steps each takes part in, at its own
   level and XP, `Predictions::for_member`), and `wgm replan` compares each character's event

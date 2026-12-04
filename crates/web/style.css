@@ -1740,6 +1740,81 @@ button.copy.copied {
   margin: 0;
 }
 
+/* Finding a quest in the steps: its matches drop down over the list, each with its steps. */
+.steps-search {
+  position: relative;
+  flex: 0 1 240px;
+  min-width: 150px;
+}
+
+.steps-search .search-box {
+  width: 100%;
+}
+
+.step-matches {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 10;
+  width: 470px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  font-size: 0.9rem;
+}
+
+.step-matches li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 10px;
+  border-radius: 6px;
+}
+
+.step-matches li.match {
+  cursor: pointer;
+}
+
+.step-matches li.chosen {
+  background: var(--level);
+}
+
+.match-steps {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+button.match-step {
+  padding: 1px 8px;
+  background: transparent;
+  border-color: var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+button.match-step:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.match-number {
+  margin-left: 4px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
 .steps-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 14px;

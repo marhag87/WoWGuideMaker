@@ -461,6 +461,40 @@ impl Page {
         Ok(())
     }
 
+    /// Type into the Steps & map search box and return the quests it lists, each as
+    /// `{quest, name, steps}`: its id, its name, and its steps as `[number, verb]` ("Accept",
+    /// "Do", "Turn in").
+    pub fn search_steps(&self, text: &str) -> Result<Vec<Value>, Error> {
+        let value = self.eval(&format!(
+            "(async () => {{
+                const input = document.querySelector('.steps-search input');
+                input.focus();
+                input.dispatchEvent(new FocusEvent('focus'));
+                input.value = {text:?};
+                input.dispatchEvent(new InputEvent('input', {{ bubbles: true }}));
+                await new Promise(resolve => setTimeout(resolve, 150));
+                return [...document.querySelectorAll('.step-matches li.match')].map(row => ({{
+                    quest: Number(row.dataset.quest),
+                    name: row.querySelector('.match-name').textContent,
+                    steps: [...row.querySelectorAll('button.match-step')].map(step => [
+                        Number(step.dataset.step),
+                        step.firstChild.textContent.trim(),
+                    ]),
+                }}));
+            }})()"
+        ))?;
+        Ok(value.as_array().cloned().unwrap_or_default())
+    }
+
+    /// Press a key in the Steps & map search box: "Enter", "ArrowDown", "Escape".
+    pub fn steps_search_key(&self, key: &str) -> Result<(), Error> {
+        self.eval(&format!(
+            "document.querySelector('.steps-search input')
+                .dispatchEvent(new KeyboardEvent('keydown', {{ key: {key:?}, bubbles: true, cancelable: true }}))"
+        ))?;
+        Ok(())
+    }
+
     /// The quests on the skipped list.
     pub fn skipped(&self) -> Result<Vec<u32>, Error> {
         let value = self.eval(

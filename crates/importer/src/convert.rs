@@ -81,6 +81,11 @@ const ESCORT_WORDS: [&str; 7] = [
 /// player: "There is a named mob you usually kill while doing that. Why isn't that in the
 /// plan?").
 const GUESSED_DROP_CHANCE: f32 = 0.25;
+
+/// The rarest drop that counts as a way to get an item a quest needs first
+/// ([`model::Quest::needs`]): below it, Wowhead's rates are stray loot (Tazan's Key, 0.02% from
+/// Gamon), and the item comes from somewhere the data doesn't say.
+const NEED_MIN_DROP: f32 = 0.01;
 /// Quests added by Forever use ids from here up (Classic ids stay below).
 const FOREVER_QUEST_IDS: u32 = 90_000;
 /// How close (yards) a flight master must stand to a flight node to be matched to it.
@@ -247,6 +252,10 @@ pub struct ImportReport {
     /// Drop sources naming NPCs or objects QuestieDB doesn't have.
     pub unknown_drop_sources_skipped: usize,
     pub vendor_sources: usize,
+    /// Items quests need first that they don't give ([`model::Quest::needs`]): kept, and left
+    /// out for having no source in the data (handed over by someone, or from a container).
+    pub needs_kept: usize,
+    pub needs_without_source: usize,
     pub flight_masters_matched: usize,
     pub flight_masters_unmatched: usize,
     /// Reverse direction of a recorded hop, added because routes run both ways.
@@ -575,6 +584,11 @@ impl fmt::Display for ImportReport {
         )?;
         writeln!(
             f,
+            "items quests need first: {} kept, {} without a source left out",
+            self.needs_kept, self.needs_without_source
+        )?;
+        writeln!(
+            f,
             "flight masters: {} matched to nodes, {} unmatched",
             self.flight_masters_matched, self.flight_masters_unmatched
         )?;
@@ -763,6 +777,23 @@ impl<'a> Converter<'a> {
             if let Some(converted) = self.item(item, &mut npc_ids, &mut object_ids) {
                 dataset.items.insert(converted.id, converted);
             }
+        }
+        // A need with nowhere to get it (handed over by someone, or opened from a container)
+        // can't be planned for: left out, as before needs were read. Drops rarer than
+        // `NEED_MIN_DROP` are Wowhead's stray loot, not where it comes from (Tazan's Key, 0.02%
+        // from Gamon).
+        for quest in dataset.quests.values_mut() {
+            let before = quest.needs.len();
+            quest.needs.retain(|item| {
+                dataset.items.get(item).is_some_and(|item| {
+                    item.sources.iter().any(|source| match source {
+                        ItemSource::Drop { chance, .. } => chance.value.chance >= NEED_MIN_DROP,
+                        ItemSource::Object { .. } | ItemSource::Vendor { .. } => true,
+                    })
+                })
+            });
+            self.report.needs_without_source += before - quest.needs.len();
+            self.report.needs_kept += quest.needs.len();
         }
         for npc in questie.npcs.values() {
             if npc_ids.contains(&npc.id) || is_service_npc(npc) {
@@ -1354,6 +1385,25 @@ impl<'a> Converter<'a> {
             tags.push(QuestTag::HandIn);
             self.report.hand_ins.push((quest.id, quest.name.clone()));
         }
+        // Items the work needs first that the quest neither gives nor asks for: The Sacred
+        // Flame's Etched Phial, which the Raynewood dryads carry and the moonwell fills (the
+        // player: "This one requires a drop before you can fill it"). Those the data has no
+        // source for are left out once the items are read.
+        let asked: BTreeSet<u32> = quest
+            .objectives
+            .items
+            .iter()
+            .map(|target| target.id)
+            .collect();
+        let needs: Vec<ItemId> = quest
+            .required_source_items
+            .iter()
+            .filter(|&&item| !asked.contains(&item) && quest.source_item != Some(item))
+            .map(|&item| ItemId(item))
+            .filter(|item| !provided_items.contains(item))
+            .collect::<BTreeSet<ItemId>>()
+            .into_iter()
+            .collect();
 
         let time_limit = crate::questie::timer::time_limit(&quest.objectives_text).map(|seconds| {
             self.report
@@ -1402,6 +1452,7 @@ impl<'a> Converter<'a> {
             },
             parent,
             provided_items,
+            needs,
             rewards: Rewards::default(),
             suggested_group: if elite { 2 } else { 0 },
             tags,
@@ -2346,6 +2397,7 @@ fn referenced(dataset: &Dataset) -> (BTreeSet<u32>, BTreeSet<u32>, BTreeSet<Item
             }
         }
         items.extend(quest.provided_items.iter().copied());
+        items.extend(quest.needs.iter().copied());
     }
     (npcs, objects, items)
 }
@@ -2760,6 +2812,73 @@ mod tests {
             "a kind of mob"
         );
         assert_eq!(report.guessed_sure_quest_starters, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn items_a_quest_needs_first_are_kept_where_they_can_be_got() -> testresult::TestResult {
+        // As The Sacred Flame needs an Etched Phial the Raynewood dryads carry before the
+        // moonwell fills it (the player: "This one requires a drop before you can fill it"):
+        // the candles it asks for, a phial a dryad drops, a key someone hands over, and one
+        // only stray loot has (Tazan's Key, 0.02% from Gamon).
+        let (mut questie, dump) = inputs_fixture();
+        questie
+            .npcs
+            .insert(8, npc(8, "Laughing Sister", 0, spawns(12, &[(70.0, 70.0)])));
+        let quest = questie.quests.get_mut(&7).ok_or("quest 7")?;
+        quest.required_source_items = vec![772, 905, 906, 905, 907];
+        for (item, name, droppers) in [
+            (905, "Etched Phial", vec![8]),
+            (906, "Key", Vec::new()),
+            (907, "Tazan's Key", vec![7]),
+        ] {
+            questie.items.insert(
+                item,
+                QuestieItem {
+                    id: item,
+                    name: name.to_owned(),
+                    npc_drops: droppers,
+                    object_drops: Vec::new(),
+                    item_drops: Vec::new(),
+                    start_quest: None,
+                    vendors: Vec::new(),
+                },
+            );
+        }
+        let stray = BTreeMap::from([(
+            907,
+            BTreeMap::from([(
+                7,
+                DropRate {
+                    percent: 0.02,
+                    origin: DropOrigin::Wowhead,
+                },
+            )]),
+        )]);
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: Some("1.0"),
+            quest_xp: &BTreeMap::new(),
+            drops: &stray,
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
+            dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
+            hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
+            dump: &dump,
+            openmap: None,
+        });
+        assert_eq!(dataset.quests[&QuestId(7)].needs, [ItemId(905)]);
+        let phial = dataset.items.get(&ItemId(905)).ok_or("the phial")?;
+        assert!(matches!(
+            phial.sources.as_slice(),
+            [ItemSource::Drop { npc: NpcId(8), .. }]
+        ));
+        assert!(dataset.npcs.contains_key(&NpcId(8)), "its dryads");
+        assert_eq!((report.needs_kept, report.needs_without_source), (1, 2));
         Ok(())
     }
 

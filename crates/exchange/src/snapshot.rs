@@ -32,8 +32,9 @@ pub enum StringError {
 }
 
 /// A character from the string the addon shows: `WGM1S:` + base64 of the Deflate-compressed
-/// CBOR of `{ character = name, snapshot = …, events = … }`, made with the client's
-/// `C_EncodingUtil`.
+/// CBOR of `{ character = name, snapshot = …, events = …, addon = …, following = …, skipped =
+/// … }`, made with the client's `C_EncodingUtil`. `skipped` is the quest ids of the skip line
+/// in the guide the character imported last (`export::SKIP_PREFIX`).
 pub fn from_string(string: &str) -> Result<Snapshot, StringError> {
     if !string.trim().starts_with(SNAPSHOT_PREFIX) {
         return Err(StringError::NotAString);
@@ -47,6 +48,12 @@ pub fn from_string(string: &str) -> Result<Snapshot, StringError> {
     let mut parsed = from_value(&name, snapshot, field(&root, "events"));
     parsed.addon = text(&root, "addon");
     parsed.following = field(&root, "following").and_then(following);
+    parsed.skipped = field(&root, "skipped")
+        .map(lua::ids)
+        .unwrap_or_default()
+        .into_iter()
+        .map(QuestId)
+        .collect();
     Ok(parsed)
 }
 
@@ -170,6 +177,7 @@ fn character(name: &str, entry: &Value) -> Snapshot {
         events: Vec::new(),
         addon: None,
         following: None,
+        skipped: Default::default(),
     }
 }
 
@@ -309,6 +317,13 @@ mod tests {
             (key("events"), events),
             (key("addon"), key("1+dd3f8d07")),
             (
+                key("skipped"),
+                Value::Array(vec![
+                    Value::Integer(90017.into()),
+                    Value::Integer(5621.into()),
+                ]),
+            ),
+            (
                 key("following"),
                 Value::Map(vec![
                     (key("guide"), key("Tauren Hunter 1-10 v1")),
@@ -333,6 +348,8 @@ mod tests {
                 step: Some(42),
             })
         );
+        // The skipped quests of the guide it imported last.
+        assert_eq!(snapshot.skipped, [QuestId(5621), QuestId(90017)].into());
         assert_eq!(snapshot.race, Some(Race::Tauren));
         assert!(snapshot.completed.contains(&QuestId(747)));
         assert_eq!(snapshot.events.len(), 1);

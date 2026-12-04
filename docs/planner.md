@@ -866,6 +866,12 @@ guide without the game.
 - an item-started quest (a dropped map, a letter) says where the item comes from: `.collect
   item,1,quest >>Get Dirt-stained Map (from …)`, `.use item`, then `.accept`. The Markdown
   guide says "Get **Dirt-stained Map** (from …) and use it to accept …";
+- a quest whose work needs an item first (`Quest::needs`) says so on its step, before the
+  objectives: `.collect 5867,1,1195,1,4 >>Get Etched Phial (dropped by Laughing Sister)
+  first` with the mobs it was hunted from, tied to the quest's objectives (flag 4) so it stays
+  ticked once the moonwell has used the phial. The Markdown guide says "Do **The Sacred
+  Flame**: Get **Etched Phial** (dropped by Laughing Sister) first; Collect Filled Etched
+  Phial";
 - a book only handed in (`QuestTag::HandIn`, see data-sources.md) has nothing to accept: its
   accept step is `.collect item,1 >>Pick up The Lessons of Ta'zo (from Mural of Ta'zo) to hand
   in`, and the map marks it as work, not as a quest to accept;
@@ -905,6 +911,11 @@ guide without the game.
     an earlier run, before a ride, a reminder from the walk's start ends with that step
     (`#label wgmNk`);
 - a `-- predicted: level, time` comment on each step;
+- in a group's guide, `#wgmstep N M` on each step: the seconds of the plan done together before
+  it and once it's done, steps someone does alone taking none, so a character waiting for
+  another's errand is where the plan has it (`export::STEP_TAG`). RestedXP keeps the tag on the step; the addon tells the
+  party where each character is from it and warns when they drift apart (see
+  `addon/WoWGuideMaker/README.md`, "Playing together");
 - `.xp N >>Reach level N first` on an accept the route reaches only just in time (the quest's
   minimum level equals the predicted level). Predicted levels drift from real ones, so the
   step waits until the player really is that level. The Markdown guide says "(needs level N)".

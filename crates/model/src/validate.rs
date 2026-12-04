@@ -298,6 +298,7 @@ impl Dataset {
         for &item in quest
             .provided_items
             .iter()
+            .chain(&quest.needs)
             .chain(&rewards.items)
             .chain(&rewards.choice_items)
         {
@@ -493,6 +494,7 @@ mod tests {
             prerequisites: Default::default(),
             parent: None,
             provided_items: Vec::new(),
+            needs: Vec::new(),
             rewards: Default::default(),
             tags: Vec::new(),
             suggested_group: 0,

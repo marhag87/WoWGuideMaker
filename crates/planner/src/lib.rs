@@ -2768,6 +2768,36 @@ mod tests {
         assert!(!plan.steps.contains(&Step::Accept(QuestId(90012))));
     }
 
+    #[test]
+    fn a_starter_looted_on_the_way_is_used_then() {
+        // A pair at Brookmere for The Old Mine: Gruk's kill leaves the Bloodied Orders, so
+        // Gruk's Orders is taken from the bags, not with a second kill later (the player: "I
+        // got this when killing the mob for "The Broodmother", the guide doesn't care about
+        // it"). Using them costs the same anywhere, so it may come a little later.
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(
+            &world,
+            Settings {
+                start: Position::new(MapId(0), 1400.0, 300.0),
+                ..pair(7, 7)
+            },
+            TimeModel::default(),
+        );
+        let options = PlanOptions {
+            target_level: 9,
+            ..PlanOptions::default()
+        };
+        let plan = plan(&simulator, simulator.start(), &options);
+        let (mine, orders) = (QuestId(90012), QuestId(90040));
+        let killed = index_of(&plan.steps, &Step::Complete(mine));
+        let taken = index_of(&plan.steps, &Step::Accept(orders));
+        assert!(taken > killed, "{:?}", plan.steps);
+        let report = &plan.reports[taken];
+        assert_eq!(report.kills, 0, "{report:?}");
+        assert_eq!(report.from_bags, vec![model::ItemId(90321)]);
+    }
+
     /// Where each of these steps is in `steps`.
     fn index_of(steps: &[Step], step: &Step) -> usize {
         steps

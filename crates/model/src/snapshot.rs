@@ -58,6 +58,12 @@ pub struct Snapshot {
     /// report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub following: Option<Following>,
+    /// The quests the guide this character imported last was planned without (its skip line,
+    /// from the web app), handed back with the character string, so a page that lost its
+    /// skipped quests (Reset, another browser) gets them back. Empty from an addon or a guide
+    /// from before, and from SavedVariables.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub skipped: BTreeSet<QuestId>,
 }
 
 /// A guide in RestedXP and the step it is at (RestedXP's own saved `currentGuideName`,

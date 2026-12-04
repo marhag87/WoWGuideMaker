@@ -128,6 +128,13 @@ client (CASC) ──terrain crate──▶ walk grid per continent ──▶ tra
   the long way round.
 - The elevator and zone-border steps are in the RestedXP guide only. Markdown and the web page
   show each step's place (or its camps), and the web map draws the way walked.
+- **The way drawn in game: tried, set aside** (2026-12-04, to revisit later). Commit 0783ff4
+  wrote each step's stretch of the walk as RestedXP's `.line` (its own guides draw patrols
+  with it), on every zone map the walk crosses; reverted after. RestedXP draws lines only for
+  the active step, only on the world map, and at a fixed frame level (2010) that OpenMap's
+  stitched art covers, so the player saw none. It also about doubled a guide (the Tauren
+  Hunter 1-60 from 88 to about 170 KB compressed). Next time: our addon drawing the active
+  step's walk itself, above OpenMap's art and on the minimap too.
 
 ## Logged movement (backup)
 
@@ -357,6 +364,19 @@ play.
        climbed from there to Xylem: plans walked up instead of asking Sanath. `terrain
        docks` anchors where each teleport's NPC stands and where it puts you; a rebuilt
        area's anchors with no floor to board from are put back the same way.
+     - **Spawns over stacked floors** (2026-12-04): a block's spot stands on one floor, the
+       lowest of a cell's where they tie, and QuestieDB's spawns have no height, so a place
+       over a cave under another cave took the lower one. Broodmother Valraxx's spawn has
+       floors at 102, 120, 198.6, 212, 215 and 230 yards; the graph took 102, a cave entered
+       150 yards to the south-west, while she is level with her brood at about 198 (the
+       player: "The broodmother was in the wrong place, there are probably two caves in
+       different z levels", then "Level with the spiders"). No rule finds the floor by itself:
+       the floor neighbours stand on would put Undercity's NPCs on the ruins above. So the
+       floor seen in game is data, `data/forever/floors.ron` (docs/data-sources.md#floors),
+       and `terrain docks` anchors each place there on the floor nearest its height
+       (`navgraph::anchor_floor`, joined both ways to a main part of the graph); a rebuilt
+       area's anchors in the file are put back on theirs. From Muln Earthfury the way to her
+       is now 673 yards east along the brood's level, not 860 round to the cave below.
    - **In the dataset:** `Dataset::navigation`, one graph per map behind an `Rc` (the
      networks share it and its cache), serialized as one binary block (base64 in RON).
      `wgm terrain attach --dataset ... --navigation out/kalimdor.nav` adds it.

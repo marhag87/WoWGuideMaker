@@ -2,6 +2,7 @@
 //! quests are picked, dungeons along the way, the skipped quests and the bar with the Plan
 //! button. Explanations that aren't obvious are hover text, not lines on the page.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -21,6 +22,7 @@ use web::planning::Companion;
 use web::planning::Form;
 use web::planning::Output;
 use web::planning::class_name;
+use web::planning::default_target;
 use web::planning::level_warning;
 use web::planning::race_name;
 use web::starts;
@@ -30,6 +32,7 @@ use web_sys::HtmlTextAreaElement;
 use yew::prelude::*;
 
 use crate::Data;
+use crate::kept;
 
 /// A full party: the most characters a plan takes.
 pub const PARTY: usize = 5;
@@ -226,28 +229,55 @@ fn set_class(form: &mut Form, index: usize, class: Class) {
     }
 }
 
-/// The characters, a card each in one row (a full party fits), the main first.
+/// The characters, a card each in one row (a full party fits), the main first. `target_edited`
+/// is whether the target level was set by hand.
 pub fn view_characters(
     form: &UseStateHandle<Form>,
     main: &UseStateHandle<Character>,
     companions: &UseStateHandle<Vec<Character>>,
     pasting: &UseReducerHandle<Pasting>,
+    target_edited: &Rc<RefCell<bool>>,
 ) -> Html {
-    // A pasted character's race and class are its card's; its box closes.
+    // A pasted character's race and class are its card's; its box closes. The target is the
+    // one the page suggests again, for the characters now (20, or 10 levels above the lowest):
+    // one set by hand was for those before (the player: "The target level should update if you
+    // copy over a character"). A page without skipped quests (after Reset, or in another
+    // browser) takes those of the guide the character follows, which the addon hands back
+    // (the player: "Save skipped quests in exports so we don't have to reenter them if we
+    // reset the web").
     let set_character = {
         let form = form.clone();
         let main = main.clone();
         let companions = companions.clone();
         let pasting = pasting.clone();
+        let target_edited = target_edited.clone();
         Callback::from(move |(index, character): (usize, Character)| {
             let ready = matches!(character, Character::Ready(..));
             if let Character::Ready(snapshot, _) = &character {
                 let mut next = (*form).clone();
+                let lowest = std::iter::once(&*main)
+                    .chain(companions.iter())
+                    .enumerate()
+                    .map(|(slot, card)| {
+                        if slot == index {
+                            character.level()
+                        } else {
+                            card.level()
+                        }
+                    })
+                    .min()
+                    .unwrap_or(1);
+                next.target_level = default_target(lowest);
+                *target_edited.borrow_mut() = false;
                 if let Some(race) = snapshot.race {
                     set_race(&mut next, index, race);
                 }
                 if let Some(class) = snapshot.class {
                     set_class(&mut next, index, class);
+                }
+                if next.skip.is_empty() && !snapshot.skipped.is_empty() {
+                    next.skip.clone_from(&snapshot.skipped);
+                    kept::save_skips(&next.skip);
                 }
                 if next != *form {
                     form.set(next);
@@ -605,7 +635,7 @@ const PLUS: &str = "M12 5v14M5 12h14";
 const CROSS: &str = "M6 6l12 12M18 6L6 18";
 const CLIPBOARD: &str =
     "M9 3h6v4H9zM16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2";
-const SEARCH: &str = "M18 11a7 7 0 1 1-14 0a7 7 0 1 1 14 0M20 20l-4-4";
+pub(crate) const SEARCH: &str = "M18 11a7 7 0 1 1-14 0a7 7 0 1 1 14 0M20 20l-4-4";
 const EXTERNAL: &str =
     "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5";
 const TRASH: &str = "M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3";
@@ -1299,7 +1329,7 @@ pub fn skipped_panel(props: &SkippedProps) -> Html {
 }
 
 /// A quest's name with what was typed marked.
-fn highlighted(name: &str, text: &str) -> Html {
+pub(crate) fn highlighted(name: &str, text: &str) -> Html {
     let typed = text.trim().to_lowercase();
     let lower = name.to_lowercase();
     // Only where lower case keeps the name's byte offsets (every name in the data).

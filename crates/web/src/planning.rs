@@ -5,6 +5,7 @@
 //! builds the simulator's [`World`] once, then plans each [`Request`] it is sent. Messages are
 //! CBOR ([`Cbor`]), as the dataset is.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use gloo::worker::Codec;
@@ -317,6 +318,75 @@ mod tests {
     }
 
     #[test]
+    fn quests_are_found_in_the_steps_shown() {
+        use export::Doing;
+        let data = model::fixture::thornvale();
+        let row = |number: usize, quest: Option<u32>, doing: Option<Doing>| export::Row {
+            number,
+            text: String::new(),
+            place: String::new(),
+            time: String::new(),
+            level: 1,
+            on_the_way: None,
+            travel: None,
+            quest: quest.map(QuestId),
+            doing,
+            members: vec![0],
+            levels: Vec::new(),
+        };
+        let rows = [
+            row(1, Some(90017), Some(Doing::Accept)),
+            row(2, None, None),
+            row(3, Some(90018), Some(Doing::Accept)),
+            row(4, Some(90017), Some(Doing::Complete)),
+            row(5, Some(90017), Some(Doing::TurnIn)),
+        ];
+        let all = [0, 1, 2, 3, 4];
+        // In any case, in the order the steps come to them, each with its steps.
+        let (found, more) = step_matches(&rows, &all, Some(&data), "BANDIT", 8);
+        assert_eq!(more, 0);
+        assert_eq!(
+            found,
+            [
+                StepMatch {
+                    id: QuestId(90017),
+                    name: "Bandit Trouble".to_owned(),
+                    level: data.quest(QuestId(90017)).map(|quest| quest.level),
+                    steps: vec![
+                        (1, Some(Doing::Accept)),
+                        (4, Some(Doing::Complete)),
+                        (5, Some(Doing::TurnIn))
+                    ],
+                },
+                StepMatch {
+                    id: QuestId(90018),
+                    name: "The Bandit Captain".to_owned(),
+                    level: data.quest(QuestId(90018)).map(|quest| quest.level),
+                    steps: vec![(3, Some(Doing::Accept))],
+                },
+            ]
+        );
+        // Only the steps shown (one character's of a group).
+        let (found, _) = step_matches(&rows, &[0, 1, 2, 4], Some(&data), "bandit", 8);
+        assert_eq!(
+            found[0].steps,
+            [(1, Some(Doing::Accept)), (5, Some(Doing::TurnIn))]
+        );
+        // At most so many, and how many more; the id finds a quest too.
+        let (found, more) = step_matches(&rows, &all, Some(&data), "bandit", 1);
+        assert_eq!((found.len(), more), (1, 1));
+        let (found, _) = step_matches(&rows, &all, Some(&data), "90018", 8);
+        assert_eq!(found[0].name, "The Bandit Captain");
+        // Without the dataset, only the id; one letter finds nothing.
+        assert!(step_matches(&rows, &all, None, "bandit", 8).0.is_empty());
+        assert_eq!(
+            step_matches(&rows, &all, None, "90017", 8).0[0].name,
+            "Quest 90017"
+        );
+        assert!(step_matches(&rows, &all, Some(&data), "b", 8).0.is_empty());
+    }
+
+    #[test]
     fn older_addons_are_told_apart() {
         let release = Some("1+dd3f8d07");
         assert!(!older_than(Some("1+dd3f8d07"), release), "this release's");
@@ -515,13 +585,19 @@ pub struct GamePart {
 }
 
 impl GamePart {
-    fn new(character: String, label: String, part: &export::GuidePart, alone: bool) -> Self {
+    fn new(
+        character: String,
+        label: String,
+        part: &export::GuidePart,
+        alone: bool,
+        skip: &BTreeSet<QuestId>,
+    ) -> Self {
         Self {
             character,
             label,
             string: export::encode_game_string(
                 export::GUIDE_PREFIX,
-                stamped(&part.text).as_bytes(),
+                stamped(&part.text, skip).as_bytes(),
             ),
             levels: part.levels,
             number: part.number,
@@ -659,6 +735,64 @@ pub fn skip_matches(
             zone: start_zone(data, quest),
         })
         .collect();
+    (found, more)
+}
+
+/// A quest of the steps shown, found by name for the Steps & map search box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepMatch {
+    pub id: QuestId,
+    pub name: String,
+    /// Its level, when the dataset has it.
+    pub level: Option<u8>,
+    /// Its steps among those shown, in order: their numbers, and what each does with it.
+    pub steps: Vec<(usize, Option<export::Doing>)>,
+}
+
+/// The quests of the steps shown (`shown`, indices into `rows`) whose name holds `text` (in any
+/// case), or whose id it is, in the order the steps come to them: the first `limit`, and how
+/// many more there are. Names are the dataset's: without it, only the id finds one. Fewer than
+/// two letters find nothing.
+pub fn step_matches(
+    rows: &[export::Row],
+    shown: &[usize],
+    data: Option<&Dataset>,
+    text: &str,
+    limit: usize,
+) -> (Vec<StepMatch>, usize) {
+    let text = text.trim().to_lowercase();
+    if text.chars().count() < 2 {
+        return (Vec::new(), 0);
+    }
+    let id = text.parse::<u32>().ok().map(QuestId);
+    let mut found: Vec<StepMatch> = Vec::new();
+    // Each quest met: its place in `found`, or `None` when it doesn't match.
+    let mut met: BTreeMap<QuestId, Option<usize>> = BTreeMap::new();
+    for row in shown.iter().filter_map(|&index| rows.get(index)) {
+        let Some(quest) = row.quest else {
+            continue;
+        };
+        let at = *met.entry(quest).or_insert_with(|| {
+            let named = data.and_then(|data| data.quest(quest));
+            let matches = Some(quest) == id
+                || named.is_some_and(|named| named.name.to_lowercase().contains(&text));
+            matches.then(|| {
+                found.push(StepMatch {
+                    id: quest,
+                    name: named
+                        .map_or_else(|| format!("Quest {}", quest.0), |named| named.name.clone()),
+                    level: named.map(|named| named.level),
+                    steps: Vec::new(),
+                });
+                found.len() - 1
+            })
+        });
+        if let Some(at) = at {
+            found[at].steps.push((row.number, row.doing));
+        }
+    }
+    let more = found.len().saturating_sub(limit);
+    found.truncate(limit);
     (found, more)
 }
 
@@ -842,7 +976,7 @@ pub fn plan(
             &options,
             progress,
         ) {
-            Ok(journey) => return journey_output(data, &journey, name, number),
+            Ok(journey) => return journey_output(data, &journey, name, number, &form.skip),
             Err(error) => {
                 note = format!("Couldn't plan them apart ({error}): planned together instead. ");
             }
@@ -950,7 +1084,7 @@ pub fn plan(
         markdown: guide.markdown(),
         lua: guide.restedxp(),
         toc: export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),
-        game: game_parts(&guide),
+        game: game_parts(&guide, &form.skip),
         map: guide.map(),
         characters: characters(guide.group_size(), |member| guide.member_label(member)),
         name,
@@ -972,6 +1106,7 @@ fn journey_output(
     journey: &planner::journey::Journey,
     name: String,
     number: u32,
+    skip: &BTreeSet<QuestId>,
 ) -> Output {
     let guide = |settings, reports| export::Guide {
         dataset: data,
@@ -996,7 +1131,7 @@ fn journey_output(
         tried: &journey.tried,
     };
     let (rows, sections) = guides.rows();
-    let game = journey_parts(&guides);
+    let game = journey_parts(&guides, skip);
     let last = |guide: &export::Guide<'_>| guide.reports.last().map_or(0.0, |last| last.time);
     let meeting = guides
         .meeting_rows()
@@ -1060,7 +1195,7 @@ fn journey_output(
 
 /// A split group's guide strings: each character's alone, then the group's one guide together
 /// when RestedXP can tell them apart, else each character's own, alone and together.
-fn journey_parts(guides: &export::Journey<'_>) -> Vec<GamePart> {
+fn journey_parts(guides: &export::Journey<'_>, skip: &BTreeSet<QuestId>) -> Vec<GamePart> {
     let parts = guides.all_parts();
     let levels = |part: &export::GuidePart| format!("levels {}–{}", part.levels.0, part.levels.1);
     let mut game = Vec::new();
@@ -1081,7 +1216,7 @@ fn journey_parts(guides: &export::Journey<'_>) -> Vec<GamePart> {
                             levels(part)
                         )
                     };
-                    game.push(GamePart::new(character.clone(), label, part, true));
+                    game.push(GamePart::new(character.clone(), label, part, true, skip));
                 }
             }
             // "Copy Warrior 2's part 2 of 2: together, levels 3–5".
@@ -1108,6 +1243,7 @@ fn journey_parts(guides: &export::Journey<'_>) -> Vec<GamePart> {
                         label,
                         &part,
                         part.number <= alone,
+                        skip,
                     ));
                 }
             }
@@ -1126,7 +1262,7 @@ fn journey_parts(guides: &export::Journey<'_>) -> Vec<GamePart> {
                     levels(part)
                 )
             };
-            game.push(GamePart::new(String::new(), label, part, false));
+            game.push(GamePart::new(String::new(), label, part, false, skip));
         }
     }
     game
@@ -1134,12 +1270,12 @@ fn journey_parts(guides: &export::Journey<'_>) -> Vec<GamePart> {
 
 /// Every character's guide strings, part by part: by character in a group, and by part for a
 /// long guide.
-fn game_parts(guide: &export::Guide<'_>) -> Vec<GamePart> {
+fn game_parts(guide: &export::Guide<'_>, skip: &BTreeSet<QuestId>) -> Vec<GamePart> {
     // A group's one guide: the same strings for everyone.
     if let Some(parts) = guide.group_parts() {
         return parts
             .into_iter()
-            .map(|part| GamePart::new(String::new(), part_label(&part), &part, false))
+            .map(|part| GamePart::new(String::new(), part_label(&part), &part, false, skip))
             .collect();
     }
     let size = guide.group_size();
@@ -1154,7 +1290,9 @@ fn game_parts(guide: &export::Guide<'_>) -> Vec<GamePart> {
                 .for_member(member)
                 .parts()
                 .into_iter()
-                .map(move |part| GamePart::new(character.clone(), part_label(&part), &part, false))
+                .map(move |part| {
+                    GamePart::new(character.clone(), part_label(&part), &part, false, skip)
+                })
                 .collect::<Vec<_>>()
         })
         .collect()
@@ -1171,8 +1309,10 @@ fn part_label(part: &export::GuidePart) -> String {
 }
 
 /// The guide text with the page's build after its `#version` line, so the addon (and anyone
-/// reading the saved guide) can tell which version made it.
-fn stamped(text: &str) -> String {
+/// reading the saved guide) can tell which version made it; and the quests skipped
+/// (`export::skip_line`), which the addon hands back with the character, so a page that lost
+/// its skipped quests gets them back.
+fn stamped(text: &str, skip: &BTreeSet<QuestId>) -> String {
     let mut out = String::with_capacity(text.len() + 40);
     let mut done = false;
     for line in text.lines() {
@@ -1180,6 +1320,10 @@ fn stamped(text: &str) -> String {
         out.push('\n');
         if !done && line.starts_with("#version") {
             out.push_str(&format!("-- WoWGuideMaker web app {BUILD}\n"));
+            if let Some(skipped) = export::skip_line(skip) {
+                out.push_str(&skipped);
+                out.push('\n');
+            }
             done = true;
         }
     }

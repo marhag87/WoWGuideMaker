@@ -4,8 +4,10 @@
 use std::collections::BTreeSet;
 
 use model::Objective;
+use model::Position;
 use model::Quest;
 use model::QuestId;
+use model::Service;
 use model::Snapshot;
 use model::SnapshotObjective;
 use travel::FlightAccess;
@@ -105,6 +107,10 @@ fn member_from(snapshot: &Snapshot, planned: &Member) -> Member {
 /// player to bring the others to the main.
 const APART_YARDS: f32 = 100.0;
 
+/// A hearthstone is set talking to an innkeeper: where the character stood then is within
+/// this of them (Freewind Post's two, 2.5 and 3 yards from Innkeeper Abeqwa).
+const INN_YARDS: f32 = 20.0;
+
 impl Simulator<'_> {
     /// The state a snapshot describes. Time starts at 0, now.
     pub fn restore(&self, snapshot: &Snapshot) -> Restored {
@@ -177,6 +183,21 @@ impl Simulator<'_> {
         }
     }
 
+    /// The innkeeper's spot nearest `at`, within [`INN_YARDS`]: whom a hearthstone set there
+    /// was set with.
+    fn innkeeper_near(&self, at: &Position) -> Option<Position> {
+        self.world()
+            .data
+            .npcs
+            .values()
+            .filter(|npc| npc.services.contains(&Service::Innkeeper))
+            .flat_map(|npc| &npc.spawns)
+            .filter_map(|spawn| Some((*spawn, spawn.distance(at)?)))
+            .filter(|(_, yards)| *yards <= INN_YARDS)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(spawn, _)| spawn)
+    }
+
     /// One character's state from its snapshot, on top of its fresh one (`base`), with notes on
     /// what didn't map cleanly.
     fn restore_member(
@@ -227,7 +248,13 @@ impl Simulator<'_> {
                 found: true,
             });
         }
-        let bind = snapshot.bind_position;
+        // The inn, as a plan's own `.home` sets it (the innkeeper's spot), not where the
+        // character stood: two characters bound at one inn stood a yard apart, and a group
+        // hearths only to one place (the player: "I was told to zep and fly to Freewind Post
+        // from Undercity even though I have my HS there").
+        let bind = snapshot
+            .bind_position
+            .map(|at| self.innkeeper_near(&at).unwrap_or(at));
         if bind.is_none() && snapshot.bind.is_some() {
             notes.push(format!(
                 "hearthstone set to {} before the addon saw it: set it again to record where",

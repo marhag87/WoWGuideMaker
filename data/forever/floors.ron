@@ -1,0 +1,17 @@
+// NPCs' spawns over several floors (caves stacked, a building's storeys) and the floor meant
+// there, seen in game: its height in yards, read off the walk grid (`wgm terrain cells --at
+// x,y` lists a cell's floors). QuestieDB's spawns have no height, and the navigation graph's
+// spot for a place stands on one floor only (the lowest, where they tie). `wgm terrain docks`
+// anchors each place on the floor nearest its height (`navgraph::anchor_floor`); `at` is the
+// spawn as the dataset has it (within a yard), and docks says when it no longer is.
+// See docs/data-sources.md#floors.
+[
+    (
+        name: "Broodmother Valraxx",
+        npc: 264082,
+        map: 1,
+        at: (-11.04, 402.75),
+        height: 198.6,
+        note: "The Broodmother's. Floors at 102, 120, 198.6 (under a roof at 212), 212, 215 and the mountain top at 230; the graph took 102, a cave entered 150 yards south-west. She is level with her Gloomrise brood, which stands at 184 to 198 to the north-west (the player, 2026-12-04: \"Level with the spiders\").",
+    ),
+]

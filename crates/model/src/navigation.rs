@@ -234,7 +234,7 @@ impl OpenGround {
 pub const MAIN_PART: usize = 64;
 
 /// A point within this many yards of an anchor's place is that place.
-const ANCHOR_YARDS: f32 = 1.0;
+pub const ANCHOR_YARDS: f32 = 1.0;
 
 impl NavCluster {
     /// The sample spot standing for an anchor at `(x, y)`, if the cluster has one there.

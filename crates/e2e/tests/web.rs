@@ -549,6 +549,71 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
             .is_some_and(|link| link.starts_with("https://www.wowhead.com/forever/quest=")),
         "{link}"
     );
+    // The search box finds a quest in the steps by name (in any case) or id, with each of its
+    // steps, and goes to them (the player: "Add a search field in the steps & map view, so we
+    // can find quests fast").
+    let turn_in = tauren
+        .steps
+        .iter()
+        .rposition(|step| step.text.starts_with("Turn in "))
+        .ok_or("no turn-in")?;
+    let name = tauren.steps[turn_in].text["Turn in ".len()..].to_owned();
+    let found = page.search_steps(&name.to_uppercase())?;
+    let quest = found
+        .iter()
+        .find(|found| found["name"] == name.as_str())
+        .ok_or(format!("{name} not found: {found:?}"))?;
+    let id = quest["quest"].as_u64().unwrap_or(0);
+    let steps: Vec<(usize, String)> = quest["steps"]
+        .as_array()
+        .map(|steps| {
+            steps
+                .iter()
+                .map(|step| {
+                    (
+                        step[0].as_u64().unwrap_or(0) as usize,
+                        step[1].as_str().unwrap_or("").to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        steps.first().map(|(_, verb)| verb.as_str()),
+        Some("Accept"),
+        "{steps:?}"
+    );
+    assert!(
+        steps.contains(&(turn_in + 1, "Turn in".to_owned())),
+        "{steps:?}"
+    );
+    // A quest picked goes to its first step, and the keys are the list's again.
+    page.click(&format!(".step-matches li.match[data-quest=\"{id}\"]"))?;
+    selected(steps[0].0)?;
+    page.wait_for("() => document.querySelector('.step-matches') === null")?;
+    assert!(keys_to_view()?, "the search box kept the keyboard");
+    // A step's button goes to that step; by its id, Enter goes to the quest's first step.
+    let by_id = page.search_steps(&id.to_string())?;
+    assert_eq!(by_id.len(), 1, "{by_id:?}");
+    assert_eq!(by_id[0]["quest"], id);
+    page.click(&format!(
+        ".step-matches button.match-step[data-step=\"{}\"]",
+        turn_in + 1
+    ))?;
+    selected(turn_in + 1)?;
+    on_line(turn_in + 1)?;
+    page.search_steps(&id.to_string())?;
+    page.steps_search_key("Enter")?;
+    selected(steps[0].0)?;
+    // Nothing found says so; Escape clears the box.
+    assert!(page.search_steps("zzqx")?.is_empty());
+    assert!(page.exists(".step-matches li.none")?);
+    page.steps_search_key("Escape")?;
+    page.wait_for(
+        "() => document.querySelector('.step-matches') === null
+            && document.querySelector('.steps-search input').value === ''",
+    )?;
+    page.steps_search_key("Escape")?;
     key("End")?;
     selected(last)?;
     // On another tab the view stays in the page, hidden, so coming back is instant (the player:
@@ -705,7 +770,12 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         !page.exists(".card.main .no-flights")?,
         "a level 5 may know no flight paths"
     );
-    // The target set by hand stays (a new page's defaults are checked at the end).
+    // The target is the one the page suggests for the pasted character, 20 for a level 5,
+    // whatever was set by hand for the characters before (the player: "The target level should
+    // update if you copy over a character"); set by hand again, it stays (a new page's
+    // defaults are checked at the end).
+    assert_eq!(page.value("To level")?, "20");
+    page.fill("To level", "10")?;
     assert_eq!(page.value("To level")?, "10");
     let replanned = page.plan()?;
     assert_eq!(replanned.title, "Tauren Hunter 1-10 (from level 5)");
@@ -802,6 +872,20 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert!(
         without.steps.iter().all(|step| step.quest != Some(quest)),
         "skipped quest {quest} is still planned"
+    );
+    // The guide string says which quests it was planned without, for the addon to hand back
+    // with the character (the player: "Save skipped quests in exports so we don't have to
+    // reenter them if we reset the web").
+    page.tab("Guide")?;
+    let strings = page.guide_strings()?;
+    let text = strings
+        .first()
+        .and_then(|(_, game)| export::decode_game_string(export::GUIDE_PREFIX, game))
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .ok_or("the guide string decodes")?;
+    assert!(
+        text.contains(&format!("\n-- WoWGuideMaker skipped: {quest}\n")),
+        "{text:.300}"
     );
     assert!(
         !page.exists(".tabs .waiting")?,
@@ -947,6 +1031,23 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     page.paste(0, "")?;
     page.wait_for("() => document.querySelector('.card.main .name') === null")?;
     assert_eq!(page.value("To level")?, "20");
+
+    // A page without skipped quests (after Reset, or in another browser) takes those of the
+    // guide the pasted character follows, which the addon hands back, and keeps them; a page
+    // with its own keeps its own.
+    assert!(page.skipped()?.is_empty());
+    page.paste(0, &character_skipping(&[quest]))?;
+    page.wait_for("() => document.querySelector('.card.main .name') !== null")?;
+    assert_eq!(page.skipped()?, vec![quest], "taken from the character");
+    page.reload()?;
+    assert_eq!(page.skipped()?, vec![quest], "and kept");
+    page.paste(0, &character_skipping(&[planned]))?;
+    page.wait_for("() => document.querySelector('.card.main .name') !== null")?;
+    assert_eq!(page.skipped()?, vec![quest], "the page's own stay");
+    page.unskip(quest)?;
+    page.paste(0, "")?;
+    page.wait_for("() => document.querySelector('.card.main .name') === null")?;
+    assert!(page.skipped()?.is_empty());
 
     // With the clipboard readable and holding a character, the paste button takes it and the
     // paste box never flashes open (the player: "When the page gets clipboard access it looks
@@ -1337,6 +1438,27 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         text.contains("\n#name Hunter 2 & Hunter 1 1-"),
         "{text:.300}"
     );
+    // Both from one plan: the same fingerprint at the end of their set lines, so the addons
+    // know they're on one guide, and each step's place in the plan (the player: "lets give a
+    // warning if we're not on the same steps as well, with some leeway").
+    let first = export::decode_game_string(export::GUIDE_PREFIX, &strings[0].1)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .ok_or("the first character's string decodes")?;
+    let plan = |text: &str| -> Option<String> {
+        text.lines()
+            .find_map(|line| line.strip_prefix(export::SET_PREFIX))
+            .and_then(|fields| fields.split(" | ").nth(4))
+            .map(str::to_owned)
+    };
+    assert!(
+        plan(&text).is_some_and(|plan| plan.len() == 16),
+        "{text:.400}"
+    );
+    assert_eq!(plan(&first), plan(&text));
+    assert!(
+        first.contains("\n    #wgmstep ") && text.contains("\n    #wgmstep "),
+        "{text:.400}"
+    );
     // The other one a Warrior instead: named for its class, in the guide's name too.
     page.eval(
         "(() => {
@@ -1580,7 +1702,17 @@ fn character() -> String {
 
 /// A Tauren Hunter's character string at this level (with the XP it needs for the next) and
 /// spot in Kalimdor (world x, y), with Camp Narache's first quests done.
-fn character_at(level: i64, xp_max: i64, (x, y): (f64, f64)) -> String {
+fn character_at(level: i64, xp_max: i64, at: (f64, f64)) -> String {
+    character_string(level, xp_max, at, &[])
+}
+
+/// [`character`] from an addon that hands back the quests the guide it imported last skipped.
+fn character_skipping(skipped: &[u32]) -> String {
+    character_string(5, 2800, (-2337.5, -372.25), skipped)
+}
+
+/// [`character_at`], with the guide's skipped quests when there are any.
+fn character_string(level: i64, xp_max: i64, (x, y): (f64, f64), skipped: &[u32]) -> String {
     use ciborium::Value;
 
     let key = |name: &str| Value::Bytes(name.as_bytes().to_vec());
@@ -1609,9 +1741,14 @@ fn character_at(level: i64, xp_max: i64, (x, y): (f64, f64)) -> String {
             ),
         ),
     ]);
-    exchange::snapshot::to_string(&Value::Map(vec![
+    let mut root = vec![
         (key("character"), key("Tester Greenfall")),
         (key("snapshot"), snapshot),
         (key("events"), Value::Array(Vec::new())),
-    ]))
+    ];
+    if !skipped.is_empty() {
+        let ids = skipped.iter().map(|id| int(i64::from(*id))).collect();
+        root.push((key("skipped"), Value::Array(ids)));
+    }
+    exchange::snapshot::to_string(&Value::Map(root))
 }

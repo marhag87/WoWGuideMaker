@@ -21,9 +21,12 @@ minimap button (a spyglass on the minimap's edge; drag it to move it) opens it:
   and a one-line box. Press Ctrl+V with a guide string from the web app's Guide tab (`WGM1G:…`)
   and it's imported at once, the box cleared for the next. The guide is handed to RestedXP
   through its public `RXPGuides.RegisterGuide`, appears under the WoWGuideMaker group, and is
-  kept: it loads again on every login until you import another. (`/reload` if RestedXP
-  doesn't list it straight away.) A character string pasted there, or anything else, is
-  turned away with a line saying what it was.
+  kept for this character: it loads again on every login until the character imports
+  another. Each character on the account keeps its own (the player: "My paladin guide got
+  removed when I loaded my priest guide on the same account"). A guide kept from before, one
+  for the whole account, goes to the first character of the class it was made for to log in.
+  (`/reload` if RestedXP doesn't list it straight away.) A character string pasted there, or
+  anything else, is turned away with a line saying what it was.
 - **Long guides come in parts**, each a RestedXP guide that leads to the next: paste them one
   at a time, later parts when you get to them. **A group that started apart** has each
   character's guide alone, then the guide together, chips "ALONE 1-10" and "TOGETHER 10-12".
@@ -37,17 +40,23 @@ minimap button (a spyglass on the minimap's edge; drag it to move it) opens it:
 
 `/wgm` opens the window too. `/wgm minimap` hides or shows the button.
 
-**Remove guides** (in the window's Guide section, or `/wgm clear`) takes every WoWGuideMaker
-guide out of RestedXP, after asking. RestedXP has no way to drop a guide it has loaded, so the
-game reloads to finish. Importing another plan replaces the saved one too, but the old plan's
-parts stay in RestedXP's list until the next reload. Each plan's parts are in a submenu of
+**Remove guides** (in the window's Guide section, or `/wgm clear`) takes this character's
+WoWGuideMaker guides out of RestedXP, after asking; other characters keep theirs. RestedXP has
+no way to drop a guide it has loaded, so the game reloads to finish. Importing another plan
+replaces the character's saved one too, but the old plan's parts stay in RestedXP's list
+until the next reload. Each plan's parts are in a submenu of
 their own under WoWGuideMaker ("Paladin & Mage 27-37").
 
 Both strings are base64 of Deflate-compressed data, made with the client's `C_EncodingUtil`;
 the character string holds CBOR of the snapshot and the last 500 logged events, the addon's
 version (`1+dd3f8d07` from a release, which stamps it) and the guide and step RestedXP has the
 character on. So a tester's character string is also their report: where they were, and what
-they did on the way there.
+they did on the way there. It also hands back the quests the guide the character imported
+last was planned without: the web app writes them into each guide (`-- WoWGuideMaker skipped:
+5621 90017`, from `export::SKIP_PREFIX`), the addon keeps them with the character's guide, and
+a page that has lost its skipped quests (Reset, another browser) takes them back from the
+pasted character (the player: "Save skipped quests in exports so we don't have to reenter them
+if we reset the web").
 `/wgm status` prints a summary instead of opening the window.
 
 RestedXP's own Import window takes only strings encrypted for your account (its protection for
@@ -71,6 +80,48 @@ It keeps, per character:
   The addon asks the game for /played once a session (at login or `/reload`, without the usual
   chat message) and counts on from there, so level-ups carry exact /played times to compare
   with reference runs. The snapshot has /played too.
+
+## Playing together
+
+When a group's characters each run the addon (several accounts, or friends), they keep an eye
+on each other (the player, after a mage followed an older guide than its paladin: "Since we
+can read from rested xp maybe we should set up some sync for when you have multiple
+characters?", and "lets give a warning if we're not on the same steps as well, with some
+leeway"). Every few seconds while in a party, each addon tells the others, in a short addon
+message (prefix `WoWGuideMaker`, sent only when something changed and every 30 seconds):
+
+- the guide RestedXP has the character on (`RXPCData.currentGuideName`);
+- the plan it's from: the fingerprint at the end of the guide's set line (`-- WoWGuideMaker
+  set: <guide> | <tag> | <part> | <parts> | <fingerprint>`, from `export::signed`). Every part
+  of one plan, alone or together, for every character, has the same; any other plan, an older
+  build's or one planned again, has another;
+- where it is in the plan: the latest `#wgmstep` among RestedXP's active steps
+  (`RXPFrame.activeSteps`; the current step and the reminders before it). Each step of a
+  group's guide has one: the seconds of the plan done together before it and once it's done
+  (`#wgmstep 1534 2134`). Steps someone does alone take none, so a character waiting for the
+  other's errand is where the plan has it.
+
+A character's own message comes back to it, and is left out (it was taken for another's, so
+each warned about itself: the player, "And it warns for both characters for some reason").
+
+Each addon compares the others with its own character and prints a line in chat (and in the
+middle of the screen) when one is:
+
+- **on another guide**: "Mage is on another guide: Paladin & Mage 28-32 07244aa (1/2); you're
+  on Paladin & Mage 29-33 eb2959e (1/2)." Import the same guide on both.
+- **more than 5 minutes of the plan away**: "Mage is 7 min of the plan behind you." Again
+  each time it grows by another 5 minutes; "Mage is with you again." once they're within 2½.
+  The distance is from the end of the one's step to the start of the other's: the steps one
+  has done that the other hasn't begun. One a step ahead is with the other however long that
+  step is, so finishing a long trip a moment before the other doesn't warn (the player: "The
+  warning can trigger instantly if a step has long travel next").
+
+The first time a character is heard: "Mage is with you; you'll be told if you drift apart."
+The window lists the party under the guide (green with you, gold apart, red on another
+guide), and so does the minimap button's tooltip; `/wgm party` prints it. A character that
+isn't on one of our guides holds no one to anything. Guides from before the fingerprint and
+the step places are compared by neither. These are RestedXP's internals, not an API: an
+update could rename them, and the warnings would stop.
 
 ## Install
 
@@ -105,4 +156,6 @@ New-Item -ItemType Junction -Path "D:\Games\World of Warcraft\_forever_\Interfac
 4. Copy the guide addon to `Interface\AddOns` and `/reload`.
 
 The addon only reads game state and does nothing in combat. Its only UI is the minimap button
-and the window; it prints a line when it copies your character, and on errors.
+and the window; it prints a line when it copies your character, when a party member drifts
+apart or is on another guide, and on errors. Its only messages are the short ones to the party
+above.

@@ -25,7 +25,13 @@ pub const CLUSTER_RADIUS: f32 = 200.0;
 /// A group of spawns close enough to work through in one visit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hotspot {
+    /// The middle of its spawns: the area a guide map shows.
     pub center: Position,
+    /// The spawn nearest the middle, where walks there end. The middle itself may be off the
+    /// spawns' ground: Stolen Freewind Supplies lie on the floors of Roguefeather Den, but
+    /// their middle is on the cliff over it, which the graph reaches only from the Feralas rim
+    /// (the player, of a 4.7 km way there: "look at this path, it is insane").
+    pub at: Position,
     pub count: u16,
     /// Average distance from a spawn to its nearest neighbour in the cluster, in yards.
     pub spacing: f32,
@@ -85,6 +91,8 @@ pub struct World<'a> {
     roaming: BTreeMap<NpcId, Vec<Position>>,
     /// The quests that are steps of each quest ([`model::Quest::parent`]), in id order.
     children: BTreeMap<QuestId, Vec<QuestId>>,
+    /// See [`World::sure_starters`].
+    sure_starters: BTreeMap<NpcId, Vec<ItemId>>,
 }
 
 impl<'a> World<'a> {
@@ -208,6 +216,25 @@ impl<'a> World<'a> {
                 }
             }
         }
+        let mut sure_starters: BTreeMap<NpcId, Vec<ItemId>> = BTreeMap::new();
+        for quest in data.quests.values() {
+            for start in &quest.starts {
+                let Endpoint::Item(id) = start else {
+                    continue;
+                };
+                let Some(item) = data.item(*id).filter(|item| sure_drop(item)) else {
+                    continue;
+                };
+                for source in &item.sources {
+                    if let ItemSource::Drop { npc, .. } = source {
+                        let items = sure_starters.entry(*npc).or_default();
+                        if !items.contains(id) {
+                            items.push(*id);
+                        }
+                    }
+                }
+            }
+        }
         let mut dungeon_starts: BTreeMap<DungeonId, Vec<QuestId>> = BTreeMap::new();
         for dungeon in data.dungeons.values() {
             let drops_inside = |item: &ItemId| {
@@ -251,7 +278,14 @@ impl<'a> World<'a> {
             dungeon_starts,
             roaming,
             children,
+            sure_starters,
         }
+    }
+
+    /// Items starting a quest that every kill of `npc` gives everyone ([`sure_drop`]): a
+    /// named mob's, such as Broodmother Valraxx's Bloody Parchment.
+    pub fn sure_starters(&self, npc: NpcId) -> &[ItemId] {
+        self.sure_starters.get(&npc).map_or(&[], Vec::as_slice)
     }
 
     /// The quests that are steps of `quest` ([`model::Quest::parent`]), in id order.
@@ -444,8 +478,18 @@ pub fn clusters(spawns: &[Position]) -> Vec<Hotspot> {
             .iter()
             .filter_map(|p| p.distance(&center))
             .fold(MIN_RADIUS, f32::max);
+        // The first of the nearest, for ties.
+        let at = positions
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                let off = |p: &Position| p.distance(&center).unwrap_or(f32::INFINITY);
+                off(a).total_cmp(&off(b))
+            })
+            .unwrap_or(center);
         hotspots.push(Hotspot {
             center,
+            at,
             count: u16::try_from(positions.len()).unwrap_or(u16::MAX),
             spacing,
             radius,
@@ -703,6 +747,15 @@ fn estimate_quest_xp(data: &Dataset) -> BTreeMap<QuestId, (u32, bool)> {
         .collect()
 }
 
+/// Whether every kill of an item's droppers gives it: a named mob's quest starter (Tideress's
+/// Befouled Water Globe), which then drops for everyone in the group.
+pub fn sure_drop(item: &model::Item) -> bool {
+    !item.sources.is_empty()
+        && item.sources.iter().all(|source| {
+            matches!(source, ItemSource::Drop { chance, .. } if chance.value.chance >= 1.0)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use model::MapId;
@@ -726,6 +779,24 @@ mod tests {
             "10 yd, at least 15"
         );
         assert_eq!(hotspots[1].count, 1);
+    }
+
+    #[test]
+    fn walks_to_a_hotspot_end_at_a_spawn() {
+        // Round a rock: the middle, on top of it, has nothing to do. The walk ends at the
+        // spawn nearest it, the first of the nearest.
+        let spawns = [at(0.0, 40.0), at(40.0, 0.0), at(0.0, -40.0), at(-40.0, 0.0)];
+        let hotspots = clusters(&spawns);
+        assert_eq!(hotspots.len(), 1);
+        assert_eq!(hotspots[0].center, at(0.0, 0.0));
+        assert_eq!(hotspots[0].at, at(0.0, 40.0));
+        let nearer = clusters(&[at(0.0, 40.0), at(40.0, 0.0), at(0.0, -40.0), at(-30.0, 0.0)]);
+        assert_eq!(nearer[0].at, at(-30.0, 0.0));
+        let single = clusters(&[at(7.0, 9.0)]);
+        assert_eq!(
+            (single[0].center, single[0].at),
+            (at(7.0, 9.0), at(7.0, 9.0))
+        );
     }
 
     #[test]

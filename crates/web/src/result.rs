@@ -8,11 +8,13 @@ use std::rc::Rc;
 use gloo::file::Blob;
 use gloo::file::ObjectUrl;
 use gloo::timers::callback::Timeout;
+use model::Dataset;
 use model::QuestId;
 use wasm_bindgen::JsCast;
 use web::planning::GamePart;
 use web::planning::Output;
 use web_sys::HtmlAnchorElement;
+use web_sys::HtmlInputElement;
 use web_sys::HtmlSelectElement;
 use yew::prelude::*;
 
@@ -40,6 +42,9 @@ const PAGE_STEPS: isize = 10;
 
 /// The height of the handle on the bar beside the steps, in pixels (as in the stylesheet).
 const THUMB_PX: f64 = 36.0;
+
+/// How many quests the steps' search box lists at most.
+const STEP_MATCHES: usize = 8;
 
 /// Whether a key press is typing into a field, not for the page.
 fn typing(event: &web_sys::KeyboardEvent) -> bool {
@@ -432,6 +437,8 @@ pub fn guide_tab(props: &GuideTabProps) -> Html {
 #[derive(Properties)]
 pub struct StepsProps {
     pub guide: Rc<Output>,
+    /// The page's dataset, once loaded: the search box finds quests by its names.
+    pub dataset: Option<Rc<Dataset>>,
     pub set_skip: Callback<(QuestId, bool)>,
     /// The quests skipped now: their steps' buttons say so, until Plan leaves them out.
     pub skipped: BTreeSet<QuestId>,
@@ -449,7 +456,13 @@ pub struct StepsProps {
 // a new plan is always a new `Rc`.
 impl PartialEq for StepsProps {
     fn eq(&self, other: &Self) -> bool {
+        let same_data = match (&self.dataset, &other.dataset) {
+            (Some(one), Some(other)) => Rc::ptr_eq(one, other),
+            (None, None) => true,
+            _ => false,
+        };
         Rc::ptr_eq(&self.guide, &other.guide)
+            && same_data
             && self.set_skip == other.set_skip
             && self.skipped == other.skipped
             && Rc::ptr_eq(&self.art, &other.art)
@@ -690,6 +703,173 @@ fn step_row(props: &StepRowProps) -> Html {
     }
 }
 
+#[derive(Properties)]
+struct StepSearchProps {
+    guide: Rc<Output>,
+    shown: Rc<Shown>,
+    dataset: Option<Rc<Dataset>>,
+    /// Go to a step, giving the keys back to the list.
+    go: Callback<usize>,
+}
+
+// By pointer, as for the view: the guide and the steps shown are new `Rc`s when they change.
+impl PartialEq for StepSearchProps {
+    fn eq(&self, other: &Self) -> bool {
+        let same_data = match (&self.dataset, &other.dataset) {
+            (Some(one), Some(other)) => Rc::ptr_eq(one, other),
+            (None, None) => true,
+            _ => false,
+        };
+        Rc::ptr_eq(&self.guide, &other.guide)
+            && Rc::ptr_eq(&self.shown, &other.shown)
+            && same_data
+            && self.go == other.go
+    }
+}
+
+/// The search box over the steps (the player: "Add a search field in the steps & map view, so
+/// we can find quests fast"): the quests of the steps shown, by name or id, in the order the
+/// guide comes to them, each with its steps. A quest picked goes to its first step, a step's
+/// button to that step; the arrows choose, Enter goes, Escape clears. Its own component, so
+/// typing doesn't render the list again.
+#[function_component(StepSearch)]
+fn step_search(props: &StepSearchProps) -> Html {
+    let text = use_state(String::new);
+    // The quest picked with the arrow keys or the mouse.
+    let chosen = use_state(|| 0usize);
+    // The box has the keyboard: the matches show.
+    let focused = use_state(|| false);
+    let listing = *focused && text.trim().chars().count() >= 2;
+    let (found, more) = if listing {
+        web::planning::step_matches(
+            &props.guide.rows,
+            &props.shown.indices,
+            props.dataset.as_deref(),
+            &text,
+            STEP_MATCHES,
+        )
+    } else {
+        (Vec::new(), 0)
+    };
+    let on_input = {
+        let text = text.clone();
+        let chosen = chosen.clone();
+        Callback::from(move |event: InputEvent| {
+            if let Some(input) = event.target_dyn_into::<HtmlInputElement>() {
+                text.set(input.value());
+                chosen.set(0);
+            }
+        })
+    };
+    let on_key = {
+        let firsts: Vec<usize> = found
+            .iter()
+            .filter_map(|found| found.steps.first().map(|&(number, _)| number))
+            .collect();
+        let chosen = chosen.clone();
+        let text = text.clone();
+        let go = props.go.clone();
+        Callback::from(move |event: KeyboardEvent| match event.key().as_str() {
+            "ArrowDown" => {
+                event.prevent_default();
+                chosen.set((*chosen + 1).min(firsts.len().saturating_sub(1)));
+            }
+            "ArrowUp" => {
+                event.prevent_default();
+                chosen.set(chosen.saturating_sub(1));
+            }
+            "Enter" => {
+                if let Some(&number) = firsts.get(*chosen) {
+                    event.prevent_default();
+                    go.emit(number);
+                }
+            }
+            "Escape" => {
+                event.prevent_default();
+                if text.is_empty() {
+                    // Out of the box: the keys step through the list again.
+                    if let Some(input) = event.target_dyn_into::<HtmlInputElement>() {
+                        let _ = input.blur();
+                    }
+                } else {
+                    text.set(String::new());
+                    chosen.set(0);
+                }
+            }
+            _ => {}
+        })
+    };
+    let on_focus = {
+        let focused = focused.clone();
+        Callback::from(move |_: FocusEvent| focused.set(true))
+    };
+    let on_blur = {
+        let focused = focused.clone();
+        Callback::from(move |_: FocusEvent| focused.set(false))
+    };
+    // A quest or a step is picked by its click; the box keeps the keyboard meanwhile.
+    let keep_focus = Callback::from(|event: MouseEvent| event.prevent_default());
+    html! {
+        <div class="steps-search">
+            <label class="search-box" title="Find a quest in the steps: part of its name, or its id">
+                { icon(crate::inputs::SEARCH) }
+                <input type="search" role="combobox" aria-label="Find a quest"
+                    aria-expanded={listing.to_string()} aria-controls="step-matches"
+                    autocomplete="off" spellcheck="false" placeholder="Find a quest…"
+                    value={(*text).clone()} oninput={on_input} onkeydown={on_key}
+                    onfocus={on_focus} onblur={on_blur} />
+            </label>
+            if listing {
+                <ul id="step-matches" class="step-matches" role="listbox" aria-label="Quests in the steps">
+                    { for found.iter().enumerate().map(|(index, found)| {
+                        let first = found.steps.first().map_or(1, |&(number, _)| number);
+                        let go = props.go.clone();
+                        let hover = {
+                            let chosen = chosen.clone();
+                            Callback::from(move |_: MouseEvent| chosen.set(index))
+                        };
+                        let title = match found.level {
+                            Some(level) => format!("Quest {}: level {level}", found.id.0),
+                            None => format!("Quest {}", found.id.0),
+                        };
+                        html! {
+                            <li role="option" class={classes!("match", (index == *chosen).then_some("chosen"))}
+                                aria-selected={(index == *chosen).to_string()}
+                                data-quest={found.id.0.to_string()} {title}
+                                onmousedown={keep_focus.clone()} onmouseenter={hover}
+                                onclick={Callback::from(move |_: MouseEvent| go.emit(first))}>
+                                <span class="match-name">{ crate::inputs::highlighted(&found.name, &text) }</span>
+                                <span class="match-steps">
+                                    { for found.steps.iter().map(|&(number, doing)| {
+                                        let go = props.go.clone();
+                                        html! {
+                                            <button type="button" class="match-step" tabindex="-1"
+                                                data-step={number.to_string()}
+                                                onclick={Callback::from(move |event: MouseEvent| {
+                                                    event.stop_propagation();
+                                                    go.emit(number);
+                                                })}>
+                                                { doing.map_or("Step", export::Doing::verb) }
+                                                <span class="match-number">{ number }</span>
+                                            </button>
+                                        }
+                                    }) }
+                                </span>
+                            </li>
+                        }
+                    }) }
+                    if found.is_empty() {
+                        <li class="none muted">{ "No quest found" }</li>
+                    }
+                    if more > 0 {
+                        <li class="more muted">{ format!("and {more} more") }</li>
+                    }
+                </ul>
+            }
+        </div>
+    }
+}
+
 /// The Steps & map tab: the steps on the left, on a line a quarter down, and the map filling
 /// the rest of the window. The page never scrolls: the wheel moves one step a notch (over the
 /// list and the map alike; the player: "make scroll always step"), as do the arrow keys (Page
@@ -770,6 +950,15 @@ pub fn steps_view(props: &StepsProps) -> Html {
     let hover = {
         let hovered = hovered.clone();
         use_callback((), move |number: Option<usize>, _| hovered.set(number))
+    };
+    // A step found by the search box: picked, and the keys back to the list.
+    let go = {
+        let pick = pick.clone();
+        let root = root.clone();
+        use_callback((), move |number: usize, _| {
+            pick.emit(number);
+            take_keys(&root);
+        })
     };
     let toggle_follow = {
         let follow = follow.clone();
@@ -956,6 +1145,8 @@ pub fn steps_view(props: &StepsProps) -> Html {
                             </select>
                         </label>
                     }
+                    <StepSearch guide={guide.clone()} shown={shown.clone()}
+                        dataset={props.dataset.clone()} {go} />
                     <span class="spacer" />
                     <span class="muted small step-count">{
                         format!("{} of {}", shown.position(current), shown.numbers.len())

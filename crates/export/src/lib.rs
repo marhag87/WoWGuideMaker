@@ -55,6 +55,9 @@ pub struct Row {
     pub travel: Option<String>,
     /// The quest the step is about, if any (for skipping it).
     pub quest: Option<QuestId>,
+    /// What the step does with `quest`, for finding its steps.
+    #[serde(default)]
+    pub doing: Option<Doing>,
     /// The characters the step is for, by their place in the group: those taking part (going
     /// somewhere and the hearthstone are everyone's). Alone: `[0]`.
     #[serde(default)]
@@ -62,6 +65,25 @@ pub struct Row {
     /// Each character's level after the step, by their place in the group.
     #[serde(default)]
     pub levels: Vec<u8>,
+}
+
+/// What a step does with its quest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Doing {
+    Accept,
+    Complete,
+    TurnIn,
+}
+
+impl Doing {
+    /// As the steps say it: "Accept", "Do", "Turn in".
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Accept => "Accept",
+            Self::Complete => "Do",
+            Self::TurnIn => "Turn in",
+        }
+    }
 }
 
 /// Everything a guide is made from. For a group, the route is everyone's, and the RestedXP
@@ -119,6 +141,13 @@ impl GuidePart {
     }
 
     /// The same part with `line` (see [`set_line`]) as its set line.
+    /// The part with `plan` (see [`signed`]) after its set line's fields, in place of any it
+    /// had.
+    pub(crate) fn with_plan(mut self, plan: &str) -> Self {
+        self.text = with_plan(&self.text, plan);
+        self
+    }
+
     pub(crate) fn with_set(mut self, line: &str) -> Self {
         let mut text = String::with_capacity(self.text.len() + line.len());
         for each in self.text.split_inclusive('\n') {
@@ -139,9 +168,76 @@ impl GuidePart {
 /// and what all its parts are, so it can show them and keep one guide's parts together.
 pub const SET_PREFIX: &str = "-- WoWGuideMaker set: ";
 
+/// Starts the comment line that lists the quests a guide was planned without ("-- WoWGuideMaker
+/// skipped: 5621 90017"): the web app writes it into the guides it makes, and the addon hands
+/// it back with the character string, so a page that lost its skipped quests gets them back
+/// (the player: "Save skipped quests in exports so we don't have to reenter them if we reset
+/// the web").
+pub const SKIP_PREFIX: &str = "-- WoWGuideMaker skipped: ";
+
+/// The skip line for quests `skip` (see [`SKIP_PREFIX`]), without its newline; `None` when no
+/// quest is skipped.
+pub fn skip_line(skip: &BTreeSet<QuestId>) -> Option<String> {
+    if skip.is_empty() {
+        return None;
+    }
+    let ids: Vec<String> = skip.iter().map(|id| id.0.to_string()).collect();
+    Some(format!("{SKIP_PREFIX}{}", ids.join(" ")))
+}
+
+/// Tags each step of a group's guide with its place in the plan: the seconds of the plan done
+/// together before it and once it's done (`#wgmstep 1534 2134`), the steps someone does alone
+/// left out (they take none), so a character waiting for another's errand is where the plan
+/// has it. RestedXP keeps any `#tag` line on the step (`step.wgmstep`, the rest of the line),
+/// and the addon tells the party where it is from it, to warn when the characters drift apart
+/// (the player: "lets give a warning if we're not on the same steps as well, with some
+/// leeway"). The end is there so one who just finished a long step isn't called that step's
+/// length ahead of one finishing it (the player: "The warning can trigger instantly if a step
+/// has long travel next").
+pub const STEP_TAG: &str = "#wgmstep";
+
+/// `parts` with the plan's fingerprint (`Guide::plan_fingerprint`) after each set line's
+/// fields (" | 3f9a…", see [`set_line`]): the same in every part of one plan, for every
+/// character, and different for any other plan, so the addon can warn when a group's
+/// characters follow different guides (the player: "The mage was running an old version").
+pub(crate) fn signed(parts: Vec<GuidePart>, plan: &str) -> Vec<GuidePart> {
+    parts.into_iter().map(|part| part.with_plan(plan)).collect()
+}
+
+/// `text` with `plan` after its set line's fields, in place of any it had.
+fn with_plan(text: &str, plan: &str) -> String {
+    let mut out = String::with_capacity(text.len() + plan.len() + 3);
+    for each in text.split_inclusive('\n') {
+        if let Some(fields) = each.strip_prefix(SET_PREFIX) {
+            let fields: Vec<&str> = fields.trim_end().split(" | ").take(4).collect();
+            out.push_str(SET_PREFIX);
+            out.push_str(&fields.join(" | "));
+            out.push_str(" | ");
+            out.push_str(plan);
+            out.push('\n');
+        } else {
+            out.push_str(each);
+        }
+    }
+    out
+}
+
+/// A plan's fingerprint: 64-bit FNV-1a of `texts`, in hexadecimal.
+pub(crate) fn fingerprint<'a>(texts: impl Iterator<Item = &'a str>) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for text in texts {
+        for byte in text.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
 /// A set line's text after [`SET_PREFIX`]: the guide's name and tag, this part's label and
 /// every part's, in order. "Tauren Hunter 1-60 | b9d50ff | 18-24 | 1-12; 12-18; 18-24; ...";
-/// a split group's labels say which are alone ("alone 1-10; together 10-12").
+/// a split group's labels say which are alone ("alone 1-10; together 10-12"). [`signed`] puts
+/// the plan's fingerprint after them.
 pub(crate) fn set_line(name: &str, tag: &str, label: &str, labels: &[String]) -> String {
     format!(
         "{} | {} | {label} | {}",
@@ -558,14 +654,28 @@ impl Guide<'_> {
     /// Where a hearth at step `index` takes you: the innkeeper the route last set the
     /// hearthstone with, or the zone it ends in (a new character's starting area).
     fn hearth_place(&self, index: usize) -> String {
-        let set =
-            self.reports[..index]
-                .iter()
-                .rev()
-                .find_map(|report| match *report.step.inner() {
-                    Step::SetHearth(npc) => Some(npc),
-                    _ => None,
-                });
+        let landing = &self.reports[index].position;
+        let set = self.reports[..index]
+            .iter()
+            .rev()
+            .find_map(|report| match *report.step.inner() {
+                Step::SetHearth(npc) => Some(npc),
+                _ => None,
+            })
+            // Set before the guide (a snapshot's): the innkeeper where it lands, as the
+            // simulator takes the inn a snapshot names.
+            .or_else(|| {
+                self.dataset
+                    .npcs
+                    .values()
+                    .filter(|npc| npc.services.contains(&model::Service::Innkeeper))
+                    .find(|npc| {
+                        npc.spawns
+                            .iter()
+                            .any(|spawn| spawn.distance(landing).is_some_and(|yards| yards < 1.0))
+                    })
+                    .map(|npc| npc.id)
+            });
         let zone = self
             .dataset
             .zone_at(&self.reports[index].position)
@@ -787,6 +897,18 @@ impl Guide<'_> {
             .map(|(_, text)| text)
     }
 
+    /// "Get **Etched Phial** (dropped by Laughing Sister) first": an item a quest's work needs
+    /// before it ([`model::Quest::needs`]), from its source nearest where the step ends.
+    fn need_text(&self, item: &model::Item, index: usize) -> String {
+        format!(
+            "Get **{}**{} first",
+            item.name,
+            self.item_source(item, Some(&self.reports[index].position))
+                .map(|source| format!(" ({source})"))
+                .unwrap_or_default()
+        )
+    }
+
     /// A button for the quest's item to use at a spot it sends you to (`.use`): Valuable
     /// Vantages' vials on each peak.
     fn use_there(&self, objective: &Objective) -> Option<String> {
@@ -820,6 +942,16 @@ impl Guide<'_> {
         }
         match step {
             Step::Accept(id) => match self.start_item(*id) {
+                // Looted at an earlier kill (Valraxx's Bloody Parchment): used where you are.
+                Some(item) if self.reports[index].from_bags.contains(&item.id) => format!(
+                    "Use **{}** from your bags{} to accept **{}**{}",
+                    item.name,
+                    self.item_source(item, None)
+                        .map(|source| format!(" ({source})"))
+                        .unwrap_or_default(),
+                    self.quest_name(*id),
+                    self.timed(*id)
+                ),
                 Some(item) => format!(
                     "Get **{}**{} and use it to accept **{}**{}",
                     item.name,
@@ -832,16 +964,25 @@ impl Guide<'_> {
                 None => format!("Accept **{}**{}", self.quest_name(*id), self.timed(*id)),
             },
             Step::Complete(id) => {
-                // Every objective, those killed on the way too: the step is where they are
-                // done if the way didn't.
+                // What the work needs first (The Sacred Flame's Etched Phial), then every
+                // objective, those killed on the way too: the step is where they are done if
+                // the way didn't.
                 let objectives = self
                     .dataset
                     .quest(*id)
                     .map(|quest| {
-                        quest
-                            .objectives
+                        let needs = quest
+                            .needs
                             .iter()
-                            .map(|objective| self.objective_text(objective))
+                            .filter_map(|item| self.dataset.item(*item))
+                            .map(|item| self.need_text(item, index));
+                        needs
+                            .chain(
+                                quest
+                                    .objectives
+                                    .iter()
+                                    .map(|objective| self.objective_text(objective)),
+                            )
                             .fold(Vec::new(), |mut texts: Vec<String>, text| {
                                 // Spells to cast share the quest's one text: say it once.
                                 if !texts.contains(&text) {
@@ -994,6 +1135,12 @@ impl Guide<'_> {
                     }),
                     quest: match *report.step.inner() {
                         Step::Accept(id) | Step::Complete(id) | Step::TurnIn(id) => Some(id),
+                        _ => None,
+                    },
+                    doing: match report.step.inner() {
+                        Step::Accept(_) => Some(Doing::Accept),
+                        Step::Complete(_) => Some(Doing::Complete),
+                        Step::TurnIn(_) => Some(Doing::TurnIn),
                         _ => None,
                     },
                     members: self.members_of(report),
@@ -1292,7 +1439,7 @@ impl Guide<'_> {
             named.last().map_or(0, |(_, (_, high))| *high),
         );
         let plan = naming.plan(whole);
-        ranges
+        let parts = ranges
             .into_iter()
             .enumerate()
             .map(|(index, range)| {
@@ -1317,7 +1464,32 @@ impl Guide<'_> {
                     of,
                 }
             })
-            .collect()
+            .collect();
+        signed(parts, &self.plan_fingerprint())
+    }
+
+    /// The plan's fingerprint (see [`signed`]): of its name, tag, version and data, and every
+    /// route step, so the same for every character's guide of one plan (two Hunters get one
+    /// each), and another for any other plan.
+    fn plan_fingerprint(&self) -> String {
+        let mut plan = format!(
+            "{}\n{}\n{}\n{:?}\n{}\n",
+            self.name,
+            self.tag(),
+            self.version,
+            self.title,
+            self.dataset.meta.version
+        );
+        for report in self.reports {
+            let _ = writeln!(
+                plan,
+                "{:?} {} {}",
+                report.step,
+                report.time.to_bits(),
+                report.level
+            );
+        }
+        fingerprint(std::iter::once(plan.as_str()))
     }
 
     fn faction(&self) -> &'static str {
@@ -1351,7 +1523,10 @@ impl Guide<'_> {
             meet: None,
             set: Some(&set),
         };
-        self.guide_text(&header, 0..self.reports.len())
+        with_plan(
+            &self.guide_text(&header, 0..self.reports.len()),
+            &self.plan_fingerprint(),
+        )
     }
 
     /// How the RestedXP guides are named: alone, the guide's name and tag ("Tauren Hunter 1-10
@@ -1442,6 +1617,7 @@ impl Guide<'_> {
     ) -> String {
         let others_quests = self.others_quests();
         let last = self.reports.len().checked_sub(1);
+        let first = range.start;
         let mut out = String::new();
         for (index, report) in self
             .reports
@@ -1450,9 +1626,7 @@ impl Guide<'_> {
             .take(range.end)
             .skip(range.start)
         {
-            if marked {
-                let _ = writeln!(out, "{REPORT_MARK}");
-            }
+            let _ = writeln!(out, "{REPORT_MARK}");
             let label = format!("wgm{}", index + 1);
             let mine = self.is_mine(report);
             // Someone else's step alone: this character waits where the group is.
@@ -1655,7 +1829,51 @@ impl Guide<'_> {
                 clock(report.time)
             );
         }
+        self.placed(&out, first, marked)
+    }
+
+    /// `text`, with a `REPORT_MARK` line before each route step's from `first` on, with each
+    /// step's place in a group's plan ([`STEP_TAG`]) after its `step` line, and the marks kept
+    /// only when `marked`.
+    fn placed(&self, text: &str, first: usize, marked: bool) -> String {
+        let together = (self.group_size() > 1).then(|| self.together_spans());
+        let mut out = String::with_capacity(text.len() + text.len() / 8);
+        let mut index: Option<usize> = None;
+        for line in text.lines() {
+            if line == REPORT_MARK {
+                index = Some(index.map_or(first, |index| index + 1));
+                if marked {
+                    let _ = writeln!(out, "{line}");
+                }
+                continue;
+            }
+            let _ = writeln!(out, "{line}");
+            if line == "step"
+                && let Some((start, end)) = together
+                    .as_ref()
+                    .zip(index)
+                    .and_then(|(together, index)| together.get(index))
+            {
+                let _ = writeln!(out, "    {STEP_TAG} {start} {end}");
+            }
+        }
         out
+    }
+
+    /// For each route step, the seconds of the plan done together before it and once it's
+    /// done: every step's but those someone does alone, while the others wait (they take none).
+    fn together_spans(&self) -> Vec<(u32, u32)> {
+        let mut seconds = 0.0_f32;
+        self.reports
+            .iter()
+            .map(|report| {
+                let start = seconds.round() as u32;
+                if !matches!(report.step, Step::Alone(..)) {
+                    seconds += report.seconds;
+                }
+                (start, seconds.round() as u32)
+            })
+            .collect()
     }
 
     /// A waypoint loop round `spots`, as RestedXP's own guides do where kills roam.
@@ -2097,6 +2315,15 @@ impl Guide<'_> {
                     self.timed(*id)
                 );
                 match self.start_item(*id) {
+                    // Looted at an earlier kill: only used.
+                    Some(item) if self.reports[index].from_bags.contains(&item.id) => vec![
+                        format!(
+                            ".use {} >>Use {} to start the quest",
+                            item.id.0,
+                            clean(&item.name)
+                        ),
+                        accept,
+                    ],
                     // Get the item, then use it: that opens the quest to accept. The mobs it
                     // was hunted from are listed to target (the player: "Mirage Mirror doesn't
                     // have a target").
@@ -2141,6 +2368,33 @@ impl Guide<'_> {
                 .quest(*id)
                 .map(|quest| {
                     let mut lines: Vec<String> = Vec::new();
+                    // What the work needs first (The Sacred Flame's Etched Phial): ticked once
+                    // looted, and kept ticked once the work has used it up (tied to every
+                    // objective, flag 4: done when they are), with the mobs it was hunted from.
+                    let objectives = ((1_u32 << quest.objectives.len().min(8)) - 1).max(1);
+                    for item in quest.needs.iter().filter_map(|item| self.dataset.item(*item)) {
+                        lines.push(format!(
+                            ".collect {},1,{},{objectives},4 >>{}",
+                            item.id.0,
+                            id.0,
+                            clean(&self.need_text(item, index).replace("**", ""))
+                        ));
+                        let found: Vec<NpcId> = self.reports[index]
+                            .hunted
+                            .iter()
+                            .map(|(npc, _)| *npc)
+                            .filter(|npc| {
+                                item.sources.iter().any(|source| {
+                                    matches!(source, ItemSource::Drop { npc: from, .. } if from == npc)
+                                })
+                            })
+                            .collect();
+                        let wanted = Objective::Collect {
+                            item: item.id,
+                            count: model::Sourced::new(1, model::Source::Heuristic),
+                        };
+                        lines.extend(self.mob_lines(&wanted, &found));
+                    }
                     for (objective_index, objective) in quest.objectives.iter().enumerate() {
                         lines.push(self.objective_line(*id, objective_index, objective));
                         let found = self.killed_for(*id, objective_index, index);
@@ -2882,10 +3136,53 @@ mod tests {
             1
         );
         assert!(
-            group.contains("step << Warrior\n    .goto")
-                && group.contains("step << Mage\n    .goto"),
+            group.contains("step << Warrior\n    #wgmstep ")
+                && group.contains("step << Mage\n    #wgmstep "),
             "{group}"
         );
+        // Every step says where it is in the plan done together, from before it to once it's
+        // done, in order, for the addon to tell the party (the player: "lets give a warning if
+        // we're not on the same steps as well, with some leeway"). A route step's own steps
+        // (its rides, then it) share its span, and the next starts where it ends.
+        let mut places: Vec<(u32, u32)> = Vec::new();
+        for place in group
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("#wgmstep "))
+        {
+            let (start, end) = place.split_once(' ').ok_or(place.to_owned())?;
+            places.push((start.parse()?, end.parse()?));
+        }
+        assert_eq!(
+            places.len(),
+            group
+                .lines()
+                .filter(|line| *line == "step" || line.starts_with("step <<"))
+                .count(),
+            "{group}"
+        );
+        assert!(
+            places.iter().all(|(start, end)| start <= end)
+                && places
+                    .windows(2)
+                    .all(|pair| pair[0] == pair[1] || pair[0].1 == pair[1].0),
+            "{places:?}"
+        );
+        assert!(places.iter().any(|(start, end)| start < end), "{places:?}");
+        // One plan, one fingerprint: the group's guide's, and each character's own.
+        let plan = |parts: Vec<GuidePart>| -> Option<String> {
+            parts.first().and_then(|part| {
+                part.text
+                    .lines()
+                    .find_map(|line| line.strip_prefix(SET_PREFIX))
+                    .and_then(|fields| fields.split(" | ").nth(4))
+                    .map(str::to_owned)
+            })
+        };
+        let shared = plan(guide.group_parts().ok_or("one guide for both")?);
+        assert!(shared.is_some());
+        assert_eq!(plan(guide.parts()), shared);
+        assert_eq!(plan(guide.for_member(1).parts()), shared);
+        assert!(places.last().is_some_and(|(start, _)| *start > 0));
         let shown = |tag: &str, line: &str| {
             group
                 .split("\nstep")
@@ -3028,6 +3325,19 @@ mod tests {
         // guide has a box to tick while it does.
         assert_eq!(warrior.matches("\nstep\n").count(), 1, "just the hearth");
         assert!(warrior.contains("+Mage: Hearth"), "{warrior}");
+        // The mage's errand alone isn't time the group spends together: the warrior waiting
+        // for its hearth is where the mage is in the plan, so the addon doesn't call them
+        // apart while it's away.
+        for text in [&mage, &warrior] {
+            let places: Vec<&str> = text
+                .lines()
+                .filter_map(|line| line.trim_start().strip_prefix("#wgmstep "))
+                .collect();
+            assert!(
+                !places.is_empty() && places.iter().all(|place| place.starts_with("0 ")),
+                "{text}"
+            );
+        }
         // The web page shows a character's steps alone by who each row and map step is for:
         // the mage's trip and its hearth back are the mage's.
         let rows = guide.rows();
@@ -3403,6 +3713,15 @@ mod tests {
         assert!(elevator < fly, "{text}");
         assert!(!text.contains("Out of"), "{text}");
         Ok(())
+    }
+
+    #[test]
+    fn a_skip_line_lists_the_skipped_quests() {
+        assert_eq!(skip_line(&BTreeSet::new()), None);
+        assert_eq!(
+            skip_line(&[QuestId(90017), QuestId(5621)].into()).as_deref(),
+            Some("-- WoWGuideMaker skipped: 5621 90017")
+        );
     }
 
     #[test]
@@ -3886,6 +4205,27 @@ mod tests {
             lua.contains("On cooldown? Run there instead (about "),
             "{lua}"
         );
+        // Set before the guide (a snapshot's, which the simulator takes as the inn's): the
+        // innkeeper too.
+        let reports = {
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+            let mut state = simulator.start();
+            state.main_mut().bind = Some(Position::new(MapId(0), 1410.0, 320.0));
+            simulator
+                .run_from(state, &[Step::Hearth])
+                .expect("route runs")
+                .1
+        };
+        let guide = Guide {
+            reports: &reports,
+            ..guide
+        };
+        assert!(
+            guide.markdown().contains("Hearth to **Innkeeper Bess"),
+            "{}",
+            guide.markdown()
+        );
     }
 
     #[test]
@@ -3931,10 +4271,29 @@ mod tests {
         assert!(
             parts[1]
                 .text
-                .contains("\n-- WoWGuideMaker set: 1-11 Thornvale | v2 | 4-7 | 1-4; 4-7; 7-10\n"),
+                .contains("\n-- WoWGuideMaker set: 1-11 Thornvale | v2 | 4-7 | 1-4; 4-7; 7-10 | "),
             "{:.300}",
             parts[1].text
         );
+        // And the plan's fingerprint, the same in every part, so the addon can tell two
+        // characters on different plans apart (the player: "The mage was running an old
+        // version").
+        let plan = |text: &str| -> Option<String> {
+            text.lines()
+                .find_map(|line| line.strip_prefix(SET_PREFIX))
+                .and_then(|fields| fields.split(" | ").nth(4))
+                .map(str::to_owned)
+        };
+        let plans: Vec<Option<String>> = parts.iter().map(|part| plan(&part.text)).collect();
+        assert!(
+            plans[0]
+                .as_ref()
+                .is_some_and(|plan| plan.len() == 16 && plan.chars().all(|c| c.is_ascii_hexdigit())),
+            "{plans:?}"
+        );
+        assert!(plans.iter().all(|each| *each == plans[0]), "{plans:?}");
+        // Not a group's guide: no places in the plan.
+        assert!(!parts[1].text.contains("#wgmstep"));
         for part in &parts {
             let steps = part.text.matches("-- predicted:").count();
             assert!(steps <= PART_STEPS, "{steps}");
@@ -3980,6 +4339,7 @@ mod tests {
         let text = String::from_utf8(decode_game_string(GUIDE_PREFIX, string).expect("decodes"))
             .expect("UTF-8");
         assert_eq!(text, guide.restedxp_text());
+        assert_eq!(text, guide.parts()[0].text);
         assert!(text.contains("#name 1-2 Thornvale v3"));
         assert!(
             guide.restedxp().contains(&text),
@@ -4072,6 +4432,119 @@ mod tests {
             )),
             "{lua}"
         );
+    }
+
+    #[test]
+    fn a_starter_in_the_bags_is_only_used() {
+        // Gruk's Bloodied Orders, looted when he was killed for The Old Mine: used, not got.
+        let data = model::fixture::thornvale();
+        let settings = Settings::solo(
+            Member {
+                race: Race::Human,
+                class: Class::Warrior,
+                flights: FlightAccess::All,
+                start_level: 8,
+                rested: 0,
+            },
+            Position::new(MapId(0), 1400.0, 300.0),
+        );
+        let reports = {
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+            simulator
+                .run(&[
+                    Step::Accept(QuestId(90012)),
+                    Step::Complete(QuestId(90012)),
+                    Step::Accept(QuestId(90040)),
+                ])
+                .expect("route runs")
+                .1
+        };
+        let guide = Guide {
+            dataset: &data,
+            name: "Orders",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        let markdown = guide.markdown();
+        assert!(
+            markdown.contains(
+                "Use **Bloodied Orders** from your bags (dropped by Gruk the Breaker) to accept \
+                 **Gruk's Orders**"
+            ),
+            "{markdown}"
+        );
+        let lua = guide.restedxp();
+        assert!(
+            lua.contains(".use 90321 >>Use Bloodied Orders to start the quest"),
+            "{lua}"
+        );
+        assert!(lua.contains(".accept 90040"), "{lua}");
+        assert!(!lua.contains(".collect 90321"), "{lua}");
+    }
+
+    #[test]
+    fn what_a_quests_work_needs_first_is_named_and_tracked() {
+        // The Etched Vial the kobolds carry, before the font fills it: as The Sacred Flame's
+        // phial from the Raynewood dryads (the player: "This one requires a drop before you
+        // can fill it").
+        let data = model::fixture::thornvale();
+        let settings = Settings::solo(
+            Member {
+                race: Race::Human,
+                class: Class::Warrior,
+                flights: FlightAccess::All,
+                start_level: 5,
+                rested: 0,
+            },
+            Position::new(MapId(0), 400.0, 400.0),
+        );
+        let reports = {
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+            simulator
+                .run(&[
+                    Step::Accept(QuestId(90041)),
+                    Step::Complete(QuestId(90041)),
+                    Step::TurnIn(QuestId(90041)),
+                ])
+                .expect("route runs")
+                .1
+        };
+        let guide = Guide {
+            dataset: &data,
+            name: "Font",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        let markdown = guide.markdown();
+        assert!(
+            markdown.contains(
+                "Do **Water from the Font**: Get **Etched Vial** (dropped by Kobold Laborer) \
+                 first; Collect Font Water"
+            ),
+            "{markdown}"
+        );
+        // Ticked once looted, and still once the font has used it (with the one objective).
+        let lua = guide.restedxp();
+        assert!(
+            lua.contains(
+                ".collect 90322,1,90041,1,4 >>Get Etched Vial (dropped by Kobold Laborer) first"
+            ),
+            "{lua}"
+        );
+        let collect = lua.find(".collect 90322").unwrap_or_default();
+        let fill = lua.find(".complete 90041,1").unwrap_or_default();
+        assert!(collect < fill, "{lua}");
+        assert!(lua[collect..fill].contains("Kobold Laborer\n"), "{lua}");
     }
 
     #[test]

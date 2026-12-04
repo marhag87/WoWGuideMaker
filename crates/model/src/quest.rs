@@ -44,6 +44,13 @@ pub struct Quest {
     /// [`QuestTag::HandIn`]. They take bag space.
     #[serde(default)]
     pub provided_items: Vec<ItemId>,
+    /// Items each character must get before the quest's work can be done, which it neither
+    /// gives nor asks for: The Sacred Flame's Etched Phial, which the dryads at Raynewood
+    /// Retreat carry and the Ashenvale Moonwell fills into the Filled Etched Phial it asks for
+    /// (the player: "This one requires a drop before you can fill it"). QuestieDB's required
+    /// source items, those the data has a source for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<ItemId>,
     #[serde(default)]
     pub rewards: Rewards,
     #[serde(default)]

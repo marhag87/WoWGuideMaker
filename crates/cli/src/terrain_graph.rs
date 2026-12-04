@@ -60,6 +60,10 @@ pub struct GraphArgs {
     /// Elevators to link (hand-made, RON); run from the repo root for the default.
     #[arg(long, default_value = "data/forever/elevators.ron")]
     elevators: PathBuf,
+    /// Places over several floors and the one meant (hand-made, RON), anchored again where
+    /// `--into` rebuilds; run from the repo root for the default.
+    #[arg(long, default_value = "data/forever/floors.ron")]
+    floors: PathBuf,
     /// Threads working on clusters at once; by default half the logical processors less two,
     /// leaving the rest for other work (a game). Start it at below-normal priority too.
     #[arg(long)]
@@ -101,6 +105,42 @@ fn rides(path: &PathBuf, map: u16) -> Result<Vec<navgraph::Ride>, Box<dyn Error>
             ends: [elevator.top, elevator.bottom],
             seconds: elevator.seconds,
         })
+        .collect())
+}
+
+/// A place in `data/forever/floors.ron`: an NPC's spawn over several floors (caves stacked, a
+/// building's storeys) and the floor meant there, seen in game, as its height (from the walk
+/// grid: `wgm terrain cells`). QuestieDB's spawns have no height, and a place takes its
+/// block's spot, on one floor only (`navgraph::anchor_floor`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FloorHint {
+    name: String,
+    /// The NPC whose spawn it is, checked against the dataset.
+    npc: u32,
+    map: u16,
+    at: (f32, f32),
+    height: f32,
+    /// How the floor was found.
+    #[serde(rename = "note")]
+    _note: String,
+}
+
+impl FloorHint {
+    /// Whether `place` is this one's (as `travel` takes it: within a yard).
+    fn at(&self, place: (f32, f32)) -> bool {
+        (self.at.0 - place.0).hypot(self.at.1 - place.1) <= model::navigation::ANCHOR_YARDS
+    }
+}
+
+/// The places over several floors on a map.
+fn floors(path: &PathBuf, map: u16) -> Result<Vec<FloorHint>, Box<dyn Error>> {
+    let text = read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let floors: Vec<FloorHint> =
+        ron::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(floors
+        .into_iter()
+        .filter(|floor| floor.map == map)
         .collect())
 }
 
@@ -218,9 +258,21 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
     }
     // Docks in the rebuilt clusters, on their boarding floors again (as `terrain docks`). An
     // anchor with no floor to board from was a teleport's spot (`terrain docks` gives a dock
-    // without one none): on its own floor again.
+    // without one none): on its own floor again. A place in the floors file, on its floor.
+    let floors = floors(&args.floors, args.map_id)?;
     for place in anchors {
-        if let Some((x, y, z)) = navgraph::anchor_boarding(
+        if let Some(floor) = floors.iter().find(|floor| floor.at(place)) {
+            match navgraph::anchor_floor(&mut grids, &mut graph, &rules, place, floor.height) {
+                Some((x, y, z)) => println!(
+                    "{} at {:.1}, {:.1}: stands at {x:.1}, {y:.1}, {z:.1}",
+                    floor.name, place.0, place.1
+                ),
+                None => println!(
+                    "{} at {:.1}, {:.1}: no floor there joined to the graph",
+                    floor.name, place.0, place.1
+                ),
+            }
+        } else if let Some((x, y, z)) = navgraph::anchor_boarding(
             &mut grids,
             &mut graph,
             &rules,
@@ -318,13 +370,18 @@ pub struct DocksArgs {
     /// How far from where it stops a zeppelin or airship can be boarded, in yards.
     #[arg(long, default_value_t = navgraph::BOARDING_YARDS)]
     radius: f32,
+    /// Places over several floors and the one meant (hand-made, RON); run from the repo root
+    /// for the default.
+    #[arg(long, default_value = "data/forever/floors.ron")]
+    floors: PathBuf,
 }
 
 /// Every zeppelin's and airship's dock on the graph's map gets the graph's anchor on its
 /// boarding floor (`navgraph::anchor_boarding`); boats are boarded from piers, the lowest
 /// floor there, which a point stands on already. And every NPC teleport's two spots (where
 /// the NPC stands, where the teleport puts you) get one on the floor there
-/// (`navgraph::anchor_standing`), though the rest of the graph may not walk there.
+/// (`navgraph::anchor_standing`), though the rest of the graph may not walk there. The places
+/// in the floors file stand on the floor seen in game there (`navgraph::anchor_floor`).
 pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
     let rules = WalkRules::default();
     let mut graph = read_graph(&args.navigation)?;
@@ -332,6 +389,36 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
     let (storage, wdt) = open(&args.client)?;
     let mut loader = Loader::new(&storage, &wdt, false, rules).cached(&args.client);
     let mut grids = Grids::new(|id: TileId| loader.grid(id));
+    // First, so that a dock at the same place keeps its own.
+    let floors = floors(&args.floors, graph.map.0)?;
+    let mut floored = 0;
+    for floor in &floors {
+        let spawned = dataset.npc(model::NpcId(floor.npc)).is_some_and(|npc| {
+            npc.spawns
+                .iter()
+                .any(|spawn| spawn.map == graph.map && floor.at((spawn.x, spawn.y)))
+        });
+        if !spawned {
+            println!(
+                "{} at {:.1}, {:.1}: NPC {} has no spawn there in the dataset; the floors file \
+                 needs its place again",
+                floor.name, floor.at.0, floor.at.1, floor.npc
+            );
+        }
+        match navgraph::anchor_floor(&mut grids, &mut graph, &rules, floor.at, floor.height) {
+            Some((x, y, z)) => {
+                floored += 1;
+                println!(
+                    "{} at {:.1}, {:.1}: stands at {x:.1}, {y:.1}, {z:.1}",
+                    floor.name, floor.at.0, floor.at.1
+                );
+            }
+            None => println!(
+                "{} at {:.1}, {:.1}: no floor there joined to the graph; keeps its block's spot",
+                floor.name, floor.at.0, floor.at.1
+            ),
+        }
+    }
     let mut docks: Vec<(&str, model::Position)> = dataset
         .transports
         .iter()
@@ -408,7 +495,9 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
     let out = args.out.unwrap_or(args.navigation);
     write(&out, graph.encode())?;
     println!(
-        "{anchored} of {} docks and {standing} of {} teleport spots anchored; wrote {}",
+        "{floored} of {} floors, {anchored} of {} docks and {standing} of {} teleport spots \
+         anchored; wrote {}",
+        floors.len(),
         docks.len(),
         spots.len(),
         out.display()
@@ -693,4 +782,22 @@ fn spawn_pairs(
         index += stride;
     }
     Ok(routes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use testresult::TestResult;
+
+    #[test]
+    fn the_floors_file_reads() -> TestResult {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/forever/floors.ron");
+        let floors = super::floors(&path, 1)?;
+        assert!(
+            floors.iter().any(|floor| floor.npc == 264_082),
+            "Broodmother Valraxx"
+        );
+        Ok(())
+    }
 }

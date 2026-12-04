@@ -452,6 +452,9 @@ local function snapshotString()
     events = events,
     addon = addonVersion(),
     following = following(),
+    -- The quests the guide imported last was planned without: a web page that lost its own
+    -- skipped quests (Reset, another browser) takes them from the character.
+    skipped = entry.skipped,
   }
   local cbor = C_EncodingUtil.SerializeCBOR(payload)
   local compressed = C_EncodingUtil.CompressString(cbor, Enum.CompressionMethod.Deflate)
@@ -529,7 +532,8 @@ local function split(text, separator)
   end
 end
 
--- A guide's set line: { name, tag, label, labels }, or nil for a guide from before them.
+-- A guide's set line: { name, tag, label, labels, plan }, or nil for a guide from before them.
+-- `plan` is the plan's fingerprint (export::signed), nil in guides from before it.
 local function setOf(guide)
   local at = guide:find(SET_PREFIX, 1, true)
   if not at then
@@ -539,7 +543,24 @@ local function setOf(guide)
   if #fields < 4 then
     return nil
   end
-  return { name = fields[1], tag = fields[2], label = fields[3], labels = split(fields[4], "; ") }
+  local plan = fields[5] ~= "" and fields[5] or nil
+  return { name = fields[1], tag = fields[2], label = fields[3], labels = split(fields[4], "; "), plan = plan }
+end
+
+-- The web app writes the quests a guide was planned without into it (export::SKIP_PREFIX):
+-- "-- WoWGuideMaker skipped: 5621 90017". The ids, or nil for a guide without one.
+local SKIP_PREFIX = "-- WoWGuideMaker skipped: "
+
+local function skipsOf(guide)
+  local at = guide:find(SKIP_PREFIX, 1, true)
+  if not at then
+    return nil
+  end
+  local ids = {}
+  for id in guide:sub(at + #SKIP_PREFIX):match("^[^\n]*"):gmatch("%d+") do
+    ids[#ids + 1] = tonumber(id)
+  end
+  return ids
 end
 
 -- Which guide a part belongs to: its set, or before set lines its name before ", part".
@@ -551,17 +572,68 @@ local function setKey(guide)
   return (partOf(guide))
 end
 
--- The imported guides, by name: the parts of the current guide (one, for a short guide).
--- Older saved variables kept a single guide.
-local function storedGuides()
-  if WoWGuideMakerDB.guide and not WoWGuideMakerDB.guides then
-    local base = partOf(WoWGuideMakerDB.guide)
-    WoWGuideMakerDB.guides = { [base] = WoWGuideMakerDB.guide }
-    WoWGuideMakerDB.guideSet = base
+local CLASSES = { "Warrior", "Paladin", "Hunter", "Rogue", "Priest", "Shaman", "Mage", "Warlock", "Druid" }
+
+-- The class a guide was made for, as its token ("PRIEST"): the first class its name gives
+-- ("Night Elf Priest 1-10"; a group's, "Paladin & Mage 14-19", has its own character first).
+-- Nil when the name gives none.
+local function guideClass(guide)
+  local set = setOf(guide)
+  local name = set and set.name or guide:match("#name ([^\n]+)") or ""
+  for word in name:gmatch("%a+") do
+    for _, class in ipairs(CLASSES) do
+      if word == class then
+        return class:upper()
+      end
+    end
   end
-  WoWGuideMakerDB.guide = nil
-  WoWGuideMakerDB.guides = WoWGuideMakerDB.guides or {}
-  return WoWGuideMakerDB.guides
+  return nil
+end
+
+-- Before each character kept its own guide, the account kept one (`WoWGuideMakerDB.guides`,
+-- earlier `.guide`), and a guide imported on one character replaced another's (the player:
+-- "My paladin guide got removed when I loaded my priest guide on the same account"). That one
+-- goes to the first character of the class it was made for to log in, unless that character
+-- has a guide of its own by then (any character, when its name gives no class).
+local function claimOldGuide(entry)
+  local db = WoWGuideMakerDB
+  if db.guide and not db.guides then
+    local base = partOf(db.guide)
+    db.guides = { [base] = db.guide }
+    db.guideSet = base
+  end
+  db.guide = nil
+  if not db.guides then
+    return
+  end
+  local _, any = next(db.guides)
+  if any then
+    if entry.guides and next(entry.guides) then
+      return
+    end
+    local class = guideClass(any)
+    if class and class ~= select(2, UnitClass("player")) then
+      return
+    end
+    entry.guides, entry.guideSet, entry.guideParts = db.guides, db.guideSet, db.guideParts
+  end
+  db.guides, db.guideSet, db.guideParts = nil, nil, nil
+end
+
+-- This character's guide: its entry, with `guides` (the imported parts by name: one, for a
+-- short guide), `guideSet` (which guide they are), `guideParts` (all its parts' labels) and
+-- `skipped` (the quests the part imported last was planned without, for the character
+-- string). Each character on the account keeps its own.
+local function guideStore()
+  local entry = character()
+  claimOldGuide(entry)
+  entry.guides = entry.guides or {}
+  return entry
+end
+
+-- This character's imported guides, by name.
+local function storedGuides()
+  return guideStore().guides
 end
 
 -- The current guide: its name and tag, and its parts ({ label, imported, next }, the first
@@ -580,14 +652,14 @@ local function currentGuide()
   if count == 0 then
     return nil
   end
-  local labels = WoWGuideMakerDB.guideParts
+  local labels = guideStore().guideParts
   if not name or not labels then
     local total = 1
     for _, guide in pairs(storedGuides()) do
       local _, _, of = partOf(guide)
       total = of
     end
-    return { name = WoWGuideMakerDB.guideSet or "", tag = "", parts = {}, done = count, total = total }
+    return { name = guideStore().guideSet or "", tag = "", parts = {}, done = count, total = total }
   end
   local parts, done, found = {}, 0, false
   for index, label in ipairs(labels) do
@@ -683,18 +755,21 @@ local function chip(index)
   return frame
 end
 
--- Remove every imported guide: RestedXP has no way to drop one it has loaded, so the game
--- reloads, and the guides are gone from its list (the player: "a button in the addon for
--- clearing all guides"). Its memory of your place in each stays in its own data.
+-- Remove this character's imported guides: RestedXP has no way to drop one it has loaded, so
+-- the game reloads, and the guides are gone from its list (the player: "a button in the addon
+-- for clearing all guides"). Its memory of your place in each stays in its own data. Other
+-- characters' guides stay theirs.
 local function clearGuides()
-  wipe(storedGuides())
-  WoWGuideMakerDB.guideSet = nil
-  WoWGuideMakerDB.guideParts = nil
+  local store = guideStore()
+  wipe(store.guides)
+  store.guideSet = nil
+  store.guideParts = nil
+  store.skipped = nil
   ReloadUI()
 end
 
 StaticPopupDialogs["WOWGUIDEMAKER_CLEAR"] = {
-  text = "Remove every WoWGuideMaker guide from RestedXP?\n\nThe game reloads to finish.",
+  text = "Remove this character's WoWGuideMaker guides from RestedXP?\n\nThe game reloads to finish.",
   button1 = "Remove",
   button2 = CANCEL,
   OnAccept = clearGuides,
@@ -706,6 +781,310 @@ StaticPopupDialogs["WOWGUIDEMAKER_CLEAR"] = {
 
 local function confirmClear()
   StaticPopup_Show("WOWGUIDEMAKER_CLEAR")
+end
+
+-- Keeping a group on one guide (the player, after the mage followed an older one: "Since we
+-- can read from rested xp maybe we should set up some sync for when you have multiple
+-- characters?", and "lets give a warning if we're not on the same steps as well, with some
+-- leeway"). Each character in the party running the addon tells the others, in a short addon
+-- message, which guide RestedXP has it on, the plan that guide is from (the set line's
+-- fingerprint) and where it is in the plan (the step's #wgmstep: seconds of the plan done
+-- together before it and once it's done). Each warns when another is on a different plan, or
+-- more than LEEWAY seconds of the plan away from it: between the end of the one's step and the
+-- start of the other's, so one who just finished a long step isn't its length ahead of one
+-- finishing it (the player: "The warning can trigger instantly if a step has long travel
+-- next").
+local PARTY_PREFIX = "WoWGuideMaker"
+local PARTY_VERSION = "1"
+-- How far apart two characters may drift, in seconds of the plan; once warned, they're back
+-- together within half of it, and warned again each time it grows by as much.
+local LEEWAY = 5 * 60
+local PARTY_TICK = 5
+local PARTY_HEARTBEAT = 30
+local PARTY_STALE = 2 * PARTY_HEARTBEAT + 15
+
+-- members[sender] = { who, guide, plan, at, to, seen, kind, gap, warned }; `changed` is set
+-- once the window can show them.
+local party = { members = {}, sent = nil, sentAt = 0 }
+
+-- A step's place in the plan, from its #wgmstep: start and end, in seconds of the plan done
+-- together ("1534 2134"; guides from before the end have only the start, "1534").
+local function stepSpan(step)
+  local tag = type(step) == "table" and step.wgmstep
+  if type(tag) == "number" then
+    return tag, tag
+  elseif type(tag) ~= "string" then
+    return nil
+  end
+  local start, finish = tag:match("^%s*(%d+)%s*(%d*)")
+  start = tonumber(start)
+  return start, start and (tonumber(finish) or start)
+end
+
+-- Where this character is: { name, plan, at, to }: the guide RestedXP has it on, the plan
+-- it's from when it's one of ours with a fingerprint, and its step's place in the plan (from
+-- `at` to `to`) when the guide's steps have them (a group's). Nil without a guide.
+local function guidePlace()
+  local data = _G.RXPCData
+  local name = type(data) == "table" and data.currentGuideName or nil
+  if type(name) ~= "string" then
+    return nil
+  end
+  local place = { name = name }
+  local guide = storedGuides()[name]
+  local set = guide and setOf(guide)
+  place.plan = set and set.plan
+  if not place.plan then
+    return place
+  end
+  -- The steps RestedXP shows: the current one and the reminders from before it.
+  local rxp = _G.RXPFrame
+  local steps = type(rxp) == "table" and rxp.activeSteps
+  if type(steps) == "table" then
+    for _, step in ipairs(steps) do
+      local at, to = stepSpan(step)
+      if at and (not place.at or at > place.at or (at == place.at and to > place.to)) then
+        place.at, place.to = at, to
+      end
+    end
+  end
+  return place
+end
+
+local function partyChannel()
+  if IsInRaid and IsInRaid() then
+    return "RAID"
+  elseif IsInGroup and IsInGroup() then
+    return "PARTY"
+  end
+  return nil
+end
+
+-- Tell the party where this character is: when it changed, every PARTY_HEARTBEAT seconds, or
+-- now (`force`, for someone who just appeared).
+local function sendPlace(force)
+  local channel = partyChannel()
+  if not channel then
+    return
+  end
+  local place = guidePlace()
+  -- The step's end last: an addon from before it reads the first five.
+  local message = table.concat({
+    PARTY_VERSION,
+    place and place.plan or "",
+    place and place.at and tostring(place.at) or "",
+    playerName():sub(1, 48),
+    place and place.name:sub(1, 120) or "",
+    place and place.to and tostring(place.to) or "",
+  }, "\t")
+  local now = GetTime()
+  if not force and message == party.sent and now - party.sentAt < PARTY_HEARTBEAT then
+    return
+  end
+  party.sent, party.sentAt = message, now
+  local send = (C_ChatInfo and C_ChatInfo.SendAddonMessage) or SendAddonMessage
+  if send then
+    pcall(send, PARTY_PREFIX, message, channel)
+  end
+end
+
+local function minutes(seconds)
+  local count = math.max(1, math.floor(math.abs(seconds) / 60 + 0.5))
+  return ("%d min"):format(count)
+end
+
+-- How another character stands, in words.
+local function standingText(member)
+  if member.kind == "other" then
+    if member.guide == "" then
+      return ("%s isn't on a WoWGuideMaker guide"):format(member.who)
+    end
+    return ("%s is on another guide: %s"):format(member.who, member.guide)
+  elseif member.kind == "apart" then
+    return ("%s is %s of the plan %s you"):format(member.who, minutes(member.gap),
+      member.gap > 0 and "ahead of" or "behind")
+  elseif member.kind == "with" then
+    return ("%s is with you"):format(member.who)
+  end
+  return ("%s is on the same guide"):format(member.who)
+end
+
+local function partyWarn(text)
+  print("|cffff8000WoWGuideMaker:|r " .. text)
+  if UIErrorsFrame then
+    UIErrorsFrame:AddMessage(text, 1, 0.5, 0)
+  end
+end
+
+-- How far another character is from this one in the plan, in seconds: none while one's step
+-- ends where the other's starts, or they overlap (a step's travel is time they spend
+-- together, however long); else from the end of the earlier step to the start of the later,
+-- the steps one has done and the other hasn't begun. Above 0 when the other is ahead.
+local function planGap(mine, member)
+  local mineTo, theirTo = mine.to or mine.at, member.to or member.at
+  if member.at > mineTo then
+    return member.at - mineTo
+  elseif mine.at > theirTo then
+    return theirTo - mine.at
+  end
+  return 0
+end
+
+-- How each character in the party stands with this one: "other" (a different plan, or none
+-- of ours), "apart" (more than the leeway away in the same plan; gap > 0 when it's ahead),
+-- "with", or "same" (the same plan, but a guide without places). Warns when that changes for
+-- the worse, says so when it's mended.
+local function judgeParty()
+  local mine = guidePlace()
+  local now = GetTime()
+  for sender, member in pairs(party.members) do
+    if now - member.seen > PARTY_STALE then
+      party.members[sender] = nil
+    elseif not (mine and mine.plan) then
+      -- This character isn't on one of our guides: nothing to hold the others to.
+      member.kind, member.gap, member.warned = nil, nil, nil
+    else
+      local before = member.kind
+      local kind, gap = "same", nil
+      if member.plan ~= mine.plan then
+        kind = "other"
+      elseif mine.at and member.at then
+        gap = planGap(mine, member)
+        local limit = before == "apart" and LEEWAY / 2 or LEEWAY
+        kind = math.abs(gap) > limit and "apart" or "with"
+      end
+      member.kind, member.gap = kind, gap
+      if kind == "other" then
+        if member.warned ~= member.guide then
+          member.warned = member.guide
+          partyWarn(standingText(member) .. "; you're on " .. mine.name .. ".")
+        end
+      elseif kind == "apart" then
+        if not member.warned or type(member.warned) ~= "number" or math.abs(gap) >= member.warned + LEEWAY then
+          member.warned = math.abs(gap)
+          partyWarn(standingText(member) .. ".")
+        end
+      else
+        if member.warned then
+          print("|cff40ff40WoWGuideMaker:|r " .. standingText(member) .. " again.")
+        elseif before == nil then
+          print("WoWGuideMaker: " .. standingText(member) .. "; you'll be told if you drift apart.")
+        end
+        member.warned = nil
+      end
+    end
+  end
+  if party.changed then
+    party.changed()
+  end
+end
+
+-- A message from another character's addon.
+local function hearPlace(text, sender)
+  local fields = split(text or "", "\t")
+  if fields[1] ~= PARTY_VERSION or #fields < 5 then
+    return
+  end
+  -- A party message comes back to its sender too. Its sender isn't always UnitName("player")
+  -- (it can carry the realm), and this character's own was taken for another's, judged
+  -- against where it had moved on to since: "Bertram is 10 min of the plan behind you" on
+  -- Bertram (the player: "And it warns for both characters for some reason"). The name in the
+  -- message is the one this addon sends.
+  local short = (Ambiguate and Ambiguate(sender, "short")) or sender
+  if fields[4] == playerName() or (fields[4] == "" and short == UnitName("player")) then
+    return
+  end
+  local member = party.members[sender]
+  local new = member == nil
+  if new then
+    member = {}
+    party.members[sender] = member
+  end
+  member.plan = fields[2] ~= "" and fields[2] or nil
+  member.at = tonumber(fields[3])
+  member.to = tonumber(fields[6] or "")
+  member.who = fields[4] ~= "" and fields[4] or short
+  member.guide = fields[5]
+  member.seen = GetTime()
+  if new then
+    sendPlace(true)
+  end
+  judgeParty()
+end
+
+-- Out of the group, the others are forgotten; in it, whoever joined hears where this
+-- character is. (Someone who left is forgotten once their messages stop: PARTY_STALE.)
+local function partyChanged()
+  if not partyChannel() then
+    wipe(party.members)
+    party.sent = nil
+  elseif GetTime() - party.sentAt > 2 then
+    sendPlace(true)
+  end
+  if party.changed then
+    party.changed()
+  end
+end
+
+-- The party's standing, for the window and the minimap button: { text, color } each.
+local function partyLines()
+  local senders = {}
+  for sender, member in pairs(party.members) do
+    if member.kind then
+      senders[#senders + 1] = sender
+    end
+  end
+  table.sort(senders)
+  local lines = {}
+  for _, sender in ipairs(senders) do
+    local member = party.members[sender]
+    local color = (member.kind == "other" and RED) or (member.kind == "apart" and GOLD) or GREEN
+    lines[#lines + 1] = { text = standingText(member), color = color }
+  end
+  return lines
+end
+
+local function startParty()
+  if C_ChatInfo and C_ChatInfo.RegisterAddonMessagePrefix then
+    C_ChatInfo.RegisterAddonMessagePrefix(PARTY_PREFIX)
+  elseif RegisterAddonMessagePrefix then
+    RegisterAddonMessagePrefix(PARTY_PREFIX)
+  end
+  local listener = CreateFrame("Frame")
+  listener:RegisterEvent("CHAT_MSG_ADDON")
+  listener:RegisterEvent("GROUP_ROSTER_UPDATE")
+  listener:SetScript("OnEvent", function(_, event, ...)
+    local ok, err = pcall(function(...)
+      if event == "CHAT_MSG_ADDON" then
+        local prefix, text, _, sender = ...
+        if prefix == PARTY_PREFIX then
+          hearPlace(text, sender)
+        end
+      else
+        partyChanged()
+      end
+    end, ...)
+    if not ok then
+      print("WoWGuideMaker: " .. tostring(err))
+    end
+  end)
+  if C_Timer and C_Timer.NewTicker then
+    local failed = false
+    C_Timer.NewTicker(PARTY_TICK, function()
+      if not partyChannel() then
+        return
+      end
+      local ok, err = pcall(function()
+        sendPlace(false)
+        judgeParty()
+      end)
+      -- Once: a ticker's error would repeat every few seconds.
+      if not ok and not failed then
+        failed = true
+        print("WoWGuideMaker: " .. tostring(err))
+      end
+    end)
+  end
 end
 
 -- Lay the guide section out: its name, a chip per part (wrapping), the paste box and the
@@ -774,7 +1153,39 @@ local function renderGuide()
     window.under:SetPoint("TOPLEFT", PAD, y)
     bottom = y - window.under:GetStringHeight()
   end
+  -- The party: how each character running the addon stands with this one.
+  local lines = partyLines()
+  if #lines > 0 then
+    local texts = {}
+    for index, line in ipairs(lines) do
+      texts[index] = ("|cff%02x%02x%02x%s|r"):format(math.floor(line.color[1] * 255),
+        math.floor(line.color[2] * 255), math.floor(line.color[3] * 255), line.text)
+    end
+    window.party:SetText(table.concat(texts, "\n"))
+    window.party:ClearAllPoints()
+    window.party:SetPoint("TOPLEFT", PAD, bottom - 10)
+    window.party:Show()
+    bottom = bottom - 10 - window.party:GetStringHeight()
+  else
+    window.party:Hide()
+  end
   window:SetHeight(-bottom + PAD)
+end
+
+-- The open window follows the party, laid out again only when what it shows changed.
+party.changed = function()
+  if not (window and window:IsShown()) then
+    return
+  end
+  local texts = {}
+  for index, line in ipairs(partyLines()) do
+    texts[index] = line.text
+  end
+  local shown = table.concat(texts, "\n")
+  if shown ~= party.shown then
+    party.shown = shown
+    renderGuide()
+  end
 end
 
 -- A message under the paste box: what happened, and a line in grey under it.
@@ -834,19 +1245,22 @@ local function importGuide(text)
     return
   end
   window.imported = guide
-  -- The parts of one guide are kept together; a different guide replaces them.
+  -- The parts of one guide are kept together; a different guide replaces them, this
+  -- character's only.
   local key, set = setKey(guide)
-  local guides = storedGuides()
-  if WoWGuideMakerDB.guideSet ~= key then
+  local store = guideStore()
+  local guides = store.guides
+  if store.guideSet ~= key then
     wipe(guides)
-    WoWGuideMakerDB.guideSet = key
-    WoWGuideMakerDB.guideParts = nil
+    store.guideSet = key
+    store.guideParts = nil
   end
   -- Every part lists the parts; a character's guide alone lists its guides together too.
-  if set and #set.labels > #(WoWGuideMakerDB.guideParts or {}) then
-    WoWGuideMakerDB.guideParts = set.labels
+  if set and #set.labels > #(store.guideParts or {}) then
+    store.guideParts = set.labels
   end
   guides[guide:match("#name ([^\n]+)") or key] = guide
+  store.skipped = skipsOf(guide)
   local ok, err = registerGuide(guide)
   if ok then
     say(GREEN, importedText(guide), "In RestedXP under WoWGuideMaker. /reload if it isn't listed yet.")
@@ -962,7 +1376,7 @@ local function createWindow()
   window.clear:SetPoint("TOPRIGHT", -PAD, -118)
   window.clear:SetText("Remove guides")
   window.clear:SetScript("OnClick", confirmClear)
-  hoverText(window.clear, { "Remove guides", "Takes every WoWGuideMaker guide out of RestedXP. The game reloads." })
+  hoverText(window.clear, { "Remove guides", "Takes this character's WoWGuideMaker guides out of RestedXP. The game reloads." })
 
   local paste = stringBox(WIDTH - 2 * PAD - 6 - 56)
   paste:SetScript("OnEditFocusGained", function()
@@ -1006,6 +1420,9 @@ local function createWindow()
   window.under = window:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
   window.under:SetWidth(WIDTH - 2 * PAD)
   window.under:SetJustifyH("LEFT")
+  window.party = window:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  window.party:SetWidth(WIDTH - 2 * PAD)
+  window.party:SetJustifyH("LEFT")
 end
 
 -- Open the window: "copy" with the character selected, "paste" with the keyboard in the paste
@@ -1121,6 +1538,9 @@ local function createMinimapButton()
     if guide then
       GameTooltip:AddLine(("%s: %d of %d parts"):format(guide.name, guide.done, guide.total), 0.7, 0.7, 0.7)
     end
+    for _, line in ipairs(partyLines()) do
+      GameTooltip:AddLine(line.text, line.color[1], line.color[2], line.color[3])
+    end
     GameTooltip:AddLine("Drag to move", 0.7, 0.7, 0.7)
     GameTooltip:Show()
   end)
@@ -1156,8 +1576,8 @@ local function showMinimapButton()
   minimapButton:Show()
 end
 
--- After the saved variables are loaded: register the imported guide with RestedXP again, and
--- put the button on the minimap.
+-- After the saved variables are loaded: register this character's imported guide with
+-- RestedXP again, and put the button on the minimap.
 local loader = CreateFrame("Frame")
 loader:RegisterEvent("PLAYER_LOGIN")
 loader:SetScript("OnEvent", function()
@@ -1169,6 +1589,7 @@ loader:SetScript("OnEvent", function()
   end
   WoWGuideMakerDB.minimap = WoWGuideMakerDB.minimap or {}
   showMinimapButton()
+  startParty()
 end)
 
 SLASH_WOWGUIDEMAKER1 = "/wgm"
@@ -1180,6 +1601,14 @@ SlashCmdList.WOWGUIDEMAKER = function(argument)
     showMinimapButton()
   elseif argument == "clear" then
     confirmClear()
+  elseif argument == "party" then
+    local lines = partyLines()
+    if #lines == 0 then
+      print("WoWGuideMaker: no one in your party is running WoWGuideMaker on a guide to compare.")
+    end
+    for _, line in ipairs(lines) do
+      print("WoWGuideMaker: " .. line.text .. ".")
+    end
   else
     open()
   end

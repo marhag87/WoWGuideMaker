@@ -84,6 +84,16 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
   (Night Elf: Elune's Light and Shadowmeld) and Falling With Style (Skyborne: Walk on Air from
   a watchtower). Before, they were skipped, and The Goddess Provides looked like a quest to
   accept and hand straight back. Reputation objectives are still skipped.
+- **Items a quest needs first** (`requiredSourceItems`, slot 21): items the work needs that
+  the quest neither gives (`sourceItemId`) nor asks for. They become `Quest::needs` where the
+  data has a source for the item (a drop, an object or a vendor): The Sacred Flame needs an
+  Etched Phial, which the dryads at Raynewood Retreat carry, before the Ashenvale Moonwell
+  fills it (the player: "This one requires a drop before you can fill it"); Kyle's Gone
+  Missing! needs Tender Strider Meat, Ishamuhale a Fresh Zhevra Carcass, The Rescue its two
+  keys. Before, they were read but not used, and the guide sent the player straight to the
+  moonwell. Those with no source (handed over by someone, or opened from a container) are left
+  out, and so are those only dropped at under 1% (Wowhead's stray loot: Tazan's Key, 0.02% from
+  Gamon, comes from somewhere the data doesn't say); the import report counts both.
 - **Repeatable quests** are left out, except steps of another quest. QuestieDB's `parentQuest`
   marks a quest offered only while another is in the log, whose work waits for it: Witch
   Doctor Unbagwa's Stranglethorn Fever takes 10 Gorilla Fangs to summon Mokk the Savage, whose
@@ -352,6 +362,21 @@ is a world point with the floor's height, read off the walk grid (`wgm terrain c
 - **Thunder Bluff:** the bottoms pinned in game (as the enclosure's exits), the tops on the
   mesas beside each elevator's housing; 20 s, as the enclosure counts it **(verify)**.
 - **To add:** Freewind Post's elevators and the Great Lift, once pinned in game.
+
+## Floors
+
+`data/forever/floors.ron` (ours, committed) lists NPC spawns that stand over several floors
+(caves stacked, a building's storeys) and which floor they are on, seen in game: QuestieDB's
+spawns have no height, and the navigation graph's spot for a place stands on one floor only
+(the lowest, where they tie). Each entry is the spawn as the dataset has it (within a yard),
+the NPC's id (`wgm terrain docks` says when the dataset no longer has that spawn) and the
+floor's height, read off the walk grid (`wgm terrain cells --at x,y` lists a cell's floors).
+`terrain docks` anchors the place on the floor nearest that height (docs/pathfinding.md,
+"Spawns over stacked floors"); `terrain graph --into` puts a rebuilt area's back.
+
+- **Broodmother Valraxx** (The Broodmother): 198.6, level with her Gloomrise brood, over a
+  cave at 102 that the graph took (the player, 2026-12-04: "Level with the spiders").
+- **To add:** others as they're seen in game.
 
 ## Travel spells
 

@@ -113,8 +113,11 @@ minutes.
   Troll Orgrimmar's) and gets the others as the route passes a flight master ("Get the **Crossroads** flight path from **Devrak**"); flights only use those. A
   pasted character starts with the flight points it knows.
 - **Target level:** 20 by default, or the pasted character's level + 10 when that's higher
-  (at most 60), until you set it yourself: 1-20 for a new character, 5-20 for a pasted level 5
-  one, 15-25 for a level 15 one (`planning::default_target`). Any target up to 60 works:
+  (at most 60; the lowest character's, in a group), until you set it yourself: 1-20 for a new
+  character, 5-20 for a pasted level 5 one, 15-25 for a level 15 one
+  (`planning::default_target`). Pasting a character sets it to that again, a target set by
+  hand having been for the characters before (the player: "The target level should update if
+  you copy over a character"). Any target up to 60 works:
   with the improvement pass, 1-60 takes about 3 minutes (a Tauren Hunter in Chrome, 2,230
   steps), and the progress bar shows how far it has got. (A warning under the field used to
   say so; it appeared as you left the field and pushed the Plan button down, so it went.)
@@ -238,7 +241,12 @@ minutes.
   WoW Forever database. Arrows and Enter, or a click, skip one. Skipped quests are pills (with
   the level when another quest has the name, and the Wowhead link) whose cross takes them
   back. Neither re-plans: the Plan bar says when the skipped quests have changed since the
-  guide was planned. Kept in the browser (`wgm.skip`).
+  guide was planned. Kept in the browser (`wgm.skip`), and in the guides: each guide string
+  lists the quests it was planned without (`-- WoWGuideMaker skipped: …` after its build
+  line), the addon hands them back with the character string, and a page without skipped
+  quests (after Reset, or in another browser) takes a pasted character's (the player: "Save
+  skipped quests in exports so we don't have to reenter them if we reset the web"). A page
+  with its own keeps them.
 - **Kept in the browser** (`src/kept.rs`): the settings, the pasted characters, the tab and
   step you were at and the guide parts copied, in local storage (`wgm.*`); the guide itself,
   several megabytes for a long one, in IndexedDB (database `wowguidemaker`, store `kept`),

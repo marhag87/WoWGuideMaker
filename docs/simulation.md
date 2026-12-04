@@ -73,7 +73,11 @@ Built once from the dataset:
 - **Hotspots:** each NPC's and object's spawns are clustered greedily into groups. Spawns within
   200 yards of the densest spawn form a group, and that repeats on the rest. Each hotspot keeps
   its center, spawn count, average spacing between spawns, and radius (to its farthest spawn,
-  at least 15 yards). Spawns listed twice at exactly
+  at least 15 yards), and the spawn nearest the center, where walks there end: the center
+  itself can be off the spawns' ground (Stolen Freewind Supplies lie on the floors of
+  Roguefeather Den, their center on the cliff over it, reached only from the Feralas rim: a
+  4.7 km way for a 634-yard gap). Travel times between camps run spawn to spawn; guide maps
+  draw the area round the center. Spawns listed twice at exactly
   the same spot count once (QuestieDB has some, mostly herbs and ores). A grid makes this fast:
   about 0.1 s for the whole dataset.
 - **Drop tables:** for each NPC and object, the items it gives and the expected chance per kill
@@ -168,12 +172,24 @@ went on 2026-11-30.
 step that runs the clock out fails with `TimeExpired`, so a route that dawdles is invalid.
 
 An item-started quest first obtains its starting item from the cheapest source (usually
-kills), then is accepted there. When the quest also asks for that item (Mirage Mirror: "Find
+kills), then is accepted there. A named mob's starter, which every kill gives everyone
+(`sim::world::sure_drop`), is kept from any kill of it (`MemberState::held`): Broodmother
+Valraxx, killed for The Broodmother, leaves the Bloody Parchment, and A Darker Truth is then
+taken where the group is with no kill of its own (the player: "I got this when killing the mob
+for "The Broodmother", the guide doesn't care about it"). The report names the item
+(`from_bags`), and guides say to use it. A snapshot doesn't list the bags. When the quest also asks for that item (Mirage Mirror: "Find
 someone in the Badlands that would be interested in this discovery", 19 quests, mostly
 Forever's), each taker holds one already: that objective is done on accepting, rather than
 another one farmed. The mobs hunted for the item are reported (`hunted`, with no objective), and
 guides list them to target on the step that gets it (the player: "Mirage Mirror doesn't have a
 target").
+
+Items a quest's work needs first (`Quest::needs`) are got at the start of its Complete step,
+one for each taker who hasn't one, from the quickest source as a starter is, before any
+objective: The Sacred Flame's Etched Phial from the Raynewood dryads, then the Ashenvale
+Moonwell (the player: "This one requires a drop before you can fill it"). They stay in
+`MemberState::held` until the work is done, which uses them up. Nothing is got when the
+objectives are already done.
 
 ### Doing objectives
 

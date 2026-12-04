@@ -484,6 +484,30 @@
             objectives: [Collect(item: 90306, count: (value: 3, source: Fixture))],
             parent: Some(90038),
         ),
+        (
+            // Started by what Gruk, killed for The Old Mine, always drops: like Broodmother
+            // Valraxx's Bloody Parchment.
+            id: 90040,
+            name: "Gruk's Orders",
+            level: 6,
+            min_level: 5,
+            xp: (value: 350, source: Fixture),
+            starts: [Item(90321)],
+            ends: [Npc(90107)],
+        ),
+        (
+            // Asks for what the font fills, into a vial the kobolds carry: like The Sacred
+            // Flame's Etched Phial, which the Raynewood dryads carry and the moonwell fills.
+            id: 90041,
+            name: "Water from the Font",
+            level: 4,
+            min_level: 3,
+            xp: (value: 300, source: Fixture),
+            starts: [Npc(90104)],
+            ends: [Npc(90104)],
+            objectives: [Collect(item: 90323, count: (value: 1, source: Fixture))],
+            needs: [90322],
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -745,6 +769,11 @@
             name: "Dusty Lectern",
             spawns: [(map: 0, x: 430.0, y: 380.0)],
         ),
+        (
+            id: 90206,
+            name: "Abbey Font",
+            spawns: [(map: 0, x: 620.0, y: 460.0)],
+        ),
     ],
     items: [
         (
@@ -844,6 +873,21 @@
             id: 90320,
             name: "Heart of the Marsh Horror",
             sources: [Drop(npc: 90133, chance: (value: (chance: 1.0), source: Fixture))],
+        ),
+        (
+            id: 90321,
+            name: "Bloodied Orders",
+            sources: [Drop(npc: 90126, chance: (value: (chance: 1.0), source: Fixture))],
+        ),
+        (
+            id: 90322,
+            name: "Etched Vial",
+            sources: [Drop(npc: 90121, chance: (value: (chance: 0.3, samples: Some(500)), source: Fixture))],
+        ),
+        (
+            id: 90323,
+            name: "Font Water",
+            sources: [Object(object: 90206, chance: (value: (chance: 1.0), source: Fixture))],
         ),
     ],
     taxi_nodes: [

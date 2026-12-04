@@ -86,8 +86,9 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
   imports guide strings (`WGM1G:`, the RestedXP guide text, Deflate, base64), registering them
   with RestedXP and keeping them across logins. Each guide text has a set line (`--
   WoWGuideMaker set: ...`, `export::SET_PREFIX`) naming its guide and listing every part, so
-  the addon's window shows which parts are in and which comes next (see
-  `addon/WoWGuideMaker/README.md`). The web app reads character strings
+  the addon's window shows which parts are in and which comes next, and ending with the plan's
+  fingerprint (`export::signed`), so the addons of a group's characters can tell when they
+  follow different plans (see `addon/WoWGuideMaker/README.md`, "Playing together"). The web app reads character strings
   (`exchange::snapshot::from_string`) and re-plans from them in the browser; `wgm replan
   --snapshot` also accepts a file holding one. `wgm plan`/`replan --restedxp` also write
   `guide-string.txt`.
@@ -107,7 +108,7 @@ Questie uses all of them.
 | Quest timers | `C_QuestLog.GetTimeAllowed(questID)` where the client has it, else `GetQuestTimers()` with `GetQuestIndexForTimer` |
 | Level, XP, rested | `UnitLevel("player")`, `UnitXP`, `UnitXPMax`, `GetXPExhaustion()` |
 | Position | `C_Map.GetBestMapForUnit("player")`, `C_Map.GetPlayerMapPosition`, then `C_Map.GetWorldPosFromMapPos` for world yards |
-| Hearthstone | `GetBindLocation()` for the inn's name; the position is recorded when the hearthstone is set (`HEARTHSTONE_BOUND`), and a bind set before the addon gets a note on import; cooldown from `GetItemCooldown(6948)` |
+| Hearthstone | `GetBindLocation()` for the inn's name; the position is recorded when the hearthstone is set (`HEARTHSTONE_BOUND`), and a bind set before the addon gets a note on import; cooldown from `GetItemCooldown(6948)`. The simulator takes the innkeeper within 20 yards of that position as the bind, so a group's characters bound at one inn share it (docs/groups.md) |
 | Known flight points | Only visible at a flight master: record the node states on `TAXIMAP_OPENED`, per character (the dump addon already hooks this event) |
 | Race, class, faction | `UnitRace`, `UnitClass`, `UnitFactionGroup` |
 | Gold | `GetMoney()` |
@@ -144,7 +145,7 @@ apply to every later re-plan, until removed.
 
 | Adjustment | Effect |
 |---|---|
-| Skip a quest | Never planned again; abandoned at the start when it's in the log. In the web app: the Skip button on any step, or the Skipped quests search on the Plan tab, puts it on the skipped list (kept in the browser) without planning; the Plan tab counts the skips waiting for Plan (the player: "When you press skip on the map view, there is no indication that a plan is running"), and the step's button (then "Skipped") or the list's pill takes it back. Showing what else a skip removes (follow-ups in the chain) is still to do |
+| Skip a quest | Never planned again; abandoned at the start when it's in the log. In the web app: the Skip button on any step, or the Skipped quests search on the Plan tab, puts it on the skipped list (kept in the browser, and written into each guide string, which the addon hands back with the character string, so a page that lost its list after Reset or in another browser takes it from a pasted character) without planning; the Plan tab counts the skips waiting for Plan (the player: "When you press skip on the map view, there is no indication that a plan is running"), and the step's button (then "Skipped") or the list's pill takes it back. Showing what else a skip removes (follow-ups in the chain) is still to do |
 | Too slow here | A time multiplier for a quest's objectives, an NPC or a zone (e.g. ×2 for a crowded camp) |
 | Rarer than expected | An override for a drop chance, from what you've seen |
 | Settings changed | The group's characters, dungeons, class quests: any planner setting |

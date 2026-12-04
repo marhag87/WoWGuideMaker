@@ -2,6 +2,7 @@
 
 use model::Class;
 use model::Dataset;
+use model::ItemId;
 use model::MapId;
 use model::NpcId;
 use model::Position;
@@ -357,6 +358,79 @@ fn item_started_quests_need_their_item() -> TestResult {
         report.kills
     );
     assert!(report.xp_gained > 0, "the kills give XP");
+    Ok(())
+}
+
+#[test]
+fn a_named_mobs_quest_starter_is_kept_from_its_kill() -> TestResult {
+    // Gruk the Breaker, killed for The Old Mine, always drops the Bloodied Orders that start
+    // Gruk's Orders: taken right after, with no kill of its own (the player: "I got this when
+    // killing the mob for "The Broodmother", the guide doesn't care about it").
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(BROOKMERE, 8));
+    let orders = ItemId(90321);
+    let mut state = sim.start();
+    for step in [Step::Accept(q(90012)), Step::Complete(q(90012))] {
+        sim.step(&mut state, &step)?;
+    }
+    assert!(state.main().held.contains(&orders));
+    let at = state.position;
+    let report = sim.step(&mut state, &Step::Accept(q(90040)))?;
+    assert_eq!(report.kills, 0);
+    assert_eq!(report.from_bags, vec![orders]);
+    assert_eq!(state.position, at, "taken where Gruk fell");
+    assert!(report.seconds < 10.0, "{}", report.seconds);
+    assert!(!state.main().held.contains(&orders), "used");
+    // Gruk not killed before: killed for them.
+    let mut fresh = sim.start();
+    let report = sim.step(&mut fresh, &Step::Accept(q(90040)))?;
+    assert_eq!(report.kills, 1);
+    assert!(report.from_bags.is_empty());
+    Ok(())
+}
+
+#[test]
+fn what_a_quests_work_needs_first_is_got_before_it() -> TestResult {
+    // Water from the Font asks for what the Abbey Font fills, into an Etched Vial the Kobold
+    // Laborers carry: the kobolds first, then the font, as The Sacred Flame's phial comes from
+    // the Raynewood dryads before the moonwell (the player: "This one requires a drop before
+    // you can fill it").
+    let data = thornvale();
+    let world = World::new(&data);
+    let vial = ItemId(90322);
+    let font = Position::new(MapId(0), 620.0, 460.0);
+    let laborer = NpcId(90121);
+    let work = |sim: &Simulator<'_>| -> TestResult<(crate::StepReport, State)> {
+        let mut state = sim.start();
+        sim.step(&mut state, &Step::Accept(q(90041)))?;
+        let report = sim.step(&mut state, &Step::Complete(q(90041)))?;
+        Ok((report, state))
+    };
+    let sim = simulator(&world, settings(ABBEY, 5));
+    let (report, mut state) = work(&sim)?;
+    assert!(report.kills >= 1, "{}", report.kills);
+    assert!(report.hunted.iter().any(|(npc, _)| *npc == laborer));
+    assert_eq!(state.position, font, "filled last");
+    assert!(!state.main().held.contains(&vial), "used up");
+    sim.step(&mut state, &Step::TurnIn(q(90041)))?;
+    // Each in a group needs their own.
+    let group = simulator(&world, pair(ABBEY, 5));
+    let (both, _) = work(&group)?;
+    assert!(both.kills > report.kills, "{} {}", both.kills, report.kills);
+    // Without the vial to get, straight to the font.
+    let mut without = data.clone();
+    without
+        .quests
+        .get_mut(&q(90041))
+        .ok_or("the quest")?
+        .needs
+        .clear();
+    let world = World::new(&without);
+    let sim = simulator(&world, settings(ABBEY, 5));
+    let (straight, _) = work(&sim)?;
+    assert_eq!(straight.kills, 0);
+    assert!(straight.seconds < report.seconds);
     Ok(())
 }
 
@@ -1596,6 +1670,45 @@ fn a_group_restores_from_a_snapshot_each() -> TestResult {
         ..mage.clone()
     };
     assert!(crate::group_settings_from(&[Some(&warrior), Some(&orc)], &plan).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_group_bound_at_one_inn_hearths_together() -> TestResult {
+    use model::Snapshot;
+
+    // Both set their hearthstones with Innkeeper Bess, each standing somewhere else: the
+    // snapshots' binds are a yard apart, but it is one inn (the player: "I was told to zep and
+    // fly to Freewind Post from Undercity even though I have my HS there").
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, pair(ABBEY, 5));
+    let bound = |character: &str, x: f32, y: f32| Snapshot {
+        character: character.to_owned(),
+        level: 5,
+        xp_max: 2800,
+        position: Some(ABBEY),
+        bind: Some("Brookmere".to_owned()),
+        bind_position: Some(Position::new(MapId(0), x, y)),
+        ..Snapshot::default()
+    };
+    let (first, second) = (
+        bound("Brannoc", 1405.2, 318.9),
+        bound("Osric", 1406.0, 319.6),
+    );
+    let mut state = sim.restore_group(&[Some(&first), Some(&second)]).state;
+    let bess = Position::new(MapId(0), 1410.0, 320.0);
+    let binds: Vec<Option<Position>> = state.members.iter().map(|c| c.bind).collect();
+    assert_eq!(binds, [Some(bess), Some(bess)]);
+    sim.step(&mut state, &Step::Hearth)?;
+    assert_eq!(state.position, bess);
+    // Bound with no innkeeper near (one the data lacks): where it was set.
+    let elsewhere = bound("Brannoc", 900.0, 900.0);
+    let restored = sim.restore_group(&[Some(&elsewhere), None]);
+    assert_eq!(
+        restored.state.members[0].bind,
+        Some(Position::new(MapId(0), 900.0, 900.0))
+    );
     Ok(())
 }
 
