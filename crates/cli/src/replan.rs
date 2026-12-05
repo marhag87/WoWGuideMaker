@@ -77,11 +77,14 @@ pub struct ReplanArgs {
 pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
     let dataset = simulate::load_dataset(&args.dataset)?;
     let request: PlanFile = ron::from_str(&read_to_string(&args.plan)?)?;
+    let world = World::new(&dataset);
+    // As planning reads them: OpenMap's flight points by id, only the items that count.
     let snapshots = args
         .snapshot
         .iter()
         .enumerate()
         .map(|(index, path)| load_snapshot(path, args.character.get(index)))
+        .map(|snapshot| snapshot.map(|snapshot| sim::resolved(&snapshot, &world)))
         .collect::<Result<Vec<_>, _>>()?;
     let characters: Vec<&Snapshot> = snapshots.iter().collect();
     let given: Vec<Option<&Snapshot>> = characters.iter().copied().map(Some).collect();
@@ -165,7 +168,6 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    let world = World::new(&dataset);
     let simulator = Simulator::new(&world, settings.clone(), model);
     let restored = simulator.restore_group(&given);
 

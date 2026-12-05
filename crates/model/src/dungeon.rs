@@ -5,12 +5,15 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::ids::DungeonId;
+use crate::ids::ItemId;
 use crate::ids::NpcId;
 use crate::ids::ObjectId;
 use crate::ids::QuestId;
 use crate::position::LevelRange;
 use crate::position::Position;
+use crate::source::DropChance;
 use crate::source::Source;
+use crate::source::Sourced;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Dungeon {
@@ -42,6 +45,9 @@ pub struct Dungeon {
     /// A full run, by hand (`data/forever/dungeons.ron`). Without it, it isn't planned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<DungeonRun>,
+    /// Its bosses summoned with an item, by hand (`data/forever/dungeons.ron`): Gahz'rilla.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summons: Vec<Summon>,
 }
 
 impl Dungeon {
@@ -50,6 +56,36 @@ impl Dungeon {
     pub fn is_inside(&self, spawn: &Position) -> bool {
         self.entrances.contains(spawn)
     }
+
+    /// The summoning of this boss of its, if it is summoned with an item.
+    pub fn summon(&self, npc: NpcId) -> Option<&Summon> {
+        self.summons.iter().find(|summon| summon.npc == npc)
+    }
+}
+
+/// A boss called up with an item: Zul'Farrak's Gahz'rilla, at the gong by the Sacred Pool,
+/// with the Mallet of Zul'Farrak (the player: "you need it to summon Gahz'rilla"). One in the
+/// group needs the item, and it is kept after ("Only one person in the party needs to have
+/// it. And you keep it after use"), so a run that has a quest's work to do on the boss gets it
+/// first when nobody has one (`sim::Step::Fetch`). By hand (`data/forever/dungeons.ron`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Summon {
+    /// The boss, one of the dungeon's NPCs.
+    pub npc: NpcId,
+    /// What summons it: the Mallet of Zul'Farrak.
+    pub item: ItemId,
+    /// What `item` is made from, by using it at `at`: the Sacred Mallet Qiaga the Keeper
+    /// drops, used at the Altar of Zul she keeps atop Jintha'Alor.
+    pub from: ItemId,
+    pub at: Position,
+    /// The place, for guides: "the Altar of Zul".
+    pub place: String,
+    /// How often `from` drops, where QuestieDB has no rate (Wowhead's, by the tooltip check).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chance: Option<Sourced<DropChance>>,
+    pub source: Source,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 /// What a full run kills: a group of five at the dungeon's level, clearing it for every quest
@@ -77,6 +113,9 @@ pub struct DungeonCorrection {
     /// wing's, and it is matched by the dungeon it is a wing of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wing_of: Option<WingOf>,
+    /// Its bosses summoned with an item (Gahz'rilla, with the Mallet of Zul'Farrak).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summons: Vec<Summon>,
 }
 
 /// What makes a wing of a dungeon (Scarlet Monastery's four, the player: "very spread out in

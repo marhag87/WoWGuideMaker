@@ -71,8 +71,12 @@ Dungeons goal and along the way, every level band shown whatever the target, Sca
 Monastery's wings, picking quests with their chains and follow-ups on hover), guides over 250
 steps in parts (a column each in the Guide's grid), groups (a row each, one guide for a Hunter
 and a Warrior, one character's steps alone, starting apart, where they meet and the one guide
-together across both rows, a full party of five in one row) and group quests. It takes about 3
-minutes.
+together across both rows, a full party of five in one row) and group quests, and sharing (a
+pasted character's guide opened from its link in a second browser: the same guide, its
+character and settings, Steps & map; the text file pasted and picked; a few words and a
+damaged link refused; another guide asked about first, Keep mine and Open; a route that no
+longer runs, then Plan it here; a group starting apart, its link meeting at the same place). It
+takes about 3 minutes.
 
 ## What it does
 
@@ -96,7 +100,8 @@ minutes.
     lowest level, all of them whatever the target level, so the page keeps its height (the
     player: "I don't like the page changing height when you change target level").
     Each ticked dungeon folds out its quests to tick: level, "chain first", "starts inside",
-    "follow-ups" (the names on hover), the XP; once planned, what it all took. For Dungeons,
+    "needs the Mallet of Zul'Farrak" (how it's made on hover), "follow-ups" (the names on
+    hover), the XP; once planned, what it all took (getting the mallet counted for its quest). For Dungeons,
     the one dungeon's quests, with how far each is from your level.
   - **Skipped quests** as pills, and the Plan button in a bar at the bottom of the window,
     with planning's progress beside it.
@@ -262,9 +267,11 @@ minutes.
 - **Releases** (`wgm release`, docs/distribution.md): every file fetched by its content's name,
   and "New version: reload" in the header when the server has a newer release; "Get the addon"
   on the Characters panel, and a warning on a card copied with an older addon. A card of
-  level 10 or more with no flight paths recorded says "No flight paths: open a flight master,
-  then copy again" (the addon records them when a flight map opens; without them the plan
-  walks).
+  level 10 or more with no flight paths recorded (by the addon or by OpenMap) says "No flight
+  paths: open a flight master, then copy again" (the addon records them when a flight map
+  opens; without them the plan walks). The worker reads pasted characters through
+  `sim::resolved`: OpenMap's flight points by id, and of the bags and bank only what a plan
+  counts on, which is all a share link carries of them.
 - **Copy report** (the header): one string for the developer with the page's version, the
   settings, the characters as pasted (with the addon's log), the plan and any error; `wgm
   report` reads it.
@@ -278,6 +285,22 @@ minutes.
   together for everyone, a cell across every row (see docs/groups.md).
 - **Files** (the Guide tab): Markdown, and the RestedXP addon as a stored (uncompressed) zip
   written by `export::zip`.
+- **Share** (the Guide tab, `src/share.rs`; the player: "If two people want to run together it
+  would be nice if they could see the map etc."): Copy link copies a link to the page whose
+  part after `#` (never sent to the server) is a share code: the form, the pasted characters
+  as planning reads them (no event log, money or realm), the route's steps (a split group's
+  each alone and together, with the meetings tried) and the page's version. Opening it, the
+  worker replays the route through the simulator (`planning::replay`, `Ask::Replay`), nothing
+  planned, in about half a second: the same guide, map and steps, its characters (kept as
+  `WGM1P:` strings) and settings on the Plan tab, Steps & map open on everyone's steps. A page holding a guide or characters of its own
+  asks first ("Open the shared guide?", Open or Keep mine); the same guide opens at once. A
+  page of another version replays too, noted "times may differ slightly"; a step that no
+  longer runs (a quest taken out of the data) says which, with "Plan it here", which plans
+  from the same settings. The panel shows the link's length: past Discord's 2,000 characters
+  it says to send the text file instead, `<guide>.txt`, the link and how to open it. **Open
+  shared** (the header) takes a pasted link or the text file. About 590 characters for a
+  1-10, 1,270 for a 1-20, 1,690 for a pair 1-20, 1,920 for a pair starting apart to 12,
+  1,230 for a pasted level 20 to 24, 3,160 for a 1-40.
 
 ## Sizes
 
@@ -289,6 +312,5 @@ minutes.
 
 ## Not yet
 
-- Shareable settings URLs.
 - Starting areas other than Northshire and Camp Narache are Classic's **(verify)**; Forever's
   Skyborne races aren't offered yet.

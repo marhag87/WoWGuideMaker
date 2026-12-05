@@ -1,12 +1,15 @@
 //! Character snapshots from the `addon/WoWGuideMaker` addon, as CBOR values: what its
 //! SavedVariables tables and its character strings both decode to.
 
+use std::collections::BTreeMap;
+
 use ciborium::Value;
 use model::Class;
 use model::EventKind;
 use model::Faction;
 use model::Following;
 use model::GameEvent;
+use model::ItemId;
 use model::MapId;
 use model::Position;
 use model::QuestId;
@@ -16,6 +19,7 @@ use model::SnapshotObjective;
 use model::SnapshotQuest;
 use model::TaxiNodeId;
 
+use crate::codec::SHARED_SNAPSHOT_PREFIX;
 use crate::codec::SNAPSHOT_PREFIX;
 use crate::codec::decode_game_string;
 use crate::codec::encode_game_string;
@@ -36,6 +40,12 @@ pub enum StringError {
 /// … }`, made with the client's `C_EncodingUtil`. `skipped` is the quest ids of the skip line
 /// in the guide the character imported last (`export::SKIP_PREFIX`).
 pub fn from_string(string: &str) -> Result<Snapshot, StringError> {
+    if string.trim().starts_with(SHARED_SNAPSHOT_PREFIX) {
+        let cbor = decode_game_string(SHARED_SNAPSHOT_PREFIX, string)
+            .ok_or_else(|| StringError::Damaged("not valid base64 and Deflate".to_owned()))?;
+        return ciborium::from_reader(cbor.as_slice())
+            .map_err(|error| StringError::Damaged(error.to_string()));
+    }
     if !string.trim().starts_with(SNAPSHOT_PREFIX) {
         return Err(StringError::NotAString);
     }
@@ -73,6 +83,15 @@ pub fn to_string(root: &Value) -> String {
     // Writing to a Vec can't fail.
     let _ = ciborium::into_writer(root, &mut cbor);
     encode_game_string(SNAPSHOT_PREFIX, &cbor)
+}
+
+/// A character from a shared guide, as the page keeps it (`SHARED_SNAPSHOT_PREFIX`), which
+/// [`from_string`] reads back.
+pub fn to_shared_string(snapshot: &Snapshot) -> String {
+    let mut cbor = Vec::new();
+    // Writing to a Vec can't fail.
+    let _ = ciborium::into_writer(snapshot, &mut cbor);
+    encode_game_string(SHARED_SNAPSHOT_PREFIX, &cbor)
 }
 
 /// A character's snapshot and event log, from the addon's tables.
@@ -173,12 +192,47 @@ fn character(name: &str, entry: &Value) -> Snapshot {
             .into_iter()
             .filter_map(|id| u16::try_from(id).ok().map(TaxiNodeId))
             .collect(),
+        flight_names: field(entry, "flightNames")
+            .map(lua::array)
+            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .filter_map(lua::text)
+            .map(|name| name.into_owned())
+            .collect(),
         played: optional_count(entry, "played"),
         events: Vec::new(),
         addon: None,
         following: None,
         skipped: Default::default(),
+        bags: items(entry, "bags"),
+        bank: items(entry, "bank"),
     }
+}
+
+/// Items and how many, from the addon's list of `{ id, count }` pairs (`bags`, `bank`). The
+/// same item twice is added up.
+fn items(entry: &Value, name: &str) -> BTreeMap<ItemId, u32> {
+    let mut items = BTreeMap::new();
+    for pair in field(entry, name)
+        .map(lua::array)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+    {
+        let id = lua::get(pair, 1)
+            .and_then(lua::int)
+            .and_then(|id| u32::try_from(id).ok());
+        let count = lua::get(pair, 2)
+            .and_then(lua::int)
+            .and_then(|count| u32::try_from(count).ok());
+        if let (Some(id), Some(count)) = (id, count)
+            && count > 0
+        {
+            *items.entry(ItemId(id)).or_insert(0) += count;
+        }
+    }
+    items
 }
 
 /// A count that may be missing (older addons): `None` then.
@@ -275,6 +329,21 @@ mod tests {
 
     use super::*;
 
+    /// A list of `{ id, count }` pairs, as the addon writes the bags.
+    fn pairs(items: &[(i64, i64)]) -> Value {
+        Value::Array(
+            items
+                .iter()
+                .map(|&(id, count)| {
+                    Value::Array(vec![
+                        Value::Integer(id.into()),
+                        Value::Integer(count.into()),
+                    ])
+                })
+                .collect(),
+        )
+    }
+
     #[test]
     fn reads_a_character_string() -> TestResult {
         let key = |name: &str| Value::Bytes(name.as_bytes().to_vec());
@@ -303,6 +372,18 @@ mod tests {
                     (key("title"), key("Grace of An'she and Mu'sha")),
                     (key("timeLeft"), Value::Float(312.5)),
                 ])]),
+            ),
+            // `{ id, count }` pairs: the hearthstone, linen in two stacks, and the mallet in
+            // the bank.
+            (
+                key("bags"),
+                pairs(&[(6948, 1), (2589, 20), (2589, 7), (4, 0)]),
+            ),
+            (key("bank"), pairs(&[(9240, 1)])),
+            // OpenMap's record of the flight points learned.
+            (
+                key("flightNames"),
+                Value::Array(vec![key("Sun Rock Retreat, Stonetalon Mountains")]),
             ),
         ]);
         let events = Value::Array(vec![Value::Map(vec![
@@ -354,9 +435,28 @@ mod tests {
         assert!(snapshot.completed.contains(&QuestId(747)));
         assert_eq!(snapshot.events.len(), 1);
         assert_eq!(snapshot.log[0].time_left, Some(312.5));
+        assert_eq!(
+            snapshot.bags,
+            [(ItemId(2589), 27), (ItemId(6948), 1)].into(),
+            "stacks added up, nothing of none"
+        );
+        assert_eq!(snapshot.bank, [(ItemId(9240), 1)].into());
+        assert_eq!(
+            snapshot.flight_names,
+            ["Sun Rock Retreat, Stonetalon Mountains".to_owned()].into()
+        );
+        assert!(snapshot.has_item(ItemId(9240)) && !snapshot.has_item(ItemId(9241)));
         assert!(matches!(from_string("hello"), Err(StringError::NotAString)));
         assert!(matches!(
             from_string("WGM1S:not base64!"),
+            Err(StringError::Damaged(_))
+        ));
+        // A character from a shared guide, kept by the page, reads back as it was.
+        let shared = to_shared_string(&snapshot);
+        assert!(shared.starts_with(SHARED_SNAPSHOT_PREFIX));
+        assert_eq!(from_string(&shared)?, snapshot);
+        assert!(matches!(
+            from_string("WGM1P:not base64!"),
             Err(StringError::Damaged(_))
         ));
         Ok(())

@@ -60,3 +60,62 @@ fn northshire_is_plausible() -> TestResult {
     );
     Ok(())
 }
+
+/// Hardened Tortoise Shells drop from Sparkleshell Tortoises (30-31), Borers (32-33) and
+/// Snappers (34-35) alike: a level 30 pair gets them from the tortoises, not the snappers (the
+/// player, at 30: "I'm being told to kill mobs in a camp that has 34-35 when I'm 30").
+#[test]
+#[ignore = "needs WGM_DATASET (a real dataset); run with --ignored"]
+fn shells_are_farmed_from_mobs_near_the_level() -> TestResult {
+    use model::Class;
+    use model::Endpoint;
+    use model::QuestId;
+    use model::Race;
+    use sim::Member;
+    use sim::Members;
+    use sim::Settings;
+    use sim::Step;
+    use travel::FlightAccess;
+
+    let data = dataset()?;
+    let shells = QuestId(1105);
+    let giver = data
+        .quest(shells)
+        .and_then(|quest| {
+            quest.starts.iter().find_map(|start| match start {
+                Endpoint::Npc(npc) => data.npc(*npc),
+                _ => None,
+            })
+        })
+        .ok_or("Hardened Shells has no giver")?;
+    let member = |class| Member {
+        race: Race::Undead,
+        class,
+        flights: FlightAccess::All,
+        start_level: 30,
+        rested: 0,
+    };
+    let settings = Settings {
+        members: Members::new(vec![member(Class::Paladin), member(Class::Mage)])?,
+        start: giver.spawns[0],
+        dungeon_runs: Default::default(),
+    };
+    let world = World::new(&data);
+    let simulator = Simulator::new(&world, settings, TimeModel::default());
+    let (_, reports) = simulator
+        .run(&[Step::Accept(shells), Step::Complete(shells)])
+        .map_err(|(index, error)| format!("step {}: {error}", index + 1))?;
+    let hunted: Vec<(String, u8)> = reports[1]
+        .hunted
+        .iter()
+        .filter_map(|(npc, _)| data.npc(*npc))
+        .map(|npc| (npc.name.clone(), npc.level.max))
+        .collect();
+    eprintln!("hunted: {hunted:?}");
+    assert!(!hunted.is_empty());
+    assert!(
+        hunted.iter().all(|(_, level)| *level <= 32),
+        "nothing above yellow: {hunted:?}"
+    );
+    Ok(())
+}

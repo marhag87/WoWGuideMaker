@@ -647,13 +647,24 @@ fn is_errand(step: &Step) -> bool {
     )
 }
 
-/// Drop the grinds (`Step::Grind`) that moves have left with nothing to do: everyone is at
-/// their level by then. `before` holds the states before each step.
-pub(crate) fn drop_idle_grinds(steps: &mut Vec<Step>, before: &[State]) {
+/// Drop the steps that moves have left with nothing to do: grinds (`Step::Grind`) once
+/// everyone is at their level, and the way back from an errand alone (`Step::Alone` with a
+/// `GoTo` where the group is) once nobody is away: a hearth moved in before it brought the
+/// character back. `before` holds the states before each step.
+pub(crate) fn drop_idle_steps(steps: &mut Vec<Step>, before: &[State]) {
     let mut index = 0;
     steps.retain(|step| {
         let idle = match (step, before.get(index)) {
             (Step::Grind(_, level), Some(state)) => group::lowest_level(state) >= *level,
+            (Step::Alone(_, inner), Some(state)) => match **inner {
+                Step::GoTo(to) => {
+                    state.away.is_none()
+                        && to
+                            .distance(&state.position)
+                            .is_some_and(|distance| distance <= sim::REJOIN_YARDS)
+                }
+                _ => false,
+            },
             _ => false,
         };
         index += 1;

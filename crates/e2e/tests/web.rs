@@ -822,6 +822,104 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         !page.exists(".older-addon")?,
         "outside a release no addon is older"
     );
+
+    // Share (the player: "If two people want to run together it would be nice if they could
+    // see the map etc."): a link that carries what the guide was planned from and its route.
+    // Another browser replays the route, nothing planned: the same guide, with its characters
+    // and settings on the Plan tab, opened on Steps & map. For a message too short for the
+    // link, a text file holds it.
+    page.tab("Guide")?;
+    let (link, label) = page.share_link()?;
+    assert_eq!(label, "Link copied");
+    assert!(
+        link.starts_with(&format!("{url}?quick#share=")),
+        "{link:.80}"
+    );
+    assert_eq!(
+        page.text(".share .link-length")?,
+        format!("{} characters", grouped(link.len()))
+    );
+    let (file, text) = page.share_file()?;
+    assert_eq!(file, "Tauren Hunter 1-10 (from level 5).txt");
+    assert!(text.contains(&link), "{text}");
+    let friend = Page::open(&link)?;
+    friend.wait_for_plan_after(0)?;
+    assert_eq!(friend.current_tab()?, "Steps & map");
+    assert_eq!(
+        friend.eval("location.hash")?,
+        "",
+        "the link is handled once"
+    );
+    let summary = |page: &Page| page.eval("document.querySelector('.guide-tab').dataset.summary");
+    assert_eq!(summary(&friend)?, summary(&page)?);
+    assert!(
+        !friend.exists(".guide-tab .warning")?,
+        "the same version: no note"
+    );
+    friend.tab("Plan")?;
+    assert_eq!(friend.text(".card.main .name")?, "Tester Greenfall");
+    assert_eq!(friend.text(".card.main .level")?, "level 5");
+    assert_eq!(friend.value("To level")?, "10");
+    // The text file, through Open shared: pasted in its box, or picked.
+    for as_file in [false, true] {
+        let before = friend.plan_number()?;
+        friend.open_shared(&text, as_file)?;
+        friend.wait_for_plan_after(before)?;
+        assert!(!friend.exists(".open-box")?);
+        assert_eq!(summary(&friend)?, summary(&page)?);
+    }
+    // A few words aren't a guide; a damaged link says so, with nothing to plan from.
+    friend.open_shared("hello there", false)?;
+    friend.wait_for("() => document.querySelector('.open-box .error') !== null")?;
+    assert!(
+        friend
+            .text(".open-box .error")?
+            .contains("no shared guide's link in it"),
+        "{}",
+        friend.text(".open-box .error")?
+    );
+    friend.eval(
+        "[...document.querySelectorAll('.open-box button')].find(b => b.textContent === 'Cancel').click()",
+    )?;
+    friend.eval("location.hash = 'share=AAAAAAAAAAAA'")?;
+    friend.wait_for("() => document.querySelector('.notice.share-problem') !== null")?;
+    assert!(
+        friend.text(".share-problem")?.contains("damaged"),
+        "{}",
+        friend.text(".share-problem")?
+    );
+    assert!(!friend.exists(".share-problem .plan-again")?);
+    friend.click(".share-problem button.dismiss")?;
+    friend.wait_for("() => document.querySelector('.notice') === null")?;
+    // A guide other than the one shown is asked about first, as it takes the place of the
+    // characters, settings and guide there. One whose route doesn't run with this page's data
+    // (a quest taken out, say) says which step, and plans it here from the same settings.
+    let code = link.split("#share=").nth(1).ok_or("a share code")?;
+    let broken = broken_route(code)?;
+    let open_broken = || friend.eval(&format!("location.hash = 'share={broken}'"));
+    open_broken()?;
+    friend.wait_for("() => document.querySelector('.notice.shared-ask') !== null")?;
+    let asked = friend.text(".shared-ask")?;
+    assert!(
+        asked.contains("Tester Greenfall (Tauren Hunter, level 5), to level 10"),
+        "{asked}"
+    );
+    friend.click(".shared-ask button.keep-mine")?;
+    friend.wait_for("() => document.querySelector('.notice') === null && location.hash === ''")?;
+    open_broken()?;
+    friend.wait_for("() => document.querySelector('.notice.shared-ask') !== null")?;
+    friend.click(".shared-ask button.open-now")?;
+    friend.wait_for("() => document.querySelector('.notice.share-problem') !== null")?;
+    let problem = friend.text(".share-problem")?;
+    assert!(problem.contains("step 1 doesn't run here"), "{problem}");
+    let before = friend.plan_number()?;
+    friend.click(".share-problem button.plan-again")?;
+    friend.wait_for_plan_after(before)?;
+    assert!(!friend.exists(".notice")?);
+    assert_eq!(friend.current_tab()?, "Guide");
+    drop(friend);
+
+    page.tab("Plan")?;
     page.paste(0, "")?;
     page.wait_for("() => document.querySelector('.card.main .name') === null")?;
     assert_eq!(page.value("To level")?, "10");
@@ -1316,6 +1414,44 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert_eq!(page.skipped()?, vec![1491]);
     page.eval(&smart_drinks)?;
     assert!(page.skipped()?.is_empty());
+    // Zul'Farrak's Gahz'rilla is summoned with the Mallet of Zul'Farrak, which no quest gives
+    // (the player: "you need it to summon Gahz'rilla"): her quest's row says so, and how it's
+    // made on hover.
+    page.select("Dungeon", "1176")?;
+    let farrak = ".dungeon-quests[data-dungeon='1176']";
+    page.wait_for(&format!(
+        "() => document.querySelector(\"{farrak} label.quest-choice\") !== null"
+    ))?;
+    let mallet = page.eval(&format!(
+        "(() => {{
+            const row = [...document.querySelectorAll(\"{farrak} label.quest-choice\")]
+                .find(row => row.querySelector('strong').textContent === \"Gahz'rilla\");
+            const summon = row?.querySelector('.summon');
+            return {{ text: summon?.textContent ?? '', title: summon?.title ?? '' }};
+        }})()"
+    ))?;
+    assert_eq!(mallet["text"], "needs the Mallet of Zul'Farrak", "{mallet}");
+    assert!(
+        mallet["title"]
+            .as_str()
+            .is_some_and(|title| title.contains("Gahz'rilla")
+                && title.contains("Sacred Mallet, dropped by Qiaga the Keeper")
+                && title.contains("the Altar of Zul")),
+        "{mallet}"
+    );
+    // One with a mallet already, in the bank, isn't sent for it: the hint goes. And OpenMap's
+    // record of its flight points is enough (the player: "Can we use OpenMap for flight point
+    // data and Syndicator for bag data if they are available?").
+    page.paste(0, &character_with_the_mallet(19, 21300, (-441.0, -2596.0)))?;
+    page.wait_for(&format!(
+        "() => {{
+            const row = [...document.querySelectorAll(\"{farrak} label.quest-choice\")]
+                .find(row => row.querySelector('strong').textContent === \"Gahz'rilla\");
+            return row !== undefined && row.querySelector('.summon') === null;
+        }}"
+    ))?;
+    assert!(!page.exists(".card.main .no-flights")?);
+    page.select("Dungeon", "718")?;
     page.press(".goal-mode", "Level up")?;
     page.wait_for("() => document.querySelector('section.dungeons') !== null")?;
 
@@ -1570,6 +1706,18 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         place.starts_with("Level ") && place.contains(": "),
         "{place}"
     );
+    // Shared, the partner's page replays the journey: the same meeting, everyone's steps.
+    let (link, _) = page.share_link()?;
+    assert!(!link.contains("&for="), "{link:.80}");
+    let partner = Page::open(&link)?;
+    partner.wait_for_plan_after(0)?;
+    assert_eq!(partner.current_tab()?, "Steps & map");
+    assert_eq!(
+        partner.eval("document.querySelector('label.show-for select').value")?,
+        ""
+    );
+    assert_eq!(partner.text(".where-to-meet .meet-place")?, place);
+    drop(partner);
     assert!(
         page.text(".guide-card tr.levels")?.contains("Alone"),
         "{}",
@@ -1694,6 +1842,41 @@ fn a_failed_load_can_be_retried() -> Result<(), Error> {
     Ok(())
 }
 
+/// A count as the page shows it: "1,226".
+fn grouped(count: usize) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// A share code with its route made one step that can't run: handing in quest 1.
+fn broken_route(code: &str) -> Result<String, Error> {
+    use ciborium::Value;
+
+    let bytes = exchange::codec::decode_url_string(code).ok_or("a share code")?;
+    let mut shared: Value = ciborium::from_reader(bytes.as_slice())?;
+    let Value::Map(fields) = &mut shared else {
+        return Err("a share code is a map".into());
+    };
+    let route = fields
+        .iter_mut()
+        .find(|(key, _)| key.as_text() == Some("route"))
+        .ok_or("a route")?;
+    route.1 = Value::Map(vec![(
+        Value::Text("Together".to_owned()),
+        Value::Bytes(vec![2, 1]),
+    )]);
+    let mut out = Vec::new();
+    ciborium::into_writer(&shared, &mut out)?;
+    Ok(exchange::codec::encode_url_string(&out))
+}
+
 /// A level 5 Tauren Hunter in Bloodhoof who has done the Camp Narache quests, as the addon's
 /// string.
 fn character() -> String {
@@ -1703,21 +1886,53 @@ fn character() -> String {
 /// A Tauren Hunter's character string at this level (with the XP it needs for the next) and
 /// spot in Kalimdor (world x, y), with Camp Narache's first quests done.
 fn character_at(level: i64, xp_max: i64, at: (f64, f64)) -> String {
-    character_string(level, xp_max, at, &[])
+    character_string(level, xp_max, at, &[], Vec::new())
 }
 
 /// [`character`] from an addon that hands back the quests the guide it imported last skipped.
 fn character_skipping(skipped: &[u32]) -> String {
-    character_string(5, 2800, (-2337.5, -372.25), skipped)
+    character_string(5, 2800, (-2337.5, -372.25), skipped, Vec::new())
 }
 
-/// [`character_at`], with the guide's skipped quests when there are any.
-fn character_string(level: i64, xp_max: i64, (x, y): (f64, f64), skipped: &[u32]) -> String {
+/// [`character_at`] with Gahz'rilla's Mallet of Zul'Farrak in the bank (the addon's record, or
+/// Syndicator's), and its flight points only by name, as the OpenMap addon records them.
+fn character_with_the_mallet(level: i64, xp_max: i64, at: (f64, f64)) -> String {
     use ciborium::Value;
 
     let key = |name: &str| Value::Bytes(name.as_bytes().to_vec());
     let int = |value: i64| Value::Integer(value.into());
-    let snapshot = Value::Map(vec![
+    character_string(
+        level,
+        xp_max,
+        at,
+        &[],
+        vec![
+            (
+                key("bank"),
+                Value::Array(vec![Value::Array(vec![int(9240), int(1)])]),
+            ),
+            (
+                key("flightNames"),
+                Value::Array(vec![key("Crossroads, The Barrens")]),
+            ),
+        ],
+    )
+}
+
+/// [`character_at`], with the guide's skipped quests when there are any, and more of the
+/// snapshot's fields (`extra`).
+fn character_string(
+    level: i64,
+    xp_max: i64,
+    (x, y): (f64, f64),
+    skipped: &[u32],
+    extra: Vec<(ciborium::Value, ciborium::Value)>,
+) -> String {
+    use ciborium::Value;
+
+    let key = |name: &str| Value::Bytes(name.as_bytes().to_vec());
+    let int = |value: i64| Value::Integer(value.into());
+    let mut fields = vec![
         (key("race"), key("Tauren")),
         (key("class"), key("HUNTER")),
         (key("level"), int(level)),
@@ -1740,7 +1955,9 @@ fn character_string(level: i64, xp_max: i64, (x, y): (f64, f64), skipped: &[u32]
                     .collect(),
             ),
         ),
-    ]);
+    ];
+    fields.extend(extra);
+    let snapshot = Value::Map(fields);
     let mut root = vec![
         (key("character"), key("Tester Greenfall")),
         (key("snapshot"), snapshot),

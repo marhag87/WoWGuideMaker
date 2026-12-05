@@ -15,6 +15,8 @@ use gloo::worker::WorkerScope;
 use model::Class;
 use model::Dataset;
 use model::DungeonId;
+use model::ItemId;
+use model::ItemSource;
 use model::Quest;
 use model::QuestId;
 use model::QuestTag;
@@ -32,11 +34,15 @@ use sim::Members;
 use sim::Settings;
 use sim::Simulator;
 use sim::State;
+use sim::Step;
+use sim::StepReport;
 use sim::TimeModel;
 use sim::World;
 use travel::FlightAccess;
 use wasm_bindgen::JsValue;
 
+use crate::share::Route;
+use crate::share::Shared;
 use crate::starts;
 
 /// The commit this page was built from (`build.rs`); `+` when it had uncommitted changes.
@@ -239,6 +245,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_summoning_item_is_told_with_how_it_is_made() {
+        let data = model::fixture::thornvale();
+        assert_eq!(
+            summon_hint(&data, ItemId(90324)),
+            Some((
+                "needs the Barrow Horn".to_owned(),
+                "It summons Crypt Lord Vexx. The guide gets it before the run: the Cracked Horn, \
+                 dropped by Gruk the Breaker, used at the Old Cairn. One in the group needs it, \
+                 and keeps it."
+                    .to_owned()
+            ))
+        );
+        assert_eq!(summon_hint(&data, ItemId(90325)), None);
+    }
+
+    #[test]
     fn missing_flight_paths_are_told_from_a_new_characters() {
         let at = |level: u8, flights: &[u16]| Snapshot {
             level,
@@ -250,6 +272,11 @@ mod tests {
             "a level 42 with none recorded"
         );
         assert!(!flights_missing(&at(42, &[2])));
+        let openmap = Snapshot {
+            flight_names: ["Brookmere".to_owned()].into(),
+            ..at(42, &[])
+        };
+        assert!(!flights_missing(&openmap), "OpenMap's record is enough");
         assert!(
             !flights_missing(&at(5, &[])),
             "a new character has none yet"
@@ -396,6 +423,110 @@ mod tests {
         assert!(!older_than(None, None), "outside a release");
     }
 
+    /// A guide planned, then opened from its share code: the same guide, and the same code.
+    fn replays_the_same(
+        form: &Form,
+        pasted: &[Option<&Snapshot>],
+    ) -> Result<Output, Box<dyn std::error::Error>> {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let mut planned = plan(&world, form, 7, pasted, &mut |_| {});
+        planned.skip.clone_from(&form.skip);
+        assert!(!planned.share.is_empty());
+        assert!(planned.figures.quests > 0, "{}", planned.summary);
+        let replayed = replay(&world, &planned.share, 7)?;
+        assert_eq!(replayed, planned);
+        Ok(replayed)
+    }
+
+    fn quick_form(race: Race, class: Class, target_level: u8) -> Form {
+        let mut form = Form::new([QuestId(90017)].into());
+        form.race = race;
+        form.class = class;
+        form.target_level = target_level;
+        form.improve = false;
+        form
+    }
+
+    /// A character pasted at the fixture's abbey.
+    fn at_the_abbey(class: Class) -> Snapshot {
+        Snapshot {
+            character: "Thornvale/Bertram".to_owned(),
+            race: Some(Race::Human),
+            class: Some(class),
+            level: 1,
+            xp_max: 400,
+            position: Some(model::Position::new(model::MapId(0), 400.0, 400.0)),
+            events: vec![model::GameEvent {
+                time: 1,
+                kind: model::EventKind::Bind,
+                level: 1,
+                xp: None,
+                gained: None,
+                played: None,
+            }],
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn a_shared_guide_replays_the_same() -> testresult::TestResult {
+        let warrior = at_the_abbey(Class::Warrior);
+        let form = quick_form(Race::Human, Class::Warrior, 4);
+        replays_the_same(&form, &[Some(&warrior)])?;
+
+        // A group, together.
+        let mage = at_the_abbey(Class::Mage);
+        let mut group = form.clone();
+        group.others.push(Companion {
+            race: Race::Human,
+            class: Class::Mage,
+        });
+        let together = replays_the_same(&group, &[Some(&warrior), Some(&mage)])?;
+        assert_eq!(together.characters.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_shared_guide_apart_replays_the_same() -> testresult::TestResult {
+        // New characters from two starting areas: each alone, then together.
+        let mut form = quick_form(Race::Human, Class::Warrior, 3);
+        form.others.push(Companion {
+            race: Race::Dwarf,
+            class: Class::Mage,
+        });
+        assert!(form.starts_apart(&[None, None]));
+        let apart = replays_the_same(&form, &[None, None])?;
+        assert!(apart.meeting.is_some(), "{}", apart.note);
+        Ok(())
+    }
+
+    #[test]
+    fn a_route_that_no_longer_runs_says_which_step() -> testresult::TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let warrior = at_the_abbey(Class::Warrior);
+        let form = quick_form(Race::Human, Class::Warrior, 3);
+        let mut shared = Shared::new(&form, &[Some(&warrior)], Route::Together(Vec::new()));
+        shared.route = Route::Together(vec![Step::TurnIn(QuestId(1))]);
+        let error = replay(&world, &shared.encode(), 1)
+            .err()
+            .ok_or("no error")?;
+        assert!(error.starts_with("step 1 doesn't run here"), "{error}");
+        assert!(replay(&world, "damaged", 1).is_err());
+
+        // Another version's guide replays with a note.
+        shared.route = Route::Together(Vec::new());
+        shared.build = "0000000".to_owned();
+        let replayed = replay(&world, &shared.encode(), 1)?;
+        assert!(
+            replayed.note.contains("another version"),
+            "{}",
+            replayed.note
+        );
+        Ok(())
+    }
+
     #[test]
     fn the_suggested_target_is_20_or_10_levels_on() {
         assert_eq!(default_target(1), 20);
@@ -492,13 +623,15 @@ pub struct Companion {
 /// From this level a character has flight paths: a pasted one with none recorded is warned.
 const FLIGHTS_EXPECTED_LEVEL: u8 = 10;
 
-/// Whether a pasted character's flight paths are missing: none recorded, at a level that has
-/// some. The addon records them when a flight master's map opens; without them the plan walks
-/// and sends the character for flight paths it has (the player, of a tester's level 42 guide:
-/// "the player had not opened a flight master with the addon enabled. We should have a
-/// warning for that").
+/// Whether a pasted character's flight paths are missing: none recorded, by the addon or by
+/// OpenMap, at a level that has some. The addon records them when a flight master's map opens;
+/// without them the plan walks and sends the character for flight paths it has (the player, of
+/// a tester's level 42 guide: "the player had not opened a flight master with the addon
+/// enabled. We should have a warning for that").
 pub fn flights_missing(snapshot: &Snapshot) -> bool {
-    snapshot.flights.is_empty() && snapshot.level >= FLIGHTS_EXPECTED_LEVEL
+    snapshot.flights.is_empty()
+        && snapshot.flight_names.is_empty()
+        && snapshot.level >= FLIGHTS_EXPECTED_LEVEL
 }
 
 /// The lowest target level the page suggests.
@@ -677,6 +810,10 @@ pub struct Output {
     /// The quests skipped when it was planned: the Plan tab says when they have changed since.
     #[serde(default)]
     pub skip: BTreeSet<QuestId>,
+    /// Its share code (`crate::share`): what it was planned from and its route, for a link
+    /// that opens it in another browser. Empty in a guide kept from before there were any.
+    #[serde(default)]
+    pub share: String,
 }
 
 /// A quest found by name, for the Skipped quests' search box.
@@ -860,6 +997,42 @@ pub fn level_warning(data: &Dataset, quest: QuestId, level: u8) -> Option<String
     (share < 1000).then(|| format!("{}% XP", share / 10))
 }
 
+/// What a dungeon quest needs got before the run, for its row in the list: "needs the Mallet
+/// of Zul'Farrak", and on hover the boss it summons and how it's made (`model::Summon`).
+pub fn summon_hint(data: &Dataset, item: ItemId) -> Option<(String, String)> {
+    let summon = data
+        .dungeons
+        .values()
+        .flat_map(|dungeon| &dungeon.summons)
+        .find(|summon| summon.item == item)?;
+    let name = |id: ItemId| {
+        data.item(id)
+            .map_or_else(|| id.to_string(), |item| item.name.clone())
+    };
+    let boss = data
+        .npc(summon.npc)
+        .map_or_else(|| summon.npc.to_string(), |npc| npc.name.clone());
+    let dropper = data
+        .item(summon.from)
+        .and_then(|from| {
+            from.sources.iter().find_map(|source| match source {
+                ItemSource::Drop { npc, .. } => data.npc(*npc),
+                ItemSource::Object { .. } | ItemSource::Vendor { .. } => None,
+            })
+        })
+        .map(|npc| format!(", dropped by {}", npc.name))
+        .unwrap_or_default();
+    Some((
+        format!("needs the {}", name(item)),
+        format!(
+            "It summons {boss}. The guide gets it before the run: the {}{dropper}, used at {}. \
+             One in the group needs it, and keeps it.",
+            name(summon.from),
+            summon.place
+        ),
+    ))
+}
+
 /// Each planned dungeon's quests to pick from (`planner::dungeon::choices`), from where the
 /// pasted characters are, or from the start.
 pub fn dungeon_choices(
@@ -951,40 +1124,166 @@ pub fn plan(
     pasted: &[Option<&Snapshot>],
     progress: &mut dyn FnMut(Progress),
 ) -> Output {
-    let data = world.data;
     let (settings, options) = setup(form, pasted);
-    let who: Vec<String> = settings
-        .members
-        .iter()
-        .map(|member| format!("{} {}", race_name(member.race), class_name(member.class)))
-        .collect();
     let mut note = String::new();
     if form.starts_apart(pasted) && settings.members.len() > 1 {
-        let split = planner::journey::Split::new(
-            settings
-                .members
-                .iter()
-                .map(|member| starts::start_of(member.race))
-                .collect(),
-        );
-        let name = format!("{} 1-{}", who.join(" and "), form.target_level);
         match planner::journey::plan_journey(
             world,
             &TimeModel::default(),
             &settings,
-            &split,
+            &split(&settings),
             &options,
             progress,
         ) {
-            Ok(journey) => return journey_output(data, &journey, name, number, &form.skip),
+            Ok(journey) => {
+                let route = Route::Apart {
+                    alone: journey
+                        .alone
+                        .iter()
+                        .map(|(_, planned)| planned.steps.clone())
+                        .collect(),
+                    together: journey.together.1.steps.clone(),
+                    meeting: journey.meeting.clone(),
+                    tried: journey.tried.clone(),
+                };
+                let name = apart_name(&settings, form);
+                let mut output = journey_output(world.data, &journey, name, number, &form.skip);
+                output.share = Shared::new(form, pasted, route).encode();
+                return output;
+            }
             Err(error) => {
                 note = format!("Couldn't plan them apart ({error}): planned together instead. ");
             }
         }
     }
-    let simulator = Simulator::new(world, settings.clone(), TimeModel::default());
+    let simulator = Simulator::new(world, settings, TimeModel::default());
     let start = start_state(&simulator, pasted);
-    let choices = planner::dungeon::choices(&simulator, &start, &options.dungeons, &options.skip);
+    let planned = planner::plan_with_progress(&simulator, start.clone(), &options, progress);
+    let mut output = together_output(
+        &simulator,
+        form,
+        pasted,
+        &options,
+        &start,
+        &planned.steps,
+        &planned.reports,
+        note,
+        number,
+    );
+    output.share = Shared::new(form, pasted, Route::Together(planned.steps)).encode();
+    output
+}
+
+/// A shared guide, from its share code: its route replayed through the simulator from what it
+/// was planned from, nothing planned, so it comes in a moment and is the same guide (the
+/// player: "If two people want to run together it would be nice if they could see the map
+/// etc."). Fails when the code is damaged, or when a step doesn't run with this page's data:
+/// then it can be planned again from the same settings.
+pub fn replay(world: &World<'_>, code: &str, number: u32) -> Result<Output, String> {
+    let shared = Shared::decode(code).map_err(|error| error.to_string())?;
+    let form = &shared.form;
+    let pasted: Vec<Option<&Snapshot>> = shared.pasted.iter().map(Option::as_ref).collect();
+    let (settings, options) = setup(form, &pasted);
+    let model = TimeModel::default();
+    let mut output = match &shared.route {
+        Route::Together(steps) => {
+            let simulator = Simulator::new(world, settings, model);
+            let start = start_state(&simulator, &pasted);
+            let (_, reports) = simulator
+                .run_from(start.clone(), steps)
+                .map_err(|(step, error)| format!("step {} doesn't run here: {error}", step + 1))?;
+            together_output(
+                &simulator,
+                form,
+                &pasted,
+                &options,
+                &start,
+                steps,
+                &reports,
+                String::new(),
+                number,
+            )
+        }
+        Route::Apart {
+            alone,
+            together,
+            meeting,
+            tried,
+        } => {
+            let journey = planner::journey::replay_journey(
+                world,
+                &model,
+                &settings,
+                &split(&settings),
+                alone,
+                together,
+                meeting.clone(),
+                tried.clone(),
+            )
+            .map_err(|error| error.to_string())?;
+            let name = apart_name(&settings, form);
+            journey_output(world.data, &journey, name, number, &form.skip)
+        }
+    };
+    if !shared.same_version() {
+        let note = format!(
+            "Shared from another version of the page ({}): times may differ slightly.",
+            shared.build
+        );
+        output.note = if output.note.is_empty() {
+            note
+        } else {
+            format!("{} {note}", output.note)
+        };
+    }
+    output.skip.clone_from(&form.skip);
+    output.share = Shared::new(form, &pasted, shared.route).encode();
+    Ok(output)
+}
+
+/// Each character's race and class ("Tauren Druid"), the main first.
+fn who(settings: &Settings) -> Vec<String> {
+    settings
+        .members
+        .iter()
+        .map(|member| format!("{} {}", race_name(member.race), class_name(member.class)))
+        .collect()
+}
+
+/// A group that starts apart: each from its race's starting area.
+fn split(settings: &Settings) -> planner::journey::Split {
+    planner::journey::Split::new(
+        settings
+            .members
+            .iter()
+            .map(|member| starts::start_of(member.race))
+            .collect(),
+    )
+}
+
+/// A group that started apart: "Tauren Druid and Orc Rogue 1-12".
+fn apart_name(settings: &Settings, form: &Form) -> String {
+    format!("{} 1-{}", who(settings).join(" and "), form.target_level)
+}
+
+/// A guide together, from where it started (`start`) along its route: what the Guide and
+/// Steps & map tabs show.
+#[allow(clippy::too_many_arguments)]
+fn together_output(
+    simulator: &Simulator<'_>,
+    form: &Form,
+    pasted: &[Option<&Snapshot>],
+    options: &PlanOptions,
+    start: &State,
+    steps: &[Step],
+    reports: &[StepReport],
+    mut note: String,
+    number: u32,
+) -> Output {
+    let data = simulator.world().data;
+    let settings = simulator.settings();
+    let who = who(settings);
+    let choices = planner::dungeon::choices(simulator, start, &options.dungeons, &options.skip);
     let levels: Vec<String> = start
         .members
         .iter()
@@ -996,10 +1295,9 @@ pub fn plan(
         .map(|character| character.level)
         .min()
         .unwrap_or(1);
-    let planned = planner::plan_with_progress(&simulator, start, &options, progress);
     let dungeon_times = choices
         .iter()
-        .map(|choices| planner::dungeon::times(&planned.reports, choices))
+        .map(|choices| planner::dungeon::times(reports, choices))
         .collect();
     let now = form.dungeon_now.and_then(|id| data.dungeon(id));
     if now.is_some() {
@@ -1027,10 +1325,7 @@ pub fn plan(
         }
     }
     if let Some(dungeon) = now
-        && !planned
-            .steps
-            .iter()
-            .any(|step| matches!(step, sim::Step::Dungeon(_)))
+        && !steps.iter().any(|step| matches!(step, Step::Dungeon(_)))
     {
         note.push_str(&format!(
             "No run of {} planned from here: its quests and the chains to them need a higher \
@@ -1052,8 +1347,8 @@ pub fn plan(
     let guide = export::Guide {
         dataset: data,
         name: &name,
-        settings: &settings,
-        reports: &planned.reports,
+        settings,
+        reports,
         version: 1,
         // The page's version, rather than v1 each time.
         label: Some(BUILD),
@@ -1062,10 +1357,10 @@ pub fn plan(
     };
     let rows = guide.rows();
     let figures = Figures {
-        seconds: planned.reports.last().map_or(0.0, |last| last.time),
+        seconds: reports.last().map_or(0.0, |last| last.time),
         from_level,
-        to_level: planned.reports.last().map_or(from_level, lowest_level),
-        quests: turn_ins(&planned.reports),
+        to_level: reports.last().map_or(from_level, lowest_level),
+        quests: turn_ins(reports),
         steps: rows.len(),
     };
     Output {
@@ -1073,7 +1368,7 @@ pub fn plan(
         everyone: guide.group_parts().is_some(),
         dungeon_times,
         summary: format!("{note}{}", guide.summary_line()),
-        who: who.clone(),
+        who,
         figures,
         note: note.trim().to_owned(),
         meeting: None,
@@ -1081,6 +1376,7 @@ pub fn plan(
         sections: Vec::new(),
         meetings: Vec::new(),
         skip: BTreeSet::new(),
+        share: String::new(),
         markdown: guide.markdown(),
         lua: guide.restedxp(),
         toc: export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),
@@ -1183,6 +1479,7 @@ fn journey_output(
         sections,
         meetings: guides.meeting_rows(),
         skip: BTreeSet::new(),
+        share: String::new(),
         markdown: guides.markdown(),
         lua: guides.restedxp(),
         toc: export::restedxp_toc(&format!("WoWGuideMaker: {name}"), "Guide.lua"),
@@ -1350,6 +1647,9 @@ pub struct Request {
     /// Where the dataset is, as an absolute URL: the worker loads it on the first request.
     pub dataset: String,
     pub ask: Ask,
+    /// A shared guide's code, for [`Ask::Replay`].
+    #[serde(default)]
+    pub share: Option<String>,
 }
 
 /// What a [`Request`] asks of the worker.
@@ -1357,6 +1657,9 @@ pub struct Request {
 pub enum Ask {
     /// A plan ([`Response::Planned`], after [`Response::Progress`] reports).
     Plan,
+    /// A shared guide ([`Request::share`]) replayed, not planned ([`replay`]):
+    /// [`Response::Planned`], or [`Response::NotReplayed`].
+    Replay,
     /// Only the planned dungeons' quests to pick from ([`Response::Choices`]).
     Choices,
     /// Nothing to answer: load the dataset and get its navigation graphs ready
@@ -1378,6 +1681,11 @@ pub enum Response {
     Choices {
         number: u32,
         dungeons: Vec<DungeonChoices>,
+    },
+    /// A shared guide couldn't be replayed: why.
+    NotReplayed {
+        number: u32,
+        error: String,
     },
     /// The worker couldn't load the dataset.
     Failed(String),
@@ -1434,11 +1742,26 @@ impl PlanWorker {
             Loading::Ready(world) => {
                 // Each report is posted to the page at once, while planning goes on.
                 let number = request.number;
-                let pasted: Vec<Option<&Snapshot>> = std::iter::once(request.character.as_ref())
+                // As planning reads them: OpenMap's flight points by id, only the items that
+                // count.
+                let resolved: Vec<Option<Snapshot>> = std::iter::once(request.character.as_ref())
                     .chain(request.others.iter().map(Option::as_ref))
+                    .map(|snapshot| snapshot.map(|snapshot| sim::resolved(snapshot, world)))
                     .collect();
+                let pasted: Vec<Option<&Snapshot>> = resolved.iter().map(Option::as_ref).collect();
                 match request.ask {
                     Ask::Plan => {}
+                    Ask::Replay => {
+                        let code = request.share.as_deref().unwrap_or_default();
+                        scope.respond(
+                            id,
+                            match replay(world, code, number) {
+                                Ok(output) => Response::Planned(Box::new(output)),
+                                Err(error) => Response::NotReplayed { number, error },
+                            },
+                        );
+                        return;
+                    }
                     Ask::Choices => {
                         let dungeons = dungeon_choices(world, &request.form, &pasted);
                         scope.respond(id, Response::Choices { number, dungeons });

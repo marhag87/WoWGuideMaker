@@ -152,7 +152,7 @@ pub struct Traveller {
     pub teleports: Vec<Teleport>,
 }
 
-/// A spell that goes straight to `to` from anywhere.
+/// A spell that goes straight to `to` from anywhere but its own zone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Teleport {
     /// The spell, as the game names it: "Teleport: Moonglade".
@@ -160,6 +160,11 @@ pub struct Teleport {
     pub to: Position,
     /// The cast, the loading screen and, through a portal, everyone stepping in.
     pub seconds: f32,
+    /// The zone it lands in (its city): not cast from inside it, as a shortcut across town. A
+    /// mage cast Teleport: Orgrimmar in Orgrimmar's Cleft of Shadow on its way to the flight
+    /// master, a rune spent to skip a short walk.
+    #[serde(default)]
+    pub zone: Option<UiMapId>,
 }
 
 /// One part of a route.
@@ -335,6 +340,8 @@ pub struct Network {
     hubs: Vec<Hub>,
     /// The traveller's teleports, by `HubKind::Teleport` index.
     teleports: Vec<Teleport>,
+    /// Where each of `teleports` isn't cast from: its zone ([`Teleport::zone`]).
+    teleport_zones: Vec<Option<(MapId, ZoneGrid)>>,
     /// `time[i][j]`: fastest hub-to-hub time; `f32::INFINITY` when unreachable.
     time: Vec<Vec<f32>>,
     /// `next[i][j]`: the hub after `i` on the fastest way to `j`.
@@ -530,6 +537,18 @@ impl Network {
             })
             .collect::<Vec<_>>();
 
+        let teleport_zones = traveller
+            .teleports
+            .iter()
+            .map(|teleport| {
+                let zone = dataset.zones.get(&teleport.zone?)?;
+                Some((
+                    zone.map,
+                    ZoneGrid::new(zone, &dataset.zones, &dataset.zone_hints),
+                ))
+            })
+            .collect();
+
         let mut network = Self {
             params,
             graphs: dataset.navigation.clone(),
@@ -538,6 +557,7 @@ impl Network {
             walls,
             hubs,
             teleports: traveller.teleports.clone(),
+            teleport_zones,
             time: Vec::new(),
             next: Vec::new(),
             direct: Vec::new(),
@@ -607,12 +627,14 @@ impl Network {
         for (i, j, seconds, route) in transport_edges {
             relax(i, j, seconds, Edge::Transport(route));
         }
-        // A teleport goes from any hub too: off a boat, say.
+        // A teleport goes from any hub too, off a boat, say: any outside its own zone.
         for (t, hub) in hubs.iter().enumerate() {
             if let HubKind::Teleport(index) = hub.kind {
                 let seconds = traveller.teleports[index].seconds;
                 for i in (0..n).filter(|&i| i != t) {
-                    relax(i, t, seconds, Edge::Teleport(index));
+                    if !network.in_teleport_zone(index, &hubs[i].position) {
+                        relax(i, t, seconds, Edge::Teleport(index));
+                    }
                 }
             }
         }
@@ -955,13 +977,22 @@ impl Network {
         })
     }
 
+    /// Whether `position` is inside the zone `teleports[index]` lands in, where it isn't
+    /// cast.
+    fn in_teleport_zone(&self, index: usize, position: &Position) -> bool {
+        self.teleport_zones
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(|(map, grid)| *map == position.map && grid.contains(position))
+    }
+
     /// Whether the map has a navigation graph.
     fn has_graph(&self, map: model::MapId) -> bool {
         self.graphs.iter().any(|graph| graph.map == map)
     }
 
     /// Best time, and the hubs used (`None` when running all the way is fastest). A teleport
-    /// starts from anywhere, on any map.
+    /// starts from anywhere, on any map, but its own zone.
     ///
     /// A run searched only if quicker (`LONG_RUN`: to or from a far hub, or all the way) first
     /// counts at its floor (`RUN_FLOOR` of its straight line), which no way over the graph
@@ -984,7 +1015,7 @@ impl Network {
                 .iter()
                 .enumerate()
                 .filter_map(|(hub, kind)| match kind.kind {
-                    HubKind::Teleport(index) => {
+                    HubKind::Teleport(index) if !self.in_teleport_zone(index, from) => {
                         Some((hub, Run::Known(self.teleports[index].seconds), true))
                     }
                     _ => None,
@@ -1108,6 +1139,7 @@ mod tests {
             name: "Teleport: Highport".to_owned(),
             to: at(5980.0, 2020.0),
             seconds: 25.0,
+            zone: Some(UiMapId(9002)),
         };
         let network = Network::new(
             &data,
@@ -1136,6 +1168,32 @@ mod tests {
             .route(&brookmere, &at(1500.0, 300.0))
             .expect("route");
         assert!(near.legs.iter().all(|leg| matches!(leg, Leg::Run { .. })));
+        // Across Highport itself it isn't cast, though the run is long: from its landing,
+        // 25 s and about 180 s on foot; all the way on foot, about 360 s.
+        let across = network
+            .route(&at(5100.0, 1100.0), &at(6900.0, 2900.0))
+            .expect("route");
+        assert!(
+            across.legs.iter().all(|leg| matches!(leg, Leg::Run { .. })),
+            "{:?}",
+            across.legs
+        );
+        // Without its zone, it would be.
+        let anywhere = Network::new(
+            &data,
+            TravelParams::default(),
+            &Traveller {
+                teleports: vec![Teleport {
+                    zone: None,
+                    ..spell.clone()
+                }],
+                ..traveller(FlightAccess::None)
+            },
+        );
+        let across = anywhere
+            .route(&at(5100.0, 1100.0), &at(6900.0, 2900.0))
+            .expect("route");
+        assert!(matches!(across.legs.first(), Some(Leg::Teleport { .. })));
     }
 
     fn at(x: f32, y: f32) -> Position {

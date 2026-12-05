@@ -68,13 +68,24 @@ It keeps, per character:
   `/reload` (a logout reading, which the client reports empty, never replaces a good one):
   level, XP, rested XP, position,
   completed quests, the quest log with each objective's progress and the time left on timed
-  quests, hearthstone and its cooldown, known flight points.
+  quests, hearthstone and its cooldown, known flight points, and what the bags hold (the
+  keyring too), so a re-plan knows what the character has already: Gahz'rilla's Mallet of
+  Zul'Farrak isn't fetched again (the player: "Can we tell if it is already available for a
+  player when planning?").
+- **What the bank holds**, recorded while it is open (the game shows the bank only then).
+  With the **Syndicator** addon installed, its own record of the bank is used until this addon
+  has seen the bank itself (the player: "Can we use OpenMap for flight point data and
+  Syndicator for bag data if they are available?"). Planning counts on only a few items:
+  quest starters and what quests need come from the bags, and from the bank only what a boss
+  is summoned with (or that is made from), with a note to take it out.
 - **Where your hearthstone is set**, recorded when you set it at an innkeeper. Set it once
   with the addon running so re-plans know where hearthing takes you.
-- **Known flight points**, recorded each time you open a flight map. Until one has opened
-  with the addon running, none are known, and the guide walks and sends you for flight paths
-  you have: from level 10 the window says "No flight paths recorded yet" when you copy your
-  character (a tester's level 42 guide walked everywhere).
+- **Known flight points**, recorded each time you open a flight map. With the **OpenMap**
+  addon installed, the flight points it saw the character learn (its own record, by name)
+  count too, from before this addon was there. Until a flight map has opened with either
+  running, none are known, and the guide walks and sends you for flight paths you have: from
+  level 10 the window says "No flight paths recorded yet" when you copy your character (a
+  tester's level 42 guide walked everywhere).
 - **An event log** with timestamps (quests accepted and turned in, level-ups), for calibrating
   predictions later: each event with your level, XP, a turn-in's XP reward, and **/played**.
   The addon asks the game for /played once a session (at login or `/reload`, without the usual

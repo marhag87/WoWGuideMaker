@@ -4,8 +4,9 @@
 //!
 //! - **Along the way:** before the run's level, the dungeon's quests and the chains to them are
 //!   taken when the route passes them ([`Block::gather`]), and carried. Once the group reaches
-//!   the level, the block takes over: what is still missing first, then the run, then every
-//!   hand-in, nothing else in between.
+//!   the level, the block takes over: what is still missing first, then the item a boss is
+//!   summoned with when a quest needs the boss and nobody has it (Gahz'rilla's mallet), then
+//!   the run, then every hand-in, nothing else in between.
 //! - **Now:** the guide is the block alone: it starts where the group is and ends when the
 //!   dungeon is done.
 //!
@@ -18,6 +19,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use model::DungeonId;
+use model::ItemId;
 use model::ItemSource;
 use model::Objective;
 use model::QuestId;
@@ -77,6 +79,8 @@ pub(crate) enum Next {
         quests: BTreeSet<QuestId>,
         for_the_run: BTreeSet<QuestId>,
     },
+    /// Get the item a boss of the run is summoned with ([`sim::Step::Fetch`]).
+    Fetch(ItemId),
     Run(DungeonId),
 }
 
@@ -291,6 +295,8 @@ pub(crate) struct View<'a, 's> {
     pub dropped: &'a BTreeSet<QuestId>,
     /// Whether the run itself failed (no way to the entrance): then only the hand-ins.
     pub no_run: bool,
+    /// Summoning items that couldn't be got: the run goes without their bosses.
+    pub no_fetch: &'a BTreeSet<ItemId>,
     /// Quests carried to another dungeon's run still to come: one spanning Scarlet
     /// Monastery's wings is handed in after the last of them.
     pub elsewhere: &'a BTreeSet<QuestId>,
@@ -330,6 +336,14 @@ impl View<'_, '_> {
     fn logged(&self, id: QuestId) -> bool {
         self.state.members.iter().any(|character| character.has(id))
     }
+
+    /// Someone in the group has the item.
+    fn held(&self, item: ItemId) -> bool {
+        self.state
+            .members
+            .iter()
+            .any(|character| character.held.contains(&item))
+    }
 }
 
 impl Block {
@@ -344,8 +358,13 @@ impl Block {
                 for_the_run: self.inside.clone(),
             });
         }
-        if !view.no_run && self.run_due(view) {
-            return Some(Next::Run(self.dungeon));
+        if !view.no_run {
+            if let Some(item) = self.fetch_due(view) {
+                return Some(Next::Fetch(item));
+            }
+            if self.run_due(view) {
+                return Some(Next::Run(self.dungeon));
+            }
         }
         // After it: finish and hand in what's in the log, and take what follows on; not what
         // another run still does.
@@ -426,11 +445,35 @@ impl Block {
         true
     }
 
+    /// A summoning item to get before the run ([`model::Summon`]): someone has one of its
+    /// quests in the log with work still to do on a boss summoned with it, nobody has the
+    /// item, and it can be got.
+    fn fetch_due(&self, view: &View<'_, '_>) -> Option<ItemId> {
+        let world = view.simulator.world();
+        let dungeon = world.data.dungeon(self.dungeon)?;
+        let mut wanted = view
+            .state
+            .members
+            .iter()
+            .flat_map(|character| &character.log)
+            .filter(|active| self.quests.contains(&active.id))
+            .filter_map(|active| {
+                let quest = world.data.quest(active.id)?;
+                Some(quest.objectives.iter().zip(&active.progress))
+            })
+            .flatten()
+            .filter(|(objective, progress)| **progress + 1e-3 < f32::from(objective.count()))
+            .filter_map(|(objective, _)| world.summoned(dungeon, objective))
+            .map(|summon| summon.item);
+        wanted.find(|item| !view.held(*item) && !view.no_fetch.contains(item))
+    }
+
     /// The run is still to come: a dungeon planned is run, quests for it or not (the player:
     /// "If a dungeon is ticked, it means the user wants to run it. It should be run even
     /// without quests"), once: not when everyone has run it on this route, or the state planned
     /// from shows it run (`ran_before`). And again while someone has one of its quests with an
-    /// objective inside still to do.
+    /// objective inside still to do, one a run can do: not on a boss summoned with an item
+    /// nobody has.
     fn run_due(&self, view: &View<'_, '_>) -> bool {
         let world = view.simulator.world();
         let Some(dungeon) = world.data.dungeon(self.dungeon) else {
@@ -444,6 +487,9 @@ impl Block {
                             |(objective, progress)| {
                                 world.done_inside(dungeon, objective)
                                     && *progress + 1e-3 < f32::from(objective.count())
+                                    && world
+                                        .summoned(dungeon, objective)
+                                        .is_none_or(|summon| view.held(summon.item))
                             },
                         )
                     })
@@ -552,6 +598,10 @@ pub struct QuestChoice {
     pub inside: bool,
     /// Started by an item dropped inside: taken on the run.
     pub started_inside: bool,
+    /// Items a boss its work is done on is summoned with that nobody has, got before the run
+    /// ([`sim::Step::Fetch`]): Gahz'rilla's Mallet of Zul'Farrak.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summons: Vec<ItemId>,
 }
 
 impl QuestChoice {
@@ -589,12 +639,14 @@ pub fn choices(
     let world = simulator.world();
     let data = world.data;
     let none = BTreeSet::new();
+    let no_fetch = BTreeSet::new();
     let view = View {
         simulator,
         state,
         skip,
         dropped: &none,
         no_run: false,
+        no_fetch: &no_fetch,
         elsewhere: &none,
     };
     blocks(simulator, plans, &BTreeSet::new(), state)
@@ -637,8 +689,23 @@ pub fn choices(
                         xp: 0,
                         inside: block.inside.contains(&id),
                         started_inside: block.starts.contains(&id),
+                        summons: Vec::new(),
                     };
                     choice.xp = choice.all().map(xp_of).sum();
+                    choice.summons = choice
+                        .all()
+                        .filter_map(|id| data.quest(id))
+                        .flat_map(|quest| &quest.objectives)
+                        .filter(|objective| world.done_inside(dungeon, objective))
+                        .filter_map(|objective| world.summoned(dungeon, objective))
+                        .map(|summon| summon.item)
+                        .filter(|item| !view.held(*item))
+                        .fold(Vec::new(), |mut items, item| {
+                            if !items.contains(&item) {
+                                items.push(item);
+                            }
+                            items
+                        });
                     choice
                 })
                 .collect::<Vec<_>>();
@@ -706,7 +773,8 @@ impl Spent {
     }
 }
 
-/// What a planned route spent on a dungeon ([`times`]).
+/// What a planned route spent on a dungeon ([`times`]). Getting a boss's summoning item
+/// ([`Step::Fetch`]) counts for the quests that need the boss, as their chains' steps do.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DungeonTimes {
     pub dungeon: DungeonId,
@@ -728,9 +796,18 @@ pub fn times(reports: &[StepReport], choices: &DungeonChoices) -> DungeonTimes {
         Step::Accept(id) | Step::Complete(id) | Step::TurnIn(id) => Some(*id),
         _ => None,
     };
+    let fetched = |step: &Step| match step.inner() {
+        Step::Fetch(item) => Some(*item),
+        _ => None,
+    };
     let mut run = None;
     let mut total = Spent::default();
     let ours: BTreeSet<QuestId> = choices.quests.iter().flat_map(QuestChoice::all).collect();
+    let summons: BTreeSet<ItemId> = choices
+        .quests
+        .iter()
+        .flat_map(|choice| choice.summons.iter().copied())
+        .collect();
     for report in reports {
         if *report.step.inner() == Step::Dungeon(choices.dungeon) {
             // All of it: what is killed on the way in is mostly for its quests too (the
@@ -742,7 +819,9 @@ pub fn times(reports: &[StepReport], choices: &DungeonChoices) -> DungeonTimes {
             run = Some(spent);
             total.seconds += spent.seconds;
             total.xp += spent.xp;
-        } else if quest_of(&report.step).is_some_and(|id| ours.contains(&id)) {
+        } else if quest_of(&report.step).is_some_and(|id| ours.contains(&id))
+            || fetched(&report.step).is_some_and(|item| summons.contains(&item))
+        {
             total.add(report);
         }
     }
@@ -758,7 +837,9 @@ pub fn times(reports: &[StepReport], choices: &DungeonChoices) -> DungeonTimes {
             let chain: BTreeSet<QuestId> = choice.all().collect();
             let mut spent = Spent::default();
             for report in reports {
-                if quest_of(&report.step).is_some_and(|id| chain.contains(&id)) {
+                if quest_of(&report.step).is_some_and(|id| chain.contains(&id))
+                    || fetched(&report.step).is_some_and(|item| choice.summons.contains(&item))
+                {
                     spent.add(report);
                 }
             }

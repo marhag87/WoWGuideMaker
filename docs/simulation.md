@@ -94,7 +94,7 @@ struct State {
     position: Position,         // the group stays together
     cleared: Vec<Cleared>,      // spawns killed (on the way or at a camp), until they respawn
     members: Vec<MemberState>,  // one per character, the main first
-    away: Option<Away>,         // a character off alone (Step::Alone) until everyone hearths
+    away: Option<Away>,         // a character off alone (Step::Alone) until it's back or everyone hearths
 }
 
 struct MemberState {
@@ -133,8 +133,9 @@ see `routes/`.
 | `Abandon(q)` | Drops the quest from the log; it can be accepted again |
 | `Train(npc)` | Travels to a class trainer for the character's class and faction, trains (`train_seconds`) |
 | `FlightPath(npc)` | Travels to a flight master and learns its flight point (`accept_seconds`) |
-| `Alone(character, step)` | That character does the step by itself, the others waiting; it stays away (`State::away`) until everyone hearths, and nothing else goes on meanwhile |
-| `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless a plan file sets it, the same for every dungeon), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level. Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. Quests started by an item dropped inside (The Glowing Shard, from Mutanus) are taken, by everyone who can. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
+| `Alone(character, step)` | That character does the step by itself, the others waiting; it stays away (`State::away`) until a step of its own ends within 5 yards of where they wait (`REJOIN_YARDS`; the report's `rejoined`) or everyone hearths, and nothing else goes on meanwhile |
+| `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless a plan file sets it, the same for every dungeon), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level. Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. Quests started by an item dropped inside (The Glowing Shard, from Mutanus) are taken, by everyone who can. A boss summoned with an item (`model::Summon`, Gahz'rilla) comes only when someone has the item: its objectives are left otherwise. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
+| `Fetch(item)` | Gets the item a dungeon's boss is summoned with: kills for what it is made from (the Sacred Mallet, from Qiaga the Keeper), goes where it is made (the Altar of Zul) and makes it (`interact_seconds`). The main keeps it; the whole group takes part. Whoever has what it is made from already (the snapshot's bags) makes it with no kill and keeps it; the report's `from_bags` names it, and the guide says "from your bags". Fails with `Held` when someone has one already, and `SummonsNothing` for an item no boss is summoned with |
 | `Grind(npc, level)` | Kills the mob at its camps until everyone is at the level, as a kill objective does (camp by camp, waiting for respawns, rested XP, XP shared by level, credit for quests in the log), in rounds worked out from the XP still to go. Nothing to do when everyone is there already; `NoXp` when the mob gives someone no XP. `Simulator::grind_candidates` lists the mobs to grind at from here, quickest first: hostile normal mobs from one above gray to one above the lowest character, in camps of 3 or more on this map |
 
 `Accept` checks, in this order:
@@ -242,6 +243,14 @@ objectives are already done.
   spawns, over their chances; the kills are shared between the kinds by their spawns up, the
   most numerous first, and each is reported as hunted, so the guide lists them all. Each dropper
   is still costed on its own camps, and the cheapest wins.
+- **Not far above the group:** a drop is farmed only from kinds whose top level is at most
+  `FARM_LEVELS_ABOVE` (2: yellow) above the group's lowest character, or no higher than its
+  easiest dropper when that one is higher: such droppers aren't costed, and they are left out
+  of other droppers' camps (`DropCamps::keeping`). Kill time grows only 15% a level above, so
+  before this a level 30 pair was sent among level 34-35 Sparkleshell Snappers for Hardened
+  Tortoise Shells that the 30-31 Sparkleshell Tortoises drop as often (the player: "I'm being
+  told to kill mobs in a camp that has 34-35 when I'm 30"). When nothing within the limit can
+  be reached, any kind is.
 - **Expected amounts can be fractional,** e.g. 1.03 kills for a 97% drop. Time, XP and credit
   all use the fraction. Once its expected work is done, the objective counts as complete.
 
@@ -287,7 +296,7 @@ measured flights.
 |---|---|
 | Run speed, mount bonus, winding | 7 yd/s, +60% at level 40, ×1.3 |
 | Flight speed, overhead | 29.7 yd/s (measured), 15 s |
-| Teleport, portal | 25 s, 30 s, from anywhere (travel spells the group can use; see groups.md) |
+| Teleport, portal | 25 s, 30 s, from anywhere but the zone it lands in (travel spells the group can use; see groups.md) |
 | In-world portal, NPC teleport | 1 s |
 | Transport wait, crossing, speed | 150 s, 90 s between maps, 20 yd/s |
 | Accept, turn-in, buy, interact | 4 s, 4 s, 8 s, 3 s |

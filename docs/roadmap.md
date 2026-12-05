@@ -104,7 +104,8 @@
    - ✅ Hosted for testers on Cloudflare R2 (`wgm release`, `wgm upload`): files named by
      their content, "New version: reload", "Get the addon", Copy report (`wgm report`); see
      [distribution.md](distribution.md).
-   - ⏳ Shareable settings URLs.
+   - ✅ Shared guides: a link (or its text file) that replays the route in another browser,
+     the same guide, map and steps, without planning; see `crates/web/README.md`.
 8. **Pathfinding.** Mostly done, quirks sorted out as play finds them; see
    [pathfinding.md](pathfinding.md). Navigation data built from the client's own terrain,
    water and buildings (read locally, never committed), with hand-made touch-ups and logged

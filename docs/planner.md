@@ -60,7 +60,8 @@ A trip for a new quest has to beat the same threshold as picking it up. The ques
 took on are seen through, whatever the trip is worth, so a guide never has a quest taken and
 then left. **Quests found in the log** when planning began are different: they come from
 the character's snapshot (`ActiveQuest::found`), and nothing ever judged them. A trip for one
-of them has to beat the threshold too (class quests always count as worth it). Below it,
+of them has to beat the threshold too (class quests always count as worth it, breadcrumbs
+only once what they open is in reach: see [Class quests](#class-quests)). Below it,
 they wait until the route passes by. A plan in segments, or a split group's plan from its
 meeting, carries the quests it took on unmarked, so they stay seen through.
 
@@ -232,6 +233,14 @@ doing, for the abilities they teach rather than their XP: a druid's bear form ch
 XP for a trip to Moonglade. RestedXP's guides do them too. It costs the Night Elf Priest 1-10
 eleven minutes (two more quests), and starts the bear form chain in the Tauren Druid and Orc
 Rogue's 6-12. Off, class quests are judged on XP like any other.
+
+A breadcrumb, a class quest with nothing to do and no item to give, is worth what it opens:
+always worth doing only once one of the quests it opens (`World::follow_ups`) is within the
+level window of someone of its class. Until then it is judged on its XP. Journey to the
+Marsh, from a mage's trainer at 30, only sends the mage to Dustwallow Marsh for the level 38
+to 40 Mage's Wand quests. An Undead Paladin and Mage at 31 were sent there for its 285 XP
+(the player: "is that really worth it? Just to hand in a breadcrumb?"); it now waits until
+the route passes Tabetha or the wand's quests are in reach.
 
 ### Class training
 
@@ -505,6 +514,10 @@ snapshot.
   own (a druid's Moonglade, a mage's cities) does what it has there first, alone, and hearths
   with the others; with such errands waiting, the group hearths even when that costs the next
   step up to a minute. See [groups.md](groups.md#going-alone-before-a-hearth).
+- **Errands alone:** a step only one character takes part in, some way off, is done by it
+  alone when its own way there and back beats everyone going and coming back: a mage
+  teleports to Orgrimmar for its class quest and flies back. See
+  [groups.md](groups.md#errands-alone).
 - **Setting it** (`Planner::hub_innkeepers`): at an inn where at least `bind_hub_quests` (2)
   unfinished quests in the log are turned in (within 150 yards), when it isn't set within 300
   yards already and more of them are turned in there than where it's set: a hub the route
@@ -577,7 +590,17 @@ the way. The block (`planner::dungeon`) takes over once the level is reached:
    even those that can be (the Deviate creatures of the outer cave): the run does them. Others
    are done when near (Mad Magglish is in the outer cave). A quest whose chain goes through the
    run itself waits for it (In Nightmares).
-2. **The run** (`Step::Dungeon`), at the entrance: the plan's minutes at a dungeon
+2. **A summoning item** (`Step::Fetch`), when a quest in the log has work on a boss called up
+   with an item (`model::Summon`) and nobody has one: Gahz'rilla's Mallet of Zul'Farrak, from
+   the Sacred Mallet Qiaga the Keeper drops in Jintha'Alor, used at the Altar of Zul (the
+   player: "you need it to summon Gahz'rilla"). The group goes for it right before the run; the
+   main keeps it, as one is enough and the summoning doesn't use it up ("Only one person in the
+   party needs to have it. And you keep it after use"). Without one, the run doesn't do the
+   boss's work, and isn't run again for it. On the page, the quest's row says "needs the Mallet
+   of Zul'Farrak", and its time is the quest's. A character that has one already, in the bags or
+   the bank (the snapshot's), isn't sent: the row's hint goes, and no Fetch is planned. One
+   that has the Sacred Mallet makes it with no kill.
+3. **The run** (`Step::Dungeon`), at the entrance: the plan's minutes at a dungeon
    (`Settings::dungeon_runs`, an hour unless a plan file sets it; the web page doesn't ask:
    "If the exp you get differs from the plan we can just replan. The exp you get for a dungeon
    is low enough to be noise"), and the kills of a full clear. The guide says "Find a group of
@@ -592,7 +615,7 @@ the way. The block (`planner::dungeon`) takes over once the level is reached:
    only while something in the log still has objectives inside. The quests the run's drops start
    are taken on it (The Glowing Shard). A dungeon with no quest for the group runs at the
    lowest level of the group finder's.
-3. **After it:** everything of the dungeon's in the log is finished and handed in, and the
+4. **After it:** everything of the dungeon's in the log is finished and handed in, and the
    quests that follow straight on from its quests are taken and done too (In Nightmares, after
    The Glowing Shard, a Barrens quest).
 
@@ -716,7 +739,7 @@ log, and the camps as work areas and targets for guides. The kills come in round
 from the XP still to go, as XP per kill falls with each level. A grind with nothing to do (the
 group is at the level) takes no time; one at a mob that gives someone no XP fails (`NoXp`).
 The improvement pass may move it; grinds that moves leave with nothing to do are dropped
-(`improve::drop_idle_grinds`).
+(`improve::drop_idle_steps`).
 
 **Guides.**
 

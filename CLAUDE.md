@@ -99,8 +99,9 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   is read from the `Questie` addon next to QuestieDB (`--questie-addon` for another). Hand-made
   enclosures (mesas), travel spells (teleports, portals), in-world portals (Rut'theran's up to
   Darnassus; Sanath Lim-yo's teleport up Xylem's tower), which faction may take each boat,
-  zeppelin and airship, and dungeon runs (the kills of a full clear, and the wings of Scarlet
-  Monastery, Dire Maul, Blackrock Spire and Stratholme) come from
+  zeppelin and airship, and dungeon runs (the kills of a full clear, the wings of Scarlet
+  Monastery, Dire Maul, Blackrock Spire and Stratholme, and bosses summoned with an item:
+  Gahz'rilla's mallet) come from
   `data/forever/enclosures.ron`, `travel_spells.ron`, `portals.ron`,
   `transport_factions.ron` and `dungeons.ron` by default, objective counts (seen in game, or
   Wowhead's) from `objective_counts.ron`, quests kept out by hand from `hidden_quests.ron`,

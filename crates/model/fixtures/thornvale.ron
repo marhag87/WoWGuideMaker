@@ -508,6 +508,31 @@
             objectives: [Collect(item: 90323, count: (value: 1, source: Fixture))],
             needs: [90322],
         ),
+        (
+            // A class breadcrumb: nothing to do, no reward, it only opens a quest far above
+            // its own level (Journey to the Marsh, a mage's to the Mage's Wand quests).
+            id: 90042,
+            name: "Summons to Highport",
+            level: 12,
+            min_level: 10,
+            xp: (value: 60, source: Fixture),
+            starts: [Npc(90106)],
+            ends: [Npc(90110)],
+            requirements: (classes: [Mage]),
+        ),
+        (
+            id: 90043,
+            name: "The Tidecaller's Focus",
+            level: 14,
+            min_level: 10,
+            xp: (value: 900, source: Fixture),
+            starts: [Npc(90110)],
+            ends: [Npc(90110)],
+            objectives: [Talk(npc: 90107)],
+            requirements: (classes: [Mage]),
+            prerequisites: (any_of: [90042]),
+            rewards: (items: [90311]),
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -889,6 +914,17 @@
             name: "Font Water",
             sources: [Object(object: 90206, chance: (value: (chance: 1.0), source: Fixture))],
         ),
+        // Crypt Lord Vexx is summoned with the Barrow Horn, like Gahz'rilla with the Mallet of
+        // Zul'Farrak: made at the Old Cairn from the Cracked Horn Gruk the Breaker drops.
+        (
+            id: 90324,
+            name: "Barrow Horn",
+        ),
+        (
+            id: 90325,
+            name: "Cracked Horn",
+            sources: [Drop(npc: 90126, chance: (value: (chance: 1.0), source: Fixture))],
+        ),
     ],
     taxi_nodes: [
         (
@@ -998,6 +1034,14 @@
                 mob_levels: (min: 7, max: 9),
                 source: Fixture,
             )),
+            summons: [(
+                npc: 90132,
+                item: 90324,
+                from: 90325,
+                at: (map: 0, x: 130.0, y: 180.0),
+                place: "the Old Cairn",
+                source: Fixture,
+            )],
         ),
     ],
 )

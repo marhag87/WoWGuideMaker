@@ -37,9 +37,11 @@ use web::planning::Request;
 use web::planning::Response;
 use web::planning::default_target;
 use web::planning::load_dataset;
+use web::share::Shared;
 use web_sys::HtmlElement;
 use web_sys::HtmlImageElement;
 use web_sys::HtmlInputElement;
+use web_sys::HtmlTextAreaElement;
 use yew::prelude::*;
 
 /// A guide's Steps & map is built this long after the guide shows: hidden, ready for when it is
@@ -103,6 +105,50 @@ fn main() {
     yew::Renderer::<App>::new().render();
 }
 
+/// The part of the page's address after `#`, when there is one.
+fn fragment() -> Option<String> {
+    gloo::utils::window()
+        .location()
+        .hash()
+        .ok()
+        .filter(|hash| !hash.is_empty())
+}
+
+/// The page's address without its fragment: a shared guide's link, once handled, so that
+/// reloading the page doesn't open it again.
+fn forget_link() {
+    if fragment().is_none() {
+        return;
+    }
+    let window = gloo::utils::window();
+    let location = window.location();
+    let address = format!(
+        "{}{}",
+        location.pathname().unwrap_or_default(),
+        location.search().unwrap_or_default()
+    );
+    if let Ok(history) = window.history() {
+        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&address));
+    }
+}
+
+/// A shared guide to open: the code found in a link or a text file, and what it holds.
+type Opening = Rc<(String, Shared)>;
+
+/// The shared guide in some text (a link, a text file's contents), or why there is none.
+fn read_share(text: &str) -> Result<Opening, String> {
+    let code = web::share::find(text).ok_or("no shared guide's link in it")?;
+    let shared = Shared::decode(&code).map_err(|error| error.to_string())?;
+    Ok(Rc::new((code, shared)))
+}
+
+/// A pasted character as the page keeps one from a shared guide.
+fn shared_character(snapshot: Option<&model::Snapshot>) -> Character {
+    snapshot.map_or(Character::None, |snapshot| {
+        Character::read(&exchange::snapshot::to_shared_string(snapshot))
+    })
+}
+
 /// The page's tabs: the settings, the guide planned, and its steps and map.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -163,7 +209,14 @@ fn app() -> Html {
     // The tab shown. A plan from the Plan button opens the Guide; one after skipping a quest
     // (from the steps) stays where it is.
     let view = use_state(|| View::Settings);
-    let open_guide = use_mut_ref(|| false);
+    // The tab to open when the answer comes: the Guide for a plan, Steps & map for a shared
+    // guide; none for a re-plan after a Skip.
+    let open_view = use_mut_ref(|| None::<View>);
+    // A shared guide: waiting for the player's yes, as it would take the place of their own;
+    // whose steps it opens on; and what went wrong opening one (and whether it can be planned
+    // here instead).
+    let pending_share = use_state(|| None::<Opening>);
+    let share_problem = use_state(|| None::<(String, bool)>);
     // The step last picked in Steps & map, to come back to.
     let last_step = {
         let step = restored.step;
@@ -248,7 +301,8 @@ fn app() -> Html {
         let planning = planning.clone();
         let failure = failure.clone();
         let view = view.clone();
-        let open_guide = open_guide.clone();
+        let open_view = open_view.clone();
+        let share_problem = share_problem.clone();
         let progress = progress.clone();
         let requested = requested.clone();
         let choices = choices.clone();
@@ -277,13 +331,25 @@ fn app() -> Html {
                         copied.set(Rc::new(BTreeSet::new()));
                         planning.set(false);
                         progress.set(None);
-                        if std::mem::take(&mut *open_guide.borrow_mut()) {
-                            view.set(View::Guide);
+                        share_problem.set(None);
+                        if let Some(to) = open_view.borrow_mut().take() {
+                            view.set(to);
                         }
                     }
                     Response::Choices { number, dungeons } => {
                         if number == *choices_requested.borrow() {
                             choices.set(Some(Rc::new(dungeons)));
+                        }
+                    }
+                    Response::NotReplayed { number, error } => {
+                        if number == *requested.borrow() {
+                            planning.set(false);
+                            progress.set(None);
+                            open_view.borrow_mut().take();
+                            share_problem.set(Some((
+                                format!("Couldn't open the shared guide here: {error}"),
+                                true,
+                            )));
                         }
                     }
                     Response::Failed(error) => {
@@ -359,6 +425,7 @@ fn app() -> Html {
                     others: Vec::new(),
                     dataset: dataset_address(),
                     ask: Ask::Prepare,
+                    share: None,
                 });
             }
             || ()
@@ -423,6 +490,7 @@ fn app() -> Html {
                     others: companions.iter().map(Character::snapshot).collect(),
                     dataset: dataset_address(),
                     ask: Ask::Choices,
+                    share: None,
                 });
             }
             || ()
@@ -526,23 +594,261 @@ fn app() -> Html {
                 others,
                 dataset: dataset_address(),
                 ask: Ask::Plan,
+                share: None,
             });
         })
     };
     let on_plan = {
         let form = form.clone();
         let run = run.clone();
-        let open_guide = open_guide.clone();
+        let open_view = open_view.clone();
         let last_step = last_step.clone();
+        let share_problem = share_problem.clone();
         Callback::from(move |_: MouseEvent| {
             // A new plan opens the Guide and starts its steps from the first; a re-plan after a
             // Skip stays on the step it was at.
-            *open_guide.borrow_mut() = true;
+            *open_view.borrow_mut() = Some(View::Guide);
+            share_problem.set(None);
             *last_step.borrow_mut() = 1;
             kept::save_step(1);
             run.emit((*form).clone());
         })
     };
+    // Open a shared guide (`web::share`): its settings and characters take the place of the
+    // page's, and the worker replays its route, nothing planned, then Steps & map opens on
+    // everyone's steps.
+    let open_shared = {
+        let form = form.clone();
+        let target_edited = target_edited.clone();
+        let character = character.clone();
+        let companions = companions.clone();
+        let pasting = pasting.clone();
+        let copied = copied.clone();
+        let old = old.clone();
+        let last_step = last_step.clone();
+        let pending_share = pending_share.clone();
+        let share_problem = share_problem.clone();
+        let open_view = open_view.clone();
+        let output = output.clone();
+        let planning = planning.clone();
+        let progress = progress.clone();
+        let requested = requested.clone();
+        let worker = worker.clone();
+        Callback::from(move |opening: Opening| {
+            let (code, shared) = &*opening;
+            let mut next = shared.form.clone();
+            next.improve = !quick();
+            kept::save_skips(&next.skip);
+            *target_edited.borrow_mut() = true;
+            let pasted = |index: usize| shared.pasted.get(index).and_then(Option::as_ref);
+            character.set(shared_character(pasted(0)));
+            companions.set(
+                (0..next.others.len())
+                    .map(|index| shared_character(pasted(index + 1)))
+                    .collect(),
+            );
+            pasting.dispatch(Paste::CloseAll);
+            copied.set(Rc::new(BTreeSet::new()));
+            old.set(None);
+            pending_share.set(None);
+            share_problem.set(None);
+            *last_step.borrow_mut() = 1;
+            kept::save_step(1);
+            *open_view.borrow_mut() = Some(View::Steps);
+            planning.set(true);
+            progress.set(None);
+            let shown = output.as_ref().map_or(0, |previous| previous.number);
+            let number = (*requested.borrow()).max(shown) + 1;
+            *requested.borrow_mut() = number;
+            let bridge: std::cell::Ref<'_, WorkerBridge<PlanWorker>> = worker.borrow();
+            bridge.send(Request {
+                number,
+                form: next.clone(),
+                character: None,
+                others: Vec::new(),
+                dataset: dataset_address(),
+                ask: Ask::Replay,
+                share: Some(code.clone()),
+            });
+            form.set(next);
+            forget_link();
+        })
+    };
+    // A shared guide's link, as the page opens or pasted into its address bar: opened at once
+    // when the page holds nothing of the player's own (or holds this guide), else asked first.
+    let arrive = {
+        let output = output.clone();
+        let own = !matches!(*character, Character::None)
+            || companions
+                .iter()
+                .any(|other| !matches!(other, Character::None));
+        let pending_share = pending_share.clone();
+        let share_problem = share_problem.clone();
+        let open_shared = open_shared.clone();
+        Callback::from(move |fragment: String| {
+            if web::share::find(&fragment).is_none() {
+                return;
+            }
+            match read_share(&fragment) {
+                Err(error) => {
+                    share_problem.set(Some((
+                        format!("Couldn't open the shared guide: {error}"),
+                        false,
+                    )));
+                    forget_link();
+                }
+                Ok(opening) => {
+                    let same = output
+                        .as_ref()
+                        .is_some_and(|guide| guide.share == opening.0);
+                    if (own || output.is_some()) && !same {
+                        pending_share.set(Some(opening));
+                    } else {
+                        open_shared.emit(opening);
+                    }
+                }
+            }
+        })
+    };
+    // The newest, for the listeners made once.
+    let arrive_now = use_mut_ref(|| None::<Callback<String>>);
+    *arrive_now.borrow_mut() = Some(arrive);
+    // Once the kept guide has been looked for (it may be the player's own to keep).
+    {
+        let arrive_now = arrive_now.clone();
+        use_effect_with(*looked, move |&looked| {
+            if looked
+                && let Some(fragment) = fragment()
+                && let Some(arrive) = arrive_now.borrow().clone()
+            {
+                arrive.emit(fragment);
+            }
+            || ()
+        });
+    }
+    {
+        let arrive_now = arrive_now.clone();
+        use_effect_with((), move |_| {
+            let listener =
+                gloo::events::EventListener::new(&gloo::utils::window(), "hashchange", move |_| {
+                    if let Some(fragment) = fragment()
+                        && let Some(arrive) = arrive_now.borrow().clone()
+                    {
+                        arrive.emit(fragment);
+                    }
+                });
+            move || drop(listener)
+        });
+    }
+    let open_pending = {
+        let pending_share = pending_share.clone();
+        let open_shared = open_shared.clone();
+        Callback::from(move |_: MouseEvent| {
+            if let Some(opening) = (*pending_share).clone() {
+                open_shared.emit(opening);
+            }
+        })
+    };
+    let keep_mine = {
+        let pending_share = pending_share.clone();
+        Callback::from(move |_: MouseEvent| {
+            pending_share.set(None);
+            forget_link();
+        })
+    };
+    let dismiss_problem = {
+        let share_problem = share_problem.clone();
+        Callback::from(move |_: MouseEvent| share_problem.set(None))
+    };
+    // Open shared, in the header: a link pasted, or the text file picked.
+    let open_box = use_state(|| false);
+    let open_text = use_state(String::new);
+    let open_error = use_state(|| None::<String>);
+    let submit_share = {
+        let open_box = open_box.clone();
+        let open_text = open_text.clone();
+        let open_error = open_error.clone();
+        let open_shared = open_shared.clone();
+        Callback::from(move |text: String| match read_share(&text) {
+            Ok(opening) => {
+                open_box.set(false);
+                open_text.set(String::new());
+                open_error.set(None);
+                open_shared.emit(opening);
+            }
+            Err(error) => open_error.set(Some(format!("Couldn't open the shared guide: {error}"))),
+        })
+    };
+    let toggle_open_box = {
+        let open_box = open_box.clone();
+        let open_error = open_error.clone();
+        Callback::from(move |_: MouseEvent| {
+            open_error.set(None);
+            open_box.set(!*open_box);
+        })
+    };
+    let close_open_box = {
+        let open_box = open_box.clone();
+        Callback::from(move |_: MouseEvent| open_box.set(false))
+    };
+    let open_box_keys = {
+        let open_box = open_box.clone();
+        Callback::from(move |event: KeyboardEvent| {
+            if event.key() == "Escape" {
+                open_box.set(false);
+            }
+        })
+    };
+    let on_open_text = {
+        let open_text = open_text.clone();
+        Callback::from(move |event: InputEvent| {
+            if let Some(area) = event.target_dyn_into::<HtmlTextAreaElement>() {
+                open_text.set(area.value());
+            }
+        })
+    };
+    let open_pasted = {
+        let open_text = open_text.clone();
+        let submit_share = submit_share.clone();
+        Callback::from(move |_: MouseEvent| submit_share.emit((*open_text).clone()))
+    };
+    let on_share_file = {
+        let open_text = open_text.clone();
+        let submit_share = submit_share.clone();
+        Callback::from(move |event: Event| {
+            let Some(input) = event.target_dyn_into::<HtmlInputElement>() else {
+                return;
+            };
+            let Some(file) = input.files().and_then(|files| files.get(0)) else {
+                return;
+            };
+            // The same file can be picked again.
+            input.set_value("");
+            let open_text = open_text.clone();
+            let submit_share = submit_share.clone();
+            yew::platform::spawn_local(async move {
+                let text = wasm_bindgen_futures::JsFuture::from(file.text())
+                    .await
+                    .ok()
+                    .and_then(|text| text.as_string())
+                    .unwrap_or_default();
+                open_text.set(text.clone());
+                submit_share.emit(text);
+            });
+        })
+    };
+    // The box takes the keyboard as it opens.
+    let open_area = use_node_ref();
+    {
+        let open_area = open_area.clone();
+        use_effect_with(*open_box, move |&open| {
+            if open && let Some(area) = open_area.cast::<HtmlElement>() {
+                let _ = area.focus();
+            }
+            || ()
+        });
+    }
+
     // Skip a quest, or take it back, without planning: that waits for Plan, and the Plan tab
     // counts what waits. From the Skipped quests panel, a dungeon's quests, or a step's Skip
     // button (the player: "When you press skip on the map view, there is no indication that a
@@ -632,6 +938,8 @@ fn app() -> Html {
         let planning = planning.clone();
         let progress = progress.clone();
         let failure = failure.clone();
+        let pending_share = pending_share.clone();
+        let share_problem = share_problem.clone();
         let confirm_reset = confirm_reset.clone();
         Callback::from(move |_: MouseEvent| {
             kept::forget();
@@ -650,6 +958,8 @@ fn app() -> Html {
             view.set(View::Settings);
             *last_step.borrow_mut() = 1;
             *steps_built.borrow_mut() = None;
+            pending_share.set(None);
+            share_problem.set(None);
             confirm_reset.set(false);
         })
     };
@@ -794,7 +1104,7 @@ fn app() -> Html {
     let waiting_note = plan_note.clone().unwrap_or_default();
 
     html! {
-        <main class={classes!(old.is_some().then_some("noticed"))}
+        <main class={classes!((old.is_some() || pending_share.is_some() || share_problem.is_some()).then_some("noticed"))}
             data-plan={planned.to_string()} data-looked={looked.to_string()}>
             <header>
                 <h1>{ "WoWGuideMaker" }</h1>
@@ -824,6 +1134,11 @@ fn app() -> Html {
                             { "New version: reload" }
                         </button>
                     }
+                    <button type="button" class="quiet open-shared" onclick={toggle_open_box}
+                        aria-expanded={open_box.to_string()}
+                        title="Open a guide someone shared: its link, or the text file">
+                        { "Open shared" }
+                    </button>
                     <button type="button" class="quiet reset" onclick={toggle_reset}
                         aria-expanded={confirm_reset.to_string()}
                         title="Your characters, settings and guide are kept in this browser until you reset">
@@ -836,6 +1151,27 @@ fn app() -> Html {
                     { status }
                     { " · " }
                     <span class="version" title="The commit this page was built from">{ BUILD }</span>
+                    if *open_box {
+                        <span class="open-box" role="dialog" aria-label="Open shared" onkeydown={open_box_keys}>
+                            <strong>{ "Open a shared guide" }</strong>
+                            <textarea ref={open_area} rows="4" value={(*open_text).clone()}
+                                placeholder="Paste its link" oninput={on_open_text} />
+                            if let Some(error) = &*open_error {
+                                <span class="error small">{ error }</span>
+                            }
+                            <span class="muted">
+                                { "Its characters, settings and guide take the place of yours here." }
+                            </span>
+                            <span class="actions">
+                                <button type="button" class="open-now" onclick={open_pasted}>{ "Open" }</button>
+                                <label class="button quiet file" title="The text file a link too long for a message comes in">
+                                    { "Text file…" }
+                                    <input type="file" accept=".txt,text/plain" onchange={on_share_file} />
+                                </label>
+                                <button type="button" class="quiet" onclick={close_open_box}>{ "Cancel" }</button>
+                            </span>
+                        </span>
+                    }
                     if *confirm_reset {
                         <span class="reset-confirm" role="dialog" aria-label="Reset" onkeydown={reset_keys}>
                             <strong>{ "Start over?" }</strong>
@@ -851,8 +1187,40 @@ fn app() -> Html {
                     }
                 </p>
             </header>
-            if let Some(old) = &*old {
-                <div class="old-guide" role="status"
+            if let Some(opening) = &*pending_share {
+                <div class="notice shared-ask" role="dialog" aria-label="Open the shared guide">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M10 13a5 5 0 0 0 7.07 0l3-3a5 5 0 0 0-7.07-7.07l-1.5 1.5M14 11a5 5 0 0 0-7.07 0l-3 3a5 5 0 0 0 7.07 7.07l1.5-1.5" />
+                    </svg>
+                    <span title={opening.1.describe()}><strong>{ "Open the shared guide?" }</strong>
+                        <span class="muted">{ opening.1.describe() }</span></span>
+                    <span class="spacer" />
+                    <button type="button" class="open-now" onclick={open_pending}
+                        title="Its characters, settings and guide take the place of yours here">
+                        { "Open" }
+                    </button>
+                    <button type="button" class="quiet keep-mine" onclick={keep_mine}>{ "Keep mine" }</button>
+                </div>
+            } else if let Some((problem, plannable)) = &*share_problem {
+                <div class="notice share-problem" role="alert">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="12" cy="12" r="9" />
+                        <path d="M12 7v6M12 16.5v.5" />
+                    </svg>
+                    <span title={problem.clone()}>{ problem }</span>
+                    <span class="spacer" />
+                    if *plannable {
+                        <button type="button" class="plan-again" onclick={plan_again.clone()} disabled={!ready || busy}
+                            title="Plan it from the same characters and settings, with this version of the page">
+                            { if busy { "Planning…" } else { "Plan it here" } }
+                        </button>
+                    }
+                    <button type="button" class="quiet dismiss" onclick={dismiss_problem}>{ "Dismiss" }</button>
+                </div>
+            } else if let Some(old) = &*old {
+                <div class="notice old-guide" role="status"
                     title={old.readable.then_some("The page has been updated since this guide was planned. The guide still works in game; planning again uses the new version.")}>
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                         stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

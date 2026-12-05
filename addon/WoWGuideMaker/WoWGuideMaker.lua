@@ -4,9 +4,11 @@
 -- (`wgm replan`), and a small event log for calibrating predictions later:
 --   * a snapshot of the character, refreshed on /reload and logout: level, XP, rested XP,
 --     position, completed quests, the quest log with objective progress, hearthstone,
---     known flight points;
+--     known flight points, what the bags hold;
 --   * the hearthstone's position, recorded when you set it at an innkeeper;
 --   * known flight points, recorded when you open a flight map;
+--   * what the bank holds, recorded while it is open (or as the Syndicator addon kept it);
+--   * the flight points the OpenMap addon saw the character learn, by name, if it is there;
 --   * events with timestamps: quests accepted and turned in, level-ups.
 --
 -- The snapshot is refreshed every minute while playing and after turn-ins and level-ups.
@@ -207,6 +209,127 @@ local function questLog()
   return log
 end
 
+-- One slot's item and stack size; nil for an empty slot.
+local function slotItem(bag, slot)
+  if C_Container and C_Container.GetContainerItemInfo then
+    local info = C_Container.GetContainerItemInfo(bag, slot)
+    if info then
+      return info.itemID, info.stackCount
+    end
+    return nil
+  end
+  local _, count, _, _, _, _, _, _, _, id = GetContainerItemInfo(bag, slot)
+  return id, count
+end
+
+local function slotCount(bag)
+  local get = (C_Container and C_Container.GetContainerNumSlots) or GetContainerNumSlots
+  return get(bag) or 0
+end
+
+-- Counts by item id as `{ id, count }` pairs, by id.
+local function countPairs(counts)
+  local ids = {}
+  for id in pairs(counts) do
+    ids[#ids + 1] = id
+  end
+  table.sort(ids)
+  local list = {}
+  for _, id in ipairs(ids) do
+    list[#list + 1] = { id, counts[id] }
+  end
+  return list
+end
+
+-- What these bags hold, stacks of one item added up.
+local function itemsIn(bags)
+  local counts = {}
+  for _, bag in ipairs(bags) do
+    for slot = 1, slotCount(bag) do
+      local id, count = slotItem(bag, slot)
+      if id then
+        counts[id] = (counts[id] or 0) + (count or 1)
+      end
+    end
+  end
+  return countPairs(counts)
+end
+
+-- The backpack, the bags, and the keyring where the client has one: for a re-plan to know
+-- what the character has already (Gahz'rilla's Mallet of Zul'Farrak).
+local function carried()
+  local bags = {}
+  for bag = 0, NUM_BAG_SLOTS or 4 do
+    bags[#bags + 1] = bag
+  end
+  if KEYRING_CONTAINER then
+    bags[#bags + 1] = KEYRING_CONTAINER
+  end
+  return itemsIn(bags)
+end
+
+-- The bank and its bags. The game shows them only while the bank is open.
+local function banked()
+  local bags = { BANK_CONTAINER or -1 }
+  local first = (NUM_BAG_SLOTS or 4) + 1
+  for bag = first, first + (NUM_BANKBAGSLOTS or 6) - 1 do
+    bags[#bags + 1] = bag
+  end
+  return itemsIn(bags)
+end
+
+-- The bank as the Syndicator addon kept it for this character (it reads the bank whenever
+-- it is open, from before this addon was there too), when it has.
+local function syndicatorBank()
+  local api = type(Syndicator) == "table" and Syndicator.API
+  if not (api and api.GetCurrentCharacter and api.GetByCharacterFullName) then
+    return nil
+  end
+  local name = api.GetCurrentCharacter()
+  local data = name and api.GetByCharacterFullName(name)
+  if type(data) ~= "table" or type(data.bank) ~= "table" or not next(data.bank) then
+    return nil
+  end
+  local counts = {}
+  for _, bag in pairs(data.bank) do
+    if type(bag) == "table" then
+      for _, slot in pairs(bag) do
+        if type(slot) == "table" and slot.itemID then
+          counts[slot.itemID] = (counts[slot.itemID] or 0) + (slot.itemCount or 1)
+        end
+      end
+    end
+  end
+  return countPairs(counts)
+end
+
+-- The flight points the OpenMap addon saw this character learn at flight masters, by name
+-- (its own record, from before this addon was there too).
+local function openMapFlights()
+  local record = type(OpenMapCharDB) == "table" and OpenMapCharDB.worldmap
+  local learned = type(record) == "table" and record.flightsKnown
+  if type(learned) ~= "table" then
+    return nil
+  end
+  local names = {}
+  for name, known in pairs(learned) do
+    if known == true and type(name) == "string" then
+      names[#names + 1] = name
+    end
+  end
+  table.sort(names)
+  return names
+end
+
+local bankOpen = false
+
+-- While the bank is open: what it holds now, kept for the snapshots until the next visit.
+local function recordBank()
+  if bankOpen then
+    character().bank = banked()
+  end
+end
+
 local function hearthCooldown()
   local getCooldown = (C_Container and C_Container.GetItemCooldown) or GetItemCooldown
   local start, duration = getCooldown(HEARTHSTONE)
@@ -286,6 +409,9 @@ local function snapshot()
     completed = safe("completed", completedQuests),
     log = safe("log", questLog),
     flights = known,
+    flightNames = safe("flightNames", openMapFlights),
+    bags = safe("bags", carried),
+    bank = entry.bank or safe("bank", syndicatorBank),
     errors = errors,
   }
   -- At a real logout the client already reports XP 0, no completed quests and no position.
@@ -344,6 +470,10 @@ frame:RegisterEvent("QUEST_TURNED_IN")
 frame:RegisterEvent("PLAYER_LEVEL_UP")
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 frame:RegisterEvent("TIME_PLAYED_MSG")
+frame:RegisterEvent("BANKFRAME_OPENED")
+frame:RegisterEvent("BANKFRAME_CLOSED")
+frame:RegisterEvent("PLAYERBANKSLOTS_CHANGED")
+frame:RegisterEvent("BAG_UPDATE")
 frame:SetScript("OnEvent", function(_, event, ...)
   -- Never let a client API difference break the game's own handling of these events.
   local ok, err = pcall(function(...)
@@ -371,6 +501,16 @@ frame:SetScript("OnEvent", function(_, event, ...)
       end
     elseif event == "TAXIMAP_OPENED" then
       recordFlights()
+    elseif event == "BANKFRAME_OPENED" then
+      bankOpen = true
+      recordBank()
+    elseif event == "BANKFRAME_CLOSED" then
+      -- Not read now: the bank may already be out of reach, and an empty reading would hide
+      -- what is in it.
+      bankOpen = false
+    elseif event == "PLAYERBANKSLOTS_CHANGED" or event == "BAG_UPDATE" then
+      -- Something moved in or out of the bank while it is open.
+      recordBank()
     elseif event == "HEARTHSTONE_BOUND" then
       local entry = character()
       entry.bindPosition = worldPosition()
@@ -1445,7 +1585,10 @@ local function showWindow(mode)
     renderGuide()
     -- Flight paths are read when a flight master's map opens. Without them the guide walks,
     -- and sends you for flight paths you have.
-    if next(character().flights) == nil and (UnitLevel("player") or 0) >= FLIGHTS_EXPECTED_LEVEL then
+    -- (OpenMap's record of them counts too.)
+    local named = openMapFlights()
+    if next(character().flights) == nil and not (named and #named > 0)
+        and (UnitLevel("player") or 0) >= FLIGHTS_EXPECTED_LEVEL then
       say(GOLD, "No flight paths recorded yet",
         "Open a flight master's map, then copy your character again.")
     end
@@ -1465,8 +1608,8 @@ local function printStatus(current)
   for _ in pairs(character().flights) do
     flights = flights + 1
   end
-  print(("WoWGuideMaker: level %d, %d quests done, %d in the log, %d flight points known, hearth %s."):format(
-    current.level or 0, #(current.completed or {}), #(current.log or {}), flights,
+  print(("WoWGuideMaker: level %d, %d quests done, %d in the log, %d flight points known, %d kinds of items in the bags, hearth %s."):format(
+    current.level or 0, #(current.completed or {}), #(current.log or {}), flights, #(current.bags or {}),
     current.bindPosition and current.bind or ((current.bind or "?") .. " (set it again to record where)")))
   if not canEncode() then
     print("WoWGuideMaker: this client can't make copy strings; /reload and use the SavedVariables file.")

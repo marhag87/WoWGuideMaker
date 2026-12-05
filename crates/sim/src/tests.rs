@@ -8,6 +8,7 @@ use model::NpcId;
 use model::Position;
 use model::QuestId;
 use model::Race;
+use model::Snapshot;
 use testresult::TestResult;
 use travel::FlightAccess;
 
@@ -717,7 +718,6 @@ fn quests_needing_a_profession_are_never_taken() -> TestResult {
 
 #[test]
 fn a_snapshot_restores_progress_and_reports_differences() -> TestResult {
-    use model::Snapshot;
     use model::SnapshotObjective;
     use model::SnapshotQuest;
 
@@ -1443,45 +1443,53 @@ fn a_drop_is_farmed_from_every_kind_at_its_camp() -> TestResult {
     // Kobold Diggers work among the Kobold Laborers and carry candles as often: the candles
     // come from both, sooner than from the laborers alone (the player, of Satyr Horns: "they
     // drop from many different satyrs").
-    let candles = |with_diggers: bool| -> Result<(f32, Vec<NpcId>), Box<dyn std::error::Error>> {
-        let mut data = thornvale();
-        if with_diggers {
-            let laborer = data.npcs.get(&NpcId(90121)).ok_or("laborer")?.clone();
-            let digger = model::Npc {
-                id: NpcId(90199),
-                name: "Kobold Digger".to_owned(),
-                spawns: laborer
-                    .spawns
-                    .iter()
-                    .map(|spawn| Position::new(spawn.map, spawn.x + 10.0, spawn.y + 10.0))
-                    .collect(),
-                ..laborer
-            };
-            data.npcs.insert(digger.id, digger);
-            data.items
-                .get_mut(&model::ItemId(90304))
-                .ok_or("candle")?
-                .sources
-                .push(model::ItemSource::Drop {
-                    npc: NpcId(90199),
-                    chance: model::Sourced::new(
-                        model::DropChance::new(0.45, Some(2100)),
-                        model::Source::Fixture,
-                    ),
-                });
-        }
-        let world = World::new(&data);
-        let sim = simulator(&world, settings(ABBEY, 3));
-        let mut state = sim.start();
-        state.main_mut().completed.insert(q(90002));
-        sim.step(&mut state, &Step::Accept(q(90004)))?;
-        let report = sim.step(&mut state, &Step::Complete(q(90004)))?;
-        let hunted = report.hunted.iter().map(|(npc, _)| *npc).collect();
-        Ok((report.seconds, hunted))
-    };
-    let (alone, hunted) = candles(false)?;
+    // Diggers of these levels, when there are any.
+    let candles =
+        |diggers: Option<(u8, u8)>| -> Result<(f32, Vec<NpcId>), Box<dyn std::error::Error>> {
+            let mut data = thornvale();
+            if let Some((min, max)) = diggers {
+                let laborer = data.npcs.get(&NpcId(90121)).ok_or("laborer")?.clone();
+                let digger = model::Npc {
+                    id: NpcId(90199),
+                    name: "Kobold Digger".to_owned(),
+                    level: model::LevelRange { min, max },
+                    spawns: laborer
+                        .spawns
+                        .iter()
+                        .map(|spawn| Position::new(spawn.map, spawn.x + 10.0, spawn.y + 10.0))
+                        .collect(),
+                    ..laborer
+                };
+                data.npcs.insert(digger.id, digger);
+                data.items
+                    .get_mut(&model::ItemId(90304))
+                    .ok_or("candle")?
+                    .sources
+                    .push(model::ItemSource::Drop {
+                        npc: NpcId(90199),
+                        chance: model::Sourced::new(
+                            model::DropChance::new(0.45, Some(2100)),
+                            model::Source::Fixture,
+                        ),
+                    });
+            }
+            let world = World::new(&data);
+            let sim = simulator(&world, settings(ABBEY, 3));
+            let mut state = sim.start();
+            state.main_mut().completed.insert(q(90002));
+            sim.step(&mut state, &Step::Accept(q(90004)))?;
+            let report = sim.step(&mut state, &Step::Complete(q(90004)))?;
+            let hunted = report.hunted.iter().map(|(npc, _)| *npc).collect();
+            Ok((report.seconds, hunted))
+        };
+    let (alone, hunted) = candles(None)?;
     assert_eq!(hunted, [NpcId(90121)]);
-    let (both, hunted) = candles(true)?;
+    // Diggers far above the level 3 character (orange, 6 to 7) are left alone while the
+    // laborers drop candles too (the player, at 30 among level 34-35 Sparkleshell Snappers:
+    // "I'm being told to kill mobs in a camp that has 34-35 when I'm 30").
+    let (_, hunted) = candles(Some((6, 7)))?;
+    assert_eq!(hunted, [NpcId(90121)]);
+    let (both, hunted) = candles(Some((3, 4)))?;
     assert_eq!(
         hunted,
         [NpcId(90121), NpcId(90199)],
@@ -1865,6 +1873,22 @@ fn one_goes_off_alone_until_everyone_hearths() -> TestResult {
         ),
         Err(StepError::Apart(1))
     );
+    // Or it comes back by its own way, the boat from Highport, to where the warrior waits:
+    // they're together again.
+    let mut back = state.clone();
+    let report = sim.step(&mut back, &Step::Alone(1, Box::new(Step::GoTo(BROOKMERE))))?;
+    assert!(report.rejoined);
+    assert_eq!(back.away, None);
+    assert_eq!(back.position, BROOKMERE);
+    assert!(
+        report
+            .rides
+            .iter()
+            .all(|ride| !matches!(ride, Ride::Teleport { .. })),
+        "{:?}",
+        report.rides
+    );
+    sim.step(&mut back, &Step::GoTo(ABBEY))?;
     // The hearth brings everyone home. The warrior waits at the inn, so only the mage hearths
     // back and the warrior keeps its hearthstone (the player: "It was a split with the mage,
     // who should teleport and then hearth back"); the way back without it is the mage's.
@@ -1949,6 +1973,131 @@ fn a_dungeon_run_does_whats_inside_and_takes_the_quests_its_drops_start() -> Tes
         sim.step(&mut state, &step)?;
     }
     Ok(())
+}
+
+#[test]
+fn a_summoned_boss_needs_its_item_which_one_gets_and_keeps() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, pair(ABBEY, 7));
+    let crypt = model::DungeonId(9102);
+    let (horn, gruk) = (ItemId(90324), NpcId(90126));
+    let mut state = sim.start();
+    for step in [
+        Step::Accept(q(90029)),
+        Step::TurnIn(q(90029)),
+        Step::Accept(q(90034)),
+    ] {
+        sim.step(&mut state, &step)?;
+    }
+    // Without the Barrow Horn, Crypt Lord Vexx doesn't come: the run leaves him to do.
+    let mut without = state.clone();
+    let report = sim.step(&mut without, &Step::Dungeon(crypt))?;
+    assert!(report.done_inside.is_empty(), "{:?}", report.done_inside);
+    assert!(without.members.iter().all(|character| {
+        character
+            .active(q(90034))
+            .is_some_and(|active| active.progress[1] < 1.0)
+    }));
+    // Got first: Gruk the Breaker's Cracked Horn, made into it at the Old Cairn. The main
+    // keeps it.
+    let report = sim.step(&mut state, &Step::Fetch(horn))?;
+    assert_eq!(state.position, Position::new(MapId(0), 130.0, 180.0));
+    assert!(report.hunted.iter().any(|(npc, _)| *npc == gruk));
+    assert!(report.members.iter().all(|member| member.took_part));
+    assert!(state.main().held.contains(&horn));
+    assert!(!state.members[1].held.contains(&horn));
+    // One is enough: a second is refused, and neither the dungeon nor the run uses it up.
+    assert!(matches!(
+        sim.step(&mut state.clone(), &Step::Fetch(horn)),
+        Err(StepError::Held(item)) if item == horn
+    ));
+    let report = sim.step(&mut state, &Step::Dungeon(crypt))?;
+    assert_eq!(report.done_inside, [(q(90034), 1)]);
+    assert!(state.main().held.contains(&horn));
+    // An item that summons nothing.
+    let cracked = ItemId(90325);
+    assert!(matches!(
+        sim.step(&mut state, &Step::Fetch(cracked)),
+        Err(StepError::SummonsNothing(item)) if item == cracked
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_holds_what_its_bags_have_that_the_plan_counts_on() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, pair(ABBEY, 7));
+    let (horn, cracked, gruk) = (ItemId(90324), ItemId(90325), NpcId(90126));
+    let linen = ItemId(2589);
+    let character = |name: &str| Snapshot {
+        character: name.to_owned(),
+        level: 7,
+        xp_max: 4500,
+        position: Some(ABBEY),
+        ..Snapshot::default()
+    };
+    // The second character looted a Cracked Horn before: it makes the Barrow Horn at the Old
+    // Cairn, with no hunt for Gruk, and keeps it. Linen is nothing the plan counts on.
+    let main = character("Brannoc");
+    let other = Snapshot {
+        bags: [(cracked, 1), (linen, 20)].into(),
+        ..character("Ilsa")
+    };
+    let mut state = sim.restore_group(&[Some(&main), Some(&other)]).state;
+    assert!(state.members[0].held.is_empty());
+    assert_eq!(state.members[1].held, [cracked].into());
+    let report = sim.step(&mut state, &Step::Fetch(horn))?;
+    assert!(report.hunted.iter().all(|(npc, _)| *npc != gruk), "no hunt");
+    assert_eq!(report.from_bags, [cracked]);
+    assert_eq!(state.position, Position::new(MapId(0), 130.0, 180.0));
+    assert_eq!(state.members[1].held, [horn].into(), "the horn made of it");
+    assert!(state.members[0].held.is_empty());
+    // The horn itself in the main's bank: held, as the group has one, with a note to take it
+    // out. A Cracked Horn in the bank would count too; a quest's starter there wouldn't.
+    let banked = Snapshot {
+        bank: [(horn, 1)].into(),
+        ..character("Brannoc")
+    };
+    let restored = sim.restore_group(&[Some(&banked), None]);
+    assert_eq!(restored.state.main().held, [horn].into());
+    assert!(
+        restored
+            .notes
+            .iter()
+            .any(|note| note.contains("Barrow Horn is in the bank")),
+        "{:?}",
+        restored.notes
+    );
+    assert!(matches!(
+        sim.step(&mut restored.state.clone(), &Step::Fetch(horn)),
+        Err(StepError::Held(item)) if item == horn
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_pasted_character_is_read_with_openmaps_flight_points_and_the_items_that_count() {
+    let data = thornvale();
+    let world = World::new(&data);
+    let (horn, cracked, linen) = (ItemId(90324), ItemId(90325), ItemId(2589));
+    let pasted = Snapshot {
+        flights: [model::TaxiNodeId(902)].into(),
+        // OpenMap's record: by name. One no flight point has is left out.
+        flight_names: ["Brookmere".to_owned(), "Nowhere".to_owned()].into(),
+        bags: [(cracked, 1), (linen, 20)].into(),
+        bank: [(horn, 1), (linen, 40)].into(),
+        ..Snapshot::default()
+    };
+    let read = crate::resolved(&pasted, &world);
+    assert_eq!(
+        read.flights,
+        [model::TaxiNodeId(901), model::TaxiNodeId(902)].into()
+    );
+    assert!(read.flight_names.is_empty());
+    assert_eq!(read.bags, [(cracked, 1)].into(), "linen counts for nothing");
+    assert_eq!(read.bank, [(horn, 1)].into());
 }
 
 #[test]

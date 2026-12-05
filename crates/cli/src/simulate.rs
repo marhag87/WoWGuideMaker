@@ -142,5 +142,11 @@ pub fn describe(dataset: &Dataset, step: &Step) -> String {
                 .npc(*npc)
                 .map_or(npc.to_string(), |npc| npc.name.clone())
         ),
+        Step::Fetch(item) => format!(
+            "get {}",
+            dataset
+                .item(*item)
+                .map_or(item.to_string(), |item| item.name.clone())
+        ),
     }
 }

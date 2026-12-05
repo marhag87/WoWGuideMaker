@@ -45,7 +45,7 @@ NP-hard, so we use heuristics plus a fast simulator, not an exact solver.
 | Group | Kill speed, XP split and group bonus, cost of drop quests, whether elite quests are allowed. One character, copies of one, or a static group of different characters ([groups.md](groups.md)) |
 | Faction, race, starting zone | Starting state and which quests are available |
 | Class | Kill-speed profile, and which class quests are available |
-| Class quests | On by default: always worth doing, since their rewards aren't in the XP model. Valuing them by effect (gear in the kill-time model, skills by weight or deadline) is for later |
+| Class quests | On by default: always worth doing, since their rewards aren't in the XP model (a breadcrumb only once what it opens is in reach). Valuing them by effect (gear in the kill-time model, skills by weight or deadline) is for later |
 | Dungeons | The player picks them; each is run once, now or along the way, with its quests ([planner.md](planner.md#dungeons)) |
 | Professions | Not planned: little XP, done on the side. Quests that need one are left out |
 | Target level | When to stop (usually 60) |

@@ -812,15 +812,18 @@ main > header h1 {
   text-align: right;
 }
 
-/* Reset, and its question under it: what the page keeps in this browser, cleared. */
-.about button.reset {
+/* Reset, and its question under it: what the page keeps in this browser, cleared. Open
+   shared, before it, opens a box like it for a shared guide's link or text file. */
+.about button.reset,
+.about button.open-shared {
   margin-right: 8px;
   padding: 3px 8px;
   font-size: 0.85rem;
   white-space: nowrap;
 }
 
-.reset-confirm {
+.reset-confirm,
+.open-box {
   position: absolute;
   top: calc(100% + 10px);
   right: 0;
@@ -839,11 +842,13 @@ main > header h1 {
   text-align: left;
 }
 
-.reset-confirm strong {
+.reset-confirm strong,
+.open-box strong {
   font-size: 1rem;
 }
 
-.reset-confirm .actions {
+.reset-confirm .actions,
+.open-box .actions {
   display: flex;
   gap: 10px;
   padding-top: 4px;
@@ -857,8 +862,41 @@ main > header h1 {
   font-weight: 700;
 }
 
-.reset-confirm button.quiet {
+.reset-confirm button.quiet,
+.open-box button.quiet,
+.open-box button.open-now {
   padding: 7px 16px;
+}
+
+.open-box {
+  width: 380px;
+}
+
+.open-box textarea {
+  width: 100%;
+  font: inherit;
+  font-size: 0.85rem;
+  resize: vertical;
+  word-break: break-all;
+}
+
+/* The text file's picker, as a quiet button: the input itself hidden in it. */
+.open-box label.file {
+  display: inline-flex;
+  align-items: center;
+  padding: 7px 16px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.open-box label.file:hover {
+  border-color: var(--muted);
+}
+
+.open-box label.file input {
+  display: none;
 }
 
 /* A guide kept from an older version of the page (kept.rs): a notice under the header on
@@ -873,7 +911,7 @@ main.noticed {
   --notice-room: 54px;
 }
 
-main > .old-guide {
+main > .notice {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -887,18 +925,35 @@ main > .old-guide {
   border-radius: 10px;
 }
 
-.old-guide svg {
+.notice svg {
   flex: none;
   color: var(--accent);
 }
 
-.old-guide .muted {
+.notice .muted {
   margin-left: 8px;
 }
 
-.old-guide button.plan-again {
+/* One line: a long description or error is cut, whole as hover text. */
+.notice > span:not(.spacer) {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.notice button {
+  flex: none;
+}
+
+.notice button.plan-again,
+.notice button.open-now {
   padding: 5px 16px;
   font-weight: 700;
+}
+
+.share-problem svg {
+  color: var(--complete);
 }
 
 /* A tester's report, copied for the developer: quiet, ahead of the quest data's version. */
@@ -1358,6 +1413,7 @@ label.quest-choice.off {
 
 label.quest-choice .chain,
 label.quest-choice .follow-ups,
+label.quest-choice .summon,
 label.quest-choice .chain-warning {
   text-decoration: underline dotted;
   cursor: help;
@@ -1685,6 +1741,20 @@ button.copy.copied {
 
 .files {
   flex: 1 1 360px;
+}
+
+/* Share: the link (copy, text file) and how long it is. */
+.share {
+  flex: 1 1 360px;
+  gap: 10px;
+}
+
+.share button.copied {
+  color: var(--turnin);
+}
+
+.link-length.too-long {
+  color: var(--accent);
 }
 
 /* Steps & map: the window under the header, fixed, so the page never scrolls. The steps on

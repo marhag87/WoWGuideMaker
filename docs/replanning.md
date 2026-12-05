@@ -24,9 +24,13 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
 - **Addon** `addon/WoWGuideMaker`: a snapshot per character on `/reload`, every minute while
   you play, and after turn-ins and level-ups (everything in the table below; a reading at
   logout, where the game gives no XP or position, never replaces a good one), the
-  hearthstone's position when you set it, known flight points when you open a flight map, and
-  an event log of accepts, turn-ins, level-ups and binds, each with its time and /played. See
-  its README.
+  hearthstone's position when you set it, known flight points when you open a flight map, what
+  the bank holds while it is open, and an event log of accepts, turn-ins, level-ups and binds,
+  each with its time and /played. See its README.
+- **Other addons, when they are there:** OpenMap's record of the flight points a character
+  learned (by name: `flightNames`, which `sim::resolved` turns into ids against the dataset's
+  flight points, whose names come from OpenMap's own tables), and Syndicator's record of the
+  bank until this addon has seen it.
 - **Reading it:** `importer::snapshot::parse` reads the SavedVariables file into
   `model::Snapshot`, one per character.
 - **Restoring:** `Simulator::restore` turns a snapshot into a `State`. Quest log objectives
@@ -109,7 +113,9 @@ Questie uses all of them.
 | Level, XP, rested | `UnitLevel("player")`, `UnitXP`, `UnitXPMax`, `GetXPExhaustion()` |
 | Position | `C_Map.GetBestMapForUnit("player")`, `C_Map.GetPlayerMapPosition`, then `C_Map.GetWorldPosFromMapPos` for world yards |
 | Hearthstone | `GetBindLocation()` for the inn's name; the position is recorded when the hearthstone is set (`HEARTHSTONE_BOUND`), and a bind set before the addon gets a note on import; cooldown from `GetItemCooldown(6948)`. The simulator takes the innkeeper within 20 yards of that position as the bind, so a group's characters bound at one inn share it (docs/groups.md) |
-| Known flight points | Only visible at a flight master: record the node states on `TAXIMAP_OPENED`, per character (the dump addon already hooks this event) |
+| Known flight points | Only visible at a flight master: record the node states on `TAXIMAP_OPENED`, per character (the dump addon already hooks this event). OpenMap's per-character record (`OpenMapCharDB.worldmap.flightsKnown`, by name) is added when it is there |
+| Bags | Every slot of the backpack, the bags and the keyring (`C_Container.GetContainerItemInfo`, else `GetContainerItemInfo`): `{ id, count }` pairs, stacks added up |
+| Bank | Only readable while it is open: recorded on `BANKFRAME_OPENED`, and again as things move (`PLAYERBANKSLOTS_CHANGED`, `BAG_UPDATE`) until it closes. Before that, Syndicator's record (`Syndicator.API.GetByCharacterFullName(Syndicator.API.GetCurrentCharacter()).bank`) |
 | Race, class, faction | `UnitRace`, `UnitClass`, `UnitFactionGroup` |
 | Gold | `GetMoney()` |
 
@@ -119,7 +125,10 @@ The snapshot maps directly onto the simulator's `State`:
 - position and bind point;
 - the quest log with progress;
 - completed quests;
-- known flight points.
+- known flight points;
+- held items (`MemberState::held`): of the bags, what a plan counts on (`World::bag_items`:
+  quest starters, what quests' work needs first, what a boss is summoned with and what that is
+  made from); of the bank, only the summoning items, with a note to take them out.
 
 ### A bonus: real objective counts
 
@@ -134,7 +143,9 @@ currently guess from quest text (`Source::Heuristic`, see
   on `/reload` or logout.
 - **Web app:** a browser can't read the game folder on its own.
   - Built: the addon's character string (`WGM1S:`, compressed and base64-encoded with
-    `C_EncodingUtil`), copied in game and pasted into the page. This needs no `/reload`.
+    `C_EncodingUtil`), copied in game and pasted into the page. This needs no `/reload`. A
+    character that came with a shared guide's link is kept as `WGM1P:` instead, CBOR of the
+    snapshot as planning reads it (no event log, money or realm), so it plans the same way.
   - Not built: picking the SavedVariables file in a file dialog, read locally (nothing
     uploaded).
 

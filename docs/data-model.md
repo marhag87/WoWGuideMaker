@@ -48,9 +48,10 @@ Dataset
 | `TravelSpell` | A class teleport or portal: `name`, `class`, `min_level`, `portal` (takes the group), `faction`, the landing `zone` and spot `at` (zone %), `source`, `note`. From `data/forever/travel_spells.ron` |
 | `Transport` | A boat, zeppelin or airship trip, or a step through an in-world portal (`TransportKind::Portal`), one direction: `kind`, `route`, `from` and `to` docks, optional `faction` and where it comes from (`faction_source`), and an optional `npc` to talk to where no portal is stepped into (Sanath Lim-yo's teleport up Xylem's tower) |
 | `WorldPortal` | A hand-made in-world portal, one direction: `route`, `from` and `to` (`ZoneSpot`: zone and spot as zone %), `faction`, optional `npc` (an NPC's teleport), `source`, `note`. From `data/forever/portals.ron`; `wgm import` adds each as a `Transport` |
-| `Dungeon` | An instance, by QuestieDB's area id (`DungeonId(718)`, Wailing Caverns): `entrances` (its portal, where its spawns inside are placed), `levels` (the group finder's), `raid`, `quests` (QuestieDB's quests sorted under it), `npcs` and `objects` found inside (some live outside too, like the Deviate creatures of the outer cave), and an optional hand-made `run` |
+| `Dungeon` | An instance, by QuestieDB's area id (`DungeonId(718)`, Wailing Caverns): `entrances` (its portal, where its spawns inside are placed), `levels` (the group finder's), `raid`, `quests` (QuestieDB's quests sorted under it), `npcs` and `objects` found inside (some live outside too, like the Deviate creatures of the outer cave), an optional hand-made `run`, and `summons` |
 | `DungeonRun` | What a full clear by a group of five at the dungeon's level kills: `kills` (elites), `mob_levels`, `source`, `note`. From `data/forever/dungeons.ron`; a dungeon without one isn't planned. How long a run takes is a setting (`sim::DungeonRuns::minutes`: an hour unless a plan file sets it) |
-| `DungeonCorrection` | An entry of `data/forever/dungeons.ron`: `id`, `name` (checked against QuestieDB's, or the group finder's for a dungeon QuestieDB lacks), `run`, and `wing_of` for a wing run on its own (Scarlet Monastery's, Dire Maul's, Blackrock Spire's, Stratholme's) |
+| `DungeonCorrection` | An entry of `data/forever/dungeons.ron`: `id`, `name` (checked against QuestieDB's, or the group finder's for a dungeon QuestieDB lacks), `run`, `wing_of` for a wing run on its own (Scarlet Monastery's, Dire Maul's, Blackrock Spire's, Stratholme's), and `summons` |
+| `Summon` | A boss called up with an item, by hand: Zul'Farrak's Gahz'rilla, with the Mallet of Zul'Farrak (the player: "you need it to summon Gahz'rilla"). `npc` (one of the dungeon's), `item`, what it is made `from` and where (`at`, and the `place` for guides: the Sacred Mallet Qiaga the Keeper drops, used at the Altar of Zul), `chance` (`from`'s drop rate by hand, where QuestieDB has none), `source`, `note`. One in the group needs the item, and it is kept after ("Only one person in the party needs to have it. And you keep it after use"); see [planner.md](planner.md#dungeons) |
 | `WingOf` | What makes a wing of a dungeon QuestieDB has as one (Scarlet Monastery's): the `dungeon` and its `name`, and the `npcs` and `objects` found in that wing only. The import makes the wing a dungeon of its own (see [data-sources.md](data-sources.md#dungeons)) |
 | `ObservedCount`, `XpCorrection`, `HiddenQuest`, `TransportFaction` | The other hand-made inputs of `wgm import`, from `data/forever/`: objective counts seen in game or on Wowhead (`objective_counts.ron`), quest XP QuestieDB lacks (`quest_xp.ron`), quests kept out (`hidden_quests.ron`), which faction may take a transport route (`transport_factions.ron`) |
 
@@ -153,7 +154,7 @@ It is hand-made, not game data, so it carries no licensing concerns. It covers:
 - a breadcrumb pair;
 - an item-started quest;
 - provided items;
-- Warrior and Mage class quests;
+- Warrior and Mage class quests, and a Mage breadcrumb to a quest far above its level;
 - an elite duo quest;
 - drop rates with large and small samples;
 - a vendor source next to an object source;

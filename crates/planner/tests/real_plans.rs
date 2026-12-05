@@ -126,11 +126,11 @@ fn straight(reports: &[sim::StepReport]) -> Vec<String> {
         .collect()
 }
 
-/// The levels class training happened at, for whoever took part.
+/// The levels class training happened at, for whoever took part, alone too.
 fn trained(reports: &[sim::StepReport]) -> Vec<u8> {
     reports
         .iter()
-        .filter(|report| matches!(report.step, Step::Train(_)))
+        .filter(|report| matches!(report.step.inner(), Step::Train(_)))
         .flat_map(|report| {
             report
                 .members
@@ -316,6 +316,103 @@ fn plans_match_the_baseline() -> TestResult {
         differences.is_empty(),
         "plans differ from plans/baseline.ron (WGM_UPDATE_BASELINE=1 to accept):\n{}",
         differences.join("\n")
+    );
+    Ok(())
+}
+
+/// An Undead Paladin and Mage at 31 by Rok'Alim in Thousand Needles, Test of Strength done,
+/// bound at Freewind Post, the mage carrying Journey to the Marsh from its trainer: a
+/// breadcrumb to the level 38 to 40 Mage's Wand quests, so no trip to Dustwallow Marsh to hand
+/// it in on its own (the player, sent there: "is that really worth it? Just to hand in a
+/// breadcrumb?").
+#[test]
+#[ignore = "needs WGM_DATASET (a real dataset); run with --ignored"]
+fn a_mage_is_not_sent_off_to_hand_in_a_breadcrumb() -> TestResult {
+    use model::Class;
+    use model::MapId;
+    use model::Position;
+    use model::QuestId;
+    use model::Race;
+    use planner::PlanOptions;
+    use sim::ActiveQuest;
+    use sim::Member;
+    use sim::Members;
+    use sim::Settings;
+    use travel::FlightAccess;
+
+    let data = dataset()?;
+    let world = World::new(&data);
+    let member = |class| Member {
+        race: Race::Undead,
+        class,
+        flights: FlightAccess::All,
+        start_level: 31,
+        rested: 0,
+    };
+    let settings = Settings {
+        members: Members::new(vec![member(Class::Paladin), member(Class::Mage)])?,
+        start: Position::new(MapId(1), -1185.73, -5084.27),
+        dungeon_runs: Default::default(),
+    };
+    let simulator = Simulator::new(&world, settings, TimeModel::default());
+    let inn = data
+        .npcs
+        .values()
+        .find(|npc| npc.name == "Innkeeper Abeqwa")
+        .and_then(|npc| npc.spawns.first().copied())
+        .ok_or("no Innkeeper Abeqwa")?;
+    let (endurance, strength, marsh) = (QuestId(1150), QuestId(1151), QuestId(1947));
+    // Like the pair's: what is left is above 30 (they went on to Hillsbrad and Arathi).
+    let done: Vec<QuestId> = data
+        .quests
+        .values()
+        .filter(|quest| quest.level <= 30 && quest.id != strength && quest.id != marsh)
+        .map(|quest| quest.id)
+        .collect();
+    let mut state = simulator.start();
+    for character in &mut state.members {
+        character.completed.extend(done.iter().copied());
+        character.completed.insert(endurance);
+        character.log.push(ActiveQuest {
+            id: strength,
+            progress: vec![1.0],
+            accepted_at: 0.0,
+            finished: false,
+            found: false,
+        });
+        character.bind = Some(inn);
+    }
+    state.members[1].log.push(ActiveQuest {
+        id: marsh,
+        progress: Vec::new(),
+        accepted_at: 0.0,
+        finished: false,
+        found: true,
+    });
+    let options = PlanOptions {
+        target_level: 32,
+        ..PlanOptions::default()
+    };
+    let plan = planner::plan(&simulator, state, &options);
+    let firsts: Vec<String> = plan
+        .steps
+        .iter()
+        .take(12)
+        .map(|step| format!("{step:?}"))
+        .collect();
+    eprintln!("first steps: {firsts:#?}");
+    assert!(
+        plan.steps
+            .iter()
+            .any(|step| *step.inner() == Step::TurnIn(strength)),
+        "Test of Strength handed in"
+    );
+    assert!(
+        !plan
+            .steps
+            .iter()
+            .any(|step| *step.inner() == Step::TurnIn(marsh)),
+        "Journey to the Marsh handed in on the way to 32"
     );
     Ok(())
 }

@@ -59,6 +59,16 @@ const GRIND_NEAREST: usize = 12;
 const GRIND_ROUNDS: usize = 50;
 /// Yards round each spot a roaming named mob is looked for in, for guide maps.
 const ROAM_RADIUS: f32 = 40.0;
+/// A character off alone is back with the others ([`State::away`] ends) once a step of its own
+/// ends this close to where they wait.
+pub const REJOIN_YARDS: f32 = 5.0;
+
+/// A drop is farmed from kinds of mob at most this many levels above the group's lowest
+/// character (their top level: yellow at most), while another kind as low drops it too.
+/// Orange and red mobs are slow and dangerous: the player, at 30, sent among level 34-35
+/// Sparkleshell Snappers for Hardened Tortoise Shells that the 30-31 Sparkleshell Tortoises
+/// drop as often: "I'm being told to kill mobs in a camp that has 34-35 when I'm 30".
+pub const FARM_LEVELS_ABOVE: u8 = 2;
 /// The flight points of a character that doesn't use flights.
 static NO_FLIGHTS: BTreeSet<TaxiNodeId> = BTreeSet::new();
 
@@ -188,8 +198,10 @@ pub struct MemberState {
     /// Items in the bags the plan counts on, not used yet. Quest starters a named mob drops at
     /// every kill ([`World::sure_starters`]): killed for another quest (Broodmother Valraxx,
     /// for The Broodmother), it leaves its starter (the Bloody Parchment) for its own quest,
-    /// taken with no kill of its own. And items a quest's work needs first
-    /// ([`model::Quest::needs`]), until the work uses them up. A snapshot doesn't say.
+    /// taken with no kill of its own. Items a quest's work needs first
+    /// ([`model::Quest::needs`]), until the work uses them up. What a boss is summoned with
+    /// ([`Step::Fetch`]), kept. A snapshot starts it with those its bags hold
+    /// ([`crate::World::bag_items`]).
     pub held: BTreeSet<ItemId>,
 }
 
@@ -232,13 +244,22 @@ pub enum Step {
     /// Go to this flight master and get its flight path, so flights can use it from now on.
     FlightPath(NpcId),
     /// The character at this index does the step by itself, from wherever it is, while the
-    /// others wait; it stays away until everyone hearths. A druid's Moonglade errands, by its
-    /// teleport, right before the group hearths. Alone, the step as it is.
+    /// others wait; it stays away until everyone hearths, or until a step of its own brings it
+    /// back where they wait (a `GoTo` there). A druid's Moonglade errands, by its teleport,
+    /// right before the group hearths; a mage's class quest in Orgrimmar, by teleport, then a
+    /// flight back. Alone, the step as it is.
     Alone(usize, Box<Step>),
     /// Go to the dungeon's entrance, find a group of five and run it once, all the way: its
     /// kills' XP, every objective in the log found inside done, and the quests its drops
-    /// start taken.
+    /// start taken. A boss summoned with an item ([`model::Summon`]) only when someone has it.
     Dungeon(DungeonId),
+    /// Get the item one of a dungeon's bosses is summoned with ([`model::Summon`]), before
+    /// the run: kill for what it is made from, and make it where it is made. The Mallet of
+    /// Zul'Farrak for Gahz'rilla, from the Sacred Mallet Qiaga the Keeper drops, used at the
+    /// Altar of Zul. The main character keeps it: one is enough for the group, and the
+    /// summoning doesn't use it up. Whoever has what it is made from already (in the
+    /// snapshot's bags) makes it, with no kill, and keeps it.
+    Fetch(ItemId),
     /// Kill this mob at its camps until everyone is at this level: where no quest is left
     /// worth doing. Nothing to do when everyone is there already.
     Grind(NpcId, u8),
@@ -320,6 +341,10 @@ pub enum StepError {
     Apart(usize),
     #[error("{0} gives no XP")]
     NoXp(NpcId),
+    #[error("{0} summons no boss")]
+    SummonsNothing(ItemId),
+    #[error("someone has {0} already")]
+    Held(ItemId),
 }
 
 /// What one step did.
@@ -387,14 +412,19 @@ pub struct StepReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub started: Vec<QuestId>,
     /// An accept: its starting item, when everyone taking it had it in the bags already
-    /// ([`MemberState::held`]), looted at an earlier kill. For guides to say to use it rather
-    /// than get it.
+    /// ([`MemberState::held`]), looted at an earlier kill or in the snapshot's bags. A fetch
+    /// ([`Step::Fetch`]): what the item is made from, when someone had it already. For guides
+    /// to say to use it rather than get it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub from_bags: Vec<ItemId>,
     /// What the step did for each character, in the settings' order. `xp_gained`, `level` and
     /// `xp` above are the main character's.
     #[serde(default)]
     pub members: Vec<MemberReport>,
+    /// A step alone (`Step::Alone`) that brought the one away back where the others wait: the
+    /// group is together again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejoined: bool,
 }
 
 /// What a step did for one character.
@@ -711,6 +741,7 @@ impl<'w> Simulator<'w> {
             Step::Train(npc) => self.train(&mut next, *npc, &mut tally)?,
             Step::FlightPath(npc) => self.flight_path(&mut next, *npc, &mut tally)?,
             Step::Dungeon(id) => self.run_dungeon(&mut next, *id, &mut tally)?,
+            Step::Fetch(item) => self.fetch(&mut next, *item, &mut tally)?,
             Step::Grind(npc, level) => self.grind(&mut next, *npc, *level, &mut tally)?,
             // Handled above.
             Step::Alone(..) => {}
@@ -783,12 +814,14 @@ impl<'w> Simulator<'w> {
                 .map(|(npc, objectives)| (npc, objectives.into_iter().collect()))
                 .collect(),
             members,
+            rejoined: false,
         })
     }
 
     /// `member` does `step` by itself, from wherever it is, with its own way of getting there
     /// (its teleports, its flight points), while the others wait where the group is. It stays
-    /// away until everyone hearths. Alone, the step as it is.
+    /// away until everyone hearths, or until it is back where they wait (within
+    /// `REJOIN_YARDS`). Alone, the step as it is.
     fn alone(
         &self,
         state: &mut State,
@@ -817,7 +850,13 @@ impl<'w> Simulator<'w> {
         let mut next = state.clone();
         next.time = apart.time;
         next.cleared = apart.cleared;
-        next.away = Some(Away {
+        // Back where the others wait: together again.
+        let rejoined = state.away.is_some();
+        let back = apart
+            .position
+            .distance(&state.position)
+            .is_some_and(|distance| distance <= REJOIN_YARDS);
+        next.away = (!back).then_some(Away {
             member,
             position: apart.position,
         });
@@ -851,6 +890,7 @@ impl<'w> Simulator<'w> {
             level: state.main().level,
             xp: state.main().xp,
             members,
+            rejoined: rejoined && back,
             ..report
         })
     }
@@ -980,6 +1020,7 @@ impl<'w> Simulator<'w> {
                     } else {
                         self.model.travel.teleport_seconds
                     },
+                    zone: Some(spell.zone),
                 })
             })
             .collect();
@@ -2132,6 +2173,30 @@ impl<'w> Simulator<'w> {
         }
     }
 
+    /// The highest a kind of mob may be (its top level) to be farmed for an item's drops: a
+    /// few levels above the group's lowest character ([`FARM_LEVELS_ABOVE`]), or as high as
+    /// its easiest dropper when that is higher.
+    fn farm_limit(&self, state: &State, item: &model::Item) -> u8 {
+        let lowest = state
+            .members
+            .iter()
+            .map(|character| character.level)
+            .min()
+            .unwrap_or(1);
+        let easiest = item
+            .sources
+            .iter()
+            .filter_map(|source| match source {
+                ItemSource::Drop { npc, .. } => {
+                    self.world.data.npc(*npc).map(|data| data.level.max)
+                }
+                _ => None,
+            })
+            .min()
+            .unwrap_or(0);
+        lowest.saturating_add(FARM_LEVELS_ABOVE).max(easiest)
+    }
+
     /// Get `amount` of an item (expected, for the whole group) from its quickest source: kills
     /// for a drop (with the other kinds dropping it at the same camps), uses for an object, or
     /// a trip to a vendor, where each of the `buyers` buys their own. Kills and uses credit
@@ -2145,37 +2210,63 @@ impl<'w> Simulator<'w> {
         tally: &mut Tally,
     ) -> Result<(), StepError> {
         let buying = self.each(buyers, self.model.buy_seconds);
+        // Kinds far above the group aren't farmed while one nearer its level drops it too
+        // ([`FARM_LEVELS_ABOVE`]); when nothing within that can be reached, any kind is.
+        let within = |npc: NpcId, limit: Option<u8>| {
+            limit.is_none_or(|limit| {
+                self.world
+                    .data
+                    .npc(npc)
+                    .is_none_or(|data| data.level.max <= limit)
+            })
+        };
+        let camps_for = |npc: NpcId, limit: Option<u8>| {
+            self.world
+                .item_camps(item.id, npc)
+                .map(|camps| match limit {
+                    Some(_) => Cow::Owned(camps.keeping(|kind| within(kind, limit))),
+                    None => Cow::Borrowed(camps),
+                })
+        };
         // Each source on its own; take the one expected to be quickest. A dropper whose camps
         // other kinds dropping it share is worked with them.
-        let mut best: Option<(f32, &ItemSource)> = None;
-        for source in &item.sources {
-            let cost = match source {
-                ItemSource::Drop { npc, chance } => match self.world.item_camps(item.id, *npc) {
-                    Some(camps) => self.farm_estimate(state, camps, amount),
-                    None => {
-                        let kills = amount / crate::world::expected_chance(&chance.value);
-                        self.kill_estimate(state, *npc, kills)
+        let mut chosen: Option<(&ItemSource, Option<u8>)> = None;
+        for limit in [Some(self.farm_limit(state, item)), None] {
+            let mut best: Option<(f32, &ItemSource)> = None;
+            for source in &item.sources {
+                let cost = match source {
+                    ItemSource::Drop { npc, .. } if !within(*npc, limit) => f32::INFINITY,
+                    ItemSource::Drop { npc, chance } => match camps_for(*npc, limit) {
+                        Some(camps) => self.farm_estimate(state, &camps, amount),
+                        None => {
+                            let kills = amount / crate::world::expected_chance(&chance.value);
+                            self.kill_estimate(state, *npc, kills)
+                        }
+                    },
+                    ItemSource::Object { object, chance } => {
+                        let uses = amount / crate::world::expected_chance(&chance.value);
+                        self.use_estimate(state, *object, uses)
                     }
-                },
-                ItemSource::Object { object, chance } => {
-                    let uses = amount / crate::world::expected_chance(&chance.value);
-                    self.use_estimate(state, *object, uses)
+                    ItemSource::Vendor { npc } => self
+                        .world
+                        .data
+                        .npc(*npc)
+                        .and_then(|npc| self.nearest(state, &npc.spawns))
+                        .map_or(f32::INFINITY, |(_, seconds)| seconds + buying),
+                };
+                if cost.is_finite() && best.is_none_or(|(current, _)| cost < current) {
+                    best = Some((cost, source));
                 }
-                ItemSource::Vendor { npc } => self
-                    .world
-                    .data
-                    .npc(*npc)
-                    .and_then(|npc| self.nearest(state, &npc.spawns))
-                    .map_or(f32::INFINITY, |(_, seconds)| seconds + buying),
-            };
-            if cost.is_finite() && best.is_none_or(|(current, _)| cost < current) {
-                best = Some((cost, source));
+            }
+            if let Some((_, source)) = best {
+                chosen = Some((source, limit));
+                break;
             }
         }
-        let (_, source) = best.ok_or_else(|| StepError::Unreachable(item.name.clone()))?;
+        let (source, limit) = chosen.ok_or_else(|| StepError::Unreachable(item.name.clone()))?;
         match source {
-            ItemSource::Drop { npc, chance } => match self.world.item_camps(item.id, *npc) {
-                Some(camps) => self.farm(state, camps, amount, &item.name, tally),
+            ItemSource::Drop { npc, chance } => match camps_for(*npc, limit) {
+                Some(camps) => self.farm(state, &camps, amount, &item.name, tally),
                 None => {
                     let kills = amount / crate::world::expected_chance(&chance.value);
                     self.kill(state, *npc, kills, tally)
@@ -3154,6 +3245,11 @@ impl<'w> Simulator<'w> {
             }
         }
         tally.kills += f32::from(run.kills);
+        let held: BTreeSet<ItemId> = state
+            .members
+            .iter()
+            .flat_map(|character| character.held.iter().copied())
+            .collect();
         for character in &mut state.members {
             for active in &mut character.log {
                 let Some(quest) = self.world.data.quest(active.id) else {
@@ -3165,7 +3261,12 @@ impl<'w> Simulator<'w> {
                 let objectives = quest.objectives.iter().zip(&mut active.progress);
                 for (index, (objective, progress)) in objectives.enumerate() {
                     let count = f32::from(objective.count());
-                    if *progress < count && self.world.done_inside(dungeon, objective) {
+                    // A boss summoned with an item comes only when someone has it.
+                    let summoned = self
+                        .world
+                        .summoned(dungeon, objective)
+                        .is_none_or(|summon| held.contains(&summon.item));
+                    if *progress < count && summoned && self.world.done_inside(dungeon, objective) {
                         *progress = count;
                         if !tally.done_inside.contains(&(active.id, index)) {
                             tally.done_inside.push((active.id, index));
@@ -3203,6 +3304,42 @@ impl<'w> Simulator<'w> {
             character.ran.insert(id);
         }
         state.position = entrance;
+        Ok(())
+    }
+
+    /// Get the item a boss is summoned with ([`Step::Fetch`]).
+    fn fetch(&self, state: &mut State, id: ItemId, tally: &mut Tally) -> Result<(), StepError> {
+        let summon = self
+            .world
+            .summon_by(id)
+            .ok_or(StepError::SummonsNothing(id))?;
+        if state
+            .members
+            .iter()
+            .any(|character| character.held.contains(&id))
+        {
+            return Err(StepError::Held(id));
+        }
+        // Made by whoever has what it's made from already (a Sacred Mallet looted before),
+        // else the main, who gets that first.
+        let maker = state
+            .members
+            .iter()
+            .position(|character| character.held.contains(&summon.from));
+        if let Some(maker) = maker {
+            tally.from_bags.push(summon.from);
+            state.members[maker].held.remove(&summon.from);
+        } else {
+            let from = self
+                .world
+                .data
+                .item(summon.from)
+                .ok_or_else(|| StepError::Unreachable(summon.from.to_string()))?;
+            self.obtain(state, from, 1.0, 1, tally)?;
+        }
+        self.go(state, summon.at, tally)?;
+        state.time += self.model.interact_seconds;
+        state.members[maker.unwrap_or(0)].held.insert(id);
         Ok(())
     }
 

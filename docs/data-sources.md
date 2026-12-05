@@ -288,6 +288,12 @@ and one per dungeon the group finder lists that it lacks:
   take 1 hour by default, make it an input field"). The name there must match QuestieDB's; the
   import report lists runs that match no dungeon (QuestieDB 1.1.9 renamed Shaper's Terrace
   The Shaper's Terrace, which left it without a run until the file followed).
+- **Summoned bosses:** also in `dungeons.ron` (`summons`), by hand: a boss called up with an
+  item, and how that is made. Gahz'rilla, with the Mallet of Zul'Farrak, made at the Altar of
+  Zul in Jintha'Alor from the Sacred Mallet Qiaga the Keeper drops. No quest gives it (Wowhead's
+  tooltips for both items, checked 2026-12-05, which also give the Sacred Mallet's 92.64% drop;
+  QuestieDB has the dropper but no rate). The import brings in both items and puts the rate on
+  the drop; a summon whose boss isn't inside is reported with the unmatched runs.
 - **Wings run on their own** (Scarlet Monastery, Dire Maul, Blackrock Spire, Stratholme):
   QuestieDB has one dungeon, with everything inside in its areas (Scarlet Monastery's bosses'
   spawns are all `[796] = {{-1, -1}}`), but the wings are run on their own, and Scarlet

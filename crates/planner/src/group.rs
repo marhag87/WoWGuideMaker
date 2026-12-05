@@ -51,28 +51,61 @@ pub(crate) fn quest_level(simulator: &Simulator<'_>, state: &State, id: QuestId)
 }
 
 /// What one XP of each character is worth, in XP of grinding at the group's level (the unit of
-/// the planner's thresholds): the share of its own grinding rate it saves, nothing once it is
-/// at the target, split between the characters still levelling. A quest only one of two takes
-/// is worth half as much as one they both do. Alone and below the target: exactly 1.
+/// the planner's thresholds): the share of its own grinding rate it saves, times its share of
+/// the group's goal ([`balance`]). Two characters level with each other share it evenly, so a
+/// quest only one of them takes is worth half as much as one they both do; one ahead counts for
+/// less, and nothing once it is at the target. Alone and below the target: exactly 1.
 pub(crate) fn xp_weights(simulator: &Simulator<'_>, state: &State, target: u8) -> Vec<f32> {
     let reference = simulator.grind_rate(lowest_level(state));
-    let levelling = state
-        .members
-        .iter()
-        .filter(|character| character.level < target)
-        .count()
-        .max(1) as f32;
+    let shares = balance(state, target);
     state
         .members
         .iter()
-        .map(|character| {
-            if character.level >= target {
-                0.0
-            } else {
-                reference / simulator.grind_rate(character.level) / levelling
-            }
-        })
+        .zip(shares)
+        .map(|(character, share)| reference / simulator.grind_rate(character.level) * share)
         .collect()
+}
+
+/// How far ahead of whoever has the most XP still to go a character's own XP still counts, in
+/// levels at the group's level ([`balance`]). Measured 2026-12-05 against even shares over
+/// eleven pairs of two races (1-10 and 1-12 from a start, the Druid and Rogue's 6-12 and their
+/// 1-12 starting apart), each over straight lines and the terrain: half a level saved 21
+/// minutes in all and slowed one plan by 5; a quarter saved 17 and slowed one by 2. On the
+/// first six, a whole level saved 13 and a tenth 32, but a tenth slowed four by up to 10
+/// minutes: a small window flips the shares with every quest only one takes, and the greedy
+/// choices with them. Pairs of one race barely differ.
+const BALANCE_LEVELS: f32 = 0.5;
+
+/// Each character's share of what XP is worth, summing to 1 (0 each when everyone is at the
+/// target). The group is done when the character with the most XP still to go reaches the
+/// target, and most of the work is shared, so XP only someone ahead gets mostly comes back as
+/// XP past the target: the shares go by the XP each still needs, counted within
+/// [`BALANCE_LEVELS`] of the most. Before 2026-12-05 they were even however far apart: a
+/// Tauren Druid and an Orc Rogue from 6 took the druid's own Tauren quests in Mulgore while it
+/// was ahead; it reached 12 at 4:36 and the rogue levelled alone until 5:32 (over the terrain).
+/// Now they reach 12 together, at 5:08.
+pub(crate) fn balance(state: &State, target: u8) -> Vec<f32> {
+    let goal = sim::xp::total_to_reach(target);
+    let needs: Vec<f32> = state
+        .members
+        .iter()
+        .map(|character| {
+            let reached = sim::xp::total_to_reach(character.level) + u64::from(character.xp);
+            goal.saturating_sub(reached) as f32
+        })
+        .collect();
+    let most = needs.iter().copied().fold(0.0, f32::max);
+    if most <= 0.0 {
+        return vec![0.0; needs.len()];
+    }
+    let level = sim::xp::to_next_level(lowest_level(state)).map_or(1.0, |xp| xp as f32);
+    let window = (level * BALANCE_LEVELS).max(1.0);
+    let counted: Vec<f32> = needs
+        .iter()
+        .map(|need| (need - (most - window)).max(0.0).min(*need))
+        .collect();
+    let sum: f32 = counted.iter().sum();
+    counted.iter().map(|count| count / sum).collect()
 }
 
 /// A step's XP as the planner weighs it ([`xp_weights`]), without kills on the way (work for
@@ -142,4 +175,75 @@ pub(crate) fn logged(state: &State) -> Vec<QuestId> {
         }
     }
     ids
+}
+
+#[cfg(test)]
+mod tests {
+    use model::Class;
+    use model::MapId;
+    use model::Position;
+    use model::Race;
+    use sim::Member;
+    use sim::Members;
+    use sim::Settings;
+    use sim::TimeModel;
+    use sim::World;
+    use travel::FlightAccess;
+
+    use super::*;
+
+    fn member(class: Class) -> Member {
+        Member {
+            race: Race::Human,
+            class,
+            flights: FlightAccess::All,
+            start_level: 5,
+            rested: 0,
+        }
+    }
+
+    #[test]
+    fn xp_counts_for_whoever_has_the_most_to_go() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let at = Position::new(MapId(0), 400.0, 400.0);
+        let settings = Settings {
+            members: Members::new(vec![member(Class::Warrior), member(Class::Mage)])
+                .expect("one faction"),
+            start: at,
+            dungeon_runs: Default::default(),
+        };
+        let simulator = Simulator::new(&world, settings, TimeModel::default());
+        let mut state = simulator.start();
+        let near = |shares: Vec<f32>, expected: [f32; 2]| {
+            assert!(
+                shares
+                    .iter()
+                    .zip(expected)
+                    .all(|(share, expected)| (share - expected).abs() < 1e-4),
+                "{shares:?}, not {expected:?}"
+            );
+        };
+        // Level with each other: even.
+        near(balance(&state, 7), [0.5, 0.5]);
+        // The warrior half the window ahead: the mage's XP counts twice as much.
+        let window = sim::xp::to_next_level(5).map_or(0.0, |xp| xp as f32) * BALANCE_LEVELS;
+        state.members[0].xp = (window / 2.0) as u32;
+        near(balance(&state, 7), [1.0 / 3.0, 2.0 / 3.0]);
+        // Past the window: only the mage's counts, as it does once the warrior is at the target.
+        state.members[0].xp = window as u32 + 1;
+        near(balance(&state, 7), [0.0, 1.0]);
+        state.members[0].level = 7;
+        state.members[0].xp = 0;
+        near(balance(&state, 7), [0.0, 1.0]);
+        state.members[1].level = 7;
+        near(balance(&state, 7), [0.0, 0.0]);
+        // Alone: all of it, and so a whole XP of grinding for each XP.
+        let alone = Simulator::new(
+            &world,
+            Settings::solo(member(Class::Warrior), at),
+            TimeModel::default(),
+        );
+        assert_eq!(xp_weights(&alone, &alone.start(), 7), vec![1.0]);
+    }
 }

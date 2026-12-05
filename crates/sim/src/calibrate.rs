@@ -298,6 +298,7 @@ mod tests {
             from_bags: Vec::new(),
             hunted: Vec::new(),
             members: Vec::new(),
+            rejoined: false,
         }
     }
 

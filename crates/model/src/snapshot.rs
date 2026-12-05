@@ -1,6 +1,7 @@
 //! A character as the game reports it, from the `WoWGuideMaker` addon: the starting point for
 //! re-planning (see `docs/replanning.md`).
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use serde::Deserialize;
@@ -9,6 +10,7 @@ use serde::Serialize;
 use crate::character::Class;
 use crate::character::Faction;
 use crate::character::Race;
+use crate::ids::ItemId;
 use crate::ids::QuestId;
 use crate::ids::TaxiNodeId;
 use crate::position::Position;
@@ -43,6 +45,11 @@ pub struct Snapshot {
     pub log: Vec<SnapshotQuest>,
     /// Flight points known, as far as the addon has seen (flight maps opened).
     pub flights: BTreeSet<TaxiNodeId>,
+    /// Flight points known by name, from the OpenMap addon's own record of this character
+    /// (its flight masters' maps opened before this addon was there too): "Sun Rock Retreat,
+    /// Stonetalon Mountains". Planning adds them by id (`sim::restore::resolved`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub flight_names: BTreeSet<String>,
     /// Seconds of /played when the snapshot was taken, when the addon knew it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub played: Option<u32>,
@@ -64,6 +71,24 @@ pub struct Snapshot {
     /// from before, and from SavedVariables.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub skipped: BTreeSet<QuestId>,
+    /// What the bags hold (the keyring too), by item: how many. So a re-plan knows what the
+    /// character has already, such as Gahz'rilla's Mallet of Zul'Farrak (the player: "Can we
+    /// tell if it is already available for a player when planning?"). Empty from an addon
+    /// before it said.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bags: BTreeMap<ItemId, u32>,
+    /// What the bank held when the character last had it open (the game shows the bank only
+    /// then): as this addon saw it, else as the Syndicator addon kept it. Empty until it has
+    /// been opened with either running.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bank: BTreeMap<ItemId, u32>,
+}
+
+impl Snapshot {
+    /// Whether the character has the item, in the bags or the bank.
+    pub fn has_item(&self, item: ItemId) -> bool {
+        self.bags.contains_key(&item) || self.bank.contains_key(&item)
+    }
 }
 
 /// A guide in RestedXP and the step it is at (RestedXP's own saved `currentGuideName`,

@@ -1,8 +1,10 @@
 //! A simulator [`State`] from a character [`Snapshot`], for re-planning from where the player
 //! really is.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use model::ItemId;
 use model::Objective;
 use model::Position;
 use model::Quest;
@@ -20,6 +22,7 @@ use crate::simulator::MemberState;
 use crate::simulator::Settings;
 use crate::simulator::Simulator;
 use crate::simulator::State;
+use crate::world::World;
 use crate::xp;
 
 /// The state, and what didn't map cleanly.
@@ -100,6 +103,34 @@ fn member_from(snapshot: &Snapshot, planned: &Member) -> Member {
         } else {
             FlightAccess::Known(snapshot.flights.clone())
         },
+    }
+}
+
+/// What planning reads of a pasted character: the flight points OpenMap named
+/// ([`Snapshot::flight_names`]) added by id, every flight point of that name (as OpenMap counts
+/// them), and of the bags and bank only what a plan counts on ([`World::bag_items`]), which
+/// keeps a shared guide's link short. Names no flight point has are left out.
+pub fn resolved(snapshot: &Snapshot, world: &World) -> Snapshot {
+    let named = world
+        .data
+        .taxi_nodes
+        .values()
+        .filter(|node| snapshot.flight_names.contains(&node.name))
+        .map(|node| node.id);
+    let counted = world.bag_items();
+    let kept = |items: &BTreeMap<ItemId, u32>| {
+        items
+            .iter()
+            .filter(|(item, _)| counted.contains(item))
+            .map(|(item, count)| (*item, *count))
+            .collect()
+    };
+    Snapshot {
+        flights: snapshot.flights.iter().copied().chain(named).collect(),
+        flight_names: BTreeSet::new(),
+        bags: kept(&snapshot.bags),
+        bank: kept(&snapshot.bank),
+        ..snapshot.clone()
     }
 }
 
@@ -282,7 +313,43 @@ impl Simulator<'_> {
         character.completed = snapshot.completed.clone();
         // Class spells: assume trained up to the current level.
         character.trained_level = character.level;
+        character.held = self.held_from(snapshot, notes);
         character
+    }
+
+    /// What the plan counts on having ([`crate::World::bag_items`]) that the snapshot's bags
+    /// hold: Gahz'rilla's Mallet of Zul'Farrak isn't fetched again (the player: "Can we tell if
+    /// it is already available for a player when planning?"). From the bank only what a boss
+    /// is summoned with, or that is made from, kept there between uses, with a note to take it
+    /// out: a guide never goes to the bank, and quest items are used where the character is.
+    fn held_from(&self, snapshot: &Snapshot, notes: &mut Vec<String>) -> BTreeSet<ItemId> {
+        let world = self.world();
+        let counted = world.bag_items();
+        let summoning = |item: &ItemId| {
+            world
+                .data
+                .dungeons
+                .values()
+                .flat_map(|dungeon| &dungeon.summons)
+                .any(|summon| summon.item == *item || summon.from == *item)
+        };
+        let carried = snapshot.bags.keys().filter(|item| counted.contains(item));
+        let banked: Vec<ItemId> = snapshot
+            .bank
+            .keys()
+            .filter(|item| summoning(item) && !snapshot.bags.contains_key(item))
+            .copied()
+            .collect();
+        for item in &banked {
+            let name = world
+                .data
+                .item(*item)
+                .map_or_else(|| item.to_string(), |found| found.name.clone());
+            notes.push(format!(
+                "the {name} is in the bank: the plan counts on it, so take it out"
+            ));
+        }
+        carried.copied().chain(banked).collect()
     }
 }
 

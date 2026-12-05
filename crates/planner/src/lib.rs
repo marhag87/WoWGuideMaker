@@ -32,6 +32,7 @@ use std::collections::BTreeSet;
 
 pub use dungeon::DungeonPlan;
 use model::DungeonId;
+use model::ItemId;
 use model::NpcId;
 use model::Position;
 use model::QuestId;
@@ -482,9 +483,12 @@ fn plan_route(
             });
         },
     );
-    if steps.iter().any(|step| matches!(step, Step::Grind(..))) {
+    if steps
+        .iter()
+        .any(|step| matches!(step, Step::Grind(..) | Step::Alone(..)))
+    {
         let before = improve::states_before(simulator, &start, &steps);
-        improve::drop_idle_grinds(&mut steps, &before);
+        improve::drop_idle_steps(&mut steps, &before);
     }
     if let Ok((state, reports)) = simulator.run_from(start, &steps) {
         whole.improved_by = whole
@@ -575,7 +579,7 @@ fn plan_segment(
         before.push(state.clone());
     }
     improve::cut_after_target(&mut steps, &before, options.target_level);
-    improve::drop_idle_grinds(&mut steps, &before);
+    improve::drop_idle_steps(&mut steps, &before);
     match simulator.run_from(start, &steps) {
         Ok((state, reports)) => Plan {
             improved_by: Some(greedy.state.time - state.time),
@@ -614,6 +618,9 @@ struct Dungeons {
     dropped: BTreeSet<QuestId>,
     /// Dungeons whose run failed. Those run are in the state (`MemberState::ran`).
     no_run: BTreeSet<DungeonId>,
+    /// Summoning items that couldn't be got (`Step::Fetch` failed): runs go without their
+    /// bosses.
+    no_fetch: BTreeSet<ItemId>,
     /// Along the way: the quests of dungeons whose level isn't reached yet, and the chains to
     /// them, taken when passed ([`dungeon::Block::gather`]). Worked out each round.
     along: BTreeSet<QuestId>,
@@ -695,6 +702,21 @@ impl Planner<'_, '_> {
                     });
                     if !self.go_do(Step::Dungeon(id)) {
                         self.dungeons.no_run.insert(id);
+                    }
+                    self.dungeons.focus = None;
+                    continue;
+                }
+                // A boss's summoning item, right before the run (Gahz'rilla's mallet).
+                Some(dungeon::Next::Fetch(item)) => {
+                    if self.steps.len() >= self.options.max_steps {
+                        return StopReason::StepLimit;
+                    }
+                    self.dungeons.focus = Some(Focus {
+                        quests: BTreeSet::new(),
+                        for_the_run: BTreeSet::new(),
+                    });
+                    if !self.go_do(Step::Fetch(item)) {
+                        self.dungeons.no_fetch.insert(item);
                     }
                     self.dungeons.focus = None;
                     continue;
@@ -818,6 +840,7 @@ impl Planner<'_, '_> {
                 skip: &self.options.skip,
                 dropped: &self.dungeons.dropped,
                 no_run: self.dungeons.no_run.contains(&block.dungeon),
+                no_fetch: &self.dungeons.no_fetch,
                 elsewhere: &elsewhere,
             };
             if let Some(next) = block.next(&view) {
@@ -843,6 +866,7 @@ impl Planner<'_, '_> {
                 skip: &self.options.skip,
                 dropped: &self.dungeons.dropped,
                 no_run: self.dungeons.no_run.contains(&block.dungeon),
+                no_fetch: &self.dungeons.no_fetch,
                 elsewhere: &elsewhere,
             };
             along.extend(block.gather(&view));
@@ -943,6 +967,10 @@ impl Planner<'_, '_> {
     }
 
     fn apply_one(&mut self, step: Step) -> bool {
+        // One character's errand some way off, done alone when that is quicker.
+        if let Some(steps) = self.errand_alone(&step) {
+            return steps.into_iter().all(|step| self.apply_one(step));
+        }
         // Nothing on the way of a step done alone, or while someone is away.
         let apart = matches!(step, Step::Alone(..)) || self.state.away.is_some();
         if !apart {
@@ -1413,6 +1441,27 @@ impl Planner<'_, '_> {
 
     /// `member`'s errands near `place`, quickest next first, when worth it.
     fn detour(&self, member: usize, place: Position) -> Option<Vec<Step>> {
+        let mut state = self.state.clone();
+        let mut steps = Vec::new();
+        let worth = self.errands_there(&mut state, member, &place, &mut steps);
+        if steps.is_empty() {
+            return None;
+        }
+        let trial = self.trial(&steps)?;
+        (worth || trial.efficiency() >= self.threshold()).then_some(steps)
+    }
+
+    /// Adds to `steps` what `member` has to do near `place` ([`Planner::detour_errands`]),
+    /// the quickest next each time, up to `DETOUR_STEPS` in all, alone in a group, with
+    /// `state` after them. Turn-ins in `steps` already count for what goes on from them.
+    /// Returns whether one trains or does a pinned quest.
+    fn errands_there(
+        &self,
+        state: &mut State,
+        member: usize,
+        place: &Position,
+        steps: &mut Vec<Step>,
+    ) -> bool {
         let group = self.state.members.len() > 1;
         let alone = |step: Step| {
             if group {
@@ -1421,13 +1470,17 @@ impl Planner<'_, '_> {
                 step
             }
         };
-        let mut state = self.state.clone();
-        let mut steps = Vec::new();
-        let mut handed_in = BTreeSet::new();
+        let mut handed_in: BTreeSet<QuestId> = steps
+            .iter()
+            .filter_map(|step| match step.inner() {
+                Step::TurnIn(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
         let mut worth = false;
         while steps.len() < DETOUR_STEPS {
             let best = self
-                .detour_errands(&state, member, &place, &handed_in)
+                .detour_errands(state, member, place, &handed_in)
                 .into_iter()
                 .enumerate()
                 .filter_map(|(order, step)| {
@@ -1450,18 +1503,80 @@ impl Planner<'_, '_> {
                 _ => {}
             }
             steps.push(alone(step));
-            state = after;
+            *state = after;
         }
-        if steps.is_empty() {
+        worth
+    }
+
+    /// One character's errand some way off, a mage's class quest in Orgrimmar while the group
+    /// works Ashenvale: when its own way there and back (its teleports, its flight points)
+    /// beats everyone going and coming back by at least `ALONE_MIN_SAVING_SECONDS`, it goes
+    /// alone, does what else it has there ([`Planner::errands_there`]) and comes back to
+    /// where the others wait (the player: "Mage is told to fly on a mage-only side-step even
+    /// though they have teleport"). Only for steps no one else takes part in, nobody away
+    /// already, and no timed quest running. The steps, the way back last.
+    fn errand_alone(&self, step: &Step) -> Option<Vec<Step>> {
+        let timed = |id: &QuestId| {
+            self.simulator
+                .world()
+                .data
+                .quest(*id)
+                .is_some_and(|quest| quest.time_limit.is_some())
+        };
+        if self.state.members.len() < 2
+            || self.state.away.is_some()
+            || self.on_the_way
+            || !matches!(step, Step::Accept(_) | Step::TurnIn(_) | Step::Train(_))
+            || matches!(step, Step::Accept(id) if timed(id))
+            || self.simulator.timed_active(&self.state)
+        {
             return None;
         }
-        let trial = self.trial(&steps)?;
-        (worth || trial.efficiency() >= self.threshold()).then_some(steps)
+        let here = self.state.position;
+        let mut together = self.state.clone();
+        let there = self.simulator.step(&mut together, step).ok()?;
+        // Only the way there can be quicker alone.
+        if there.travel_seconds < ALONE_MIN_SAVING_SECONDS {
+            return None;
+        }
+        let mut takers = there
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, member)| member.took_part)
+            .map(|(index, _)| index);
+        let (Some(member), None) = (takers.next(), takers.next()) else {
+            return None;
+        };
+        let back = self.simulator.step(&mut together, &Step::GoTo(here)).ok()?;
+        let alone = |step: Step| Step::Alone(member, Box::new(step));
+        let mut state = self.state.clone();
+        let gone = self.simulator.step(&mut state, &alone(step.clone())).ok()?;
+        let returned = self
+            .simulator
+            .step(&mut state.clone(), &alone(Step::GoTo(here)))
+            .ok()?;
+        if gone.seconds + returned.seconds + ALONE_MIN_SAVING_SECONDS > there.seconds + back.seconds
+        {
+            return None;
+        }
+        let mut steps = vec![alone(step.clone())];
+        self.errands_there(&mut state, member, &gone.position, &mut steps);
+        let home = alone(Step::GoTo(here));
+        self.simulator
+            .step(&mut state, &home)
+            .ok()
+            .filter(|report| report.rejoined)?;
+        steps.push(home);
+        Some(steps)
     }
 
     /// What `member` has to do near `place`: training due at a trainer of its class there, its
     /// quests to hand in there or whose objectives are all there, and quests to take there that
-    /// go on from one just handed in, or are done there.
+    /// go on from one just handed in, or are done there, within its level window. In a group,
+    /// only what is its own: nothing another trains at, has in its log or could take too, which
+    /// done alone would leave the others a trip of their own later (the paladin flew to
+    /// Undercity for Battle of Hillsbrad after the mage handed in its own there by teleport).
     fn detour_errands(
         &self,
         state: &State,
@@ -1485,6 +1600,22 @@ impl Planner<'_, '_> {
         let Some(character) = state.members.get(member) else {
             return Vec::new();
         };
+        let others = || (0..state.members.len()).filter(move |other| *other != member);
+        let others_have = |id: QuestId| others().any(|other| state.members[other].has(id));
+        let others_take =
+            |id: QuestId| others().any(|other| self.simulator.can_accept_for(state, other, id));
+        let world = self.simulator.world();
+        let group_quests = self
+            .options
+            .group_quests
+            .unwrap_or(state.members.len() >= 2);
+        let in_window = |quest: &model::Quest| {
+            world.quest_difficulty(quest.id) <= character.level.saturating_add(self.levels_above())
+                && !left_behind(quest.level, character.level)
+                && !quest.has_tag(QuestTag::Dungeon)
+                && !quest.has_tag(QuestTag::Raid)
+                && (!quest.has_tag(QuestTag::Elite) || group_quests)
+        };
         // While a dungeon block is on, only its quests: a dungeon now has no others (the mage
         // went off to Orgrimmar for Meal Appeal in the middle of Blackfathom Deeps).
         let wanted = |id: QuestId| {
@@ -1501,13 +1632,17 @@ impl Planner<'_, '_> {
                     .into_iter()
                     .filter(|npc| {
                         self.simulator.trains(*npc, member)
+                            && !others().any(|other| self.simulator.trains(*npc, other))
                             && data.npc(*npc).is_some_and(|npc| near(&npc.spawns))
                     })
                     .map(Step::Train),
             );
         }
         for active in &character.log {
-            let Some(quest) = data.quest(active.id).filter(|_| wanted(active.id)) else {
+            let Some(quest) = data
+                .quest(active.id)
+                .filter(|_| wanted(active.id) && !others_have(active.id))
+            else {
                 continue;
             };
             if self.simulator.is_complete_for(state, member, active.id) {
@@ -1526,6 +1661,8 @@ impl Planner<'_, '_> {
                 || quest.parent.is_some()
                 || !near(&ends(&quest.starts))
                 || !self.simulator.can_accept_for(state, member, quest.id)
+                || !(self.in_focus(quest.id) || in_window(quest))
+                || others_take(quest.id)
             {
                 continue;
             }
@@ -1798,13 +1935,53 @@ impl Planner<'_, '_> {
     }
 
     /// Quests the player wants regardless of XP: class quests (`class_quests`) for someone in
-    /// the group.
+    /// the group. A breadcrumb, with nothing to do and no item to give, is wanted for the
+    /// quests it opens: only once one of them is within the level window of someone of its
+    /// class. Until then its XP is all it is worth. Journey to the Marsh only sends a mage to
+    /// Dustwallow Marsh for the level 38 to 40 Mage's Wand quests; a mage at 31 was sent there
+    /// alone for its 285 XP (the player: "is that really worth it? Just to hand in a
+    /// breadcrumb?").
     fn pinned(&self, id: QuestId) -> bool {
-        self.options.class_quests
-            && self.simulator.world().data.quest(id).is_some_and(|quest| {
-                matches!(quest.requirements.classes.as_slice(), [class]
-                    if self.simulator.settings().members.iter().any(|member| member.class == *class))
-            })
+        if !self.options.class_quests {
+            return false;
+        }
+        let world = self.simulator.world();
+        let Some(quest) = world.data.quest(id) else {
+            return false;
+        };
+        let [class] = quest.requirements.classes.as_slice() else {
+            return false;
+        };
+        let mut takers = self
+            .simulator
+            .settings()
+            .members
+            .iter()
+            .zip(&self.state.members)
+            .filter(|(member, _)| member.class == *class)
+            .map(|(_, character)| character.level)
+            .peekable();
+        if takers.peek().is_none() {
+            return false;
+        }
+        let opens = world.follow_ups(id);
+        let breadcrumb = quest.objectives.is_empty()
+            && quest.rewards.items.is_empty()
+            && quest.rewards.choice_items.is_empty()
+            && !opens.is_empty();
+        if !breadcrumb {
+            return true;
+        }
+        let window = self.levels_above();
+        takers.any(|level| {
+            opens
+                .iter()
+                .filter_map(|next| world.data.quest(*next))
+                .any(|next| {
+                    next.min_level <= level
+                        && world.quest_difficulty(next.id) <= level.saturating_add(window)
+                })
+        })
     }
 
     /// A quest's efficiency for planning: pinned quests always count as worth doing.
@@ -2310,6 +2487,9 @@ const DETOUR_STEPS: usize = 8;
 /// With errands a teleport reaches waiting, the group hearths when that costs the next step at
 /// most this many seconds more.
 const DETOUR_HEARTH_SECONDS: f32 = 60.0;
+/// One character goes alone on an errand of its own ([`Planner::errand_alone`]) when that
+/// saves at least this many seconds: the others wait idle, and the player switches over.
+const ALONE_MIN_SAVING_SECONDS: f32 = 60.0;
 
 /// Hostile ground (see [`Planner::on_hostile_ground`]): this many mob spawns within this many
 /// yards **(verify)**: a camp you would fight your way out of.
@@ -2419,6 +2599,57 @@ mod tests {
     }
 
     #[test]
+    fn a_class_breadcrumb_is_worth_a_trip_once_what_it_opens_is_in_reach() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let summons = QuestId(90042);
+        assert_eq!(world.follow_ups(summons), [QuestId(90043)]);
+        // A Warrior and a Mage at 10 at the abbey; the mage has had Summons to Highport in its
+        // log since before the plan: a breadcrumb to a level 14 quest in Highport.
+        let simulator = Simulator::new(&world, pair(10, 10), TimeModel::default());
+        let options = options();
+        let mut state = simulator.start();
+        state.members[1].log.push(sim::ActiveQuest {
+            id: summons,
+            progress: Vec::new(),
+            accepted_at: 0.0,
+            finished: false,
+            found: true,
+        });
+        let planner = |state: State| Planner {
+            simulator: &simulator,
+            options: &options,
+            state,
+            steps: Vec::new(),
+            reports: Vec::new(),
+            unusable: BTreeSet::new(),
+            on_the_way: false,
+            stretch: (0, 0),
+            on_level: None,
+            dungeons: Dungeons::default(),
+        };
+        let at_ten = planner(state.clone());
+        assert!(!at_ten.pinned(summons));
+        // A class quest with work or a reward of its own is still wanted whatever it gives.
+        assert!(at_ten.pinned(QuestId(90010)));
+        // Its hand-in is worth its XP, not a trip to Highport on its own (Journey to the
+        // Marsh: "is that really worth it? Just to hand in a breadcrumb?").
+        let threshold = at_ten.threshold();
+        let trip = at_ten
+            .log_trips()
+            .into_iter()
+            .find(|(_, step)| *step == Step::TurnIn(summons));
+        assert!(
+            trip.as_ref()
+                .is_some_and(|(efficiency, _)| *efficiency < threshold),
+            "{trip:?} against {threshold}"
+        );
+        // Once the mage could take what it opens, it is a class quest like any other.
+        state.members[1].level = 14;
+        assert!(planner(state).pinned(summons));
+    }
+
+    #[test]
     fn hostile_ground_is_a_camp_or_an_elite_near() {
         let data = model::fixture::thornvale();
         let world = World::new(&data);
@@ -2500,8 +2731,30 @@ mod tests {
         // The second grind has nothing left to do once the first is done.
         let mut steps = vec![Step::Grind(kobolds, 4), Step::Grind(kobolds, 4)];
         let before = improve::states_before(&simulator, &simulator.start(), &steps);
-        improve::drop_idle_grinds(&mut steps, &before);
+        improve::drop_idle_steps(&mut steps, &before);
         assert_eq!(steps, [Step::Grind(kobolds, 4)]);
+    }
+
+    #[test]
+    fn a_way_back_after_the_hearth_is_dropped() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, pair(5, 5), TimeModel::default());
+        let abbey = simulator.start().position;
+        let highport = Position::new(MapId(0), 6000.0, 2000.0);
+        // Moves put the hearth before the mage's way back from Highport: it hearths back with
+        // everyone, and the way back has nothing left to do.
+        let mut steps = vec![
+            Step::Alone(1, Box::new(Step::GoTo(highport))),
+            Step::Hearth,
+            Step::Alone(1, Box::new(Step::GoTo(abbey))),
+        ];
+        let before = improve::states_before(&simulator, &simulator.start(), &steps);
+        improve::drop_idle_steps(&mut steps, &before);
+        assert_eq!(
+            steps,
+            [Step::Alone(1, Box::new(Step::GoTo(highport))), Step::Hearth]
+        );
     }
 
     #[test]
@@ -2647,6 +2900,23 @@ mod tests {
         planner.detour_before_hearth();
         assert!(planner.steps.is_empty(), "{:?}", planner.steps);
         planner.dungeons.focus = None;
+        // Nor when the warrior has it to hand in too: it would need a trip of its own later.
+        let mut shared = planner.state.clone();
+        let quest = shared.members[1].log[0].clone();
+        shared.members[0].log.push(quest);
+        let both = Planner {
+            simulator: &simulator,
+            options: &options,
+            state: shared,
+            steps: Vec::new(),
+            reports: Vec::new(),
+            unusable: BTreeSet::new(),
+            on_the_way: false,
+            stretch: (0, 0),
+            on_level: None,
+            dungeons: Dungeons::default(),
+        };
+        assert_eq!(both.pending_detour(), None);
         planner.detour_before_hearth();
         assert_eq!(
             planner.steps,
@@ -2668,6 +2938,100 @@ mod tests {
         warrior.steps.clear();
         warrior.detour_before_hearth();
         assert!(warrior.steps.is_empty());
+    }
+
+    #[test]
+    fn a_far_errand_of_ones_own_is_done_alone_by_teleport() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        // A Warrior and a Mage at the abbey; only the mage has Shipment to Highport to hand in,
+        // far east, and it teleports to Highport from level 4.
+        let simulator = Simulator::new(&world, pair(5, 5), TimeModel::default());
+        let options = options();
+        let mut state = simulator.start();
+        state.members[1].log.push(sim::ActiveQuest {
+            id: QuestId(90014),
+            progress: Vec::new(),
+            accepted_at: 0.0,
+            finished: false,
+            found: false,
+        });
+        let abbey = state.position;
+        let mut planner = Planner {
+            simulator: &simulator,
+            options: &options,
+            state: state.clone(),
+            steps: Vec::new(),
+            reports: Vec::new(),
+            unusable: BTreeSet::new(),
+            on_the_way: false,
+            stretch: (0, 0),
+            on_level: None,
+            dungeons: Dungeons::default(),
+        };
+        assert!(planner.apply(Step::TurnIn(QuestId(90014))));
+        // The mage teleports there and comes back by its own way while the warrior waits,
+        // rather than everyone flying there and back.
+        assert_eq!(
+            planner.steps.first(),
+            Some(&Step::Alone(1, Box::new(Step::TurnIn(QuestId(90014))))),
+            "{:?}",
+            planner.steps
+        );
+        assert_eq!(
+            planner.steps.last(),
+            Some(&Step::Alone(1, Box::new(Step::GoTo(abbey)))),
+            "{:?}",
+            planner.steps
+        );
+        assert!(
+            planner.reports[0]
+                .rides
+                .iter()
+                .any(|ride| matches!(ride, sim::Ride::Teleport { .. })),
+            "{:?}",
+            planner.reports[0].rides
+        );
+        assert!(planner.reports.last().is_some_and(|report| report.rejoined));
+        assert_eq!(planner.state.away, None);
+        assert_eq!(planner.state.position, abbey);
+        assert!(planner.state.members[1].completed.contains(&QuestId(90014)));
+        let (replayed, _) = simulator
+            .run_from(state.clone(), &planner.steps)
+            .expect("replays");
+        assert_eq!(replayed, planner.state);
+        let alone = planner.state.time;
+        let (together, _) = simulator
+            .run_from(state, &[Step::TurnIn(QuestId(90014)), Step::GoTo(abbey)])
+            .expect("together");
+        assert!(alone + 60.0 < together.time, "{alone} {}", together.time);
+        // Alone, the mage just hands it in, by its teleport.
+        let mage = Simulator::new(&world, settings(Class::Mage), TimeModel::default());
+        let mut state = mage.start();
+        state.members[0].level = 5;
+        state.members[0].log.push(sim::ActiveQuest {
+            id: QuestId(90014),
+            progress: Vec::new(),
+            accepted_at: 0.0,
+            finished: false,
+            found: false,
+        });
+        let mut solo = Planner {
+            simulator: &mage,
+            state,
+            ..planner
+        };
+        solo.steps.clear();
+        assert!(solo.apply(Step::TurnIn(QuestId(90014))));
+        assert_eq!(solo.steps.last(), Some(&Step::TurnIn(QuestId(90014))));
+        assert!(
+            !solo
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Alone(..))),
+            "{:?}",
+            solo.steps
+        );
     }
 
     #[test]
@@ -3031,6 +3395,84 @@ mod tests {
             &BTreeSet::new(),
         );
         assert!(listed[0].quests.iter().all(|choice| choice.quest != lords));
+    }
+
+    #[test]
+    fn a_boss_summoned_with_an_item_has_it_got_first_once() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(6), TimeModel::default());
+        let (barrow, crypt) = (DungeonId(9101), DungeonId(9102));
+        let plan_of = |dungeon, level| DungeonPlan {
+            dungeon,
+            level: Some(level),
+            alone: false,
+        };
+        let (lords, horn) = (QuestId(90034), ItemId(90324));
+        let options = PlanOptions {
+            target_level: 9,
+            improve_passes: 0,
+            dungeons: vec![plan_of(barrow, 7), plan_of(crypt, 8)],
+            ..PlanOptions::default()
+        };
+        // The Barrow Lords needs Crypt Lord Vexx, summoned with the Barrow Horn: listed with it.
+        let listed = dungeon::choices(
+            &simulator,
+            &simulator.start(),
+            &options.dungeons,
+            &BTreeSet::new(),
+        );
+        let choice = |dungeon: DungeonId| {
+            listed
+                .iter()
+                .find(|choices| choices.dungeon == dungeon)
+                .and_then(|choices| choices.quests.iter().find(|choice| choice.quest == lords))
+                .cloned()
+        };
+        assert_eq!(choice(crypt).map(|choice| choice.summons), Some(vec![horn]));
+        // The Hollow Barrow's boss comes without.
+        assert_eq!(
+            choice(barrow).map(|choice| choice.summons),
+            Some(Vec::new())
+        );
+        // Got once, after the barrow's run and before the crypt's.
+        let plan = plan(&simulator, simulator.start(), &options);
+        let steps = &plan.steps;
+        let fetches = steps
+            .iter()
+            .filter(|step| **step == Step::Fetch(horn))
+            .count();
+        assert_eq!(fetches, 1, "{steps:?}");
+        let fetch = index_of(steps, &Step::Fetch(horn));
+        assert!(index_of(steps, &Step::Dungeon(barrow)) < fetch);
+        assert!(fetch < index_of(steps, &Step::Dungeon(crypt)));
+        assert!(steps.contains(&Step::TurnIn(lords)), "{steps:?}");
+        // Its time is the quest's on the page.
+        let (_, reports) = simulator.run(steps).expect("plan replays");
+        let crypt_choices = listed
+            .iter()
+            .find(|choices| choices.dungeon == crypt)
+            .expect("the crypt's quests");
+        let times = dungeon::times(&reports, crypt_choices);
+        let fetched = reports[fetch].seconds;
+        let spent = times
+            .quests
+            .iter()
+            .find(|(quest, _)| *quest == lords)
+            .map(|(_, spent)| spent.seconds)
+            .unwrap_or_default();
+        assert!(fetched > 0.0 && spent >= fetched, "{spent} for {fetched}");
+
+        // Had already: none got.
+        let mut held = simulator.start();
+        held.members[0].held.insert(horn);
+        let again = super::plan(&simulator, held, &options);
+        assert!(
+            !again.steps.contains(&Step::Fetch(horn)),
+            "{:?}",
+            again.steps
+        );
+        assert!(again.steps.contains(&Step::TurnIn(lords)));
     }
 
     #[test]

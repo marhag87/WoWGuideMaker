@@ -7,6 +7,10 @@
 //
 // All rough guesses (Heuristic) to start with: replace them with the kills of real runs. Dungeon
 // mobs are elites; `mob_levels` is the trash and bosses together.
+//
+// `summons`: a boss called up with an item, which one in the group needs and keeps (Gahz'rilla,
+// with the Mallet of Zul'Farrak). When a quest in the log needs the boss and nobody has the item,
+// the guide gets it before the run: `from` killed for, then used at `at` (`model::Summon`).
 [
     (
         id: 2437,
@@ -252,6 +256,18 @@
             source: Heuristic,
             note: "Guess: the kills of a full clear.",
         ),
+        summons: [
+            (
+                npc: 7273,
+                item: 9240,
+                from: 9241,
+                at: (map: 0, x: -295.6, y: -3460.7),
+                place: "the Altar of Zul",
+                chance: Some((value: (chance: 0.9264), source: Wowhead)),
+                source: Manual,
+                note: "Gahz'rilla, struck up at the Sacred Pool's gong with the Mallet of Zul'Farrak. Wowhead's tooltips (checked 2026-12-05): the Sacred Mallet drops from Qiaga the Keeper (92.64%) and is used at the Jintha'Alor Altar to make it; no quest. The spot: QuestieDB's for The Altar of Zul (quest 2989), 17 yards from Qiaga.",
+            ),
+        ],
     ),
     (
         id: 2100,

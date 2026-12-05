@@ -772,10 +772,30 @@ impl<'a> Converter<'a> {
         let mut npc_ids = npc_ids;
         npc_ids.extend(self.inputs.keep_npcs.iter().copied());
         let mut object_ids = object_ids;
+        // What bosses are summoned with, and what that is made from (the Mallet of Zul'Farrak,
+        // from the Sacred Mallet Qiaga the Keeper drops).
+        let runs = self.inputs.dungeon_runs;
+        let summons = || runs.iter().flat_map(|run| &run.summons);
+        let mut item_ids = item_ids;
+        item_ids.extend(summons().flat_map(|summon| [summon.item, summon.from]));
 
         for &item in &item_ids {
             if let Some(converted) = self.item(item, &mut npc_ids, &mut object_ids) {
                 dataset.items.insert(converted.id, converted);
+            }
+        }
+        // Their drop rates by hand, where QuestieDB has none.
+        for summon in summons() {
+            let (Some(chance), Some(item)) = (summon.chance, dataset.items.get_mut(&summon.from))
+            else {
+                continue;
+            };
+            for source in &mut item.sources {
+                if let ItemSource::Drop { chance: rate, .. } = source
+                    && rate.source == Source::Heuristic
+                {
+                    *rate = chance;
+                }
             }
         }
         // A need with nowhere to get it (handed over by someone, or opened from a container)
@@ -1046,6 +1066,7 @@ impl<'a> Converter<'a> {
                         npcs: npcs.into_iter().collect(),
                         objects: objects.into_iter().collect(),
                         run: None,
+                        summons: Vec::new(),
                     },
                     wings,
                     &wing_levels,
@@ -1056,6 +1077,10 @@ impl<'a> Converter<'a> {
                 }
                 continue;
             }
+            let summons = runs
+                .get(&area)
+                .map(|run| self.summons(run, &npcs))
+                .unwrap_or_default();
             let npcs = npcs.into_iter().collect();
             let objects = objects.into_iter().collect();
             let run = runs.get(&area).map(|run| run.run.clone());
@@ -1072,10 +1097,30 @@ impl<'a> Converter<'a> {
                     npcs,
                     objects,
                     run,
+                    summons,
                 },
             );
         }
         self.report.dungeons = dataset.dungeons.len();
+    }
+
+    /// A dungeon's summoned bosses from its hand-made run, those found inside it: the others
+    /// are reported unmatched.
+    fn summons(
+        &mut self,
+        run: &model::DungeonCorrection,
+        inside: &BTreeSet<NpcId>,
+    ) -> Vec<model::Summon> {
+        let (found, lost): (Vec<&model::Summon>, Vec<&model::Summon>) = run
+            .summons
+            .iter()
+            .partition(|summon| inside.contains(&summon.npc));
+        for summon in lost {
+            self.report
+                .dungeon_runs_unmatched
+                .push(format!("{} isn't inside {}", summon.npc, run.name));
+        }
+        found.into_iter().cloned().collect()
     }
 
     /// Each terrain chunk's zone, by continent: its area's zone map, or its parent area's
@@ -2207,6 +2252,12 @@ fn split_wings(
                 })
                 .map(|(id, ..)| *id)
                 .collect();
+            let summons = correction
+                .summons
+                .iter()
+                .filter(|summon| npcs.contains(&summon.npc))
+                .cloned()
+                .collect();
             Some(model::Dungeon {
                 id: correction.id,
                 name: correction.name.clone(),
@@ -2220,6 +2271,7 @@ fn split_wings(
                 npcs: npcs.into_iter().collect(),
                 objects: objects.into_iter().collect(),
                 run: Some(correction.run.clone()),
+                summons,
             })
         })
         .collect()
@@ -3168,7 +3220,37 @@ mod tests {
         use crate::openmap::OpenMapInstance;
         use crate::openmap::OpenMapWing;
 
-        let (questie, dump, dungeons) = dungeon_inputs();
+        let (mut questie, dump, dungeons) = dungeon_inputs();
+        // Lady Anacondra summoned with a Mallet, made from the Sacred Mallet a keeper outside
+        // drops, as Gahz'rilla is: their items imported for it, the drop rate by hand.
+        questie
+            .npcs
+            .insert(33, npc(33, "Keeper", 1, spawns(12, &[(30.0, 30.0)])));
+        for (id, name, npc_drops) in [(40, "Sacred Mallet", vec![33]), (41, "Mallet", vec![])] {
+            questie.items.insert(
+                id,
+                QuestieItem {
+                    id,
+                    name: name.to_owned(),
+                    npc_drops,
+                    object_drops: Vec::new(),
+                    item_drops: Vec::new(),
+                    start_quest: None,
+                    vendors: Vec::new(),
+                },
+            );
+        }
+        let chance = Sourced::new(DropChance::new(0.9, None), Source::Wowhead);
+        let summon = |npc| model::Summon {
+            npc: NpcId(npc),
+            item: ItemId(41),
+            from: ItemId(40),
+            at: Position::new(MapId(0), 300.0, 300.0),
+            place: "the Altar".to_owned(),
+            chance: Some(chance),
+            source: Source::Manual,
+            note: String::new(),
+        };
         let openmap = OpenMapData {
             instances: vec![OpenMapInstance {
                 at: OpenMapSpot::World(0, 450.0, 420.0),
@@ -3194,12 +3276,15 @@ mod tests {
                 name: "Wailing Caverns".to_owned(),
                 run: run.clone(),
                 wing_of: None,
+                // The keeper isn't inside: left out.
+                summons: vec![summon(32), summon(33)],
             },
             model::DungeonCorrection {
                 id: DungeonId(999),
                 name: "Nowhere".to_owned(),
                 run: run.clone(),
                 wing_of: None,
+                summons: Vec::new(),
             },
         ];
         let (dataset, report) = convert(&Inputs {
@@ -3237,7 +3322,23 @@ mod tests {
         assert!(caverns.is_inside(&portal));
         assert_eq!(report.dungeon_portals, 1);
         assert_eq!(report.dungeon_runs, 1);
-        assert_eq!(report.dungeon_runs_unmatched, vec!["Nowhere (dungeon 999)"]);
+        assert_eq!(caverns.summons, vec![summon(32)]);
+        assert_eq!(dataset.items[&ItemId(41)].sources, Vec::new());
+        assert_eq!(
+            dataset.items[&ItemId(40)].sources,
+            vec![ItemSource::Drop {
+                npc: NpcId(33),
+                chance
+            }]
+        );
+        assert!(dataset.npcs.contains_key(&NpcId(33)));
+        assert_eq!(
+            report.dungeon_runs_unmatched,
+            vec![
+                "Nowhere (dungeon 999)",
+                "npc 33 isn't inside Wailing Caverns"
+            ]
+        );
     }
 
     #[test]
@@ -3298,12 +3399,14 @@ mod tests {
                 name: "Wailing Caverns - Upper".to_owned(),
                 run: run.clone(),
                 wing_of: of(vec![32]),
+                summons: Vec::new(),
             },
             model::DungeonCorrection {
                 id: DungeonId(10001),
                 name: "Wailing Caverns - Lower".to_owned(),
                 run: run.clone(),
                 wing_of: of(vec![30]),
+                summons: Vec::new(),
             },
         ];
         let (dataset, report) = convert(&Inputs {

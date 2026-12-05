@@ -600,26 +600,100 @@ impl Page {
         })
     }
 
-    /// Press the download buttons and return each file: (name, bytes). Downloads are caught in
-    /// the page, not saved.
+    /// Press the Files panel's download buttons and return each file: (name, bytes). Downloads
+    /// are caught in the page, not saved.
     pub fn downloads(&self) -> Result<Vec<(String, Vec<u8>)>, Error> {
+        self.downloads_of(".files .downloads button")
+    }
+
+    /// The Share panel's link, as Copy link copies it (the clipboard caught in the page), and
+    /// the button's label right after.
+    pub fn share_link(&self) -> Result<(String, String), Error> {
         let value = self.eval(
             "(async () => {
                 const caught = [];
-                const original = HTMLAnchorElement.prototype.click;
-                HTMLAnchorElement.prototype.click = function () {
-                    caught.push({ name: this.download, href: this.href });
-                };
-                [...document.querySelectorAll('.downloads button')].forEach(b => b.click());
-                HTMLAnchorElement.prototype.click = original;
-                const files = [];
-                for (const file of caught) {
-                    const bytes = new Uint8Array(await (await fetch(file.href)).arrayBuffer());
-                    files.push({ name: file.name, bytes: Array.from(bytes) });
-                }
-                return files;
+                const clipboard = navigator.clipboard;
+                const original = clipboard.writeText;
+                clipboard.writeText = text => { caught.push(text); return Promise.resolve(); };
+                const button = document.querySelector('.share button.copy-link');
+                button.click();
+                await new Promise(resolve => setTimeout(resolve, 50));
+                clipboard.writeText = original;
+                return [caught[0] ?? '', button.textContent];
             })()",
         )?;
+        let text = |index: usize| value[index].as_str().unwrap_or_default().to_owned();
+        Ok((text(0), text(1)))
+    }
+
+    /// The Share panel's text file: (name, text).
+    pub fn share_file(&self) -> Result<(String, String), Error> {
+        let mut files = self.downloads_of(".share button.share-file")?;
+        let (name, bytes) = files.pop().ok_or("no text file")?;
+        Ok((name, String::from_utf8(bytes)?))
+    }
+
+    /// Open a shared guide with the header's Open shared: `text` pasted in its box, or as the
+    /// text file picked (`as_file`).
+    pub fn open_shared(&self, text: &str, as_file: bool) -> Result<(), Error> {
+        self.eval(&format!(
+            "(async () => {{
+                if (!document.querySelector('.open-box')) {{
+                    document.querySelector('.about button.open-shared').click();
+                    await new Promise(resolve => setTimeout(resolve, 50));
+                }}
+                if ({as_file}) {{
+                    const input = document.querySelector('.open-box input[type=file]');
+                    const files = new DataTransfer();
+                    files.items.add(new File([{text:?}], 'shared.txt', {{ type: 'text/plain' }}));
+                    input.files = files.files;
+                    input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                }} else {{
+                    const area = document.querySelector('.open-box textarea');
+                    area.value = {text:?};
+                    area.dispatchEvent(new InputEvent('input', {{ bubbles: true }}));
+                    await new Promise(resolve => setTimeout(resolve, 50));
+                    document.querySelector('.open-box button.open-now').click();
+                }}
+            }})()"
+        ))?;
+        Ok(())
+    }
+
+    /// Wait for a guide newer than plan number `before` (`main`'s `data-plan`).
+    pub fn wait_for_plan_after(&self, before: u64) -> Result<(), Error> {
+        self.wait_for(&format!(
+            "() => Number(document.querySelector('main').dataset.plan ?? 0) > {before}"
+        ))
+    }
+
+    /// The number of the guide shown (`main`'s `data-plan`), 0 before any.
+    pub fn plan_number(&self) -> Result<u64, Error> {
+        Ok(self
+            .eval("Number(document.querySelector('main').dataset.plan ?? 0)")?
+            .as_u64()
+            .unwrap_or(0))
+    }
+
+    /// Press `selector`'s buttons and return the files they download: (name, bytes).
+    fn downloads_of(&self, selector: &str) -> Result<Vec<(String, Vec<u8>)>, Error> {
+        let value = self.eval(&format!(
+            "(async () => {{
+                const caught = [];
+                const original = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function () {{
+                    caught.push({{ name: this.download, href: this.href }});
+                }};
+                [...document.querySelectorAll({selector:?})].forEach(b => b.click());
+                HTMLAnchorElement.prototype.click = original;
+                const files = [];
+                for (const file of caught) {{
+                    const bytes = new Uint8Array(await (await fetch(file.href)).arrayBuffer());
+                    files.push({{ name: file.name, bytes: Array.from(bytes) }});
+                }}
+                return files;
+            }})()"
+        ))?;
         Ok(value
             .as_array()
             .map(|files| {

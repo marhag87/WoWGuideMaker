@@ -119,6 +119,13 @@ pub enum JourneyError {
     Starts { starts: usize, characters: usize },
     #[error("no meeting could be planned: {0}")]
     NoMeeting(String),
+    /// A route given to [`replay_journey`] doesn't run: step `step` (from 1) of `part`.
+    #[error("step {step} of {part} doesn't run: {error}")]
+    Replay {
+        part: String,
+        step: usize,
+        error: sim::StepError,
+    },
 }
 
 /// Plan a split group's way to the target level: each alone from its own start, then the
@@ -154,14 +161,7 @@ pub fn plan_journey(
     let highest = levels.last().copied().unwrap_or(1);
 
     // Everyone alone, from their own start, as far as the highest meeting level.
-    let alone_settings: Vec<Settings> = members
-        .iter()
-        .zip(&split.starts)
-        .map(|(member, start)| Settings {
-            dungeon_runs: settings.dungeon_runs,
-            ..Settings::solo(member.clone(), *start)
-        })
-        .collect();
+    let alone_settings = alone_settings(settings, split);
     let simulators: Vec<Simulator<'_>> = alone_settings
         .iter()
         .map(|settings| Simulator::new(world, settings.clone(), model.clone()))
@@ -316,6 +316,96 @@ pub fn plan_journey(
         meeting,
         tried,
     })
+}
+
+/// A split group's journey again from its routes, as [`plan_journey`] planned them (a guide
+/// shared from the web app): each character alone along its steps from its own start, then
+/// the group from the meeting along its steps. The meetings are as they were tried: nothing is
+/// planned. Fails when a step doesn't run, on a dataset other than the one it was planned with.
+#[allow(clippy::too_many_arguments)]
+pub fn replay_journey(
+    world: &World<'_>,
+    model: &TimeModel,
+    settings: &Settings,
+    split: &Split,
+    alone: &[Vec<Step>],
+    together: &[Step],
+    meeting: Meeting,
+    tried: Vec<Meeting>,
+) -> Result<Journey, JourneyError> {
+    let characters = settings.members.len();
+    if split.starts.len() != characters || alone.len() != characters {
+        return Err(JourneyError::Starts {
+            starts: split.starts.len().min(alone.len()),
+            characters,
+        });
+    }
+    let mut parts = Vec::with_capacity(characters);
+    let mut ends = Vec::with_capacity(characters);
+    for (member, (settings, steps)) in alone_settings(settings, split)
+        .into_iter()
+        .zip(alone)
+        .enumerate()
+    {
+        let simulator = Simulator::new(world, settings.clone(), model.clone());
+        let (state, reports) =
+            simulator
+                .run(steps)
+                .map_err(|(step, error)| JourneyError::Replay {
+                    part: format!("character {} alone", member + 1),
+                    step: step + 1,
+                    error,
+                })?;
+        ends.push(state.clone());
+        parts.push((
+            settings,
+            Plan {
+                steps: steps.clone(),
+                reports,
+                state,
+                stop: StopReason::TargetLevel,
+                improved_by: None,
+            },
+        ));
+    }
+    let settings_together = together_settings(settings, &meeting, &ends);
+    let simulator = Simulator::new(world, settings_together.clone(), model.clone());
+    let start = simulator.meet(&ends);
+    let (state, reports) = simulator
+        .run_from(start, together)
+        .map_err(|(step, error)| JourneyError::Replay {
+            part: "the route together".to_owned(),
+            step: step + 1,
+            error,
+        })?;
+    Ok(Journey {
+        alone: parts,
+        together: (
+            settings_together,
+            Plan {
+                steps: together.to_vec(),
+                reports,
+                state,
+                stop: StopReason::TargetLevel,
+                improved_by: None,
+            },
+        ),
+        meeting,
+        tried,
+    })
+}
+
+/// Each character's settings alone: its own start, the group's dungeon runs.
+fn alone_settings(settings: &Settings, split: &Split) -> Vec<Settings> {
+    settings
+        .members
+        .iter()
+        .zip(&split.starts)
+        .map(|(member, start)| Settings {
+            dungeon_runs: settings.dungeon_runs,
+            ..Settings::solo(member.clone(), *start)
+        })
+        .collect()
 }
 
 /// Share of the progress the meetings take, after the routes alone; the chosen meeting's full
@@ -656,6 +746,59 @@ mod tests {
         let second = plan_journey(&world, &model, &settings, &split, &options(), &mut |_| {})?;
         assert_eq!(first.tried, second.tried);
         assert_eq!(first.together.1.steps, second.together.1.steps);
+        Ok(())
+    }
+
+    #[test]
+    fn a_journey_replays_from_its_routes() -> TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let model = TimeModel::default();
+        let (settings, split) = apart();
+        let planned = plan_journey(&world, &model, &settings, &split, &options(), &mut |_| {})?;
+        let alone: Vec<Vec<Step>> = planned
+            .alone
+            .iter()
+            .map(|(_, plan)| plan.steps.clone())
+            .collect();
+        let together = &planned.together.1.steps;
+        let replayed = replay_journey(
+            &world,
+            &model,
+            &settings,
+            &split,
+            &alone,
+            together,
+            planned.meeting.clone(),
+            planned.tried.clone(),
+        )?;
+        for ((settings, plan), (again, replan)) in planned.alone.iter().zip(&replayed.alone) {
+            assert_eq!(settings, again);
+            assert_eq!(plan.reports, replan.reports);
+            assert_eq!(plan.state, replan.state);
+        }
+        assert_eq!(planned.together.0, replayed.together.0);
+        assert_eq!(planned.together.1.reports, replayed.together.1.reports);
+        assert_eq!(planned.meeting, replayed.meeting);
+        assert_eq!(planned.tried, replayed.tried);
+
+        // A step that doesn't run says which, and where.
+        let mut broken = together.clone();
+        broken.insert(0, Step::TurnIn(model::QuestId(1)));
+        let failed = replay_journey(
+            &world,
+            &model,
+            &settings,
+            &split,
+            &alone,
+            &broken,
+            planned.meeting.clone(),
+            planned.tried.clone(),
+        );
+        assert!(
+            matches!(&failed, Err(JourneyError::Replay { part, step: 1, .. }) if part == "the route together"),
+            "{failed:?}"
+        );
         Ok(())
     }
 

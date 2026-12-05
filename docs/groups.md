@@ -64,7 +64,7 @@ who that was. A step that applies to no one is an error, like any impossible ste
 | Go to | The group |
 | Abandon | Everyone with it in their log |
 | Dungeon | Everyone: the group runs it together |
-| Alone | The one character it names; the others wait until everyone hearths (the one away hearths back; see Hearth: the player, a paladin told to hearth five yards from the inn, "It was a split with the mage, who should teleport and then hearth back") |
+| Alone | The one character it names; the others wait until it is back where they are or everyone hearths (the one away hearths back; see Hearth: the player, a paladin told to hearth five yards from the inn, "It was a split with the mage, who should teleport and then hearth back") |
 
 ## Rules
 
@@ -112,9 +112,11 @@ side by side can check the XP split: both log the XP of each kill.
 - **Class travel spells** (`Dataset::travel_spells`, see
   [data-sources.md](data-sources.md#travel-spells)): a teleport takes only its caster, so it
   moves the group only when everyone has it (two mages); a portal takes everyone, so one mage
-  is enough. Routes use them from anywhere: 25 s for a teleport (cast and loading), 30 s for a
-  portal (and everyone clicking) **(verify)**. Alone, a druid teleports to Moonglade and a mage
-  to its cities.
+  is enough. Routes use them from anywhere but the zone they land in (no Teleport: Orgrimmar
+  from Orgrimmar's Cleft of Shadow to its flight master: a rune spent to skip a short walk;
+  `travel::Teleport::zone`): 25 s for a teleport (cast and loading), 30 s for a portal (and
+  everyone clicking) **(verify)**. Alone, a druid teleports to Moonglade and a mage to its
+  cities.
 
 ## Planner
 
@@ -123,10 +125,20 @@ come out the same.
 
 - **Goal:** every character at the target level. The group's level is its lowest character's:
   segments, the level window's stretch and the end of planning go by it.
-- **What XP is worth:** what it saves each character in grinding. Each character's XP counts
-  × (grinding rate at the group's level ÷ its own), shared between the characters still
-  levelling, and nothing once it is at the target. A quest only one of two takes is worth half
-  of one they both do. The thresholds stay in grinding XP at the group's level.
+- **What XP is worth:** what it saves each character in grinding, by how far each has to go.
+  Each character's XP counts × (grinding rate at the group's level ÷ its own) × its share
+  (`group::balance`). The group is done when the one with the most XP still to go reaches the
+  target, and most quests are shared, so XP only a character ahead gets mostly ends up as XP
+  past the target: the shares go by the XP each still needs, counted within half a level of the
+  most. Two characters level with each other share evenly, so a quest only one of them takes
+  is worth half of one they both do; one half a level ahead gets nothing until the other
+  catches up, nor once at the target. The thresholds stay in grinding XP at the group's level.
+  Until 2026-12-05 the shares were even however far apart: the Tauren Druid and Orc Rogue's
+  6-12 over the terrain took the druid's own Tauren quests in Mulgore while it was ahead, and
+  the rogue levelled alone for 56 minutes after the druid reached 12 (5:32 in all; now 5:08,
+  both at 12 together). Half a level was measured against a whole one and less over eleven
+  pairs, each over straight lines and the terrain: 21 minutes saved in all, one plan 5
+  minutes slower (the constant `BALANCE_LEVELS`).
 - **Which quests are open:** a quest is open when someone can take it, within the level window
   of that character's level. The planner judges a quest at the highest level of those it is
   for: the others come along and help.
@@ -246,8 +258,10 @@ anyway.
 
 - **Steps alone** (`Step::Alone(character, step)`): one character does a step by itself, from
   wherever it is, with its own way of getting there (its teleports, its flight points), while
-  the others wait. It stays away (`State::away`) until everyone hearths; meanwhile nothing else
-  goes on. Alone, a step alone is just the step.
+  the others wait. It stays away (`State::away`) until everyone hearths, or until a step of its
+  own ends within 5 yards of where they wait (`sim::REJOIN_YARDS`: a `GoTo` there, the way
+  back of an [errand alone](#errands-alone)); meanwhile nothing else goes on. Alone, a step
+  alone is just the step.
 - **Errands before hearthing** (`Planner::detour_before_hearth`): when the group is about to
   hearth, for each character's own teleport (`Simulator::own_teleports`), the planner gathers
   what it has to do within 500 yards of where it lands, the quickest next each time, at most 8:
@@ -255,7 +269,11 @@ anyway.
   there, and quests to take there that go on from one just handed in or are done there. It
   goes when that trains, does a pinned quest (a class quest), or its XP beats the threshold.
   While a dungeon block is on, only the block's quests: a dungeon now has no others (the mage
-  went off to Orgrimmar for Meal Appeal in the middle of Blackfathom Deeps).
+  went off to Orgrimmar for Meal Appeal in the middle of Blackfathom Deeps). Accepts are
+  within its level window, and in a group only what is its own: no trainer another uses, no
+  quest another has in its log or could take too. Done alone, those leave the others a trip of
+  their own later: the paladin flew to Undercity for Battle of Hillsbrad after the mage had
+  handed in its own there by teleport.
 - **Hearthing for them:** with such errands waiting, the group also hearths when that costs
   the next step at most a minute (`DETOUR_HEARTH_SECONDS`), not only when it saves three.
 - **Alone too:** a solo druid stops in Moonglade before hearthing, and a mage in a city.
@@ -267,6 +285,38 @@ anyway.
   hearth, Back to Thunder Bluff), in 11:02 against 10:56 before. A solo Tauren Druid 1-14 does
   the chain at 11 and takes 5:33 against 5:39.
 
+## Errands alone
+
+The player, of a Paladin & Mage pair at Splintertree Post flying to Orgrimmar and back for the
+mage's Waters of Xavian: "Mage is told to fly on a mage-only side-step even though they have
+teleport". A step only one character takes part in moved everyone, so its way there was the
+group's: flights all of them know, no teleport only one has.
+
+- **When** (`Planner::errand_alone`): before an accept, turn-in or training in a group, with
+  nobody away and no timed quest running. Taken together, only one character takes part and the
+  way there is at least a minute. Then its way alone (`Step::Alone`: its teleports, its flight
+  points) there and back to where the others wait is timed against everyone going and coming
+  back; alone wins when it saves at least `ALONE_MIN_SAVING_SECONDS` (60): the others wait idle
+  and the player switches over. Coming back is assumed: the trip is for one character, and the
+  others' work is where they are.
+- **What it does there:** its other errands there, as before a hearth (see above: its own
+  only, within its level window), then a `GoTo` back to where the others wait, which ends its
+  time away. Accepting a timed quest stays with the group, which rushes it.
+- **Moves:** the improvement pass may move the group's hearth in before the way back; then the
+  one away hearths back with the others, and the way back, left with nothing to do, is dropped
+  (`improve::drop_idle_steps`).
+- **Guides:** "Mage, alone: Go back to the Paladin" in the Markdown guide, with its travel;
+  the mage's RestedXP guide has the steps, "Cast Teleport: Orgrimmar" and the flight back; the
+  others' have a box to tick at their spot, "+Mage: Go back to the Paladin", so they wait for
+  it. Its time alone isn't time together (`#wgmstep`).
+- **Effect:** the Undead Paladin and Mage from Splintertree Post at 28: the mage teleports to
+  Undercity and Orgrimmar for Speak with Deino and Waters of Xavian, and to Orgrimmar again to
+  hand in Waters of Xavian and take Laughing Sisters, flying back each time; before, the pair
+  took the airships to Undercity and the zeppelin to Orgrimmar, and later flew from
+  Splintertree Post to Orgrimmar and back for the hand-in. To 31 for both in 7:09:18,
+  against 7:29:48 with the paladin still 30. Replanned from their snapshots to 36: 17:41:42,
+  against 17:50:03.
+
 ## Starting apart
 
 Each character starts in its own race's starting area and levels alone, then the others run to
@@ -274,6 +324,9 @@ one of them and they go on together. Where and when they meet is the planner's c
 (`planner::journey::plan_journey`), from a plan file with `split` instead of `after`:
 `plans/tauren-druid-orc-rogue-1-12.ron` starts the druid at Camp Narache and the rogue in the
 Valley of Trials.
+A journey can be replayed from its routes, each alone and together, with the meetings as they
+were tried (`planner::journey::replay_journey`): the web app's shared guides do, nothing
+planned.
 
 - **Meetings tried:** at each of `split.levels` (default 1, 2, 4, 6, 8, 10, below the target),
   with each character as the host. Everyone's route alone is planned once, up to the highest

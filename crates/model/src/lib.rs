@@ -30,6 +30,7 @@ pub use dataset::DatasetMeta;
 pub use dungeon::Dungeon;
 pub use dungeon::DungeonCorrection;
 pub use dungeon::DungeonRun;
+pub use dungeon::Summon;
 pub use dungeon::WingOf;
 pub use enclosure::Enclosure;
 pub use entity::GameObject;

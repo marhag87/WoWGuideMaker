@@ -29,6 +29,7 @@ pub use map::MarkKind;
 use model::Dataset;
 use model::Endpoint;
 use model::Faction;
+use model::ItemId;
 use model::ItemSource;
 use model::NpcId;
 use model::Objective;
@@ -897,6 +898,50 @@ impl Guide<'_> {
             .map(|(_, text)| text)
     }
 
+    /// The dungeon a boss is summoned in with this item, and the summoning ([`Step::Fetch`]).
+    fn summon_by(&self, item: ItemId) -> Option<(&model::Dungeon, &model::Summon)> {
+        self.dataset.dungeons.values().find_map(|dungeon| {
+            dungeon
+                .summons
+                .iter()
+                .find(|summon| summon.item == item)
+                .map(|summon| (dungeon, summon))
+        })
+    }
+
+    /// "Get the **Mallet of Zul'Farrak** for **Gahz'rilla** (Zul'Farrak): ..." for
+    /// [`Step::Fetch`]: what the item is made from, where that drops (or that it is in the
+    /// bags already), and where it is made.
+    fn fetch_text(&self, item: ItemId, index: usize) -> String {
+        let name = |id: ItemId| {
+            self.dataset
+                .item(id)
+                .map_or_else(|| id.to_string(), |item| item.name.clone())
+        };
+        let Some((dungeon, summon)) = self.summon_by(item) else {
+            return format!("Get **{}**", name(item));
+        };
+        // Looted before (the snapshot's bags): used from there.
+        let source = if self.reports[index].from_bags.contains(&summon.from) {
+            " from your bags".to_owned()
+        } else {
+            self.dataset
+                .item(summon.from)
+                .and_then(|from| self.item_source(from, Some(&summon.at)))
+                .map(|source| format!(" ({source})"))
+                .unwrap_or_default()
+        };
+        format!(
+            "Get the **{}** for **{}** ({}): the **{}**{source}, used at {}. One in the group \
+             needs it, and keeps it",
+            name(item),
+            self.npc_name(summon.npc),
+            self.dungeon_name(dungeon.id),
+            name(summon.from),
+            summon.place
+        )
+    }
+
     /// "Get **Etched Phial** (dropped by Laughing Sister) first": an item a quest's work needs
     /// before it ([`model::Quest::needs`]), from its source nearest where the step ends.
     fn need_text(&self, item: &model::Item, index: usize) -> String {
@@ -1010,6 +1055,17 @@ impl Guide<'_> {
                 &format!("Hearth to {}", self.hearth_place(index)),
                 &format!("Hearth to **{}**", self.hearth_place(index)),
             ),
+            // Back from an errand alone, to where the others wait.
+            Step::GoTo(_) if self.reports[index].rejoined => {
+                let others: Vec<String> = self.reports[index]
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, member)| !member.took_part)
+                    .map(|(index, _)| self.member_label(index))
+                    .collect();
+                format!("Go back to the {}", others.join(" and the "))
+            }
             Step::GoTo(_) => "Go".to_owned(),
             Step::Abandon(id) => format!("Abandon **{}**", self.quest_name(*id)),
             Step::Train(npc) => format!("Train your class spells at **{}**", self.npc_name(*npc)),
@@ -1064,6 +1120,7 @@ impl Guide<'_> {
             Step::Grind(npc, level) => {
                 format!("Grind to level {level}: **{}**", self.npc_name(*npc))
             }
+            Step::Fetch(item) => self.fetch_text(*item, index),
             // (`inner` has unwrapped steps done alone.)
             Step::Alone(..) => String::new(),
         }
@@ -1629,8 +1686,25 @@ impl Guide<'_> {
             let _ = writeln!(out, "{REPORT_MARK}");
             let label = format!("wgm{}", index + 1);
             let mine = self.is_mine(report);
-            // Someone else's step alone: this character waits where the group is.
+            // Someone else's step alone: this character waits where the group is. Until it is
+            // back, when that ends an errand: a box to tick then, so this guide waits for it.
             if !mine && matches!(report.step, Step::Alone(..)) {
+                if report.rejoined {
+                    let _ = writeln!(out, "step");
+                    let _ = writeln!(out, "    {}", self.goto(&report.position));
+                    let _ = writeln!(
+                        out,
+                        "    +{}: {}",
+                        clean(&self.only(report).unwrap_or_default()),
+                        clean(&self.describe(index).replace("**", ""))
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    -- predicted: level {}, {}",
+                        self.level_after(report),
+                        clock(report.time)
+                    );
+                }
                 continue;
             }
             // Kills on the way, for this character's quests (the others' can't be tracked
@@ -2436,6 +2510,10 @@ impl Guide<'_> {
                 )
             )],
             Step::Hearth => vec![format!(".hs >>{}", clean(&self.hearth_text(index)))],
+            // Back from an errand alone: the arrow, and who to go back to.
+            Step::GoTo(_) if self.reports[index].rejoined => {
+                vec![format!(">>{}", clean(&self.describe(index).replace("**", "")))]
+            }
             // (`inner` has unwrapped steps done alone.)
             Step::GoTo(_) | Step::Alone(..) => Vec::new(),
             Step::Train(npc) => vec![
@@ -2459,6 +2537,36 @@ impl Guide<'_> {
                 format!(".xp {level} >>Grind to level {level}"),
                 format!(".mob {}", clean(&self.npc_name(*npc))),
             ],
+            // Ticked once the summoning item is in the bags; the button for what it's made
+            // from, and the mobs that was looted from.
+            Step::Fetch(item) => {
+                let mut lines = vec![format!(
+                    ".collect {},1 >>{}",
+                    item.0,
+                    clean(&self.fetch_text(*item, index).replace("**", ""))
+                )];
+                if let Some((_, summon)) = self.summon_by(*item) {
+                    lines.push(format!(
+                        ".use {} >>Use it at {}",
+                        summon.from.0,
+                        clean(&summon.place)
+                    ));
+                    // In the bags already: no mob to find.
+                    if !self.reports[index].from_bags.contains(&summon.from) {
+                        let wanted = Objective::Collect {
+                            item: summon.from,
+                            count: model::Sourced::new(1, model::Source::Heuristic),
+                        };
+                        let found: Vec<NpcId> = self.reports[index]
+                            .hunted
+                            .iter()
+                            .map(|(npc, _)| *npc)
+                            .collect();
+                        lines.extend(self.mob_lines(&wanted, &found));
+                    }
+                }
+                lines
+            }
             // Done once every objective inside is, and the quests its drops start are taken.
             Step::Dungeon(id) => {
                 let report = &self.reports[index];
@@ -3354,6 +3462,71 @@ mod tests {
     }
 
     #[test]
+    fn an_errand_alone_ends_back_with_the_others() {
+        let (data, settings, _) = pair_route();
+        let highport = Position::new(MapId(0), 6000.0, 2000.0);
+        let reports = {
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+            simulator
+                .run(&[
+                    Step::Alone(1, Box::new(Step::GoTo(highport))),
+                    Step::Alone(1, Box::new(Step::GoTo(settings.start))),
+                ])
+                .expect("route runs")
+                .1
+        };
+        assert!(reports[1].rejoined);
+        let guide = Guide {
+            dataset: &data,
+            name: "Thornvale pair",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        let markdown = guide.markdown();
+        assert!(
+            markdown.contains("Mage, alone: Go back to the Warrior"),
+            "{markdown}"
+        );
+        // The mage teleports there and flies back.
+        let mage = guide.for_member(1).restedxp_text();
+        assert!(mage.contains(">>Cast Teleport: Highport"), "{mage}");
+        assert!(mage.contains(".fly "), "{mage}");
+        assert!(
+            mage.contains(
+                "
+    >>Go back to the Warrior
+"
+            ),
+            "{mage}"
+        );
+        // The warrior waits where it is, with a box to tick once the mage is back, so its
+        // guide doesn't go on without it.
+        let warrior = guide.restedxp_text();
+        assert!(!warrior.contains("Teleport"), "{warrior}");
+        assert!(!warrior.contains(".fly "), "{warrior}");
+        assert_eq!(
+            warrior
+                .matches(
+                    "
+step
+"
+                )
+                .count(),
+            1,
+            "{warrior}"
+        );
+        assert!(
+            warrior.contains("+Mage: Go back to the Warrior"),
+            "{warrior}"
+        );
+    }
+
+    #[test]
     fn characters_sharing_a_class_are_told_apart() {
         let (data, settings, reports) = route();
         let warrior = settings.main().clone();
@@ -3626,6 +3799,95 @@ mod tests {
             ),
             "{text}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_summoning_item_is_got_at_its_own_step() -> TestResult {
+        let (data, settings, _) = route();
+        let settings = Settings::solo(
+            Member {
+                start_level: 7,
+                ..settings.main().clone()
+            },
+            settings.start,
+        );
+        let horn = model::ItemId(90324);
+        let reports = {
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+            simulator
+                .run(&[
+                    Step::Accept(QuestId(90029)),
+                    Step::TurnIn(QuestId(90029)),
+                    Step::Accept(QuestId(90034)),
+                    Step::Fetch(horn),
+                ])
+                .map_err(|error| format!("{error:?}"))?
+                .1
+        };
+        let guide = Guide {
+            dataset: &data,
+            name: "Horn",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        let markdown = guide.markdown();
+        assert!(
+            markdown.contains(
+                "Get the **Barrow Horn** for **Crypt Lord Vexx** (The Barrow Crypt): the \
+                 **Cracked Horn** (dropped by Gruk the Breaker), used at the Old Cairn. One in \
+                 the group needs it, and keeps it"
+            ),
+            "{markdown}"
+        );
+        let text = guide.restedxp_text();
+        let step = text
+            .split("\nstep\n")
+            .find(|step| step.contains(".collect 90324,1"))
+            .ok_or_else(|| text.clone())?;
+        for line in [
+            ".goto 9001/0,180.00,130.00",
+            ".collect 90324,1 >>Get the Barrow Horn for Crypt Lord Vexx (The Barrow Crypt): the \
+             Cracked Horn (dropped by Gruk the Breaker), used at the Old Cairn.",
+            ".use 90325 >>Use it at the Old Cairn",
+            "Gruk the Breaker",
+        ] {
+            assert!(step.contains(line), "{line} missing from {step}");
+        }
+        // A Cracked Horn in the bags already (the snapshot's): used from there, no Gruk.
+        let reports = {
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+            let mut start = simulator.start();
+            start.members[0].held.insert(model::ItemId(90325));
+            simulator
+                .run_from(start, &[Step::Fetch(horn)])
+                .map_err(|error| format!("{error:?}"))?
+                .1
+        };
+        let guide = Guide {
+            reports: &reports,
+            ..guide
+        };
+        assert!(
+            guide.markdown().contains(
+                "the **Cracked Horn** from your bags, used at the Old Cairn. One in the group needs \
+                 it, and keeps it"
+            ),
+            "{}",
+            guide.markdown()
+        );
+        let text = guide.restedxp_text();
+        assert!(
+            text.contains(".use 90325 >>Use it at the Old Cairn"),
+            "{text}"
+        );
+        assert!(!text.contains("Gruk the Breaker"), "{text}");
         Ok(())
     }
 

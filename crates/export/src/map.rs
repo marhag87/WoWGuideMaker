@@ -163,7 +163,9 @@ impl Guide<'_> {
                         MarkKind::Complete
                     }
                     Step::Accept(_) => MarkKind::Accept,
-                    Step::Complete(_) | Step::Dungeon(_) | Step::Grind(..) => MarkKind::Complete,
+                    Step::Complete(_) | Step::Dungeon(_) | Step::Grind(..) | Step::Fetch(_) => {
+                        MarkKind::Complete
+                    }
                     Step::TurnIn(_) => MarkKind::TurnIn,
                     Step::Train(_) | Step::FlightPath(_) | Step::SetHearth(_) => MarkKind::Service,
                     // (`inner` has unwrapped steps done alone.)

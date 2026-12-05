@@ -62,6 +62,31 @@ impl DropCamps {
             .position(|other| other.center == spot.center)
             .map_or(&[], |index| &self.kinds[index])
     }
+
+    /// These camps with only the kinds `keep` takes: each spot counts their spawns, spaced
+    /// wider to match, and spots left with none are dropped.
+    pub fn keeping(&self, keep: impl Fn(NpcId) -> bool) -> DropCamps {
+        let mut camps = DropCamps::default();
+        for (spot, kinds) in self.spots.iter().zip(&self.kinds) {
+            let kept: Vec<(NpcId, u16, f32)> = kinds
+                .iter()
+                .copied()
+                .filter(|&(npc, _, _)| keep(npc))
+                .collect();
+            let count: u16 = kept.iter().map(|&(_, count, _)| count).sum();
+            if count == 0 {
+                continue;
+            }
+            let spacing = spot.spacing * (f32::from(spot.count) / f32::from(count)).sqrt();
+            camps.spots.push(Hotspot {
+                count,
+                spacing,
+                ..*spot
+            });
+            camps.kinds.push(kept);
+        }
+        camps
+    }
 }
 
 /// The dataset plus derived lookups. Build once and share.
@@ -91,6 +116,8 @@ pub struct World<'a> {
     roaming: BTreeMap<NpcId, Vec<Position>>,
     /// The quests that are steps of each quest ([`model::Quest::parent`]), in id order.
     children: BTreeMap<QuestId, Vec<QuestId>>,
+    /// See [`World::follow_ups`].
+    follow_ups: BTreeMap<QuestId, Vec<QuestId>>,
     /// See [`World::sure_starters`].
     sure_starters: BTreeMap<NpcId, Vec<ItemId>>,
 }
@@ -190,9 +217,22 @@ impl<'a> World<'a> {
             }
         }
         let mut children: BTreeMap<QuestId, Vec<QuestId>> = BTreeMap::new();
+        let mut follow_ups: BTreeMap<QuestId, Vec<QuestId>> = BTreeMap::new();
         for quest in data.quests.values() {
             if let Some(parent) = quest.parent {
                 children.entry(parent).or_default().push(quest.id);
+            }
+            let before = &quest.prerequisites;
+            let mut opened_by: Vec<QuestId> = before
+                .all_of
+                .iter()
+                .chain(&before.any_of)
+                .copied()
+                .collect();
+            opened_by.sort_unstable();
+            opened_by.dedup();
+            for earlier in opened_by {
+                follow_ups.entry(earlier).or_default().push(quest.id);
             }
         }
         let mut npc_drops: BTreeMap<NpcId, Vec<(ItemId, f32)>> = BTreeMap::new();
@@ -278,6 +318,7 @@ impl<'a> World<'a> {
             dungeon_starts,
             roaming,
             children,
+            follow_ups,
             sure_starters,
         }
     }
@@ -291,6 +332,12 @@ impl<'a> World<'a> {
     /// The quests that are steps of `quest` ([`model::Quest::parent`]), in id order.
     pub fn children(&self, quest: QuestId) -> &[QuestId] {
         self.children.get(&quest).map_or(&[], Vec::as_slice)
+    }
+
+    /// The quests `quest` opens: those it is a prerequisite of (all of or any of), in id order.
+    /// Journey to the Marsh opens Items of Power and Hidden Secrets.
+    pub fn follow_ups(&self, quest: QuestId) -> &[QuestId] {
+        self.follow_ups.get(&quest).map_or(&[], Vec::as_slice)
     }
 
     /// Whether the work of `quest` waits for a step of it not among `completed`: Mokk the
@@ -351,6 +398,69 @@ impl<'a> World<'a> {
             }),
             Objective::Explore { .. } | Objective::Escort { .. } | Objective::Cast { .. } => false,
         }
+    }
+
+    /// The boss a run must summon for the objective ([`model::Summon`]), when all it is done
+    /// on is that one: Gahz'rilla's Electrified Scale, which only Gahz'rilla drops.
+    pub fn summoned<'d>(
+        &self,
+        dungeon: &'d model::Dungeon,
+        objective: &Objective,
+    ) -> Option<&'d model::Summon> {
+        if dungeon.summons.is_empty() {
+            return None;
+        }
+        let mut on: Vec<NpcId> = Vec::new();
+        match objective {
+            Objective::Kill { npc, .. }
+            | Objective::Talk { npc }
+            | Objective::UseOn { npc, .. } => on.push(*npc),
+            Objective::KillAny { npcs, .. } => on.extend(npcs),
+            Objective::Collect { item, .. } => {
+                for source in &self.data.item(*item)?.sources {
+                    match source {
+                        ItemSource::Drop { npc, .. } => on.push(*npc),
+                        ItemSource::Object { .. } | ItemSource::Vendor { .. } => return None,
+                    }
+                }
+            }
+            Objective::Interact { .. }
+            | Objective::Explore { .. }
+            | Objective::Escort { .. }
+            | Objective::Cast { .. } => return None,
+        }
+        let summon = dungeon.summon(*on.first()?)?;
+        on.iter().all(|npc| *npc == summon.npc).then_some(summon)
+    }
+
+    /// The summoning a boss is summoned with this item for, in any dungeon.
+    pub fn summon_by(&self, item: ItemId) -> Option<&'a model::Summon> {
+        self.data
+            .dungeons
+            .values()
+            .flat_map(|dungeon| &dungeon.summons)
+            .find(|summon| summon.item == item)
+    }
+
+    /// The items a plan counts on having in the bags ([`crate::MemberState::held`]): those
+    /// starting a quest, those a quest's work needs first ([`model::Quest::needs`]), and those
+    /// a boss is summoned with and what they are made from ([`model::Summon`]). A character's
+    /// snapshot starts it holding the ones it has.
+    pub fn bag_items(&self) -> BTreeSet<ItemId> {
+        let quests = self.data.quests.values().flat_map(|quest| {
+            let starters = quest.starts.iter().filter_map(|start| match start {
+                Endpoint::Item(item) => Some(*item),
+                _ => None,
+            });
+            starters.chain(quest.needs.iter().copied())
+        });
+        let summons = self
+            .data
+            .dungeons
+            .values()
+            .flat_map(|dungeon| &dungeon.summons)
+            .flat_map(|summon| [summon.item, summon.from]);
+        quests.chain(summons).collect()
     }
 
     /// The level a quest really asks for: its own level, or the top level of the mobs its

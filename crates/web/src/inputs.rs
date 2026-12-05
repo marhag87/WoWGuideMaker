@@ -1087,6 +1087,12 @@ fn quest_rows(
                 let planned = times
                     .and_then(|times| times.quests.iter().find(|(quest, _)| *quest == id))
                     .map(|(_, taken)| format!("Planned: {}", spent(taken)));
+                // A boss summoned with an item nobody has: got before the run.
+                let summons: Vec<(String, String)> = choice
+                    .summons
+                    .iter()
+                    .filter_map(|item| web::planning::summon_hint(dataset, *item))
+                    .collect();
                 html! {
                     <label class={classes!("check", "quest-choice", (!taken).then_some("off"))} title={planned}>
                         <input type="checkbox" data-quest={id.0.to_string()} checked={taken}
@@ -1103,6 +1109,12 @@ fn quest_rows(
                                 if choice.started_inside {
                                     { " · starts inside" }
                                 }
+                                { for summons.into_iter().map(|(text, title)| html! {
+                                    <>
+                                        { " · " }
+                                        <span class="summon" title={title}>{ text }</span>
+                                    </>
+                                }) }
                                 if !choice.follow_ups.is_empty() {
                                     { " · " }
                                     <span class="follow-ups" title={format!("Then {}", names(&choice.follow_ups))}>{ "follow-ups" }</span>

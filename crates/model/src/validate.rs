@@ -222,7 +222,15 @@ impl Dataset {
                     .iter()
                     .filter(|id| self.object(**id).is_none())
                     .map(|id| Ref::Object(*id)),
-            );
+            )
+            .chain(dungeon.summons.iter().flat_map(|summon| {
+                let npc = (!dungeon.npcs.contains(&summon.npc)).then_some(Ref::Npc(summon.npc));
+                let items = [summon.item, summon.from]
+                    .into_iter()
+                    .filter(|id| self.item(*id).is_none())
+                    .map(Ref::Item);
+                npc.into_iter().chain(items)
+            }));
         for to in unknown {
             issues.push(Issue::UnknownReference { from, to });
         }

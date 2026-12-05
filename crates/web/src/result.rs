@@ -93,6 +93,7 @@ const CLIPBOARD: &str =
     "M9 3h6v4H9zM16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2";
 const CHECK: &str = "M5 12l5 5L20 7";
 const DOWNLOAD: &str = "M12 4v11M7 10l5 5 5-5M5 20h14";
+const LINK: &str = "M10 13a5 5 0 0 0 7.07 0l3-3a5 5 0 0 0-7.07-7.07l-1.5 1.5M14 11a5 5 0 0 0-7.07 0l-3 3a5 5 0 0 0 7.07 7.07l1.5-1.5";
 
 /// A line icon.
 fn icon(path: &'static str) -> Html {
@@ -102,6 +103,15 @@ fn icon(path: &'static str) -> Html {
             <path d={path} />
         </svg>
     }
+}
+
+/// The text file of a shared guide: what it is, how to open it, and its link, which the page's
+/// Open shared finds in it (`web::share::find`).
+fn share_file_text(name: &str, link: &str) -> String {
+    format!(
+        "WoWGuideMaker: {name}\n\nOpen the link in a browser, or on the page press Open shared and \
+         pick this file.\n\n{link}\n"
+    )
 }
 
 /// A guide string's copy button, for screen readers and tests: "Copy part 2 of 9: levels
@@ -262,6 +272,45 @@ pub fn guide_tab(props: &GuideTabProps) -> Html {
             );
         })
     };
+    // Sharing: the link to this guide, opening on everyone's steps (the player: "If two people
+    // want to run together it would be nice if they could see the map etc."), copied, or as a
+    // text file where a link that long is cut.
+    let link_copied = use_state_eq(|| false);
+    let link = (!guide.share.is_empty()).then(|| {
+        let page = gloo::utils::window().location().href().unwrap_or_default();
+        web::share::link(&page, &guide.share)
+    });
+    let copy_link = {
+        let link = link.clone();
+        let link_copied = link_copied.clone();
+        Callback::from(move |_: MouseEvent| {
+            let Some(link) = &link else {
+                return;
+            };
+            if let Some(window) = web_sys::window() {
+                let _ = window.navigator().clipboard().write_text(link);
+            }
+            link_copied.set(true);
+            let link_copied = link_copied.clone();
+            Timeout::new(3000, move || link_copied.set(false)).forget();
+        })
+    };
+    let share_file = {
+        let link = link.clone();
+        let name = guide.name.clone();
+        Callback::from(move |_: MouseEvent| {
+            let Some(link) = &link else {
+                return;
+            };
+            download(
+                &format!("{name}.txt"),
+                "text/plain",
+                share_file_text(&name, link).as_bytes(),
+            );
+        })
+    };
+    let length = link.as_ref().map_or(0, String::len);
+    let too_long = length > web::share::MESSAGE_LIMIT;
     let figures = guide.figures;
     let Grid { rows, shared } = guide_grid(guide);
     let own_columns = rows.iter().map(|row| row.parts.len()).max().unwrap_or(0);
@@ -428,6 +477,31 @@ pub fn guide_tab(props: &GuideTabProps) -> Html {
                             { icon(DOWNLOAD) }{ "Markdown" }
                         </button>
                     </div>
+                </section>
+                <section class="panel share" aria-labelledby="share"
+                    data-link={link.clone().unwrap_or_default()}>
+                    <h2 id="share">{ "Share" }</h2>
+                    if link.is_some() {
+                        <div class="downloads">
+                            <button type="button" class={classes!("quiet", "copy-link", link_copied.then_some("copied"))}
+                                onclick={copy_link}
+                                title="A link that opens this guide, with its steps and map, in another browser. The route is in the link itself: nothing is uploaded.">
+                                { icon(if *link_copied { CHECK } else { LINK }) }
+                                { if *link_copied { "Link copied" } else { "Copy link" } }
+                            </button>
+                            <button type="button" class="quiet share-file" onclick={share_file}
+                                title="The link in a text file, for where a link this long is cut: on the page, Open shared takes the file">
+                                { icon(DOWNLOAD) }{ "Text file" }
+                            </button>
+                        </div>
+                        <span class={classes!("muted", "small", "link-length", too_long.then_some("too-long"))}
+                            title={format!("Discord cuts messages at {} characters", thousands(web::share::MESSAGE_LIMIT as u32))}>
+                            { thousands(u32::try_from(length).unwrap_or(u32::MAX)) }
+                            { if too_long { " characters: too long for a Discord message, send the text file" } else { " characters" } }
+                        </span>
+                    } else {
+                        <span class="muted small">{ "Plan again to share this guide" }</span>
+                    }
                 </section>
             </div>
         </section>
