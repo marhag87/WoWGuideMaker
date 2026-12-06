@@ -120,6 +120,8 @@ pub struct World<'a> {
     follow_ups: BTreeMap<QuestId, Vec<QuestId>>,
     /// See [`World::sure_starters`].
     sure_starters: BTreeMap<NpcId, Vec<ItemId>>,
+    /// See [`World::door_keys`].
+    door_keys: BTreeSet<ItemId>,
 }
 
 impl<'a> World<'a> {
@@ -320,7 +322,18 @@ impl<'a> World<'a> {
             children,
             follow_ups,
             sure_starters,
+            door_keys: data
+                .navigation
+                .iter()
+                .flat_map(|graph| graph.door_keys())
+                .collect(),
         }
+    }
+
+    /// The keys that open locked doors on the navigation graphs (the Key to Searing Gorge): a
+    /// group with one among them goes through ([`crate::Simulator`]'s travel networks).
+    pub fn door_keys(&self) -> &BTreeSet<ItemId> {
+        &self.door_keys
     }
 
     /// Items starting a quest that every kill of `npc` gives everyone ([`sure_drop`]): a
@@ -443,9 +456,10 @@ impl<'a> World<'a> {
     }
 
     /// The items a plan counts on having in the bags ([`crate::MemberState::held`]): those
-    /// starting a quest, those a quest's work needs first ([`model::Quest::needs`]), and those
-    /// a boss is summoned with and what they are made from ([`model::Summon`]). A character's
-    /// snapshot starts it holding the ones it has.
+    /// starting a quest, those a quest's work needs first ([`model::Quest::needs`]), those a
+    /// boss is summoned with and what they are made from ([`model::Summon`]), and the keys of
+    /// locked doors ([`World::door_keys`]). A character's snapshot starts it holding the ones
+    /// it has.
     pub fn bag_items(&self) -> BTreeSet<ItemId> {
         let quests = self.data.quests.values().flat_map(|quest| {
             let starters = quest.starts.iter().filter_map(|start| match start {
@@ -460,7 +474,10 @@ impl<'a> World<'a> {
             .values()
             .flat_map(|dungeon| &dungeon.summons)
             .flat_map(|summon| [summon.item, summon.from]);
-        quests.chain(summons).collect()
+        quests
+            .chain(summons)
+            .chain(self.door_keys.iter().copied())
+            .collect()
     }
 
     /// The level a quest really asks for: its own level, or the top level of the mobs its

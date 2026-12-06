@@ -12,10 +12,12 @@
 //! A quest is worth picking up when it beats `min_efficiency` × the grinding XP rate, on its
 //! own or as a detour from the route (see `docs/planner.md`).
 //!
-//! When a cycle finds nothing nearby, the planner **moves on**: it takes the single most
-//! efficient action anywhere in the world (a new quest, an active quest's objectives, or a
-//! turn-in). Quests whose objectives are far away stay in the log until the route passes by,
-//! so cross-zone batching falls out of the loop.
+//! When a cycle finds nothing nearby, the planner **moves on**. First it finishes the zone it
+//! is working in, nearest first: hand-ins, objectives and quests worth doing there, up to a
+//! level above the window. Then it judges each zone by everything worth doing there, the trip
+//! in counted once, and goes to the best step in the best zone (a new quest, an active
+//! quest's objectives, or a turn-in). Quests whose objectives are far away stay in the log
+//! until the route passes by, so cross-zone batching falls out of the loop.
 //!
 //! Efficiency is XP per second, judged by simulating the quest's remaining steps from the
 //! current state. The planner starts from any state, so re-planning from a character snapshot
@@ -28,6 +30,7 @@ pub mod journey;
 pub mod reference;
 mod travel_cost;
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 pub use dungeon::DungeonPlan;
@@ -37,6 +40,7 @@ use model::NpcId;
 use model::Position;
 use model::QuestId;
 use model::QuestTag;
+use model::UiMapId;
 use serde::Deserialize;
 use serde::Serialize;
 use sim::Simulator;
@@ -129,6 +133,18 @@ pub struct PlanOptions {
     /// Travel as the planner weighs it when judging quests and trips by XP per second, beyond
     /// the time it takes (see [`TravelCost`]). Simulated times don't change.
     pub travel_cost: TravelCost,
+    /// Before moving on to another zone, finish this one, nearest first: hand in the plan's
+    /// quests that end here, work its quests here, and take the quests here worth doing, up to
+    /// `zone_stretch` levels above the level window. Each would otherwise be a trip back.
+    pub finish_zone: bool,
+    /// How many levels above the level window a zone's quests may be when finishing it
+    /// (`finish_zone`): one or two above is what a player does before leaving, rather than
+    /// come back a level later.
+    pub zone_stretch: u8,
+    /// Moving on, judge each zone by everything worth doing there, the trip in shared, and go
+    /// to the best step in the best, rather than take the best single step anywhere: one
+    /// delivery across the world no longer beats a zone full of quests.
+    pub batch_zones: bool,
 }
 
 impl Default for PlanOptions {
@@ -160,6 +176,9 @@ impl Default for PlanOptions {
             segment_levels: 10,
             dungeons: Vec::new(),
             travel_cost: TravelCost::default(),
+            finish_zone: true,
+            zone_stretch: 1,
+            batch_zones: true,
         }
     }
 }
@@ -353,7 +372,8 @@ pub fn plan_with_progress(
             improve_passes: 0,
             ..options.clone()
         };
-        let tail = plan_segment(simulator, plan.state.clone(), &rest, &mut |_| {});
+        let working = work_zone(simulator, &plan.reports);
+        let tail = plan_segment(simulator, plan.state.clone(), &rest, working, &mut |_| {});
         plan.steps.extend(tail.steps);
         plan.reports.extend(tail.reports);
         plan.state = tail.state;
@@ -415,7 +435,7 @@ fn plan_route(
     };
     if size == 0 {
         let (offset, width) = share(first, target);
-        return plan_segment(simulator, start, options, &mut |inner: Progress| {
+        return plan_segment(simulator, start, options, None, &mut |inner: Progress| {
             progress(Progress {
                 done: offset + inner.done * width,
                 ..inner
@@ -444,6 +464,7 @@ fn plan_route(
             simulator,
             whole.state.clone(),
             &segment,
+            work_zone(simulator, &whole.reports),
             &mut |inner: Progress| {
                 progress(Progress {
                     done: offset + inner.done * width,
@@ -501,12 +522,31 @@ fn plan_route(
     whole
 }
 
+/// The zone a route was working in when its `reports` end ([`Planner::working`]): where its
+/// last quest step was. A segment goes on with it: the Tauren Druid and Orc Rogue's 6-10
+/// ended with the druid's training in Mulgore, their quests left in Tirisfal Glades.
+fn work_zone(simulator: &Simulator<'_>, reports: &[StepReport]) -> Option<UiMapId> {
+    let data = simulator.world().data;
+    reports
+        .iter()
+        .rev()
+        .filter(|report| {
+            matches!(
+                report.step,
+                Step::Accept(_) | Step::Complete(_) | Step::TurnIn(_) | Step::Grind(..)
+            )
+        })
+        .find_map(|report| travel_cost::zone(data, &report.position))
+}
+
 /// Plan one segment: the greedy route to the target, then the improvement pass over it.
-/// `progress.done` runs from 0 to 1 over the segment.
+/// `progress.done` runs from 0 to 1 over the segment. `working`: the zone the route before
+/// it was working in.
 fn plan_segment(
     simulator: &Simulator<'_>,
     start: State,
     options: &PlanOptions,
+    working: Option<UiMapId>,
     progress: &mut dyn FnMut(Progress),
 ) -> Plan {
     let from_level = group::lowest_level(&start);
@@ -534,6 +574,7 @@ fn plan_segment(
         stretch: (0, 0),
         on_level: Some(&mut on_level),
         dungeons: Dungeons::new(simulator, options, &start),
+        working,
     };
     planner.drop_unwanted();
     planner.settle_timed();
@@ -608,6 +649,11 @@ struct Planner<'a, 'w> {
     /// Told the route's level as it rises, for a progress display.
     on_level: Option<&'a mut dyn FnMut(u8)>,
     dungeons: Dungeons,
+    /// The zone the route is working in, finished before it moves on to another
+    /// ([`PlanOptions::finish_zone`]): where it last moved on to on purpose. Errands and the
+    /// quests picked up next to them don't change it: a training trip to Mulgore, with quests
+    /// left in Tirisfal Glades, goes back to them.
+    working: Option<UiMapId>,
 }
 
 /// The dungeons planned, and where the planner is with them.
@@ -666,9 +712,16 @@ struct Trial {
     xp: f32,
     /// Part of `seconds` spent travelling.
     travel: f32,
+    /// The first step's trip to where its work began ([`sim::StepReport::approach_seconds`]).
+    approach: f32,
     /// What the travel counts for beyond its time ([`PlanOptions::travel_cost`]): judged, not
     /// spent.
     penalty: f32,
+    /// Where the steps end.
+    end: Position,
+    /// Where the first step ends: the giver of a quest to take, the last place of its work,
+    /// the ender of one to hand in.
+    first_end: Position,
 }
 
 impl Trial {
@@ -807,8 +860,8 @@ impl Planner<'_, '_> {
         options.extend(self.log_trips());
         options.retain(|(efficiency, _)| *efficiency > 0.0);
         let moved = match best_option(options) {
-            Some(step @ Step::Accept(_)) => self.apply(step),
-            Some(step) => self.go_do(step),
+            Some(step @ Step::Accept(_)) => self.apply(step) && self.move_to_here(),
+            Some(step) => self.move_to(step),
             None => false,
         };
         if !moved {
@@ -1020,23 +1073,30 @@ impl Planner<'_, '_> {
         let mut seconds = 0.0;
         let mut xp = 0.0;
         let mut travel = 0.0;
+        let mut approach = None;
         let mut penalty = 0.0;
+        let mut first_end = None;
         for step in steps {
             let first = self.steps_first(&state, step);
             for step in first.iter().chain([step]) {
                 let from = state.position;
                 let report = self.simulator.step(&mut state, step).ok()?;
+                approach.get_or_insert(report.approach_seconds);
                 seconds += report.seconds - report.en_route_seconds;
                 xp += group::xp_value(&report, &weights);
                 travel += report.travel_seconds;
                 penalty += cost.extra(data, &from, &report);
             }
+            first_end.get_or_insert(state.position);
         }
         Some(Trial {
             seconds,
             xp,
             travel,
+            approach: approach.unwrap_or(0.0),
             penalty,
+            end: state.position,
+            first_end: first_end.unwrap_or(state.position),
         })
     }
 
@@ -1048,11 +1108,16 @@ impl Planner<'_, '_> {
         let data = self.simulator.world().data;
         let cost = &self.options.travel_cost;
         let mut state = self.state.clone();
+        let from = state.position;
+        let first = self.simulator.step(&mut state, &Step::TurnIn(id)).ok()?;
         let mut trip = Trial {
             seconds: 0.0,
             xp: 0.0,
             travel: 0.0,
+            approach: first.approach_seconds,
             penalty: 0.0,
+            end: state.position,
+            first_end: state.position,
         };
         let mut add = |from: &Position, report: &StepReport| {
             trip.seconds += report.seconds - report.en_route_seconds;
@@ -1060,11 +1125,7 @@ impl Planner<'_, '_> {
             trip.travel += report.travel_seconds;
             trip.penalty += cost.extra(data, from, report);
         };
-        let from = state.position;
-        add(
-            &from,
-            &self.simulator.step(&mut state, &Step::TurnIn(id)).ok()?,
-        );
+        add(&from, &first);
         let mut left: Vec<QuestId> = self
             .finished()
             .into_iter()
@@ -1091,6 +1152,7 @@ impl Planner<'_, '_> {
             state = after;
             left.remove(index);
         }
+        trip.end = state.position;
         Some(trip)
     }
 
@@ -1852,6 +1914,11 @@ impl Planner<'_, '_> {
     /// Quests that could be accepted now and fit the options, before judging their value. The
     /// level window and the half-XP cutoff hold for someone who can take the quest.
     fn available(&self) -> Vec<QuestId> {
+        self.available_above(self.levels_above())
+    }
+
+    /// [`Planner::available`] with quests up to `above` levels above the character.
+    fn available_above(&self, above: u8) -> Vec<QuestId> {
         // In a dungeon block, its quests whatever their level or tags.
         if let Some(focus) = &self.dungeons.focus {
             return focus
@@ -1868,7 +1935,6 @@ impl Planner<'_, '_> {
         let data = self.simulator.world().data;
         let highest = group::highest_level(&self.state);
         let lowest = group::lowest_level(&self.state);
-        let above = self.levels_above();
         let group = self.simulator.settings().members.len();
         // A dungeon's quests along the way, elite or not, within the level window.
         let along = &self.dungeons.along;
@@ -1910,13 +1976,21 @@ impl Planner<'_, '_> {
 
     /// Available quests whose efficiency on their own is at least `threshold`.
     fn worth(&self, threshold: f32) -> Vec<(QuestId, f32)> {
+        self.worth_trials(threshold)
+            .into_iter()
+            .map(|(id, efficiency, _)| (id, efficiency))
+            .collect()
+    }
+
+    /// [`Planner::worth`], with each quest's trial: taking it, its work and the hand-in.
+    fn worth_trials(&self, threshold: f32) -> Vec<(QuestId, f32, Trial)> {
         self.available()
             .into_iter()
             .filter_map(|id| {
                 let trial =
                     self.trial(&[Step::Accept(id), Step::Complete(id), Step::TurnIn(id)])?;
                 let efficiency = self.judged(id, trial.efficiency());
-                (efficiency >= threshold).then_some((id, efficiency))
+                (efficiency >= threshold).then_some((id, efficiency, trial))
             })
             .collect()
     }
@@ -2324,20 +2398,167 @@ impl Planner<'_, '_> {
     /// the route passes them, or until nothing anywhere is worth a trip
     /// ([`Planner::travel_on`]).
     fn move_on(&mut self) -> bool {
-        let threshold = self.threshold();
-        let mut options: Vec<(f32, Step)> = self
-            .worthwhile()
-            .into_iter()
-            .map(|(id, efficiency)| (efficiency, Step::Accept(id)))
-            .collect();
-        options.extend(self.log_trips().into_iter().filter(|(efficiency, step)| {
-            *efficiency >= threshold || !quest_of(step).is_some_and(|id| self.found(id))
-        }));
-        options.retain(|(efficiency, _)| *efficiency > 0.0);
-        match best_option(options) {
-            Some(step) => self.go_do(step),
-            None => false,
+        let next = if self.options.batch_zones {
+            self.best_zone()
+        } else {
+            let threshold = self.threshold();
+            let mut options: Vec<(f32, Step)> = self
+                .worthwhile()
+                .into_iter()
+                .map(|(id, efficiency)| (efficiency, Step::Accept(id)))
+                .collect();
+            options.extend(self.log_trips().into_iter().filter(|(efficiency, step)| {
+                *efficiency >= threshold || !quest_of(step).is_some_and(|id| self.found(id))
+            }));
+            options.retain(|(efficiency, _)| *efficiency > 0.0);
+            best_option(options)
+        };
+        let Some(step) = next else {
+            return false;
+        };
+        if let Some(first) = self.before_leaving(&step)
+            && self.go_do(first)
+        {
+            return true;
         }
+        self.move_to(step)
+    }
+
+    /// Where to move on to, by zones (`batch_zones`): every quest on offer and every trip
+    /// for one in the log, grouped by the zone each begins in, and each zone judged by what is
+    /// worth doing once there (a quest's XP per second of its own work, without the trip in,
+    /// beats the threshold, and the plan's own quests, which are seen through anyway), the
+    /// trip in counted once: the nearest of them. A zone whose whole isn't worth the trip
+    /// offers what is on its own, as moving on did before: a quest worth the trip alone, or one
+    /// of the plan's own. The step: the best in the best zone. A Human Warrior's route flew from
+    /// Ashenvale to Stormwind for one quest, to Stonetalon for its item and hearthed back to
+    /// hand it in, then changed zone 11 times in 2½ hours at level 33 for single steps, each
+    /// worth more on its own than a zone of quests.
+    fn best_zone(&self) -> Option<Step> {
+        let data = self.simulator.world().data;
+        let choice = |efficiency: f32, step: Step, trial: &Trial, own: bool| Choice {
+            step,
+            efficiency,
+            cost: (trial.seconds + trial.penalty).max(1.0),
+            approach: trial.approach,
+            zone: travel_cost::zone(data, &trial.first_end),
+            own,
+        };
+        let mut options: Vec<Choice> = self
+            .worth_trials(0.0)
+            .into_iter()
+            .map(|(id, efficiency, trial)| choice(efficiency, Step::Accept(id), &trial, false))
+            .collect();
+        for (efficiency, step, trial) in self.log_trip_trials() {
+            let own = !quest_of(&step).is_some_and(|id| self.found(id));
+            options.push(choice(efficiency, step, &trial, own));
+        }
+        options.retain(|option| option.efficiency > 0.0);
+        choose_zone(&options, self.threshold())
+    }
+
+    /// Work where the route is now (see [`Planner::move_to`]). Always true.
+    fn move_to_here(&mut self) -> bool {
+        let data = self.simulator.world().data;
+        if let Some(zone) = travel_cost::zone(data, &self.state.position) {
+            self.working = Some(zone);
+        }
+        true
+    }
+
+    /// Go and do `step` ([`Planner::go_do`]), moving on to work where it ends.
+    fn move_to(&mut self, step: Step) -> bool {
+        if !self.go_do(step) {
+            return false;
+        }
+        let data = self.simulator.world().data;
+        if let Some(zone) = self
+            .reports
+            .last()
+            .and_then(|report| travel_cost::zone(data, &report.position))
+        {
+            self.working = Some(zone);
+        }
+        true
+    }
+
+    /// When `next` is in another zone than the one the route works in ([`Planner::working`]):
+    /// what to do in that one first (`finish_zone`), the
+    /// nearest of the plan's quests to hand in or work here and the quests here worth doing,
+    /// up to `zone_stretch` levels above the window. Each would otherwise wait for a trip back:
+    /// a Human Warrior's route to 60 came back to a zone 97 times for work it could have done
+    /// before leaving (57 hand-ins, 62 quests a level or two above it), about 19 hours of
+    /// trips in and out.
+    fn before_leaving(&self, next: &Step) -> Option<Step> {
+        if !self.options.finish_zone {
+            return None;
+        }
+        let data = self.simulator.world().data;
+        let here = self
+            .working
+            .or_else(|| travel_cost::zone(data, &self.state.position))?;
+        let in_zone = |step: &Step| {
+            self.trial(std::slice::from_ref(step))
+                .filter(|trial| travel_cost::zone(data, &trial.end) == Some(here))
+        };
+        if in_zone(next).is_some() {
+            return None;
+        }
+        // A quick look first: a giver or ender with no spot in this zone isn't met here (one
+        // with no spot at all, an item, might be).
+        let may_be_here = |ends: &[model::Endpoint]| {
+            let mut spots = ends
+                .iter()
+                .flat_map(|end| data.endpoint_positions(*end))
+                .peekable();
+            spots.peek().is_none() || spots.any(|spot| travel_cost::zone(data, spot) == Some(here))
+        };
+        let quest = |id: QuestId| data.quest(id);
+        let threshold = self.threshold();
+        let above = self
+            .levels_above()
+            .saturating_add(self.options.zone_stretch);
+        let level = group::lowest_level(&self.state);
+        let mut options: Vec<(f32, Step)> = Vec::new();
+        for id in self.finished() {
+            if !self.found(id)
+                && quest(id).is_some_and(|quest| may_be_here(&quest.ends))
+                && let Some(trial) = in_zone(&Step::TurnIn(id))
+            {
+                options.push((trial.approach, Step::TurnIn(id)));
+            }
+        }
+        for id in self.unfinished() {
+            if !self.found(id)
+                && self.simulator.world().quest_difficulty(id) <= level.saturating_add(above)
+                && let Some(trial) = in_zone(&Step::Complete(id))
+            {
+                options.push((trial.approach, Step::Complete(id)));
+            }
+        }
+        if self.unfinished().len() < self.options.max_unfinished {
+            for id in self.available_above(above) {
+                if !quest(id).is_some_and(|quest| may_be_here(&quest.starts)) {
+                    continue;
+                }
+                let Some(trial) = in_zone(&Step::Accept(id)) else {
+                    continue;
+                };
+                let worth = self
+                    .trial(&[Step::Accept(id), Step::Complete(id), Step::TurnIn(id)])
+                    .is_some_and(|whole| self.judged(id, whole.efficiency()) >= threshold);
+                if worth {
+                    options.push((trial.approach, Step::Accept(id)));
+                }
+            }
+        }
+        options
+            .into_iter()
+            .min_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| quest_of(&a.1).cmp(&quest_of(&b.1)))
+            })
+            .map(|(_, step)| step)
     }
 
     /// Trips for the quests in the log, each with what it is worth: working one's objectives
@@ -2345,11 +2566,23 @@ impl Planner<'_, '_> {
     /// with the others a short walk from there ([`Planner::turn_in_trip`]). Class quests
     /// (`class_quests`) are always worth it.
     fn log_trips(&self) -> Vec<(f32, Step)> {
+        self.log_trip_trials()
+            .into_iter()
+            .map(|(efficiency, step, _)| (efficiency, step))
+            .collect()
+    }
+
+    /// [`Planner::log_trips`], with each trip's trial.
+    fn log_trip_trials(&self) -> Vec<(f32, Step, Trial)> {
         let threshold = self.threshold();
         let mut trips = Vec::new();
         for id in self.unfinished() {
             if let Some(trial) = self.trial(&[Step::Complete(id), Step::TurnIn(id)]) {
-                trips.push((self.judged(id, trial.efficiency()), Step::Complete(id)));
+                trips.push((
+                    self.judged(id, trial.efficiency()),
+                    Step::Complete(id),
+                    trial,
+                ));
             }
         }
         for id in self.finished() {
@@ -2359,7 +2592,7 @@ impl Planner<'_, '_> {
                 } else {
                     trial.efficiency()
                 };
-                trips.push((efficiency, Step::TurnIn(id)));
+                trips.push((efficiency, Step::TurnIn(id), trial));
             }
         }
         trips
@@ -2377,7 +2610,14 @@ impl Planner<'_, '_> {
             .all(|active| active.found)
     }
 
-    /// In a dungeon block, when nothing is nearby: its nearest step, whatever it is worth.
+    /// In a dungeon block, when nothing is nearby: its nearest step, whatever it is worth. Every
+    /// one of them is done before the run, so their work takes as long in any order: what the
+    /// order changes is the trips between them. Nearest is the shortest trip to where a step's
+    /// work begins (`Trial::approach`), not the step's whole time, which would put off a quest
+    /// just taken whose work is right there, ride off for the block's next pickup and come
+    /// back for it later (a tester: "they are told to take Strange Pylons which is out of their
+    /// way, then go do other quests before coming back to do Strange Pylons together with
+    /// other quests in the area").
     fn move_on_focus(&mut self) -> bool {
         let mut options: Vec<(f32, Step)> = Vec::new();
         let steps = self
@@ -2388,7 +2628,7 @@ impl Planner<'_, '_> {
             .chain(self.finished().into_iter().map(Step::TurnIn));
         for step in steps {
             if let Some(trial) = self.trial(std::slice::from_ref(&step)) {
-                options.push((trial.seconds, step));
+                options.push((trial.approach, step));
             }
         }
         let nearest = options.into_iter().min_by(|a, b| {
@@ -2396,7 +2636,7 @@ impl Planner<'_, '_> {
                 .then_with(|| quest_of(&a.1).cmp(&quest_of(&b.1)))
         });
         match nearest {
-            Some((_, step)) => self.go_do(step),
+            Some((_, step)) => self.move_to(step),
             None => false,
         }
     }
@@ -2423,7 +2663,7 @@ impl Planner<'_, '_> {
             })
             .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
         match best {
-            Some((_, npc)) => self.go_do(Step::Grind(npc, level)),
+            Some((_, npc)) => self.move_to(Step::Grind(npc, level)),
             None => false,
         }
     }
@@ -2451,6 +2691,85 @@ impl Planner<'_, '_> {
         }
         self.apply(step)
     }
+}
+
+/// A step to move on to ([`Planner::best_zone`]), with what it is worth.
+#[derive(Debug, Clone)]
+struct Choice {
+    step: Step,
+    /// XP per second on its own, its trip there counted, as the planner judges it
+    /// ([`Planner::judged`]: pinned quests count as worth the threshold).
+    efficiency: f32,
+    /// Its seconds, travel cost included ([`PlanOptions::travel_cost`]).
+    cost: f32,
+    /// The trip to where it begins, part of `cost`.
+    approach: f32,
+    /// The zone it begins in.
+    zone: Option<UiMapId>,
+    /// One of the plan's own quests, seen through whatever it is worth.
+    own: bool,
+}
+
+impl Choice {
+    /// Its XP as judged.
+    fn value(&self) -> f32 {
+        self.efficiency * self.cost
+    }
+
+    /// Its own work, without the trip there.
+    fn work(&self) -> f32 {
+        (self.cost - self.approach).max(1.0)
+    }
+
+    /// Worth moving on to by itself: worth the trip, or one of the plan's own.
+    fn alone(&self, threshold: f32) -> bool {
+        self.own || self.efficiency >= threshold
+    }
+}
+
+/// The step to move on to among `options`, by zones: each zone is judged by what is worth
+/// doing once there (its XP per second of its own work beats `threshold`, or it is one of the
+/// plan's own), the trip in counted once, the nearest of them. A zone whose whole isn't worth
+/// the trip offers what is on its own. The best step of the best zone.
+fn choose_zone(options: &[Choice], threshold: f32) -> Option<Step> {
+    let mut zones: BTreeMap<UiMapId, Vec<&Choice>> = BTreeMap::new();
+    let mut candidates: Vec<(f32, Vec<&Choice>)> = Vec::new();
+    for option in options {
+        match option.zone {
+            Some(zone) => zones.entry(zone).or_default().push(option),
+            None if option.alone(threshold) => candidates.push((option.efficiency, vec![option])),
+            None => {}
+        }
+    }
+    for members in zones.into_values() {
+        let there: Vec<&Choice> = members
+            .iter()
+            .copied()
+            .filter(|option| option.own || option.value() / option.work() >= threshold)
+            .collect();
+        let nearest = there
+            .iter()
+            .map(|option| option.approach)
+            .fold(f32::INFINITY, f32::min);
+        let judged = there.iter().map(|option| option.value()).sum::<f32>()
+            / (there.iter().map(|option| option.work()).sum::<f32>() + nearest).max(1.0);
+        if !there.is_empty() && (judged >= threshold || there.iter().any(|option| option.own)) {
+            candidates.push((judged, there));
+        } else {
+            candidates.extend(
+                members
+                    .into_iter()
+                    .filter(|option| option.alone(threshold))
+                    .map(|option| (option.efficiency, vec![option])),
+            );
+        }
+    }
+    let (_, best) = candidates.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+    best_option(
+        best.into_iter()
+            .map(|option| (option.efficiency, option.step.clone()))
+            .collect(),
+    )
 }
 
 /// Distance from `point` to the segment `from`–`to`, and how far along it (0–1) the nearest
@@ -2627,6 +2946,7 @@ mod tests {
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
+            working: None,
         };
         let at_ten = planner(state.clone());
         assert!(!at_ten.pinned(summons));
@@ -2674,6 +2994,7 @@ mod tests {
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
+                working: None,
             };
             planner.on_hostile_ground()
         };
@@ -2707,6 +3028,7 @@ mod tests {
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
+            working: None,
         };
         assert!(planner.grind());
         assert!(
@@ -2720,6 +3042,199 @@ mod tests {
         let steps = planner.steps.len();
         assert!(!planner.grind());
         assert_eq!(planner.steps.len(), steps);
+    }
+
+    #[test]
+    fn a_blocks_quest_with_its_work_here_is_done_before_riding_off_for_another() -> TestResult {
+        // A dungeon block's quests, as Strange Pylons and Twisted Evils were for Maraudon (a
+        // tester: "they are told to take Strange Pylons which is out of their way, then go do
+        // other quests before coming back"): Wolves at the Fence is in the log with its wolves
+        // right here, and Farmer Edda's Pilfered Grain a ride away, nearer than all the wolves
+        // take to kill. Both are done before the run, so the wolves come first.
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(2), TimeModel::default());
+        let options = options();
+        let mut state = simulator.start();
+        for step in [
+            Step::Accept(QuestId(90001)),
+            Step::TurnIn(QuestId(90001)),
+            Step::Accept(QuestId(90002)),
+        ] {
+            simulator.step(&mut state, &step)?;
+        }
+        state.position = Position::new(MapId(0), 300.0, 600.0);
+        let wolves = Step::Complete(QuestId(90002));
+        let grain = Step::Accept(QuestId(90003));
+        let mut planner = Planner {
+            simulator: &simulator,
+            options: &options,
+            state,
+            steps: Vec::new(),
+            reports: Vec::new(),
+            unusable: BTreeSet::new(),
+            on_the_way: false,
+            stretch: (0, 0),
+            on_level: None,
+            dungeons: Dungeons::default(),
+            working: None,
+        };
+        planner.dungeons.focus = Some(Focus {
+            quests: [QuestId(90002), QuestId(90003)].into(),
+            for_the_run: BTreeSet::new(),
+        });
+        let work = planner
+            .trial(std::slice::from_ref(&wolves))
+            .ok_or("the wolves")?;
+        let ride = planner
+            .trial(std::slice::from_ref(&grain))
+            .ok_or("the grain")?;
+        // By their whole time, the ride to Edda would come first.
+        assert!(
+            ride.seconds < work.seconds,
+            "ride {} s, wolves {} s",
+            ride.seconds,
+            work.seconds
+        );
+        assert!(work.approach < ride.approach);
+        assert!(planner.move_on_focus());
+        assert_eq!(planner.steps.first(), Some(&wolves), "{:?}", planner.steps);
+        Ok(())
+    }
+
+    /// A planner at `state`, as the main loop has it between cycles.
+    fn planner_at<'a, 'w>(
+        simulator: &'a Simulator<'w>,
+        options: &'a PlanOptions,
+        state: State,
+    ) -> Planner<'a, 'w> {
+        Planner {
+            simulator,
+            options,
+            state,
+            steps: Vec::new(),
+            reports: Vec::new(),
+            unusable: BTreeSet::new(),
+            on_the_way: false,
+            stretch: (0, 0),
+            on_level: None,
+            dungeons: Dungeons::default(),
+            working: None,
+        }
+    }
+
+    /// Every quest of the fixture but `keep`, to skip.
+    fn all_but(data: &model::Dataset, keep: &[u32]) -> BTreeSet<QuestId> {
+        data.quests
+            .keys()
+            .copied()
+            .filter(|id| !keep.contains(&id.0))
+            .collect()
+    }
+
+    #[test]
+    fn a_zones_hand_ins_come_before_moving_on_to_another() -> TestResult {
+        // Wolves at the Fence done, and Shipment to Highport taken in Brookmere: its hand-in is
+        // in Highport, another zone, the wolves' back at the abbey in this one.
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        let mut options = PlanOptions {
+            skip: all_but(&data, &[90001, 90002, 90014]),
+            ..options()
+        };
+        let mut state = simulator.start();
+        for step in [
+            Step::Accept(QuestId(90001)),
+            Step::TurnIn(QuestId(90001)),
+            Step::Accept(QuestId(90002)),
+            Step::Complete(QuestId(90002)),
+            Step::Accept(QuestId(90014)),
+        ] {
+            simulator.step(&mut state, &step)?;
+        }
+        let wolves = Step::TurnIn(QuestId(90002));
+        let shipment = Step::TurnIn(QuestId(90014));
+        let planner = planner_at(&simulator, &options, state.clone());
+        assert_eq!(planner.before_leaving(&shipment), Some(wolves.clone()));
+        // Not when the next step is in this zone.
+        assert_eq!(planner.before_leaving(&wolves), None);
+        options.finish_zone = false;
+        let planner = planner_at(&simulator, &options, state);
+        assert_eq!(planner.before_leaving(&shipment), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_zones_quest_a_level_above_is_done_before_moving_on() -> TestResult {
+        // At 5, with Brookmere Bounty done: Thin the Murk Fins (6) is on offer in Brookmere,
+        // where Shipment to Highport is taken for another zone.
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        let mut options = PlanOptions {
+            skip: all_but(&data, &[90014, 90022]),
+            zone_stretch: 0,
+            ..options()
+        };
+        let mut state = simulator.start();
+        state.main_mut().completed.insert(QuestId(90008));
+        simulator.step(&mut state, &Step::Accept(QuestId(90014)))?;
+        assert_eq!(world.quest_difficulty(QuestId(90022)), 6);
+        let shipment = Step::TurnIn(QuestId(90014));
+        let planner = planner_at(&simulator, &options, state.clone());
+        assert_eq!(planner.before_leaving(&shipment), None);
+        options.zone_stretch = 1;
+        let planner = planner_at(&simulator, &options, state);
+        assert_eq!(
+            planner.before_leaving(&shipment),
+            Some(Step::Accept(QuestId(90022)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn moving_on_goes_to_the_zone_worth_most_not_the_best_single_step() {
+        // A delivery in Highport worth 1 XP a second, its trip counted, against three quests in
+        // Thornvale worth 0.8 each, most of that the trip there: once there, the three share it.
+        let choice = |step: Step, efficiency: f32, cost: f32, approach: f32, zone: u32| Choice {
+            step,
+            efficiency,
+            cost,
+            approach,
+            zone: Some(UiMapId(zone)),
+            own: false,
+        };
+        let delivery = choice(Step::TurnIn(QuestId(90014)), 1.0, 320.0, 300.0, 9002);
+        let quests = [90003, 90011, 90020]
+            .map(|id| choice(Step::Accept(QuestId(id)), 0.8, 400.0, 250.0, 9001));
+        let mut options = vec![delivery.clone()];
+        options.extend(quests.iter().cloned());
+        assert_eq!(
+            best_option(
+                options
+                    .iter()
+                    .map(|option| (option.efficiency, option.step.clone()))
+                    .collect()
+            ),
+            Some(delivery.step.clone())
+        );
+        // Thornvale: 3 x 320 XP over 3 x 150 s of work and one 250 s trip, 1.37 a second.
+        assert_eq!(
+            choose_zone(&options, 1.0),
+            Some(Step::Accept(QuestId(90003)))
+        );
+        // Worth less than the threshold as a whole: each on its own, the delivery the best.
+        assert_eq!(choose_zone(&options, 1.5), None);
+        let own = Choice {
+            own: true,
+            ..delivery
+        };
+        options[0] = own;
+        assert_eq!(
+            choose_zone(&options, 1.5),
+            Some(Step::TurnIn(QuestId(90014)))
+        );
     }
 
     #[test]
@@ -2810,6 +3325,7 @@ mod tests {
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
+            working: None,
         };
         planner.train();
         // Brother Tomas and Lyra Ashwick stand 20 yards apart at the abbey: each trains its own,
@@ -2890,6 +3406,7 @@ mod tests {
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
+            working: None,
         };
         // While a dungeon block is on, nothing but its quests: no errand (the mage off to
         // Orgrimmar for Meal Appeal in the middle of Blackfathom Deeps now).
@@ -2915,6 +3432,7 @@ mod tests {
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
+            working: None,
         };
         assert_eq!(both.pending_detour(), None);
         planner.detour_before_hearth();
@@ -2968,6 +3486,7 @@ mod tests {
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
+            working: None,
         };
         assert!(planner.apply(Step::TurnIn(QuestId(90014))));
         // The mage teleports there and comes back by its own way while the warrior waits,
@@ -3032,6 +3551,42 @@ mod tests {
             "{:?}",
             solo.steps
         );
+    }
+
+    #[test]
+    fn the_target_reached_alone_keeps_the_way_back() -> TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        // The warrior is 6; the mage's Shipment to Highport, handed in alone by teleport,
+        // brings it to 6 too: the target, reached far from where the warrior waits.
+        let simulator = Simulator::new(&world, pair(6, 5), TimeModel::default());
+        let mut state = simulator.start();
+        state.members[1].xp = sim::xp::to_next_level(5).ok_or("no level 6")? - 1;
+        state.members[1].log.push(sim::ActiveQuest {
+            id: QuestId(90014),
+            progress: Vec::new(),
+            accepted_at: 0.0,
+            finished: false,
+            found: false,
+        });
+        let abbey = state.position;
+        let mut steps = vec![
+            Step::Alone(1, Box::new(Step::TurnIn(QuestId(90014)))),
+            Step::Alone(1, Box::new(Step::GoTo(abbey))),
+            Step::GoTo(Position::new(MapId(0), 300.0, 300.0)),
+        ];
+        let before = improve::states_before(&simulator, &state, &steps);
+        assert_eq!(before.len(), 4, "every step runs");
+        assert_eq!(group::lowest_level(&before[1]), 6);
+        assert!(before[1].away.is_some());
+        assert!(improve::cut_after_target(&mut steps, &before, 6));
+        // Cut after the mage is back, not where it reached the target.
+        assert_eq!(steps.len(), 2, "{steps:?}");
+        let (after, _) = simulator
+            .run_from(state, &steps)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(after.away, None);
+        Ok(())
     }
 
     #[test]
@@ -3252,6 +3807,9 @@ mod tests {
                 level: Some(8),
                 alone: false,
             }],
+            // Moving on by single steps, which pass the Hollow Barrow's givers before level 8:
+            // by zones, the valley is one zone, done in another order.
+            batch_zones: false,
             ..PlanOptions::default()
         };
         let plan = plan(&simulator, simulator.start(), &options);
@@ -3743,6 +4301,7 @@ mod tests {
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
+                working: None,
             }
         };
         // Highport to the abbey: thousands of yards. Hearthing there saves far more than 3
@@ -3878,6 +4437,7 @@ mod tests {
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
+                working: None,
             };
             if fallback {
                 planner.travel_on();
@@ -3930,6 +4490,7 @@ mod tests {
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
+                working: None,
             };
             planner.available().contains(&QuestId(90012))
         };
@@ -4083,6 +4644,7 @@ mod tests {
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::new(&simulator, &options, &start),
+            working: None,
         };
         // Pilfered Grain: six sacks to collect. Wolves at the Fence: kills only.
         let grain = QuestId(90003);
@@ -4129,6 +4691,7 @@ mod tests {
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
+                working: None,
             }
         };
         // Far from a trainer: no training right here.
@@ -4198,6 +4761,7 @@ mod tests {
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
+                working: None,
             }
         };
         // Wend the Gryphon Master, Brookmere's flight master, is at (1380, 280).
@@ -4273,6 +4837,7 @@ mod tests {
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
+            working: None,
         };
         let (horror, morwen) = (QuestId(90038), QuestId(90039));
         // The magistrate's quest is judged with Hedge Witch Morwen's step, done first.
@@ -4330,6 +4895,7 @@ mod tests {
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
+            working: None,
         };
         let word = QuestId(90015);
         let alone = planner
@@ -4361,6 +4927,7 @@ mod tests {
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
+            working: None,
         };
         assert!(planner.apply(Step::GoTo(Position::new(MapId(0), 1400.0, 300.0))));
         let edda = [QuestId(90003), QuestId(90011), QuestId(90020)];
@@ -4394,6 +4961,7 @@ mod tests {
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
+            working: None,
         };
         let murlocs = Step::GoTo(Position::new(MapId(0), 1600.0, 500.0));
         let segments = planner.run_segments(&murlocs).expect("a trip");

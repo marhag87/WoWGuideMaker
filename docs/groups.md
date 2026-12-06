@@ -305,6 +305,16 @@ group's: flights all of them know, no teleport only one has.
 - **Moves:** the improvement pass may move the group's hearth in before the way back; then the
   one away hearths back with the others, and the way back, left with nothing to do, is dropped
   (`improve::drop_idle_steps`).
+- **At the target:** a route never ends with someone away. The improvement pass judges a
+  move by when the target is reached, and that now counts once everyone is together again: a
+  candidate that reaches it on an errand alone waits for the way back, and one that ends with
+  someone away is refused (`improve::finish`). The cut after the target keeps the way back too
+  (`improve::cut_after_target`). Before (2026-12-06), a move took a Night Elf Druid's two
+  hand-ins in Darnassus, alone, to the end of the 40-50 segment, past its way back, which was
+  then dropped as idle; the segment ended at 50 with the druid away, and the 50-60 segment
+  could plan nothing (while someone is away only their own steps or a hearth run), so the plan
+  ended at 50, ten levels short, with no word why. A plan short of its target now says so on
+  the page ([planner.md](planner.md#long-routes-segments)).
 - **Guides:** "Mage, alone: Go back to the Paladin" in the Markdown guide, with its travel;
   the mage's RestedXP guide has the steps, "Cast Teleport: Orgrimmar" and the flight back; the
   others' have a box to tick at their spot, "+Mage: Go back to the Paladin", so they wait for

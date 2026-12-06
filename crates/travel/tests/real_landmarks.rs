@@ -76,13 +76,13 @@ fn landmarks_find_the_same_ways_faster() -> TestResult {
         let mut marked = (**graph).clone();
         marked.cache = Default::default();
         let started = Instant::now();
-        let _ = walk_length(&marked, pairs[0].0, pairs[0].0, f32::INFINITY);
+        let _ = walk_length(&marked, pairs[0].0, pairs[0].0, f32::INFINITY, 0);
         let setup = started.elapsed();
         let search = |graph: &NavGraph| {
             let started = Instant::now();
             let found: Vec<_> = pairs
                 .iter()
-                .map(|(from, to)| walk_length(graph, *from, *to, f32::INFINITY))
+                .map(|(from, to)| walk_length(graph, *from, *to, f32::INFINITY, 0))
                 .collect();
             (found, started.elapsed())
         };

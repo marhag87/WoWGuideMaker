@@ -11,6 +11,14 @@ uses `license = "GPL-3.0-only"`.
 Start with [docs/README.md](docs/README.md), which links the design docs. Keep those docs in
 sync with the code: when a design decision changes, update the doc in the same change.
 
+[docs/how-the-planner-works.md](docs/how-the-planner-works.md) explains the planner in plain
+words for the player, who isn't an optimization specialist. When a change touches how routes
+are built or judged, update it in the same change, in the same plain words. That covers the
+planner, the simulator's time model, travel and the defaults in `PlanOptions`; a rule added,
+changed or removed; or a default, setting or measured number it quotes. Check its numbers
+against the code, and keep its "When a route looks wrong" table and the settings tables
+current.
+
 ## Hard rules
 
 - **Rust for everything.** The only exception is code that must run inside the WoW client
@@ -103,7 +111,8 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   Monastery, Dire Maul, Blackrock Spire and Stratholme, and bosses summoned with an item:
   Gahz'rilla's mallet) come from
   `data/forever/enclosures.ron`, `travel_spells.ron`, `portals.ron`,
-  `transport_factions.ron` and `dungeons.ron` by default, objective counts (seen in game, or
+  `transport_factions.ron` and `dungeons.ron` by default, locked doors' keys and the quests
+  giving them from `doors.ron`, objective counts (seen in game, or
   Wowhead's) from `objective_counts.ron`, quests kept out by hand from `hidden_quests.ron`,
   XP QuestieDB lacks from `quest_xp.ron`; run from the repo root.
   SavedVariables are in `D:\Games\World of Warcraft\_forever_\WTF\Account\<ACCOUNT>\SavedVariables`.
@@ -146,13 +155,15 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   per continent, about 18 minutes for Kalimdor and 14 for the Eastern Kingdoms:
   `cargo run --release -p cli -- terrain graph --client "D:/Games/World of Warcraft" --map
   Kalimdor --out out/kalimdor.nav` (`--map Azeroth --map-id 0`, `--map Zephras --map-id
-  2991`; run from the repo root, as it links the elevators in `data/forever/elevators.ron`),
+  2991`; run from the repo root, as it links the elevators in `data/forever/elevators.ron`
+  and walls off the locked doors in `data/forever/doors.ron`, such as the Searing Gorge gate,
+  with a way through for those holding the key),
   then `terrain docks --client ... --navigation out/kalimdor.nav --dataset
   out/dataset.ron` (same `--map`/`--wdt`; a few seconds) to put the zeppelins' and airships'
   boarding floors, NPC teleports' spots and the spawns in `data/forever/floors.ron` (on the
   floor seen in game, where floors are stacked) on it, then `terrain attach --dataset out/dataset.ron --navigation
   out/kalimdor.nav` for each. `terrain way --navigation <graph> --from x,y --to x,y` shows one
-  route; `terrain recode` rewrites an old graph in the current format (`--prune` also prunes
+  route (`--key 5396` with the Key to Searing Gorge); `terrain recode` rewrites an old graph in the current format (`--prune` also prunes
   it). A build works on each row's clusters with `--threads` threads (by default half the
   logical processors less two, leaving the rest free) and gives the same graph whatever the
   count. The user plays on this machine: run heavy jobs one at a time at below-normal

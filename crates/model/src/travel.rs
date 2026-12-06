@@ -5,6 +5,7 @@ use serde::Serialize;
 
 use crate::character::Class;
 use crate::character::Faction;
+use crate::ids::ItemId;
 use crate::ids::MapId;
 use crate::ids::NpcId;
 use crate::ids::TaxiNodeId;
@@ -107,6 +108,30 @@ pub struct WorldPortal {
     pub npc: Option<NpcId>,
     pub source: Source,
     /// How the spots were found.
+    #[serde(default)]
+    pub note: String,
+}
+
+/// A locked door the client's map data doesn't show (a door is the server's object, so its
+/// doorway looks open): the Searing Gorge gate. Hand-made, from `data/forever/doors.ron`.
+/// `wgm terrain graph` walls its doorway off and, where a key opens it, joins its two sides
+/// with a link only those holding the key take ([`crate::navigation::NavLink::key`]); `wgm
+/// import` keeps the key and the quests that give it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockedDoor {
+    pub name: String,
+    pub map: MapId,
+    /// Across the doorway, from one side to the other (world x, y), past its sides into the
+    /// walls on either hand (that does no harm).
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    /// The floor's height in the doorway, read off the walk grid (`wgm terrain cells`).
+    pub z: f32,
+    /// The item that opens it; `None` for a door that never opens.
+    #[serde(default)]
+    pub key: Option<ItemId>,
+    /// How the door was found.
     #[serde(default)]
     pub note: String,
 }

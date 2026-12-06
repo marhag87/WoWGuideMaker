@@ -11,7 +11,7 @@ records where it came from (`model::Source`), and guesses are marked `Heuristic`
 | **QuestieDB support files** | Quest XP (Classic table plus in-game QuestieTrace measurements), drop rates (Wowhead, cmangos, manual), zone ids, dungeon entrances | ✅ Imported |
 | **WoWGuideMakerDump (our addon)** | Where every UiMap sits in the world, flight node positions, direct flight hops | ✅ Imported |
 | **OpenMap (MIT)** | Full flight network with real path lengths, boats and zeppelins, flight times measured in game | ✅ Imported (optional) |
-| **The client's map data** | Terrain for walking (docs/pathfinding.md); each terrain chunk's area, for zone borders (`wgm import --client`) | ✅ Read locally, never committed |
+| **The client's map data** | Terrain for walking (docs/pathfinding.md), with our hand-made elevators, floors and locked doors; each terrain chunk's area, for zone borders (`wgm import --client`) | ✅ Read locally, never committed |
 | **Wowhead (`/forever`)** | Quest XP QuestieDB lacks, objective counts, better drop rates with sample counts, rewards | By hand so far: XP from saved NPC pages, one tooltip count; see below |
 | **WarcraftDB (Lexicon)** | Second opinion on spawns and drops | Investigate later |
 | **forever-db (Polestar, GPL-3.0)** | Objective counts, map frames in world yards, spawns with heights; players' recorded escort times | Not yet; see [polestar.md](polestar.md) |
@@ -368,6 +368,31 @@ is a world point with the floor's height, read off the walk grid (`wgm terrain c
 - **Thunder Bluff:** the bottoms pinned in game (as the enclosure's exits), the tops on the
   mesas beside each elevator's housing; 20 s, as the enclosure counts it **(verify)**.
 - **To add:** Freewind Post's elevators and the Great Lift, once pinned in game.
+
+## Locked doors
+
+`data/forever/doors.ron` (ours, committed) lists doors that are locked: a door is the server's
+object, not part of the client's models, so the walk grid sees its doorway open. `wgm terrain
+graph` reads it (`--doors` for another file) and walls each one off in the walk grid it builds
+the graph from (docs/pathfinding.md, "Locked doors"). Each door is a line across its doorway
+(world points, past the jambs on either side) and the floor's height there, read off the walk
+grid (`wgm terrain cells --at x,y`); the build prints whether each door's middle was shut, and
+says when no floor is near the height given. Where a key opens the door (`key`, the item's
+id), the build also links the wall's two sides, 4 yards out from its middle, with a ride of 3
+seconds only those holding the key take (`NavLink::key`; the build prints where its ends
+landed, as for elevators). `wgm import` reads the file too (`--doors`): it keeps each key
+item, and records it as the reward of the quests QuestieDB gives it from (the item's
+`questRewards`) in `Rewards::items`, the only reward items imported, so the simulator knows
+when a character gets it. `model::LockedDoor` is the file's format.
+
+- **Searing Gorge gate** (the tunnel between Loch Modan and Searing Gorge): opened by the Key
+  to Searing Gorge (item 5396), from Mountaineer Pebblebitty's At Last! (3201), the end of
+  The Horn of the Beast (from Margol's Horn, which Margol the Rager drops in Searing Gorge)
+  and Proof of Deed (to Curator Thorius in Ironforge and back); Alliance only. Shut both ways
+  without the key, as whether it opens from the Searing Gorge side without one isn't known
+  **(verify)** (a tester, 2026-12-06: "Step 125 takes you through a locked door. You need a
+  key to unlock it").
+- **To add:** others as they're found.
 
 ## Floors
 

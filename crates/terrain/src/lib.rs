@@ -8,6 +8,7 @@
 //! - [`adt`]: one tile's heights, holes and liquids (`MH2O`).
 //! - [`coords`]: tiles, chunks and world coordinates (`x` north, `y` west, in yards).
 //! - [`grid`]: the walk grid (~1-yard cells) and how characters move between cells.
+//! - [`doors`]: locked doors the map data doesn't show, walled off in the walk grid.
 //! - [`path`]: fastest paths over the grid.
 
 pub mod adt;
@@ -15,6 +16,7 @@ mod bytes;
 pub mod casc;
 mod chunks;
 pub mod coords;
+pub mod doors;
 pub mod grid;
 pub mod models;
 pub mod navgraph;

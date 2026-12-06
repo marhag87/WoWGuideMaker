@@ -7,6 +7,7 @@
 | [data-model.md](data-model.md) | The `model` crate: dataset types, provenance, validation, test fixture |
 | [data-sources.md](data-sources.md) | Where each piece of data comes from and the import pipeline |
 | [simulation.md](simulation.md) | Simulator state, the time model and XP rules |
+| [how-the-planner-works.md](how-the-planner-works.md) | The planner in plain words, for non-specialists: how a route is built, what counts as worth doing, the settings. Start here |
 | [planner.md](planner.md) | Splitting the route into level segments, plus search and improvement |
 | [pathfinding.md](pathfinding.md) | Routes over the real terrain: navigation data from the client, touch-ups, logged movement |
 | [replanning.md](replanning.md) | Re-planning mid-route from a character snapshot, with adjustments (a core goal) |

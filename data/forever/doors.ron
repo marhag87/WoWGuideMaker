@@ -1,0 +1,25 @@
+// Locked doors: the client's map data doesn't show doors (they are the server's objects), so
+// the walk grid sees their doorways open. `wgm terrain graph` walls each of these off: the
+// cells within 1.5 yards of the line `from`-`to` (world x, y), on floors within 5 yards of `z`,
+// are shut, so no route goes through (docs/pathfinding.md, "Locked doors").
+//
+// `from` and `to` run across the doorway, past its sides into the walls on either hand (that
+// does no harm); `z` is the floor's height there, read off the walk grid (`wgm terrain cells
+// --at x,y`). `key` is the item that opens the door: the graph links the wall's two sides
+// with a ride only those holding it take, and `wgm import` keeps the item and the quests
+// giving it (docs/data-sources.md, "Locked doors").
+[
+    (
+        name: "Searing Gorge gate",
+        map: 0,
+        // Across the middle of the tunnel through the gatehouse between Loch Modan
+        // (Mountaineer Pebblebitty's side) and Searing Gorge, 11 yards wide, running south-west
+        // to north-east; its floor rises from 287 to 300, 290 here.
+        from: (-6105.6, -2383.6),
+        to: (-6118.4, -2396.4),
+        z: 290.0,
+        // Key to Searing Gorge, from Mountaineer Pebblebitty's At Last!.
+        key: Some(5396),
+        note: "A tester: \"Step 125 takes you through a locked door. You need a key to unlock it\" (2026-12-06; the walk from Thelsamar into Searing Gorge). The key opens it from Loch Modan; whether it opens from the Searing Gorge side without one is not known (verify), so it is shut both ways. The tunnel found on the walk grid (terrain cells --flood 293.6 round -6115,-2385: a single corridor, roofed at 300-306).",
+    ),
+]

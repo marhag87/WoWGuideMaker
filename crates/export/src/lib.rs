@@ -2112,11 +2112,12 @@ impl Guide<'_> {
 
     /// Steps of their own on the walk before a step's spot or ride, where the way passes from
     /// one place to another and the arrow alone, pointing straight at the step, doesn't show
-    /// how: "Take the elevator" where one is boarded, and "Out of Undercity into Tirisfal
-    /// Glades" where the walk crosses into another zone (a city's gate, a pass). Not every
-    /// turn: "It would be enough with "take elevator", "take zeppelin", "enter city", "exit
-    /// city", "enter cave", "exit cave"". Before a flight only the elevators: "Flying with
-    /// flight master already has one" (its step's arrow).
+    /// how: "Take the elevator" where one is boarded, "Open the door with the Key to Searing
+    /// Gorge" at a locked door, and "Out of Undercity into Tirisfal Glades" where the walk
+    /// crosses into another zone (a city's gate, a pass). Not every turn: "It would be enough
+    /// with "take elevator", "take zeppelin", "enter city", "exit city", "enter cave", "exit
+    /// cave"". Before a flight only the elevators and doors: "Flying with flight master
+    /// already has one" (its step's arrow).
     fn write_walk(&self, out: &mut String, index: usize, group: usize) {
         let flight = matches!(
             self.reports
@@ -2133,6 +2134,14 @@ impl Guide<'_> {
                 Passage::Elevator => {
                     let _ = writeln!(out, "step");
                     let _ = writeln!(out, "    {goto},{ELEVATOR_YARDS} >>Take the elevator");
+                }
+                Passage::Door { key } => {
+                    let _ = writeln!(out, "step");
+                    let _ = writeln!(
+                        out,
+                        "    {goto},{ELEVATOR_YARDS} >>{}",
+                        clean(&format!("Open the door with the {key}"))
+                    );
                 }
                 Passage::Border { from, to } if !flight => {
                     let _ = writeln!(out, "step");
@@ -2178,14 +2187,26 @@ impl Guide<'_> {
         }
         let path: Vec<Position> = std::iter::once(start).chain(points).collect();
         // Points along the way every `BORDER_SAMPLE` yards or less, each with the yards walked
-        // to it; and where elevators are boarded, with the yards walked to them.
+        // to it; and where elevators are boarded or locked doors opened, with the yards walked
+        // to them.
         let mut samples = vec![(start, 0.0)];
         let mut elevators = Vec::new();
         let mut walked = 0.0;
         for pair in path.windows(2) {
             let (from, to) = (pair[0], pair[1]);
             if report.elevators.contains(&(from, to)) {
-                elevators.push((from, walked));
+                elevators.push((from, walked, Passage::Elevator));
+            }
+            if let Some((.., key)) = report
+                .doors
+                .iter()
+                .find(|(near, far, _)| (*near, *far) == (from, to))
+            {
+                let key = self
+                    .dataset
+                    .item(*key)
+                    .map_or_else(|| format!("key ({key})"), |item| item.name.clone());
+                elevators.push((from, walked, Passage::Door { key }));
             }
             let length = from.distance(&to).unwrap_or(0.0);
             let count = (length / BORDER_SAMPLE).ceil().max(1.0) as usize;
@@ -2204,16 +2225,16 @@ impl Guide<'_> {
             .iter()
             .map(|(at, _)| self.dataset.zone_at(at).map(|(zone, ..)| zone.id))
             .collect();
-        let near = |yards: f32, places: &[(Position, f32)]| {
+        let near = |yards: f32, places: &[(Position, f32, Passage)]| {
             places
                 .iter()
-                .any(|(_, at)| (at - yards).abs() <= BORDER_CLEAR)
+                .any(|(_, at, _)| (at - yards).abs() <= BORDER_CLEAR)
         };
         let name =
             |zone: model::UiMapId| self.dataset.zones.get(&zone).map(|zone| zone.name.clone());
         let mut passages: Vec<(f32, Position, Passage)> = elevators
             .iter()
-            .map(|(at, yards)| (*yards, *at, Passage::Elevator))
+            .map(|(at, yards, passage)| (*yards, *at, passage.clone()))
             .collect();
         let mut current = zones.iter().flatten().next().copied();
         for (sample, zone) in zones.iter().enumerate() {
@@ -2753,6 +2774,8 @@ fn write_rows(out: &mut String, rows: Vec<Row>, heading: &str) {
 enum Passage {
     /// An elevator is boarded here.
     Elevator,
+    /// A locked door is opened here, with the key (its name).
+    Door { key: String },
     /// The walk crosses from zone `from` into zone `to` here.
     Border { from: String, to: String },
 }
@@ -3936,6 +3959,24 @@ step
             text.matches("\nstep\n").count(),
             guide(&data, &reports).matches("\nstep\n").count() + 1
         );
+        // Through a locked door there instead: opened with its key.
+        let key = model::ItemId(5396);
+        data.items.insert(
+            key,
+            model::Item {
+                id: key,
+                name: "Key to Searing Gorge".to_owned(),
+                sources: Vec::new(),
+            },
+        );
+        let mut door = walk(&[(400.0, 300.0), (402.0, 300.0), (600.0, 300.0)], false);
+        door[1].doors = vec![(at(400.0, 300.0), at(402.0, 300.0), key)];
+        let text = guide(&data, &door);
+        let opened = text
+            .find(",8 >>Open the door with the Key to Searing Gorge\n")
+            .ok_or(text.clone())?;
+        assert!(opened < text.find(".turnin 90001").ok_or(text.clone())?);
+        assert!(!text.contains("Take the elevator"), "{text}");
         // A town in the valley, east of the abbey (map x 500 to 700, y 300 to 500). Into it
         // and back out: a step at each border.
         data.zones.insert(

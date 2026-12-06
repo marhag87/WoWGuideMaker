@@ -380,8 +380,9 @@ play.
    - **In the dataset:** `Dataset::navigation`, one graph per map behind an `Rc` (the
      networks share it and its cache), serialized as one binary block (base64 in RON).
      `wgm terrain attach --dataset ... --navigation out/kalimdor.nav` adds it.
-   - **The binary format** (now `WGMNAV7`; `WGMNAV1` to `WGMNAV6` still read, and `wgm
-     terrain recode` rewrites an old file without building it again). Clusters come first, so an
+   - **The binary format** (now `WGMNAV8`, whose links carry a locked door's key; `WGMNAV1`
+     to `WGMNAV7` still read, and `wgm terrain recode` rewrites an old file without building
+     it again). Clusters come first, so an
      edge names its target by its place in the cluster's portals (one byte, mostly); edge
      lengths are quarter yards and costs the quarter yards above the length, as LEB128
      numbers. A sample spot stores which portals it reaches and is reached from as bit
@@ -783,6 +784,80 @@ onto the network.
   1.21): no shortcuts through walls. Plans: Night Elf Priest, Human Warrior 1-10 and Undead
   Mage 1-16 within 1.5 minutes; Tauren Hunter 1-10 2:58:04 → 2:51:12, the same as before for
   its first 11 steps and then another order of quests.
+
+## Locked doors (2026-12-06)
+
+A tester: "Step 125 takes you through a locked door. You need a key to unlock it". The walk
+from Thelsamar into Searing Gorge went through the gate between Loch Modan and Searing Gorge,
+which opens only with the Key to Searing Gorge. Doors are the server's objects, not part of
+the client's models, so the walk grid sees every doorway open: the gate's tunnel (11 yards
+wide, its floor rising from 287 to 300 under a roof at 300-306) is a corridor like any other.
+No rule on the map data can tell a locked door, so the doors are data,
+`data/forever/doors.ron` (docs/data-sources.md#locked-doors):
+- **A wall across the doorway** (`terrain::doors::Wall`): a line from one side to the other,
+  past the jambs, and the floor's height there. `Wall::shut` shuts the surfaces of the cells
+  within 1.5 yards of the line (three cells thick, so no diagonal step slips between them) and
+  within 5 yards of the height (`TileGrid::shut`: the ceiling down on the floor, the corners
+  solid), so a floor over or under the doorway (the gatehouse's top, a cellar) is left alone.
+- **Only the graph's build** walls them (`Loader::walled`, in `terrain graph` and its
+  `--into` rebuilds, `--doors` for another file): the grid cache keeps the client's own grids,
+  so `terrain cells` still shows a door's floor to read its height from. The build prints
+  each door in the tiles it builds, "walled off at x, y", or "no floor within 5 yards ... check
+  its height" when its middle cell has no floor shut.
+- **A way through with the key.** A door that names its key (`key`) gets a ride across its
+  wall (`Wall::ride`): from 4 yards out on one side of its middle to 4 yards out on the
+  other, 3 seconds to unlock it and go through, a link each way like an elevator's
+  (`NavLink::key`, graph format `WGMNAV8`). Searches take it only with the key
+  (`NavGraph::opened`: a bit per key, which the ways cache is keyed by too); the landmarks,
+  worked out with every link, still never bound a way above its cost, as fewer edges only
+  make ways cost more. Without the key the door stays shut, and the reach checks
+  (`walk_reach`) never count on one. Whether the gate opens from the Searing Gorge side
+  without the key isn't known **(verify)**: it's shut both ways.
+- **Who holds it** (docs/simulation.md, "Door keys"): a character with it in the bags or
+  keyring (the snapshot), or from handing in At Last!, whose reward the import records; the
+  whole group goes through when anyone holds it. Guides say "Open the door with the Key to
+  Searing Gorge" at the gate.
+
+The gate's three tiles by three rebuilt into the Eastern Kingdoms' graph (55 s): 2 edges
+fewer, through cluster 11080 (tile 36_43). Margol the Rager's place to Mountaineer
+Pebblebitty: 1,707 yards through the tunnel before, 2,923 round by the Badlands after: out
+of Searing Gorge's east side by Kargath (Badlands 4, 62), then north up the Badlands' west
+(about 37, 42 to 24, 11) to the gate's Loch Modan side. Both are the grid's ways, not roads:
+**verify in game**. Quest givers not reached both ways: 1 of 2,228, the mound of dirt off
+every zone map, as before. The tester's report replayed: the group comes into Searing Gorge
+from the Burning Steppes, takes the Thorium Point flight path and flies out of it, and never
+goes by Loch Modan; 384 quests to 60 in 63:18:32.
+
+**With the key** (`terrain graph --tiles 35_42 37_44 --into`, 28 s): 2 nodes and their 2
+links more, in cluster 11080; the ride's ends at -6108.9, -2392.2 (291.0) and -6115.1,
+-2387.0 (288.6). Mountaineer Pebblebitty to Thorium Point: 2,719 yards round by the Badlands
+without it, 1,829 and 3 seconds through the gate with it (`terrain way --key 5396`), about
+two minutes saved on foot each time.
+
+**Is the key worth getting?** Not for the gate. Its chain begins with The Horn of the Beast,
+from Margol's Horn, which Margol the Rager drops: a level 48 elite, so solo plans never take
+it (elite work is for groups by default), then goes to Ironforge and back (Proof of Deed, At
+Last!). The three Alliance 1-60s planned with the gate shut, and with it open from level 1
+(the graph before the wall: an upper bound on what the key is worth, as if held all along):
+
+| Plan | Shut | Open from level 1 | Saved |
+|---|---|---|---|
+| Dwarf Paladin 1-60 | 121:04:16, 851 quests | 120:53:43, 851 | 0:10:33 |
+| Human Warrior 1-60 | 125:46:37, 899 quests | 124:38:44, 896 | 1:07:53 |
+| Night Elf Hunter 1-60 | 124:10:58, 907 quests | 124:05:42, 907 | 0:05:16 |
+
+The open plans go through the gate once or twice each way, a couple of minutes each; the
+rest of the Human Warrior's hour is its plan going otherwise (its quest order parts at step
+787, 30 hours in, in Desolace; the Dwarf Paladin's at step 192, 6 hours in), long before
+Searing Gorge, where no way goes by the gate (why a graph that differs only there moves
+them isn't known: other landmarks, picking otherwise between ways as cheap as each other,
+would do it). A few minutes against an elite kill and a trip to Ironforge: the
+planner goes on choosing the chain's quests for their XP alone, and doesn't go out of its
+way for the key. Holding it (a group did the chain, or the snapshot has it), routes use it.
+The plans with the key to be had (`dataset-keyed`) came out as the shut ones, as no solo plan
+takes the chain. Every one of them also crosses straight between Dun Morogh and Searing
+Gorge north of Thorium Point (about -6160, -830 to -6100, -1075), over the mountains, gate
+or not: **verify in game** whether that walk is there.
 
 ## Open questions
 

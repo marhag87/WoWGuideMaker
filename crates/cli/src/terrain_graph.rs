@@ -10,10 +10,14 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Args;
+use model::ItemId;
+use model::LockedDoor;
 use model::MapId;
 use model::navigation::NavGraph;
 use serde::Deserialize;
 use terrain::coords::TileId;
+use terrain::doors::WALL_REACH;
+use terrain::doors::Wall;
 use terrain::grid::Grids;
 use terrain::grid::WalkRules;
 use terrain::navgraph;
@@ -64,6 +68,9 @@ pub struct GraphArgs {
     /// `--into` rebuilds; run from the repo root for the default.
     #[arg(long, default_value = "data/forever/floors.ron")]
     floors: PathBuf,
+    /// Locked doors to wall off (hand-made, RON); run from the repo root for the default.
+    #[arg(long, default_value = "data/forever/doors.ron")]
+    doors: PathBuf,
     /// Threads working on clusters at once; by default half the logical processors less two,
     /// leaving the rest for other work (a game). Start it at below-normal priority too.
     #[arg(long)]
@@ -104,6 +111,29 @@ fn rides(path: &PathBuf, map: u16) -> Result<Vec<navgraph::Ride>, Box<dyn Error>
             name: elevator.name,
             ends: [elevator.top, elevator.bottom],
             seconds: elevator.seconds,
+            key: None,
+        })
+        .collect())
+}
+
+/// A locked door by name, as a wall, with the key that opens it.
+type Door = (String, Wall, Option<ItemId>);
+
+/// The locked doors on a map (`data/forever/doors.ron`).
+fn doors(path: &PathBuf, map: u16) -> Result<Vec<Door>, Box<dyn Error>> {
+    let text = read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let doors: Vec<LockedDoor> =
+        ron::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(doors
+        .into_iter()
+        .filter(|door| door.map == MapId(map))
+        .map(|door| {
+            let wall = Wall {
+                from: door.from,
+                to: door.to,
+                z: door.z,
+            };
+            (door.name, wall, door.key)
         })
         .collect())
 }
@@ -159,7 +189,10 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
             None => true,
         })
         .collect();
-    let mut loader = Loader::new(&storage, &wdt, false, rules).cached(&args.client);
+    let doors = doors(&args.doors, args.map_id)?;
+    let mut loader = Loader::new(&storage, &wdt, false, rules)
+        .cached(&args.client)
+        .walled(doors.iter().map(|(_, wall, _)| *wall).collect());
     // Time spent reading tiles and building their walk grids, apart from the graph's own.
     let loading = std::cell::Cell::new(std::time::Duration::ZERO);
     // Rebuilding an area reads the tiles round it too.
@@ -173,8 +206,14 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
             None
         }
     });
-    // Where each elevator's ends land on the walk grid.
-    let rides = rides(&args.elevators, args.map_id)?;
+    // Where each elevator's ends land on the walk grid, and each locked door's sides where a
+    // key opens it: a ride through for those holding the key.
+    let mut rides = rides(&args.elevators, args.map_id)?;
+    rides.extend(
+        doors
+            .iter()
+            .filter_map(|(name, wall, key)| key.map(|key| wall.ride(name, key))),
+    );
     for ride in &rides {
         let ends: Vec<String> = ride
             .ends
@@ -188,6 +227,31 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
             })
             .collect();
         println!("{}: {}", ride.name, ends.join(" and "));
+    }
+    // Each locked door's middle in the tiles built is shut on its floor: else its height is off.
+    for (name, wall, _) in &doors {
+        let middle = (
+            (wall.from.0 + wall.to.0) / 2.0,
+            (wall.from.1 + wall.to.1) / 2.0,
+        );
+        if !TileId::containing(middle.0, middle.1).is_some_and(|id| tiles.contains(&id)) {
+            continue;
+        }
+        let shut = terrain::grid::cell_at(middle.0, middle.1).is_some_and(|(gx, gy)| {
+            (0..grids.layers(gx, gy)).any(|layer| {
+                grids.cell(gx, gy, layer).is_some_and(|cell| {
+                    (cell.ground - wall.z).abs() <= WALL_REACH && cell.ceiling <= cell.ground
+                })
+            })
+        });
+        if shut {
+            println!("{name}: walled off at {:.1}, {:.1}", middle.0, middle.1);
+        } else {
+            println!(
+                "{name}: no floor within {WALL_REACH} yards of {:.1} at {:.1}, {:.1}: check its height",
+                wall.z, middle.0, middle.1
+            );
+        }
     }
     let threads = args.threads.unwrap_or_else(gentle_threads);
     eprintln!("building with {threads} threads");
@@ -530,6 +594,10 @@ pub struct WayArgs {
     /// plus 500. The planner searches without a limit.
     #[arg(long)]
     limit: Option<f32>,
+    /// A key held (an item id: 5396 for the Key to Searing Gorge): the locked doors it opens
+    /// are gone through. Without, they stay shut.
+    #[arg(long)]
+    key: Vec<u32>,
 }
 
 /// The graph's way between two points: its length and turns, or where each end is in the
@@ -542,7 +610,8 @@ pub fn way(args: WayArgs) -> Result<(), Box<dyn Error>> {
     println!("from: {}", travel::walk_describe(&graph, from.0, from.1));
     println!("to: {}", travel::walk_describe(&graph, to.0, to.1));
     let limit = args.limit.unwrap_or((straight * 4.0).max(1000.0) + 500.0);
-    match travel::walk_way(&graph, from, to, limit) {
+    let opened = graph.opened(|item| args.key.contains(&item.0));
+    match travel::walk_way(&graph, from, to, limit, opened) {
         Some((walk, turns)) => {
             let riding = if walk.riding > 0.0 {
                 format!(" and {:.0} seconds riding", walk.riding)
@@ -712,7 +781,7 @@ pub fn compare(args: CompareArgs) -> Result<(), Box<dyn Error>> {
         let walked = walked.ok().map(|path| path.seconds * rules.run_speed);
         let grid_time = started.elapsed().as_secs_f32();
         let started = Instant::now();
-        let graphed = travel::walk_length(&graph, from, to, 1.0e6).map(|walk| walk.length);
+        let graphed = travel::walk_length(&graph, from, to, 1.0e6, 0).map(|walk| walk.length);
         let graph_time = started.elapsed().as_secs_f64() * 1000.0;
         let straight = (to.0 - from.0).hypot(to.1 - from.1);
         if walked.is_some() && graphed.is_none() {

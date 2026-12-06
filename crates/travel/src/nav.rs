@@ -9,7 +9,9 @@ use std::rc::Rc;
 use model::navigation::LINK_PACE;
 use model::navigation::Landmarks;
 use model::navigation::NavGraph;
+use model::navigation::NavLink;
 use model::navigation::SpotWay;
+use model::position::yards;
 
 /// Within the same connected part of one cluster, the way is taken as this much longer than
 /// the straight line (rocks, slopes).
@@ -94,7 +96,7 @@ fn end(graph: &NavGraph, x: f32, y: f32) -> Option<End> {
 fn find_end(graph: &NavGraph, x: f32, y: f32) -> Option<End> {
     let (cluster, sample) = graph.locate(x, y)?;
     let found = graph.clusters.get(&cluster)?;
-    let distance = |spot: &model::navigation::NavSample| (spot.x - x).hypot(spot.y - y);
+    let distance = |spot: &model::navigation::NavSample| yards(spot.x - x, spot.y - y);
     let block = (graph.samples_per_side * graph.samples_per_side) as usize;
     // An anchor is kept in the cluster its spot is in: this one or one beside it.
     let size = graph.cluster_size;
@@ -230,27 +232,34 @@ pub fn describe(graph: &NavGraph, x: f32, y: f32) -> String {
 
 /// The way on foot from one world point `(x, y)` to another (yards at running speed, and
 /// seconds riding), or `None` when the graph doesn't cover both or has no way within `limit`
-/// yards of cost.
-pub fn length(graph: &NavGraph, from: (f32, f32), to: (f32, f32), limit: f32) -> Option<Walk> {
+/// yards of cost. Through the locked doors `opened` only ([`NavGraph::opened`]: 0 for none).
+pub fn length(
+    graph: &NavGraph,
+    from: (f32, f32),
+    to: (f32, f32),
+    limit: f32,
+    opened: u32,
+) -> Option<Walk> {
     let start = end(graph, from.0, from.1)?;
     let goal = end(graph, to.0, to.1)?;
-    let through = spot_way(graph, &start, &goal, limit)
+    let through = spot_way(graph, &start, &goal, limit, opened)
         .map(|(spots, _)| spots.between(start.offset, goal.offset));
     cheaper(direct(graph, &start, &goal, from, to), through)
 }
 
 /// The way on foot, as [`length`], with the points it turns at: the portals it passes through,
 /// none when it goes straight across. A ride's two ends are both turns, where it's boarded and
-/// where it's left ([`ride`] tells them from a walk).
+/// where it's left ([`ride`] tells them from a walk); so are a locked door's two sides.
 pub fn way(
     graph: &NavGraph,
     from: (f32, f32),
     to: (f32, f32),
     limit: f32,
+    opened: u32,
 ) -> Option<(Walk, Vec<(f32, f32)>)> {
     let start = end(graph, from.0, from.1)?;
     let goal = end(graph, to.0, to.1)?;
-    let through = spot_way(graph, &start, &goal, limit).map(|(spots, nodes)| {
+    let through = spot_way(graph, &start, &goal, limit, opened).map(|(spots, nodes)| {
         // Each turn, and whether it's a ride's end.
         let mut turns: Vec<((f32, f32), bool)> = Vec::new();
         for (index, node) in nodes.iter().enumerate() {
@@ -272,7 +281,7 @@ pub fn way(
         // A portal pair on a border is two points a yard apart: keep one of each. A ride's
         // ends stay, however close: the elevator's top and bottom can be right over each other.
         turns.dedup_by(|(a, ride_a), (b, ride_b)| {
-            !*ride_a && !*ride_b && (a.0 - b.0).hypot(a.1 - b.1) < 3.0
+            !*ride_a && !*ride_b && yards(a.0 - b.0, a.1 - b.1) < 3.0
         });
         let turns = turns.into_iter().map(|(at, _)| at).collect();
         (spots.between(start.offset, goal.offset), turns)
@@ -284,9 +293,9 @@ pub fn way(
     }
 }
 
-/// The seconds a ride takes when one turn of a way ([`way`]) to the next is a ride (an
-/// elevator: boarded at `from`, left at `to`), not a walk.
-pub fn ride(graph: &NavGraph, from: (f32, f32), to: (f32, f32)) -> Option<f32> {
+/// The link when one turn of a way ([`way`]) to the next is a ride (an elevator: boarded at
+/// `from`, left at `to`) or through a locked door (its key's), not a walk.
+pub fn ride(graph: &NavGraph, from: (f32, f32), to: (f32, f32)) -> Option<NavLink> {
     let at = |node: u32, (x, y): (f32, f32)| {
         let found = graph.nodes[node as usize];
         (found.x - x).abs() < 0.5 && (found.y - y).abs() < 0.5
@@ -295,7 +304,7 @@ pub fn ride(graph: &NavGraph, from: (f32, f32), to: (f32, f32)) -> Option<f32> {
         .links
         .iter()
         .find(|link| at(link.from, from) && at(link.to, to))
-        .map(|link| link.seconds)
+        .copied()
 }
 
 /// In the same part of one cluster: straight across. Going by the sample spots would add the
@@ -315,7 +324,7 @@ fn direct(
         .open
         .map_or(WITHIN_CLUSTER, |ground| ground.length_factor());
     together.then(|| Walk {
-        length: (to.0 - from.0).hypot(to.1 - from.1) * factor,
+        length: yards(to.0 - from.0, to.1 - from.1) * factor,
         riding: 0.0,
     })
 }
@@ -343,7 +352,7 @@ fn open_nodes(graph: &NavGraph) {
 /// Whether the straight line between two points stays on open ground, and if so its length
 /// there (the hills' factor along it).
 fn open_line(graph: &NavGraph, from: (f32, f32), to: (f32, f32)) -> Option<f32> {
-    let straight = (to.0 - from.0).hypot(to.1 - from.1);
+    let straight = yards(to.0 - from.0, to.1 - from.1);
     let steps = (straight / OPEN_STEP).ceil().max(1.0) as u32;
     let mut factors = 0.0;
     for step in 0..=steps {
@@ -392,12 +401,20 @@ fn pull(graph: &NavGraph, points: &[(f32, f32)], along: &[f32], open: &[bool]) -
 }
 
 /// The way between the two ends' sample spots, and the portals it turns at ([`search`]),
-/// cached: a way found holds for any limit, none found only up to the limit searched.
-fn spot_way(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk, Rc<[u32]>)> {
+/// cached: a way found holds for any limit, none found only up to the limit searched. By the
+/// doors opened too: a key may make another way the best.
+fn spot_way(
+    graph: &NavGraph,
+    start: &End,
+    goal: &End,
+    limit: f32,
+    opened: u32,
+) -> Option<(Walk, Rc<[u32]>)> {
     // A cluster's anchors come after its block samples: the cluster in the high bits.
     let key = (
         (u64::from(start.cluster) << 32) | start.sample as u64,
         (u64::from(goal.cluster) << 32) | goal.sample as u64,
+        opened,
     );
     match graph.cache.0.borrow().ways.get(&key) {
         Some(SpotWay::Found {
@@ -414,8 +431,8 @@ fn spot_way(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Wa
         Some(SpotWay::NoneWithin(searched)) if limit <= *searched => return None,
         _ => {}
     }
-    let found =
-        search(graph, start, goal, limit).map(|(walk, turns, _)| (walk, Rc::<[u32]>::from(turns)));
+    let found = search(graph, start, goal, limit, opened)
+        .map(|(walk, turns, _)| (walk, Rc::<[u32]>::from(turns)));
     let known = match &found {
         Some((walk, turns)) => SpotWay::Found {
             length: walk.length,
@@ -431,13 +448,21 @@ fn spot_way(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Wa
 /// A* over the portals: from the start spot's portals to the goal spot's, or straight across
 /// when both spots are in the same part of one cluster, whichever costs less. Returns the
 /// plain length of the cheapest way with the seconds it rides (links), and the portals it goes
-/// through (none straight across).
-fn search(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk, Vec<u32>, f32)> {
+/// through (none straight across). Locked doors' links only where `opened` has their keys:
+/// the landmarks, worked out with every link, still never bound a way above its cost (with
+/// fewer edges, ways only cost more).
+fn search(
+    graph: &NavGraph,
+    start: &End,
+    goal: &End,
+    limit: f32,
+    opened: u32,
+) -> Option<(Walk, Vec<u32>, f32)> {
     let from_cluster = graph.clusters.get(&start.cluster)?;
     let to_cluster = graph.clusters.get(&goal.cluster)?;
     let from_spot = &from_cluster.samples[start.sample];
     let to_spot = &to_cluster.samples[goal.sample];
-    let straight = (to_spot.x - from_spot.x).hypot(to_spot.y - from_spot.y);
+    let straight = yards(to_spot.x - from_spot.x, to_spot.y - from_spot.y);
     // (cost, length, riding, last portal) of the best way found so far.
     let mut best: Option<(f32, f32, f32, Option<u32>)> = None;
     if start.cluster == goal.cluster && from_spot.component == to_spot.component {
@@ -497,7 +522,7 @@ fn search(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk
     }
     let estimate = |node: u32| {
         let at = graph.nodes[node as usize];
-        let mut least = (at.x - to_spot.x).hypot(at.y - to_spot.y);
+        let mut least = yards(at.x - to_spot.x, at.y - to_spot.y);
         for landmark in 0..count {
             if let Some(cost) = marks.from(node, landmark)
                 && to_goal[landmark].is_finite()
@@ -548,6 +573,9 @@ fn search(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk
         }
         let rides = graph.links_from(node);
         for edge in graph.edges_of(node) {
+            if graph.locked(node, edge, opened) {
+                continue;
+            }
             let straight_way = is_open(node) && is_open(edge.to);
             // A link's edge has no length (a walk between two portals always has some).
             let ride = if edge.length == 0.0 {
@@ -613,10 +641,11 @@ fn search(graph: &NavGraph, start: &End, goal: &End, limit: f32) -> Option<(Walk
 
 /// The cost of the cheapest way between two points' sample spots (yards with the players'
 /// preferences, what searches go by), searched afresh: for checking searches against each other.
+/// Without keys: locked doors stay shut.
 pub fn way_cost(graph: &NavGraph, from: (f32, f32), to: (f32, f32)) -> Option<f32> {
     let start = end(graph, from.0, from.1)?;
     let goal = end(graph, to.0, to.1)?;
-    search(graph, &start, &goal, f32::INFINITY).map(|(.., cost)| cost)
+    search(graph, &start, &goal, f32::INFINITY, 0).map(|(.., cost)| cost)
 }
 
 /// What can be walked to from some points (entries: a start, a dock, a flight master) over
@@ -632,6 +661,7 @@ pub struct Reach {
 
 /// Which of the graph's nodes can be walked to from the `entries` (world points `(x, y)`) and
 /// which lead back to one of them, each point standing on its spot as a route's ends do.
+/// Without keys: locked doors stay shut.
 pub fn reach(graph: &NavGraph, entries: &[(f32, f32)]) -> Reach {
     let ends: Vec<End> = entries
         .iter()
@@ -656,7 +686,7 @@ pub fn reach(graph: &NavGraph, entries: &[(f32, f32)]) -> Reach {
     }
     while let Some(node) = forward.pop() {
         for edge in graph.edges_of(node) {
-            if !into[edge.to as usize] {
+            if !into[edge.to as usize] && !graph.locked(node, edge, 0) {
                 into[edge.to as usize] = true;
                 forward.push(edge.to);
             }
@@ -665,7 +695,9 @@ pub fn reach(graph: &NavGraph, entries: &[(f32, f32)]) -> Reach {
     let mut incoming: Vec<Vec<u32>> = vec![Vec::new(); count];
     for node in 0..count as u32 {
         for edge in graph.edges_of(node) {
-            incoming[edge.to as usize].push(node);
+            if !graph.locked(node, edge, 0) {
+                incoming[edge.to as usize].push(node);
+            }
         }
     }
     while let Some(node) = backward.pop() {
@@ -906,6 +938,7 @@ fn costs(count: usize, start: u32, edges: &Neighbours<'_>) -> Vec<f32> {
 pub(crate) mod tests {
     use std::rc::Rc;
 
+    use model::ItemId;
     use model::MapId;
     use model::navigation::HALF_MAP;
     use model::navigation::Landmarks;
@@ -1058,7 +1091,7 @@ pub(crate) mod tests {
         let found = yards(&graph, from, to).ok_or("a way")?;
         let straight = 50.0f32.hypot(150.0);
         assert!((found - straight).abs() < 0.5, "{found} against {straight}");
-        let (_, turns) = super::way(&graph, from, to, 10_000.0).ok_or("a way")?;
+        let (_, turns) = super::way(&graph, from, to, 10_000.0, 0).ok_or("a way")?;
         assert!(turns.is_empty(), "{turns:?}");
         // With only the east cluster open, the west one's way to its portal is scaled back
         // as before (THROUGH_PORTALS), the step across too, and the east part is straight.
@@ -1070,7 +1103,7 @@ pub(crate) mod tests {
         let east = 25.0f32.hypot(74.0);
         let expected = (west + 2.0) * super::THROUGH_PORTALS + east;
         assert!((found - expected).abs() < 0.5, "{found} against {expected}");
-        let (_, turns) = super::way(&half, from, to, 10_000.0).ok_or("a way")?;
+        let (_, turns) = super::way(&half, from, to, 10_000.0, 0).ok_or("a way")?;
         assert_eq!(turns.len(), 1, "{turns:?}");
         Ok(())
     }
@@ -1171,7 +1204,7 @@ pub(crate) mod tests {
 
     /// The way's length in yards, or none.
     fn yards(graph: &NavGraph, from: (f32, f32), to: (f32, f32)) -> Option<f32> {
-        length(graph, from, to, 10_000.0).map(|walk| walk.length)
+        length(graph, from, to, 10_000.0, 0).map(|walk| walk.length)
     }
 
     /// [`graph`] with a place of its own in the west cluster (its north-west spot, joined only
@@ -1187,11 +1220,13 @@ pub(crate) mod tests {
             from: 2,
             to: 0,
             seconds: 20.0,
+            key: None,
         };
         let back = NavLink {
             from: 0,
             to: 2,
             seconds: 20.0,
+            key: None,
         };
         // Node 0's edges: to 1, then the ride up; node 1's; node 2's: the ride down.
         graph.edges = vec![graph.edges[0], back.edge(), graph.edges[1], link.edge()];
@@ -1241,6 +1276,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_locked_door_is_gone_through_only_with_its_key() -> TestResult {
+        // The elevator up to the place of its own is a locked door instead.
+        let mut graph = with_elevator()?;
+        let key = ItemId(5396);
+        for link in &mut graph.links {
+            link.key = Some(key);
+        }
+        let (place, east) = (at(25.0, 25.0), at(25.0, 125.0));
+        let opened = graph.opened(|item| item == key);
+        // With the key first: the way found isn't kept for those without.
+        let through = length(&graph, place, east, 10_000.0, opened).ok_or("through")?;
+        assert_eq!(through.riding, 20.0);
+        assert!(length(&graph, east, place, 10_000.0, opened).is_some());
+        assert_eq!(length(&graph, place, east, 10_000.0, 0), None);
+        assert_eq!(length(&graph, east, place, 10_000.0, 0), None);
+        assert_eq!(super::way_cost(&graph, place, east), None);
+        let (_, turns) = super::way(&graph, place, east, 10_000.0, opened).ok_or("a way")?;
+        let door = turns
+            .windows(2)
+            .find_map(|pair| super::ride(&graph, pair[0], pair[1]))
+            .ok_or("the door")?;
+        assert_eq!(door.key, Some(key));
+        // Nor do reach checks count on keys.
+        let from_east = super::reach(&graph, &[east]);
+        assert_eq!(from_east.of(&graph, place.0, place.1), (false, false));
+        Ok(())
+    }
+
+    #[test]
     fn a_ride_is_two_turns_marked_as_a_ride() -> TestResult {
         let mut graph = with_elevator()?;
         let (bottom, top) = (
@@ -1248,21 +1312,22 @@ pub(crate) mod tests {
             (HALF_MAP - 50.0, HALF_MAP - 99.0),
         );
         let (_, turns) =
-            super::way(&graph, at(25.0, 25.0), at(25.0, 125.0), 10_000.0).ok_or("a way")?;
+            super::way(&graph, at(25.0, 25.0), at(25.0, 125.0), 10_000.0, 0).ok_or("a way")?;
         let boards = turns
             .iter()
             .position(|turn| *turn == bottom)
             .ok_or("boards")?;
         assert_eq!(turns.get(boards + 1), Some(&top), "{turns:?}");
-        assert_eq!(super::ride(&graph, bottom, top), Some(20.0));
-        assert_eq!(super::ride(&graph, top, bottom), Some(20.0));
+        let seconds = |from, to| super::ride(&graph, from, to).map(|link| link.seconds);
+        assert_eq!(seconds(bottom, top), Some(20.0));
+        assert_eq!(seconds(top, bottom), Some(20.0));
         assert_eq!(super::ride(&graph, top, at(25.0, 125.0)), None);
         // Ends right over each other (a yard apart) both stay turns.
         graph.nodes[2].y = HALF_MAP - 98.0;
         graph.cache = Default::default();
         let near = (HALF_MAP - 50.0, HALF_MAP - 98.0);
         let (_, turns) =
-            super::way(&graph, at(25.0, 25.0), at(25.0, 125.0), 10_000.0).ok_or("a way")?;
+            super::way(&graph, at(25.0, 25.0), at(25.0, 125.0), 10_000.0, 0).ok_or("a way")?;
         let boards = turns
             .iter()
             .position(|turn| *turn == near)
@@ -1276,16 +1341,16 @@ pub(crate) mod tests {
         let graph = with_elevator()?;
         // From the place to the east cluster: 40 to the elevator, the ride, 2 across and 30
         // on, scaled back as ways through portals are.
-        let found = length(&graph, at(25.0, 25.0), at(25.0, 125.0), 10_000.0).ok_or("a way")?;
+        let found = length(&graph, at(25.0, 25.0), at(25.0, 125.0), 10_000.0, 0).ok_or("a way")?;
         assert!((found.riding - 20.0).abs() < 1e-3, "{found:?}");
         let expected = 72.0 * super::THROUGH_PORTALS;
         assert!((found.length - expected).abs() < 0.5, "{found:?}");
         // And back, the same.
-        let back = length(&graph, at(25.0, 125.0), at(25.0, 25.0), 10_000.0).ok_or("back")?;
+        let back = length(&graph, at(25.0, 125.0), at(25.0, 25.0), 10_000.0, 0).ok_or("back")?;
         assert!((back.riding - 20.0).abs() < 1e-3, "{back:?}");
         // The ride's ends are turns of the way.
         let (_, turns) =
-            super::way(&graph, at(25.0, 25.0), at(25.0, 125.0), 10_000.0).ok_or("a way")?;
+            super::way(&graph, at(25.0, 25.0), at(25.0, 125.0), 10_000.0, 0).ok_or("a way")?;
         assert!(
             turns.contains(&(HALF_MAP - 50.0, HALF_MAP - 90.0)),
             "{turns:?}"
@@ -1300,7 +1365,7 @@ pub(crate) mod tests {
         // Read back, the same.
         let read = NavGraph::decode(&graph.encode())?;
         assert_eq!(read.links, graph.links);
-        let again = length(&read, at(25.0, 25.0), at(25.0, 125.0), 10_000.0).ok_or("a way")?;
+        let again = length(&read, at(25.0, 25.0), at(25.0, 125.0), 10_000.0, 0).ok_or("a way")?;
         assert!((again.riding - 20.0).abs() < 1e-3, "{again:?}");
         Ok(())
     }
@@ -1335,22 +1400,25 @@ pub(crate) mod tests {
             "{found:?}"
         );
         // The way round goes through both portals; they're 2 yards apart, so one is kept.
-        let (_, turns) =
-            super::way(&graph, at(25.0, 25.0), at(25.0, 125.0), 10_000.0).ok_or("a way round")?;
+        let (_, turns) = super::way(&graph, at(25.0, 25.0), at(25.0, 125.0), 10_000.0, 0)
+            .ok_or("a way round")?;
         assert_eq!(turns.len(), 1);
         // Straight across has no turns.
-        let (_, turns) = super::way(&graph, at(25.0, 125.0), at(75.0, 175.0), 10_000.0)
+        let (_, turns) = super::way(&graph, at(25.0, 125.0), at(75.0, 175.0), 10_000.0, 0)
             .ok_or("straight across")?;
         assert!(turns.is_empty());
         // Off the graph: no answer.
         assert_eq!(yards(&graph, at(25.0, 25.0), at(25.0, 325.0)), None);
         // A limit below the way's cost: no answer either.
         let fresh = super::tests::graph();
-        assert_eq!(length(&fresh, at(25.0, 25.0), at(25.0, 125.0), 100.0), None);
+        assert_eq!(
+            length(&fresh, at(25.0, 25.0), at(25.0, 125.0), 100.0, 0),
+            None
+        );
         // Asked again, the answer comes from the cache.
         assert!(!graph.cache.0.borrow().ways.is_empty());
         // None within a low limit is no answer for a higher one.
-        assert!(length(&fresh, at(25.0, 25.0), at(25.0, 125.0), 10_000.0).is_some());
+        assert!(length(&fresh, at(25.0, 25.0), at(25.0, 125.0), 10_000.0, 0).is_some());
         Ok(())
     }
 
@@ -1408,7 +1476,7 @@ pub(crate) mod tests {
             for from in &points {
                 for to in &points {
                     let ways = |graph: &NavGraph| {
-                        way(graph, *from, *to, f32::INFINITY)
+                        way(graph, *from, *to, f32::INFINITY, 0)
                             .map(|(walk, turns)| (walk.length, walk.riding, turns))
                     };
                     assert_eq!(ways(&graph), ways(&plain), "{from:?} to {to:?}");

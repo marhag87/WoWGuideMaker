@@ -210,6 +210,8 @@ pub struct QuestieItem {
     /// Containers (other items) the item comes from.
     pub item_drops: Vec<u32>,
     pub start_quest: Option<u32>,
+    /// Quests that give the item when handed in (`questRewards`).
+    pub quest_rewards: Vec<u32>,
     pub vendors: Vec<u32>,
 }
 
@@ -459,6 +461,7 @@ fn item(row: &RawRow) -> QuestieItem {
         object_drops: ids(row, 3),
         item_drops: ids(row, 4),
         start_quest: optional_id(row, 5),
+        quest_rewards: ids(row, 6),
         vendors: ids(row, 14),
     }
 }

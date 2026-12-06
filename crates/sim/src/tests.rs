@@ -9,6 +9,9 @@ use model::Position;
 use model::QuestId;
 use model::Race;
 use model::Snapshot;
+use model::navigation::NavGraph;
+use model::navigation::NavLink;
+use model::navigation::NavNode;
 use testresult::TestResult;
 use travel::FlightAccess;
 
@@ -1019,9 +1022,22 @@ fn people_to_talk_to_are_visited_nearest_first() -> TestResult {
     // abbey's two first, then Brookmere, where the step ends.
     let rounds = QuestId(90028);
     let mut state = sim.start();
-    sim.step(&mut state, &Step::Accept(rounds))?;
+    let accept = sim.step(&mut state, &Step::Accept(rounds))?;
+    // Taken from Marshal Hale, where the dwarf stands: no trip to it.
+    assert!(
+        accept.approach_seconds.abs() < 1e-3,
+        "{}",
+        accept.approach_seconds
+    );
     let report = sim.step(&mut state, &Step::Complete(rounds))?;
     assert_eq!(report.position, Position::new(MapId(0), 1400.0, 300.0));
+    // Its approach is the few steps to the first of them; the travel goes on to Brookmere.
+    assert!(
+        report.approach_seconds > 0.0 && report.approach_seconds * 10.0 < report.travel_seconds,
+        "approach {} of travel {}",
+        report.approach_seconds,
+        report.travel_seconds
+    );
     let order = crate::visit_order(
         &data,
         data.quest(rounds).ok_or("Abbey Rounds")?,
@@ -2194,4 +2210,59 @@ fn gray_mobs_are_not_ground() {
         sim.step(&mut state, &Step::Grind(NpcId(90120), 11)),
         Err(StepError::NoXp(NpcId(90120)))
     );
+}
+
+/// A graph with nothing but a locked door: a link each way between two nodes, opened by `key`.
+fn door(key: ItemId) -> NavGraph {
+    let link = |from, to| NavLink {
+        from,
+        to,
+        seconds: 3.0,
+        key: Some(key),
+    };
+    let node = |x| NavNode { x, y: 0.0, z: 0.0 };
+    let links = vec![link(0, 1), link(1, 0)];
+    NavGraph {
+        map: MapId(5),
+        cluster_size: 100.0,
+        clusters_per_side: 4,
+        samples_per_side: 2,
+        nodes: vec![node(0.0), node(10.0)],
+        edge_start: vec![0, 1, 2],
+        edges: links.iter().map(NavLink::edge).collect(),
+        clusters: std::collections::BTreeMap::new(),
+        shape_start: Vec::new(),
+        shape_points: Vec::new(),
+        links,
+        cache: model::navigation::NavCache::default(),
+    }
+}
+
+#[test]
+fn a_door_key_given_by_a_quest_is_held() -> TestResult {
+    // The first quest hands out the key to a locked door, as At Last! the Key to Searing Gorge.
+    let mut data = thornvale();
+    let key = ItemId(5396);
+    data.quests.get_mut(&q(90001)).ok_or("quest")?.rewards.items = vec![key];
+    data.navigation.push(std::rc::Rc::new(door(key)));
+    let world = World::new(&data);
+    assert!(world.door_keys().contains(&key));
+    assert!(world.bag_items().contains(&key));
+    let sim = simulator(&world, settings(ABBEY, 1));
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::Accept(q(90001)))?;
+    assert!(state.main().held.is_empty());
+    sim.step(&mut state, &Step::TurnIn(q(90001)))?;
+    assert_eq!(state.main().held, [key].into());
+    // A character with it in the bags (the keyring) starts holding it.
+    let snapshot = Snapshot {
+        character: "Brannoc".to_owned(),
+        level: 1,
+        xp_max: 400,
+        position: Some(ABBEY),
+        bags: [(key, 1)].into(),
+        ..Snapshot::default()
+    };
+    assert_eq!(sim.restore(&snapshot).state.main().held, [key].into());
+    Ok(())
 }

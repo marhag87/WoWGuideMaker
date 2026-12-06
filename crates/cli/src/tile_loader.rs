@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use terrain::adt::Tile;
 use terrain::casc::Storage;
 use terrain::coords::TileId;
+use terrain::doors::Wall;
 use terrain::grid::TileGrid;
 use terrain::grid::WalkRules;
 use terrain::models;
@@ -52,6 +53,8 @@ pub(crate) struct Loader<'a> {
     meshes: HashMap<(ModelKind, ModelFile), Mesh>,
     /// Where grids are kept: this set's folder in the grid cache.
     cache: Option<PathBuf>,
+    /// Locked doors to wall off in every grid handed out ([`Loader::walled`]).
+    walls: Vec<Wall>,
 }
 
 impl<'a> Loader<'a> {
@@ -68,7 +71,15 @@ impl<'a> Loader<'a> {
             rules,
             meshes: HashMap::new(),
             cache: None,
+            walls: Vec::new(),
         }
+    }
+
+    /// Walls off these locked doors ([`terrain::doors`]) in the grids it hands out; the grids
+    /// it keeps on disk are the client's own, without them.
+    pub(crate) fn walled(mut self, walls: Vec<Wall>) -> Self {
+        self.walls = walls;
+        self
     }
 
     /// Keeps grids in `client`'s grid cache (unless `--no-grid-cache`): read back when
@@ -117,8 +128,18 @@ impl<'a> Loader<'a> {
         Ok(dir)
     }
 
-    /// A tile's walk grid, read from the client; `None` (with a warning) when it can't be.
+    /// A tile's walk grid, read from the client, with the locked doors walled off; `None`
+    /// (with a warning) when it can't be.
     pub(crate) fn grid(&mut self, id: TileId) -> Option<TileGrid> {
+        let mut grid = self.client_grid(id)?;
+        for wall in &self.walls {
+            wall.shut(&mut grid);
+        }
+        Some(grid)
+    }
+
+    /// A tile's walk grid as the client has it: from the grid cache, else built and kept.
+    fn client_grid(&mut self, id: TileId) -> Option<TileGrid> {
         let stored = self
             .cache
             .as_ref()

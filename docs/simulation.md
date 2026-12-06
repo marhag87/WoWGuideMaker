@@ -12,7 +12,9 @@ A `Network` is built for one traveller situation:
 
 - faction;
 - mounted or not;
-- which flight points can be used: `FlightAccess::All`, `None`, or a `Known` set.
+- which flight points can be used: `FlightAccess::All`, `None`, or a `Known` set;
+- the keys held (`Traveller::keys`): the locked doors they open are gone through over the
+  navigation graph, the others stay shut (docs/pathfinding.md, "Locked doors").
 
 It collects **hubs** (usable flight nodes and transport docks) and precomputes the fastest
 time between every pair with Floyd–Warshall (60 to 90 hubs with the full flight network). Four kinds of link connect hubs:
@@ -63,8 +65,17 @@ city's (`Race::home_flight_point`: Stormwind, Ironforge for dwarves and gnomes, 
 Village **(verify)**, Undercity, Thunder Bluff, Orgrimmar for orcs and trolls; none yet for
 Skyborne), and
 `Step::FlightPath(npc)` goes to a flight master and learns its flight point (the accept time,
-4 s). Networks are built when first needed, one per set of known flight points and usable
-travel spells, walking and riding, and kept for the simulator's lifetime.
+4 s). Networks are built when first needed, one per set of known flight points, usable
+travel spells and door keys held, walking and riding, and kept for the simulator's lifetime.
+
+**Door keys:** a locked door with a key (the Searing Gorge gate's, `World::door_keys`, from
+the navigation graphs' links) is gone through when anyone in the group holds the key
+(`MemberState::held`): whoever has it unlocks the gate and the rest follow **(verify** that
+it stays open for them**)**. A key is held from the snapshot's bags (the keyring is scanned
+with them) or from handing in the quest that gives it (`Rewards::items`: At Last!), and the
+travel network changes from then on. The planner doesn't go out of its way for a key: the
+quests that give it are planned for their XP like any other (docs/pathfinding.md, "Locked
+doors", for what the key is worth).
 
 ## World (`sim::World`)
 
@@ -283,8 +294,11 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
   `StepReport::members` says, for each character of a group, whether the step was theirs, the
   XP they gained and their level after it; the report's own level and XP are the main's.
   `trail` is every point the runs turned at (for the map and the guide's walk steps),
-  `elevators` the ones ridden, and `straight` the runs drawn in a straight line where a graph
-  is.
+  `elevators` the ones ridden, `doors` the locked doors gone through with their key, and
+  `straight` the runs drawn in a straight line where a graph is. `travel_seconds` is all the
+  step's travel; `approach_seconds` the part before its work began (to the giver or ender, or
+  to a quest's first place; none when it began where the group stood), which a dungeon block
+  orders its steps by (docs/planner.md, "From the block's level").
 
 ## Time model (`sim::TimeModel`)
 
@@ -319,8 +333,14 @@ Walking between mobs inside a hotspot adds the hotspot's spacing × winding ÷ r
 That, and the detours for kills on the way, are on foot even when mounted: you fight
 dismounted, and the walks are short.
 
-Distances are computed in `f64` with a plain square root, not `hypot`, so native and WASM
-builds round them the same way and give identical plans.
+Distances are computed in `f64` with a plain square root, not `hypot` (`model::position::yards`,
+for positions and the navigation graph's ways alike), so native and WASM builds round them the
+same way and give identical plans. `hypot` is the platform's own: over a million distances of
+up to 2,000 yards each way, `f32::hypot` gave other bits in WASM than natively for 129,000 of
+them (13%), while the `f64` square root agreed every time, and natively matched `hypot` every
+time. The ways over the navigation graph still used `hypot` until 2026-12-06: a tester's plan
+in the browser and the same plan replayed by the CLI went apart a hundred steps in (Searing
+Gorge 125 against 133), on ways a hair apart in length.
 
 ## XP rules (`sim::xp`)
 

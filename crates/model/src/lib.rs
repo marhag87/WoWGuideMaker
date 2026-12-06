@@ -72,6 +72,7 @@ pub use snapshot::SnapshotQuest;
 pub use source::DropChance;
 pub use source::Source;
 pub use source::Sourced;
+pub use travel::LockedDoor;
 pub use travel::TaxiNode;
 pub use travel::TaxiPath;
 pub use travel::Transport;

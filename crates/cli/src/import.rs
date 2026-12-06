@@ -68,6 +68,9 @@ pub struct ImportArgs {
     /// Quests Forever has that can't be done as QuestieDB describes them, kept out.
     #[arg(long, default_value = "data/forever/hidden_quests.ron")]
     hidden_quests: PathBuf,
+    /// Locked doors: their keys are kept, with the quests that give them.
+    #[arg(long, default_value = "data/forever/doors.ron")]
+    doors: PathBuf,
     /// Objective counts the game reported (`wgm replan --save-counts` adds to it), or Wowhead's.
     #[arg(long, default_value = "data/forever/objective_counts.ron")]
     counts: PathBuf,
@@ -133,6 +136,7 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         portals: ron::from_str(&read_file(&args.portals)?)?,
         counts: ron::from_str(&read_file(&args.counts)?)?,
         hidden_quests: ron::from_str(&read_file(&args.hidden_quests)?)?,
+        doors: ron::from_str(&read_file(&args.doors)?)?,
         dungeon_runs: ron::from_str(&read_file(&args.dungeons)?)?,
         quest_xp: ron::from_str(&read_file(&args.quest_xp)?)?,
         terrain: match &args.client {

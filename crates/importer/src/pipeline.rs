@@ -84,6 +84,9 @@ pub struct Sources {
     /// Quests kept out by hand, as Questie's blacklist keeps out its own, from
     /// `data/forever/hidden_quests.ron`.
     pub hidden_quests: Vec<model::HiddenQuest>,
+    /// Locked doors (the Searing Gorge gate), from `data/forever/doors.ron`: their keys are
+    /// kept, with the quests that give them.
+    pub doors: Vec<model::LockedDoor>,
     /// Hand-made dungeon runs (kills, wings), from `data/forever/dungeons.ron`.
     pub dungeon_runs: Vec<model::DungeonCorrection>,
     /// Quest XP from elsewhere where QuestieDB has none, from `data/forever/quest_xp.ron`.
@@ -292,6 +295,7 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
             .filter_map(|portal| portal.npc)
             .map(|npc| npc.0)
             .collect(),
+        door_keys: &sources.doors.iter().filter_map(|door| door.key).collect(),
     });
     let mut dataset = dataset;
     let mut report = report;

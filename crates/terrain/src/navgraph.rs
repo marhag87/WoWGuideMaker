@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use model::ItemId;
 use model::MapId;
 use model::navigation::NavCache;
 use model::navigation::NavCluster;
@@ -72,12 +73,15 @@ struct Portal {
 /// A ride the terrain doesn't show (an elevator: its car moves, so the walk grid has only its
 /// shaft): the floors it stops at, as world points with their heights, and the seconds it
 /// takes either way, waiting included. The graph joins the two with a link each way
-/// ([`NavLink`]).
+/// ([`NavLink`]). A locked door a key opens is one too, from one side of its wall to the
+/// other ([`crate::doors::Wall::ride`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ride {
     pub name: String,
     pub ends: [(f32, f32, f32); 2],
     pub seconds: f32,
+    /// A door's key: only those holding it take the ride ([`NavLink::key`]).
+    pub key: Option<ItemId>,
 }
 
 /// How far from a ride's end its floor may be: in cells (about yards) across, and in yards
@@ -218,6 +222,7 @@ pub fn build_with<F: FnMut(TileId) -> Option<TileGrid>>(
                 from,
                 to,
                 seconds: ride.seconds,
+                key: ride.key,
             };
             edges.push((from, link.edge(), Vec::new()));
             links.push(link);
@@ -438,7 +443,10 @@ pub fn fingerprint(graph: &NavGraph) -> Fingerprint {
         graph
             .links
             .iter()
-            .map(|link| hash_of(&(key(link.from), key(link.to), link.seconds.to_bits())))
+            .map(|link| {
+                let seconds = link.seconds.to_bits();
+                hash_of(&(key(link.from), key(link.to), seconds, link.key))
+            })
             .collect(),
     );
     let clusters = graph
@@ -707,6 +715,7 @@ pub fn rebuild_area<F: FnMut(TileId) -> Option<TileGrid>>(
                 from,
                 to,
                 seconds: ride.seconds,
+                key: ride.key,
             };
             edges.push((from, link.edge(), Vec::new()));
             links.push(link);
@@ -2530,6 +2539,7 @@ mod tests {
             name: "test".to_owned(),
             ends: [(bottom.0, bottom.1, 0.0), (top.0, top.1, 21.0)],
             seconds: 15.0,
+            key: None,
         }];
         let full = |gap: bool| {
             let mut graph = super::build_with(
@@ -2651,6 +2661,7 @@ mod tests {
             name: "test".to_owned(),
             ends: [(bottom.0, bottom.1, 0.0), (top.0, top.1, 21.0)],
             seconds: 15.0,
+            key: None,
         };
         let rules = WalkRules::default();
         let graph = super::build_with(

@@ -488,6 +488,38 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_short_of_its_target_says_why() -> testresult::TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let warrior = at_the_abbey(Class::Warrior);
+        let form = quick_form(Race::Human, Class::Warrior, 4);
+        let (settings, options) = setup(&form, &[Some(&warrior)]);
+        let simulator = Simulator::new(&world, settings, TimeModel::default());
+        let mut stopped = planner::Plan {
+            steps: Vec::new(),
+            reports: Vec::new(),
+            state: simulator.start(),
+            stop: planner::StopReason::NothingToDo,
+            improved_by: None,
+        };
+        let note = stopped_short(&stopped, &options);
+        assert!(note.contains("stops at level 1, short of 4"), "{note}");
+        assert!(note.contains("Copy report"), "{note}");
+        stopped.stop = planner::StopReason::StepLimit;
+        assert!(stopped_short(&stopped, &options).contains("at most 20000 steps"));
+        // At the target, or a dungeon now: nothing to say.
+        stopped.state.members[0].level = 4;
+        assert_eq!(stopped_short(&stopped, &options), "");
+        stopped.state.members[0].level = 2;
+        stopped.stop = planner::StopReason::DungeonsDone;
+        assert_eq!(stopped_short(&stopped, &options), "");
+        // A plan that gets there says nothing.
+        let planned = plan(&world, &form, 1, &[Some(&warrior)], &mut |_| {});
+        assert!(!planned.note.contains("stops at level"), "{}", planned.note);
+        Ok(())
+    }
+
+    #[test]
     fn a_shared_guide_apart_replays_the_same() -> testresult::TestResult {
         // New characters from two starting areas: each alone, then together.
         let mut form = quick_form(Race::Human, Class::Warrior, 3);
@@ -1159,6 +1191,7 @@ pub fn plan(
     let simulator = Simulator::new(world, settings, TimeModel::default());
     let start = start_state(&simulator, pasted);
     let planned = planner::plan_with_progress(&simulator, start.clone(), &options, progress);
+    note.push_str(&stopped_short(&planned, &options));
     let mut output = together_output(
         &simulator,
         form,
@@ -1172,6 +1205,30 @@ pub fn plan(
     );
     output.share = Shared::new(form, pasted, Route::Together(planned.steps)).encode();
     output
+}
+
+/// Why a plan ends below its target level, for the page; empty when it gets there (or is a
+/// dungeon now, which has no target). A plan that stopped with nothing left to do once ended
+/// ten levels short with no word why (a druid left away alone at a segment's end).
+fn stopped_short(planned: &planner::Plan, options: &PlanOptions) -> String {
+    let level = planned
+        .state
+        .members
+        .iter()
+        .map(|character| character.level)
+        .min()
+        .unwrap_or(1);
+    let target = options.target_level;
+    if level >= target || planned.stop == planner::StopReason::DungeonsDone {
+        return String::new();
+    }
+    let why = match planned.stop {
+        planner::StopReason::StepLimit => {
+            format!("a guide has at most {} steps", options.max_steps)
+        }
+        _ => "nothing more to do was found from there. Copy report and send it, please".to_owned(),
+    };
+    format!("The plan stops at level {level}, short of {target}: {why}. ")
 }
 
 /// A shared guide, from its share code: its route replayed through the simulator from what it

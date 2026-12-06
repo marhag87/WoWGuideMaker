@@ -29,6 +29,7 @@ use std::rc::Rc;
 
 use model::Dataset;
 use model::Faction;
+use model::ItemId;
 use model::MapId;
 use model::Position;
 use model::TaxiNodeId;
@@ -37,6 +38,7 @@ use model::Zone;
 use model::ZoneHints;
 use model::enclosure::inside;
 use model::navigation::NavGraph;
+use model::navigation::NavLink;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -150,6 +152,10 @@ pub struct Traveller {
     /// druid's Teleport: Moonglade.
     #[serde(default)]
     pub teleports: Vec<Teleport>,
+    /// Keys held: the locked doors they open are passed through (the Searing Gorge gate,
+    /// [`model::LockedDoor`]); the others stay shut.
+    #[serde(default)]
+    pub keys: Vec<ItemId>,
 }
 
 /// A spell that goes straight to `to` from anywhere but its own zone.
@@ -333,6 +339,8 @@ pub struct Network {
     params: TravelParams,
     /// The dataset's navigation graphs, by map.
     graphs: Vec<Rc<NavGraph>>,
+    /// Per graph, the locked doors the traveller's keys open there ([`NavGraph::opened`]).
+    opened: Vec<u32>,
     speed: f32,
     /// With a speed ramp: the distance covered by the end of each ramp step, from a standstill.
     ramp: Vec<f32>,
@@ -552,6 +560,11 @@ impl Network {
         let mut network = Self {
             params,
             graphs: dataset.navigation.clone(),
+            opened: dataset
+                .navigation
+                .iter()
+                .map(|graph| graph.opened(|item| traveller.keys.contains(&item)))
+                .collect(),
             speed,
             ramp,
             walls,
@@ -724,15 +737,15 @@ impl Network {
     /// its elevators; `None` without a graph for the map, for long runs, or when the graph
     /// finds no way.
     fn walk_length(&self, from: &Position, to: &Position) -> Option<nav::Walk> {
-        let (graph, limit) = self.walk_graph(from, to)?;
-        nav::length(graph, (from.x, from.y), (to.x, to.y), limit)
+        let (graph, opened, limit) = self.walk_graph(from, to)?;
+        nav::length(graph, (from.x, from.y), (to.x, to.y), limit, opened)
     }
 
-    /// The seconds a ride takes (an elevator) when a route's run from `from` to `to` is one:
-    /// boarded at `from`, left at `to`, two turns of a way over the graph. `None` for a walk.
-    /// Routes' run legs carry every turn of their ways ([`Network::route`]), so this is how to
-    /// tell "take the elevator" from "walk there".
-    pub fn ride(&self, from: &Position, to: &Position) -> Option<f32> {
+    /// The link when a route's run from `from` to `to` is a ride (an elevator: boarded at
+    /// `from`, left at `to`) or through a locked door (with its key): two turns of a way over
+    /// the graph. `None` for a walk. Routes' run legs carry every turn of their ways
+    /// ([`Network::route`]), so this is how to tell "take the elevator" from "walk there".
+    pub fn ride(&self, from: &Position, to: &Position) -> Option<NavLink> {
         if from.map != to.map {
             return None;
         }
@@ -742,8 +755,8 @@ impl Network {
 
     /// The points the way on foot over the graph turns at, when it has one.
     fn walk_turns(&self, from: &Position, to: &Position) -> Option<Vec<Position>> {
-        let (graph, limit) = self.walk_graph(from, to)?;
-        let (_, turns) = nav::way(graph, (from.x, from.y), (to.x, to.y), limit)?;
+        let (graph, opened, limit) = self.walk_graph(from, to)?;
+        let (_, turns) = nav::way(graph, (from.x, from.y), (to.x, to.y), limit, opened)?;
         Some(
             turns
                 .into_iter()
@@ -755,10 +768,11 @@ impl Network {
     /// The graph for a run, and how far to search it: as far as it takes, however winding.
     /// Skull Rock's medallion, 62 yards off in a straight line, is 1706 round by the cave's
     /// mouth; a limit at 1500 drew the straight line.
-    fn walk_graph(&self, from: &Position, to: &Position) -> Option<(&NavGraph, f32)> {
+    /// With the locked doors the traveller's keys open there.
+    fn walk_graph(&self, from: &Position, to: &Position) -> Option<(&NavGraph, u32, f32)> {
         from.distance(to)?;
-        let graph = self.graphs.iter().find(|graph| graph.map == from.map)?;
-        Some((graph, f32::INFINITY))
+        let index = self.graphs.iter().position(|graph| graph.map == from.map)?;
+        Some((&self.graphs[index], self.opened[index], f32::INFINITY))
     }
 
     /// A run searched over the graph only when its straight line beats what else there is
@@ -1127,6 +1141,7 @@ mod tests {
             flights,
             speed_ramp: false,
             teleports: Vec::new(),
+            keys: Vec::new(),
         }
     }
 
@@ -1310,6 +1325,7 @@ mod tests {
             flights: FlightAccess::None,
             speed_ramp: false,
             teleports: Vec::new(),
+            keys: Vec::new(),
         };
         // The Highport → Brookmere boat is Alliance-only; Horde must run back.
         let network = Network::new(&data, TravelParams::default(), &horde);
@@ -1493,6 +1509,53 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_door_opens_for_a_traveller_with_its_key() -> testresult::TestResult {
+        use model::navigation::HALF_MAP;
+        // The elevator up to the place of its own is a locked door instead.
+        let key = ItemId(5396);
+        let mut graph = nav::tests::with_elevator()?;
+        for link in &mut graph.links {
+            link.key = Some(key);
+        }
+        let mut data = model::fixture::thornvale();
+        data.navigation.push(std::rc::Rc::new(graph));
+        let point =
+            |south: f32, east: f32| Position::new(MapId(1), HALF_MAP - south, HALF_MAP - east);
+        let (place, east) = (point(25.0, 25.0), point(25.0, 125.0));
+        let holder = Traveller {
+            keys: vec![key],
+            ..traveller(FlightAccess::None)
+        };
+        let network = Network::new(&data, TravelParams::default(), &holder);
+        let route = network.route(&place, &east).ok_or("a route")?;
+        assert!(route.straight.is_empty(), "{:?}", route.straight);
+        let runs: Vec<Position> = route
+            .legs
+            .iter()
+            .filter_map(|leg| match leg {
+                Leg::Run { to } => Some(*to),
+                _ => None,
+            })
+            .collect();
+        let doors: Vec<Option<ItemId>> = runs
+            .windows(2)
+            .filter_map(|pair| network.ride(&pair[0], &pair[1]).map(|link| link.key))
+            .collect();
+        assert_eq!(doors, vec![Some(key)], "{:?}", route.legs);
+        // Without the key there is no way through it: at most a straight line, marked.
+        let shut = Network::new(
+            &data,
+            TravelParams::default(),
+            &traveller(FlightAccess::None),
+        );
+        assert!(
+            shut.route(&place, &east)
+                .is_none_or(|route| !route.straight.is_empty())
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_route_by_elevator_marks_the_ride() -> testresult::TestResult {
         use model::navigation::HALF_MAP;
         let mut data = model::fixture::thornvale();
@@ -1519,7 +1582,7 @@ mod tests {
             .collect();
         let rides: Vec<f32> = runs
             .windows(2)
-            .filter_map(|pair| network.ride(&pair[0], &pair[1]))
+            .filter_map(|pair| network.ride(&pair[0], &pair[1]).map(|link| link.seconds))
             .collect();
         assert_eq!(rides, vec![20.0], "{:?}", route.legs);
         // The ride's seconds are in the route's time, on top of the walk.
@@ -1560,6 +1623,7 @@ mod tests {
             (from.x, from.y),
             (to.x, to.y),
             f32::INFINITY,
+            0,
         )
         .ok_or("over the graph")?;
         assert!(
@@ -1678,6 +1742,7 @@ mod tests {
             (exit.x, exit.y),
             (east.x, east.y),
             10_000.0,
+            0,
         )
         .expect("over the graph")
         .length;

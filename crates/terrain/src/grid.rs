@@ -463,6 +463,24 @@ impl TileGrid {
         true
     }
 
+    /// Shuts the surfaces of the cell at `index` from `low` to `high` up, where a door the map
+    /// data doesn't show stands ([`crate::doors::Wall`]): no headroom over them, and solid all
+    /// the way down at their corners, so no step onto or off them and no diagonal step past
+    /// them goes through. Returns how many it shut.
+    pub fn shut(&mut self, index: usize, low: f32, high: f32) -> usize {
+        let range = self.start[index] as usize..self.start[index + 1] as usize;
+        let mut shut = 0;
+        for surface in &mut self.surfaces[range] {
+            if (low..=high).contains(&surface.z) {
+                surface.ceiling = surface.z;
+                surface.corner_drops = [0; 4];
+                surface.corner_depths = [ALL_THE_WAY; 4];
+                shut += 1;
+            }
+        }
+        shut
+    }
+
     /// The highest surface no higher than `z + reach` (where something at height `z`
     /// stands), else the lowest.
     pub fn layer_near(&self, index: usize, z: f32, reach: f32) -> Option<usize> {

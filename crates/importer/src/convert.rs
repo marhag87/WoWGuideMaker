@@ -153,6 +153,9 @@ pub struct Inputs<'a> {
     /// NPCs to keep though no quest needs them: those hand-made portals name (Nyrill, who
     /// teleports down from Archmage Xylem's tower), for guides to name.
     pub keep_npcs: &'a BTreeSet<u32>,
+    /// The keys of locked doors (`data/forever/doors.ron`): kept, with the quests that give
+    /// them as their rewards (At Last!'s Key to Searing Gorge).
+    pub door_keys: &'a BTreeSet<ItemId>,
 }
 
 /// OpenMap's MIT licence, which must travel with any dataset that includes its flight
@@ -778,6 +781,24 @@ impl<'a> Converter<'a> {
         let summons = || runs.iter().flat_map(|run| &run.summons);
         let mut item_ids = item_ids;
         item_ids.extend(summons().flat_map(|summon| [summon.item, summon.from]));
+        item_ids.extend(self.inputs.door_keys.iter().copied());
+        // The quests giving doors' keys: the only reward items kept, as the plan counts on
+        // them (a character holding one goes through its door).
+        for key in self.inputs.door_keys {
+            let givers = self
+                .inputs
+                .questie
+                .items
+                .get(&key.0)
+                .map_or(&[][..], |item| item.quest_rewards.as_slice());
+            for giver in givers {
+                if let Some(quest) = dataset.quests.get_mut(&QuestId(*giver))
+                    && !quest.rewards.items.contains(key)
+                {
+                    quest.rewards.items.push(*key);
+                }
+            }
+        }
 
         for &item in &item_ids {
             if let Some(converted) = self.item(item, &mut npc_ids, &mut object_ids) {
@@ -2689,6 +2710,7 @@ mod tests {
                 object_drops: Vec::new(),
                 item_drops: Vec::new(),
                 start_quest: None,
+                quest_rewards: Vec::new(),
                 vendors: Vec::new(),
             },
         );
@@ -2749,6 +2771,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2826,6 +2849,7 @@ mod tests {
                     object_drops: Vec::new(),
                     item_drops: Vec::new(),
                     start_quest: None,
+                    quest_rewards: Vec::new(),
                     vendors: Vec::new(),
                 },
             );
@@ -2843,6 +2867,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2893,6 +2918,7 @@ mod tests {
                     object_drops: Vec::new(),
                     item_drops: Vec::new(),
                     start_quest: None,
+                    quest_rewards: Vec::new(),
                     vendors: Vec::new(),
                 },
             );
@@ -2920,6 +2946,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -2963,6 +2990,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3000,6 +3028,7 @@ mod tests {
                 object_drops: vec![300],
                 item_drops: Vec::new(),
                 start_quest: None,
+                quest_rewards: Vec::new(),
                 vendors: Vec::new(),
             },
         );
@@ -3038,6 +3067,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3093,6 +3123,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3139,6 +3170,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3236,6 +3268,7 @@ mod tests {
                     object_drops: Vec::new(),
                     item_drops: Vec::new(),
                     start_quest: None,
+                    quest_rewards: Vec::new(),
                     vendors: Vec::new(),
                 },
             );
@@ -3300,6 +3333,7 @@ mod tests {
             dungeon_runs: &runs,
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: Some(&openmap),
         });
@@ -3422,6 +3456,7 @@ mod tests {
             dungeon_runs: &runs,
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: Some(&openmap),
         });
@@ -3463,6 +3498,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3496,6 +3532,7 @@ mod tests {
                 dungeon_runs: &[],
                 hidden: &BTreeSet::new(),
                 keep_npcs,
+                door_keys: &BTreeSet::new(),
                 dump: &dump,
                 openmap: None,
             })
@@ -3504,6 +3541,52 @@ mod tests {
         assert!(!inputs(&BTreeSet::new()).npcs.contains_key(&NpcId(40)));
         let kept = inputs(&BTreeSet::from([40]));
         assert_eq!(kept.npcs[&NpcId(40)].name, "Nyrill");
+    }
+
+    #[test]
+    fn door_keys_are_kept_as_their_quests_rewards() {
+        let (mut questie, dump) = inputs_fixture();
+        // Kobold Camp Cleanup gives a key to a locked door, which nothing else needs.
+        questie.items.insert(
+            5396,
+            QuestieItem {
+                id: 5396,
+                name: "Key to Searing Gorge".to_owned(),
+                npc_drops: Vec::new(),
+                object_drops: Vec::new(),
+                item_drops: Vec::new(),
+                start_quest: None,
+                quest_rewards: vec![7],
+                vendors: Vec::new(),
+            },
+        );
+        let inputs = |door_keys: &BTreeSet<ItemId>| {
+            convert(&Inputs {
+                questie: &questie,
+                questie_version: None,
+                quest_xp: &BTreeMap::new(),
+                drops: &BTreeMap::new(),
+                area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+                sub_zones: &BTreeMap::new(),
+                terrain: &[],
+                dungeons: &BTreeMap::new(),
+                instance_areas: &BTreeMap::new(),
+                dungeon_runs: &[],
+                hidden: &BTreeSet::new(),
+                keep_npcs: &BTreeSet::new(),
+                door_keys,
+                dump: &dump,
+                openmap: None,
+            })
+            .0
+        };
+        let key = ItemId(5396);
+        let without = inputs(&BTreeSet::new());
+        assert!(!without.items.contains_key(&key));
+        assert!(without.quests[&QuestId(7)].rewards.items.is_empty());
+        let with = inputs(&BTreeSet::from([key]));
+        assert_eq!(with.items[&key].name, "Key to Searing Gorge");
+        assert_eq!(with.quests[&QuestId(7)].rewards.items, vec![key]);
     }
 
     #[test]
@@ -3564,6 +3647,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: Some(&openmap),
         });
@@ -3618,6 +3702,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3654,6 +3739,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3703,6 +3789,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3787,6 +3874,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3853,6 +3941,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3896,6 +3985,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3944,6 +4034,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::from([81730]),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });
@@ -3987,6 +4078,7 @@ mod tests {
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
             keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
             dump: &dump,
             openmap: None,
         });

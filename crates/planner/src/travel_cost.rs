@@ -95,7 +95,7 @@ impl TravelCost {
 }
 
 /// The zone of a position, if any.
-fn zone(data: &Dataset, at: &Position) -> Option<UiMapId> {
+pub(crate) fn zone(data: &Dataset, at: &Position) -> Option<UiMapId> {
     data.zone_at(at).map(|(zone, ..)| zone.id)
 }
 

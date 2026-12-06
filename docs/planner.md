@@ -1,5 +1,8 @@
 # Planner
 
+New to the planner? Start with [how-the-planner-works.md](how-the-planner-works.md), the tour
+in plain words. This doc is the detailed record of its rules and their measurements.
+
 ## What's built: the greedy planner (milestone 4)
 
 `crates/planner` has a first, deterministic planner. It builds a route the way a human guide
@@ -23,7 +26,8 @@ route off before the camp it is in is finished (Bloodhoof's quests before Chief 
   yields at least `min_efficiency` (0.6) × the **grinding XP rate** at the current level.
   Grinding is the baseline a quest has to beat.
 - **As a detour:** the same threshold, but the trip to the giver counts there and back, and
-  the turn-in counts only as the detour from where another quest in the log is turned in. A
+  the turn-in counts as the detour, there and back, from where another quest in the log is
+  turned in, or as the real trip when that is shorter. A
   map found in a quilboar camp (Attack on Camp Narache) is turned in next to Break
   Sharptusk!, so its trip back to Camp Narache is almost free.
 - **Right here and worth carrying:** within `here_seconds`, at least `carry_efficiency` (0.3) ×
@@ -51,10 +55,11 @@ the path than the trip still goes) was tried on 2026-11-30 and left out: it move
 baseline plans both ways by a lot (the Orc Rogue 1-6 from 43 to 70 minutes, the Tauren Druid
 and Orc Rogue 1-12 from 8.3 to 6.4 hours), from quests picked up or not as a result.
 
-When a cycle finds nothing nearby, the planner **moves on**. It takes the single most
-efficient action anywhere in the world: a new quest, an active quest's objectives, or a
-turn-in. Quests with far-away objectives or turn-ins stay in the log until the route passes
-them, so batching across zones falls out of the loop.
+When a cycle finds nothing nearby, the planner **moves on**. It finishes the zone it is
+working in first, then goes to the best step in the zone worth the most (see [Finishing a
+zone, then the best zone](#finishing-a-zone-then-the-best-zone)): a new quest, an active
+quest's objectives, or a turn-in. Quests with far-away objectives or turn-ins stay in the log
+until the route passes them, so batching across zones falls out of the loop.
 
 A trip for a new quest has to beat the same threshold as picking it up. The quests the plan
 took on are seen through, whatever the trip is worth, so a guide never has a quest taken and
@@ -87,6 +92,82 @@ Stonetalon and Ashenvale on the way to 20. The quests found in the log count her
 what they are worth like any other, gray ones as well: quest XP on Forever falls to half,
 never below ("Gray quests can still be worth some exp"). Leaving out those 10 or more levels
 below everyone who has them, as picking up does, made no difference to any plan.
+
+### Finishing a zone, then the best zone
+
+The player: "I still feel like we are missing the mark on gathering up quests and doing more in
+a zone before moving on to the next". Measured on 2026-12-06 over the six 1-60 plans in
+`plans/long/`, with the navigation dataset: a route went into a zone 290 to 340 times, and 108
+to 139 of those times it came back for work it could have done before it left. That work was
+quests done but not handed in, objectives of quests in its log, and quests it could already
+take. The trips in and out for those returns took 19 to 31 hours of each route. Moving on
+took the single best step anywhere. So one quest a zone away, worth a little more, pulled the
+route out of a zone with quests left in it, and a later step brought it back.
+
+**Finishing the zone** (`finish_zone`, on by default). Before moving on to a step in another
+zone, the planner finishes the zone it is working in, one step at a time, nearest first:
+
+- hand in the plan's finished quests that end there;
+- do the objectives there of the plan's quests in the log, up to `zone_stretch` (1) levels
+  above the level window. A level above is what a player does before leaving, rather than
+  come back a level later;
+- take the quests there that are worth doing (a trial of the whole quest beats the
+  threshold), up to the same level, while the log has room (`max_unfinished`).
+
+Quests found in the log (a snapshot's) aren't part of this: they still wait for the route to
+pass. The zone the route is working in is the one it last moved on to on purpose: by moving
+on, for a dungeon block, a new area or grinding. Errands don't change it. A training trip to
+Mulgore, with quests left in Tirisfal Glades, goes back to them. Each segment takes over the
+zone the segment before it was working in (where its last quest step was). Without that,
+the Tauren Druid and Orc Rogue's 6-12 took 79 minutes longer: the druid's training in Mulgore
+ended the 6-10 segment, and the 10-12 segment took Mulgore as its zone instead of Tirisfal
+Glades, where the pair's quests were.
+
+**Moving on by zones** (`batch_zones`, on by default). Once a zone was finished, the route
+still went to the single best step anywhere. A delivery across the world, worth more per
+second than anything nearby, took it there, and the next best step took it somewhere else. A
+Human Warrior's route flew from Ashenvale to Stormwind for one quest, then to Stonetalon for
+its item, and hearthed back to hand it in. At level 33 it changed zone 11 times in 2½ hours,
+for one step at a time.
+
+Now each zone is judged as a whole (`choose_zone`). Every quest on offer and every trip for
+a quest in the log counts in the zone where its first step ends: the giver, the objectives or
+the ender. A zone's worth is the XP of everything worth doing there, over the time to do it
+plus one trip in, from the nearest of them. A step is worth doing there when its own work,
+without the trip in, beats the threshold; the plan's own quests always are. The route goes to
+the best step in the best zone, and finishing the zone does the rest. A zone whose whole isn't
+worth the trip offers the steps that are worth it on their own, as before.
+
+The six 1-60 plans, with the navigation dataset (time to 60, then how often the route went
+into a zone, then how often of those it came back for work left from before):
+
+| Plan | Before | Finishing zones | And by zones |
+|---|---|---|---|
+| Human Warrior | 125:45, 334, 127 | 124:09, 327, 118 | 125:07, 311, 110 |
+| Night Elf Hunter | 124:11, 330, 123 | 120:56, 276, 97 | 120:46, 280, 107 |
+| Tauren Hunter | 113:01, 287, 123 | 110:46, 272, 115 | 109:14, 264, 101 |
+| Orc Rogue | 117:06, 296, 125 | 118:01, 268, 103 | 113:19, 261, 98 |
+| Undead Mage | 106:50 (level 59), 338, 139 | 102:51, 297, 110 | 103:20, 316, 125 |
+| Dwarf Paladin | 121:04, 301, 108 | 117:20, 273, 89 | 119:42, 279, 100 |
+| All six | 707:57, 1886, 745 | 694:03 (−2.0%), 1713 (−9%), 632 (−15%) | 691:28 (−2.3%), 1711 (−9%), 641 (−14%) |
+
+Travel came down 3.8% finishing zones and 5.3% by zones too. Without the navigation dataset
+(straight lines), all six reach 60 every way: 725:12 before, 706:38 (−2.6%) finishing zones
+and 707:15 (−2.5%) by zones too. The route went into a zone 1989, 1848 (−7%) and 1774 (−11%)
+times, and travel came down 5% and 7%. Each plan moved a few percent either way.
+
+The short plans in the baseline move more, as their last steps decide when the target is
+reached:
+
+- The Human Warrior 1-10 does Elwynn Forest's quests up to a level above before it leaves.
+  It sails to Teldrassil at 9, for its last quest before 10, rather than at 8 for most of a
+  level (see Known limits). It reaches 10 in 2:42, 19 minutes later.
+- The Night Elf Priest 1-10 finishes Teldrassil, Iverron's Antidote included, before handing
+  in Tumors in Darnassus. It reaches 10 13 minutes later; the old route did the antidote after
+  10.
+- The two-character plans: 1-12 12 minutes sooner, 6-12 4 minutes later. Tauren Hunter 1-10
+  is the same; finishing zones alone it was 15 minutes sooner, and by zones it ends on
+  Mazzranache's long hunt instead of Wildmane Totem.
 
 ### Filters
 
@@ -367,12 +448,14 @@ move" operator from the design below):
   end. Candidates replay about 15 steps on average. Inside the moved steps only the route's
   total time is checked.
 - After each kept move the steps past the target are cut, so the route always replays to the
-  end. `Plan::improved_by` says how much the pass saved; `None` means it was off, or (a bug)
+  end. The target counts once everyone is together: a route that reaches it on an errand alone
+  waits for the way back, one that ends with someone away is refused, and the cut keeps the way
+  back ([groups.md](groups.md#errands-alone)). `Plan::improved_by` says how much the pass saved; `None` means it was off, or (a bug)
   its route didn't replay and the greedy route was kept. `wgm plan` prints it.
 - Repeat for up to `improve_passes` (3) passes.
 
 It fixes things like walking to the next village and back for turn-ins that could have been
-done before leaving. It saves about 16 to 21 minutes on the 1–10 routes (the baseline's
+done before leaving. It saves about 18 to 26 minutes on the 1–10 routes (the baseline's
 `improved_by`), and 10¾ hours on the Night Elf Hunter 1-60. Kept moves replay only from the
 moved step on.
 
@@ -392,6 +475,19 @@ picking quests up earlier has little left to gain on this route.
   long trip of their own, even when one would pay off later.
 - Only moves are tried in the improvement pass. Removing or swapping quests, beam search and
   ALNS (milestone 5) come later.
+- The improvement pass orders steps for time alone. Moving an accept or a hand-in to where the
+  route is fastest can leave work in a zone for a later visit. Finishing zones, the Human
+  Warrior 1-60's greedy route came back to a zone for work left 78 times; after the pass it
+  was 118, mostly for hand-ins and for objectives a level above.
+- Moving on sees only the level window until nothing in it is worth a trip from anywhere. So
+  a zone of quests at the character's level across the sea beats one a level above next door:
+  the Human Warrior 1-10 sails to Teldrassil at 9 rather than go to Westfall, in the baseline
+  (without the navigation graphs; over them it stays in Elwynn Forest). Letting moving
+  on by zones see quests up to `zone_stretch` above the window too, judged with
+  `above_level_factor`, was tried on 2026-12-06 and left out. It kept the Human Warrior in
+  Elwynn Forest (2:28 to 10) and made the baseline's short plans 4% faster than without it.
+  But the six 1-60s took 1.5% longer without the navigation dataset, with 6% more zone
+  changes.
 
 ### Loopholes the planner found
 
@@ -462,6 +558,11 @@ the improved route before it, so later choices build on better earlier ones. Nig
 | 10-level segments, then long moves | 3 min | 112:45 |
 
 `plans/long/` holds such plans, out of the baseline test's way.
+
+**Stopping short:** a plan can end below its target (`Plan::stop`: `NothingToDo`, or
+`StepLimit` at `max_steps`). `wgm plan` prints the reason; the web page says "The plan stops at
+level N, short of T" with why, and asks for a report when nothing more was found to do
+(`web::planning::stopped_short`).
 
 **Progress:** `plan_with_progress` tells a callback how far it has got (`Progress`): the
 levels being planned (the segment's), the level the route has reached, the stage (planning,
@@ -629,9 +730,22 @@ block does the rest. On the test world, from level 6 with the run at 8: the Ward
 abbey with the first quests there, Ghoul Dust and Into the Barrow when near at 7, the run at 8.
 
 **From the block's level:** the block's quests count as worth doing whatever their XP, level or
-tags (elite, dungeon). The planner takes the block's nearest step each time (accept, objectives or hand-in), with the
-hearthstone rules as usual; class training and errands (flight paths, training trips, right
-here or on the way) still happen; nothing else is picked up, even on the way. A block carries on past the target level, so a run that ends a
+tags (elite, dungeon). The planner takes the block's nearest step each time (accept, objectives or
+hand-in), with the hearthstone rules as usual; class training and errands (flight paths, training
+trips, right here or on the way) still happen; nothing else is picked up, even on the way.
+Nearest is the shortest trip to where a step's work begins (`StepReport::approach_seconds`: to
+the giver or ender, or to a quest's first place), not the step's whole time: every step is done
+before the run, so the work takes as long in any order, and only the trips change. By the whole
+time, a quest just taken with its work right there lost to the block's next pickup a ride off,
+and the route came back for it later (a tester, 2026-12-06: "they are told to take Strange
+Pylons which is out of their way, then go do other quests before coming back to do Strange
+Pylons together with other quests in the area": Shen'dralas's chain, Maraudon's, put off for
+Desolace's other givers and Theramore). The tester's pair (a Skyborne Hunter and a Night Elf
+Druid from 51 and 49, seven dungeons ticked) went from 55:20:55 to 54:44:41. Three solo 1-60s
+with six dungeons ticked moved a few minutes either way: the Orc Rogue 3:47 quicker in
+Maraudon's block, the Night Elf Hunter and Human Warrior 3:54 and 5:26 slower in Uldaman's,
+where Badlands Reagent Run's first camp is the nearest start but the quest ends far to the
+west. A block carries on past the target level, so a run that ends a
 segment still gets its hand-ins (the next segment's planner takes over from the state). What
 comes next is worked out from the state every time, so re-planning from a snapshot halfway
 carries on where it was. Quests nothing can be done for from where the block is (out of reach,
@@ -904,12 +1018,15 @@ guide without the game.
   …` (Durotar's map number). Markdown and the web page show "Getting there: …" under the step;
 - a walk gets steps of its own before the step or ride it leads to where it passes from one
   place to another, each done on arrival: `.goto …,8 >>Take the elevator` where one is
-  boarded (`StepReport::elevators`, from `travel::Network::ride`), and `.goto …,20 >>Out of
-  Undercity into Tirisfal Glades` where it crosses into another zone (a city's gate, a pass)
-  and stays there for 60 yards, as `Dataset::zone_at` tells zones (the client's terrain areas
-  where the import read them, else spawns) every 10 yards along the trail (a way along a
-  border wavers). A border within 40 yards of the walk's ends or of an elevator gets none. Before a flight only the elevators: "Flying with flight master
-  already has one" (the flight's own `.goto`). For a step at a camp, only the way there.
+  boarded (`StepReport::elevators`, from `travel::Network::ride`), `.goto …,8 >>Open the door
+  with the Key to Searing Gorge` at a locked door gone through with its key
+  (`StepReport::doors`), and `.goto …,20 >>Out of Undercity into Tirisfal Glades` where it
+  crosses into another zone (a city's gate, a pass) and stays there for 60 yards, as
+  `Dataset::zone_at` tells zones (the client's terrain areas where the import read them, else
+  spawns) every 10 yards along the trail (a way along a border wavers). A border within 40
+  yards of the walk's ends or of an elevator or door gets none. Before a flight only the
+  elevators and doors: "Flying with flight master already has one" (the flight's own
+  `.goto`). For a step at a camp, only the way there.
   The arrow alone points straight at the step, through walls: "I landed in undercity and was
   supposed to run to Brill, but since I just get an arrow … I didn't understand I should
   leave undercity". Not every turn: "We were a bit overzealous with the travel waypoints. It

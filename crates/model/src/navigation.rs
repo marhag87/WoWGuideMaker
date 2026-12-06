@@ -17,7 +17,8 @@
 //!
 //! Rides the terrain doesn't show (elevators: the cars move, so the walk grid has only their
 //! shafts) are links: an edge between the floors a ride stops at, taking seconds rather than
-//! yards ([`NavLink`]).
+//! yards ([`NavLink`]). So are locked doors a key opens (the Searing Gorge gate): the doorway
+//! is walled off, and a link with the key joins its two sides, taken only by those holding it.
 //!
 //! The graph is large, so it serializes as one binary block (base64 text in RON).
 
@@ -32,7 +33,9 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 
+use crate::ids::ItemId;
 use crate::ids::MapId;
+use crate::position::yards;
 
 /// Yards from the map's centre to its north-west corner (32 tiles of 533⅓ yards).
 pub const HALF_MAP: f32 = 32.0 * 1600.0 / 3.0;
@@ -57,15 +60,19 @@ pub struct NavEdge {
     pub length: f32,
 }
 
-/// A ride between two floors the terrain doesn't join (an elevator): also an edge of the
-/// graph, from node `from` to node `to`, with no length and a cost of the ride's seconds at
-/// [`LINK_PACE`]. Both are portals of their clusters, so ways reach them as any portal.
+/// A ride between two floors the terrain doesn't join (an elevator), or a locked door's two
+/// sides: also an edge of the graph, from node `from` to node `to`, with no length and a cost
+/// of the ride's seconds at [`LINK_PACE`]. Both are portals of their clusters, so ways reach
+/// them as any portal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NavLink {
     pub from: u32,
     pub to: u32,
-    /// Waiting for it and riding it.
+    /// Waiting for it and riding it; unlocking and opening a door.
     pub seconds: f32,
+    /// A locked door's: the item that opens it. Ways take the link only with it
+    /// ([`NavGraph::passes`]).
+    pub key: Option<ItemId>,
 }
 
 /// Yards a second of riding costs when choosing ways: running speed.
@@ -241,7 +248,7 @@ impl NavCluster {
     pub fn anchor_at(&self, x: f32, y: f32, block_samples: usize) -> Option<usize> {
         self.anchors
             .iter()
-            .position(|[ax, ay]| (ax - x).hypot(ay - y) <= ANCHOR_YARDS)
+            .position(|[ax, ay]| yards(ax - x, ay - y) <= ANCHOR_YARDS)
             .map(|index| block_samples + index)
             .filter(|sample| *sample < self.samples.len())
     }
@@ -283,8 +290,8 @@ pub type LocatedPoint = (u32, u32, f32);
 /// What routing over the graph has worked out, kept for the next query.
 #[derive(Default)]
 pub struct NavMemo {
-    /// Ways searched, by pair of sample spots.
-    pub ways: HashMap<(u64, u64), SpotWay>,
+    /// Ways searched, by pair of sample spots and the doors open ([`NavGraph::opened`]).
+    pub ways: HashMap<(u64, u64, u32), SpotWay>,
     /// Points located on the graph, by their exact coordinates (`f32::to_bits`): the cluster
     /// and sample spot each uses and its distance from it, `None` off the graph. A plan asks
     /// the same few thousand points again and again (403 million walks between 283,049 pairs of
@@ -395,6 +402,52 @@ impl NavGraph {
         let start = self.links.partition_point(|link| link.from < node);
         let end = self.links.partition_point(|link| link.from <= node);
         &self.links[start..end]
+    }
+
+    /// The keys its locked doors open with, each once, in order: the bits of
+    /// [`NavGraph::opened`].
+    pub fn door_keys(&self) -> Vec<ItemId> {
+        let mut keys: Vec<ItemId> = self.links.iter().filter_map(|link| link.key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// Which of its doors `held` keys open: a bit per key of [`NavGraph::door_keys`] (the
+    /// first 32), for [`NavGraph::passes`]. 0 with none, as for a graph without doors.
+    pub fn opened(&self, held: impl Fn(ItemId) -> bool) -> u32 {
+        self.door_keys()
+            .into_iter()
+            .take(32)
+            .enumerate()
+            .filter(|(_, key)| held(*key))
+            .fold(0, |bits, (index, _)| bits | (1 << index))
+    }
+
+    /// Whether a way may take a link with the doors `opened` ([`NavGraph::opened`]): every
+    /// ride, and a locked door only with its key.
+    pub fn passes(&self, link: &NavLink, opened: u32) -> bool {
+        let Some(key) = link.key else {
+            return true;
+        };
+        opened != 0
+            && self
+                .door_keys()
+                .iter()
+                .take(32)
+                .position(|found| *found == key)
+                .is_some_and(|index| opened & (1 << index) != 0)
+    }
+
+    /// Whether the edge from node `from` is a locked door's link the doors `opened` don't
+    /// open ([`NavGraph::passes`]).
+    pub fn locked(&self, from: u32, edge: &NavEdge, opened: u32) -> bool {
+        // A link's edge has no length (a walk between two portals always has some).
+        edge.length == 0.0
+            && self
+                .links_from(from)
+                .iter()
+                .any(|link| link.to == edge.to && !self.passes(link, opened))
     }
 
     /// The cluster index and sample index of a world point, when the point is on the map.
@@ -902,13 +955,14 @@ impl NavGraph {
                 }
             }
         }
-        // Links: how many, then each one's nodes and tenths of seconds (its edge is with the
-        // others).
+        // Links: how many, then each one's nodes, tenths of seconds and key (the item's id
+        // plus one, 0 for none; its edge is with the others).
         out.var(self.links.len() as u64);
         for link in &self.links {
             out.var(u64::from(link.from));
             out.var(u64::from(link.to));
             out.var((link.seconds * 10.0).round() as u64);
+            out.var(link.key.map_or(0, |key| u64::from(key.0) + 1));
         }
         out.0
     }
@@ -1081,6 +1135,7 @@ impl NavGraph {
         let anchors = version >= 4;
         let opens = version >= 6;
         let links = version >= 7;
+        let keys = version >= 8;
         let bad = |what: &str| NavGraphError(what.into());
         let map = MapId(u16::try_from(reader.u32()?).map_err(|_| bad("map id too large"))?);
         let cluster_size = reader.f32()?;
@@ -1263,10 +1318,23 @@ impl NavGraph {
                 let from = u32::try_from(reader.var()?).map_err(|_| bad("bad link"))?;
                 let to = u32::try_from(reader.var()?).map_err(|_| bad("bad link"))?;
                 let seconds = reader.var()? as f32 / 10.0;
+                let key = if keys {
+                    match reader.var()? {
+                        0 => None,
+                        id => Some(ItemId(u32::try_from(id - 1).map_err(|_| bad("bad key"))?)),
+                    }
+                } else {
+                    None
+                };
                 if from as usize >= node_count || to as usize >= node_count {
                     return Err(bad("bad link"));
                 }
-                graph.links.push(NavLink { from, to, seconds });
+                graph.links.push(NavLink {
+                    from,
+                    to,
+                    seconds,
+                    key,
+                });
             }
         }
         Ok(graph)
@@ -1277,6 +1345,9 @@ impl NavGraph {
         let mut reader = Reader { data, at: 0 };
         let magic = reader.take(MAGIC.len())?;
         if magic == MAGIC {
+            return Self::decode_compact(reader, 8);
+        }
+        if magic == MAGIC_V7 {
             return Self::decode_compact(reader, 7);
         }
         if magic == MAGIC_V6 {
@@ -1419,10 +1490,11 @@ impl NavGraph {
     }
 }
 
-const MAGIC: &[u8] = b"WGMNAV7\0";
-/// Graphs without links, before them without open clusters, before them without cut-off
-/// spots, before them without anchors, and before them with full-size numbers (and, before
-/// them, without shapes): still read.
+const MAGIC: &[u8] = b"WGMNAV8\0";
+/// Graphs without doors' keys, before them without links, before them without open clusters,
+/// before them without cut-off spots, before them without anchors, and before them with
+/// full-size numbers (and, before them, without shapes): still read.
+const MAGIC_V7: &[u8] = b"WGMNAV7\0";
 const MAGIC_V6: &[u8] = b"WGMNAV6\0";
 const MAGIC_V5: &[u8] = b"WGMNAV5\0";
 const MAGIC_V4: &[u8] = b"WGMNAV4\0";
@@ -1639,6 +1711,7 @@ pub(crate) mod tests {
     use super::NavNode;
     use super::NavSample;
     use super::base64;
+    use crate::ids::ItemId;
     use crate::ids::MapId;
 
     /// Two clusters side by side (columns 0 and 1 of row 0), one portal each, joined both
@@ -1774,6 +1847,7 @@ pub(crate) mod tests {
             from: 0,
             to: 1,
             seconds: 20.0,
+            key: None,
         };
         graph.edges[0] = link.edge();
         graph.links = vec![link];
@@ -1790,6 +1864,39 @@ pub(crate) mod tests {
         old[..8].copy_from_slice(b"WGMNAV6\0");
         old.truncate(old.len() - 1);
         assert!(NavGraph::decode(&old)?.links.is_empty());
+        // Version 7's links have no keys.
+        let mut seven = bytes.clone();
+        seven[..8].copy_from_slice(b"WGMNAV7\0");
+        seven.truncate(seven.len() - 1);
+        assert_eq!(NavGraph::decode(&seven)?.links, graph.links);
+        Ok(())
+    }
+
+    #[test]
+    fn a_locked_door_opens_with_its_key() -> TestResult {
+        let mut graph = two_clusters();
+        let key = ItemId(5396);
+        let door = NavLink {
+            from: 0,
+            to: 1,
+            seconds: 3.0,
+            key: Some(key),
+        };
+        graph.edges[0] = door.edge();
+        graph.links = vec![door];
+        let back = NavGraph::decode(&graph.encode())?;
+        assert_eq!(back.links, graph.links);
+        assert_eq!(back.door_keys(), vec![key]);
+        let opened = back.opened(|item| item == key);
+        assert_eq!(opened, 1);
+        assert_eq!(back.opened(|_| false), 0);
+        assert!(back.passes(&door, opened));
+        assert!(!back.passes(&door, 0));
+        assert!(!back.locked(0, &back.edges[0], opened));
+        assert!(back.locked(0, &back.edges[0], 0));
+        // Rides need no key.
+        let ride = NavLink { key: None, ..door };
+        assert!(back.passes(&ride, 0));
         Ok(())
     }
 

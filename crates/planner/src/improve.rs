@@ -682,7 +682,10 @@ pub(crate) fn trailing_errands(steps: &[Step]) -> usize {
         .count()
 }
 
-/// Drop the steps after the one that reaches `target`, except the training right there.
+/// Drop the steps after the one that reaches `target`, except the training right there and
+/// the way back of an errand alone the target came on: a route never ends with someone away,
+/// where nothing but their own steps or a hearth could follow (a druid's hand-in in Darnassus
+/// reached 50 alone, the 40-50 segment was cut there, and the 50-60 one found nothing to do).
 /// `before` holds the states before each step. Returns whether anything was dropped.
 pub(crate) fn cut_after_target(steps: &mut Vec<Step>, before: &[State], target: u8) -> bool {
     let Some(reached) = before
@@ -691,7 +694,11 @@ pub(crate) fn cut_after_target(steps: &mut Vec<Step>, before: &[State], target: 
     else {
         return false;
     };
-    let keep = (reached + trailing_errands(&steps[reached.min(steps.len())..])).min(steps.len());
+    let mut keep =
+        (reached + trailing_errands(&steps[reached.min(steps.len())..])).min(steps.len());
+    while keep < steps.len() && before.get(keep).is_some_and(|state| state.away.is_some()) {
+        keep += 1;
+    }
     let cut = keep < steps.len();
     steps.truncate(keep);
     cut
@@ -799,9 +806,15 @@ struct Rejoin {
 }
 
 /// When the route from `state` reaches the target level, or `None` when it is invalid, trains
-/// before a new rank, does a quest's objectives too far above the character, or can't beat the
-/// bounds.
+/// before a new rank, does a quest's objectives too far above the character, can't beat the
+/// bounds, or ends with someone away alone.
 /// A route that ends below the target is charged the missing XP at the grinding rate.
+///
+/// The target counts once everyone is together again: reached on an errand alone, it waits
+/// for the way back. A move once took a druid's two hand-ins in Darnassus, alone, to the end
+/// of the 40-50 segment, past its way back (then dropped as idle); the route reached 50 with
+/// the druid away and was kept, and the 50-60 segment, where only the druid's own steps or a
+/// hearth could run, found nothing to do.
 fn finish(
     simulator: &Simulator<'_>,
     mut state: State,
@@ -811,7 +824,7 @@ fn finish(
 ) -> Option<Finished> {
     let mut reached = None;
     for (index, step) in steps.iter().enumerate() {
-        if group::lowest_level(&state) >= options.target_level {
+        if group::lowest_level(&state) >= options.target_level && state.away.is_none() {
             reached = Some(Reached {
                 index,
                 done: Done::of(&state),
@@ -885,6 +898,10 @@ fn finish(
                 }
             }
         }
+    }
+    // Nothing could follow a route left with someone away but their steps or a hearth.
+    if state.away.is_some() {
+        return None;
     }
     if reached.is_none() && group::lowest_level(&state) >= options.target_level {
         reached = Some(Reached {
@@ -1095,6 +1112,68 @@ mod tests {
             finish_with(&[Step::Accept(captain)], 1, 6).is_some(),
             "accepting early is fine: the quest is only carried"
         );
+    }
+
+    #[test]
+    fn the_target_counts_once_everyone_is_back() -> testresult::TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let abbey = Position::new(MapId(0), 400.0, 400.0);
+        let member = |class, start_level| Member {
+            race: Race::Human,
+            class,
+            flights: FlightAccess::None,
+            start_level,
+            rested: 0,
+        };
+        let settings = Settings {
+            members: sim::Members::new(vec![member(Class::Warrior, 6), member(Class::Mage, 5)])?,
+            start: abbey,
+            dungeon_runs: Default::default(),
+        };
+        let simulator = Simulator::new(&world, settings, TimeModel::default());
+        // The mage's Shipment to Highport, handed in alone by teleport, brings it to 6: the
+        // target, reached far from where the warrior waits.
+        let mut start = simulator.start();
+        start.members[1].xp = sim::xp::to_next_level(5).ok_or("no level 6")? - 1;
+        start.members[1].log.push(sim::ActiveQuest {
+            id: QuestId(90014),
+            progress: Vec::new(),
+            accepted_at: 0.0,
+            finished: false,
+            found: false,
+        });
+        let options = PlanOptions {
+            target_level: 6,
+            ..PlanOptions::default()
+        };
+        let finish_with = |steps: &[Step]| {
+            let bounds = Bounds {
+                best: f32::INFINITY,
+                offset: 0,
+                region_end: usize::MAX,
+                reference: &[],
+                must_reach: false,
+                worked_at: &BTreeMap::new(),
+                runs: &BTreeMap::new(),
+                rejoin: None,
+            };
+            finish(&simulator, start.clone(), steps, &options, &bounds)
+        };
+        let handed_in = Step::Alone(1, Box::new(Step::TurnIn(QuestId(90014))));
+        let back = Step::Alone(1, Box::new(Step::GoTo(abbey)));
+        assert!(
+            finish_with(std::slice::from_ref(&handed_in)).is_none(),
+            "a route can't end with the mage away"
+        );
+        let done = finish_with(&[handed_in.clone(), back.clone()]).ok_or("with the way back")?;
+        let reached = done.reached.ok_or("reaches 6")?;
+        assert_eq!(reached.index, 2, "once the mage is back");
+        let (together, _) = simulator
+            .run_from(start.clone(), &[handed_in, back])
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(done.time, together.time, "the way back counts");
+        Ok(())
     }
 
     #[test]

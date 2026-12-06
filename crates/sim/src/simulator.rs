@@ -372,6 +372,11 @@ pub struct StepReport {
     /// Seconds spent travelling (running, flying, boats), part of `seconds`.
     #[serde(default)]
     pub travel_seconds: f32,
+    /// The trip to where the step's work began, part of `travel_seconds`: to its giver or
+    /// ender, or to the first place of a quest's work (none when it began where the group
+    /// stood). What an order of steps changes is these trips, not the work.
+    #[serde(default)]
+    pub approach_seconds: f32,
     /// When kills roamed between camps: the camps, in the order visited.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waypoints: Vec<Position>,
@@ -383,6 +388,11 @@ pub struct StepReport {
     /// `trail` (Undercity's, Thunder Bluff's). For guides to say "take the elevator".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elevators: Vec<(Position, Position)>,
+    /// Locked doors gone through on the way with a key, in order: either side of the door,
+    /// both points of `trail`, and the key (the Searing Gorge gate's). For guides to say to
+    /// open it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doors: Vec<(Position, Position, ItemId)>,
     /// Runs on the way in a straight line where the map has a navigation graph
     /// (`travel::Route::straight`): from and to, both points of `trail`. A bug to fix
     /// wherever it shows ("There should never be straight paths").
@@ -486,8 +496,8 @@ pub struct EnRouteKills {
 type Networks = [Option<Rc<Network>>; 2];
 
 /// Travel networks by the flight points they may use, then by the travel spells (indices in
-/// `Dataset::travel_spells`).
-type NetworkCache = BTreeMap<BTreeSet<TaxiNodeId>, BTreeMap<Vec<usize>, Networks>>;
+/// `Dataset::travel_spells`) and the keys held to locked doors ([`World::door_keys`]).
+type NetworkCache = BTreeMap<BTreeSet<TaxiNodeId>, BTreeMap<(Vec<usize>, Vec<ItemId>), Networks>>;
 
 pub struct Simulator<'w> {
     world: &'w World<'w>,
@@ -519,10 +529,13 @@ struct Tally {
     /// aren't counted twice.
     busy: Option<(QuestId, usize)>,
     travel_seconds: f32,
+    /// The first trip's seconds ([`StepReport::approach_seconds`]): set by the first `go`.
+    approach: Option<f32>,
     /// Camps visited in order when kills roamed between several.
     waypoints: Vec<Position>,
     trail: Vec<(u32, Position)>,
     elevators: Vec<(Position, Position)>,
+    doors: Vec<(Position, Position, ItemId)>,
     straight: Vec<(Position, Position)>,
     rides: Vec<Ride>,
     areas: Vec<WorkArea>,
@@ -798,9 +811,11 @@ impl<'w> Simulator<'w> {
             en_route_seconds: tally.en_route_seconds,
             en_route_xp: tally.en_route_xp[0],
             travel_seconds: tally.travel_seconds,
+            approach_seconds: tally.approach.unwrap_or(0.0),
             waypoints: tally.waypoints,
             trail: tally.trail,
             elevators: tally.elevators,
+            doors: tally.doors,
             straight: tally.straight,
             rides: tally.rides,
             areas: tally.areas,
@@ -990,7 +1005,9 @@ impl<'w> Simulator<'w> {
     }
 
     /// The travel network for this state: walking, or riding once everyone has a mount, over
-    /// the flight points everyone knows. The group goes at its slowest character's speed.
+    /// the flight points everyone knows. The group goes at its slowest character's speed, and
+    /// through the locked doors anyone's keys open (whoever holds the key unlocks the gate and
+    /// the rest follow; verify that it stays open for them).
     pub(crate) fn network(&self, state: &State) -> Rc<Network> {
         let mounted = state
             .members
@@ -998,14 +1015,28 @@ impl<'w> Simulator<'w> {
             .all(|character| character.level >= self.model.mount_level);
         let flights = self.shared_flights(state);
         let spells = self.travel_spells(state);
+        let keys: Vec<ItemId> = self
+            .world
+            .door_keys()
+            .iter()
+            .filter(|key| {
+                state
+                    .members
+                    .iter()
+                    .any(|character| character.held.contains(key))
+            })
+            .copied()
+            .collect();
+        let found = (spells, keys);
         let mut networks = self.networks.borrow_mut();
         if let Some(network) = networks
             .get(&*flights)
-            .and_then(|by_spells| by_spells.get(spells.as_slice()))
+            .and_then(|by_spells| by_spells.get(&found))
             .and_then(|pair| pair[usize::from(mounted)].clone())
         {
             return network;
         }
+        let (spells, keys) = found;
         let data = self.world.data;
         let teleports = spells
             .iter()
@@ -1037,12 +1068,13 @@ impl<'w> Simulator<'w> {
                     .iter()
                     .all(|member| member.race == Race::Tauren),
             teleports,
+            keys: keys.clone(),
         };
         let network = Rc::new(Network::new(self.world.data, self.model.travel, &traveller));
         networks
             .entry(flights.into_owned())
             .or_default()
-            .entry(spells)
+            .entry((spells, keys))
             .or_default()[usize::from(mounted)] = Some(network.clone());
         network
     }
@@ -1148,8 +1180,10 @@ impl<'w> Simulator<'w> {
                 Leg::Run { to: end } => {
                     advance(state, network.run_time(&from, end).unwrap_or(0.0));
                     tally.trail.push((tally.rides.len() as u32, *end));
-                    if network.ride(&from, end).is_some() {
-                        tally.elevators.push((from, *end));
+                    match network.ride(&from, end).map(|link| link.key) {
+                        Some(Some(key)) => tally.doors.push((from, *end, key)),
+                        Some(None) => tally.elevators.push((from, *end)),
+                        None => {}
                     }
                     if route.straight.contains(&(from, *end)) {
                         tally.straight.push((from, *end));
@@ -1195,6 +1229,7 @@ impl<'w> Simulator<'w> {
         }
         state.time += (route.seconds - travelled).max(0.0);
         tally.travel_seconds += route.seconds;
+        tally.approach.get_or_insert(route.seconds);
         state.position = to;
         Ok(())
     }
@@ -2908,6 +2943,8 @@ impl<'w> Simulator<'w> {
         tally: &mut Tally,
     ) -> Result<(), StepError> {
         if state.position == to {
+            // The work begins here: no trip to it.
+            tally.approach.get_or_insert(0.0);
             Ok(())
         } else {
             self.go(state, to, tally)
@@ -3386,6 +3423,12 @@ impl<'w> Simulator<'w> {
             tally.xp[index] += gained;
             character.log.remove(at);
             character.completed.insert(id);
+            // A door's key (At Last!'s, to the Searing Gorge gate): the way through is open.
+            for item in &quest.rewards.items {
+                if self.world.door_keys().contains(item) {
+                    character.held.insert(*item);
+                }
+            }
         }
         Ok(())
     }
