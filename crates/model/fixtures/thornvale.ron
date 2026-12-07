@@ -10,7 +10,8 @@
 // a breadcrumb pair (exclusive_with); an item-started quest; provided items; class quests;
 // an elite group quest; low- and high-sample drop rates; flight paths; a dungeon (the Hollow
 // Barrow, south-west of the abbey) with a pre-quest, a kill and a drop inside, a quest started by
-// the boss's drop and its follow-up outside.
+// the boss's drop and its follow-up outside; a faction whose standing opens a way (the Thornvale
+// Diggers: the Kobold Camp quest and the Kobold Laborers' kills give reputation).
 (
     meta: (
         name: "Thornvale fixture",
@@ -70,6 +71,7 @@
             ends: [Npc(90102)],
             objectives: [Kill(npc: 90121, count: (value: 10, source: Fixture))],
             prerequisites: (all_of: [90002]),
+            rewards: (reputation: [(9001, 150)]),
         ),
         (
             id: 90006,
@@ -359,7 +361,9 @@
             starts: [Npc(90128)],
             ends: [Npc(90128)],
             objectives: [Kill(npc: 90131, count: (value: 1, source: Fixture))],
-            prerequisites: (all_of: [90029]),
+            // Either side's pre-quest, the Horde's first, as QuestieDB lists The Stone Circle's
+            // (The Sunken Temple, 3380 and 3445).
+            prerequisites: (any_of: [90044, 90029]),
             tags: [Dungeon],
         ),
         (
@@ -532,6 +536,18 @@
             requirements: (classes: [Mage]),
             prerequisites: (any_of: [90042]),
             rewards: (items: [90311]),
+        ),
+        (
+            // The Horde's Warden's Word: nobody in the valley's groups can take it, so it opens
+            // Into the Barrow for none of them.
+            id: 90044,
+            name: "The Warden's Word",
+            level: 6,
+            min_level: 5,
+            xp: (value: 150, source: Fixture),
+            starts: [Npc(90101)],
+            ends: [Npc(90128)],
+            requirements: (races: [Orc, Undead, Tauren, Troll]),
         ),
     ],
     npcs: [
@@ -1042,6 +1058,16 @@
                 place: "the Old Cairn",
                 source: Fixture,
             )],
+        ),
+    ],
+    reputations: [
+        (
+            faction: 9001,
+            name: "Thornvale Diggers",
+            start: (value: -3500, source: Fixture),
+            kill: (value: 25, source: Fixture),
+            killed: [90121],
+            note: "As Timbermaw Hold: Hostile 2500/3000 to start, Unfriendly opens their tunnels.",
         ),
     ],
 )

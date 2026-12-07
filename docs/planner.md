@@ -307,6 +307,18 @@ route never visits a profession trainer. The planner once learned chosen profess
 at trainers, picked starter books (A Humble Task's Mining for Dummies) and raised skills for
 Camping 101 recipes; that went in one change.
 
+### Quests asking for a standing
+
+A quest that asks for a standing (`Requirements::min_standing`, `max_standing`, or a
+reputation objective, `reach_standing`) is taken only when the character has it already: the
+planner earns reputation only to open a way (Timbermaw Hold's tunnels, `Step::Earn`), never for
+a quest. The simulator knows the standing with the factions followed (`Dataset::reputations`);
+any other counts as Neutral. So Magram Alliance and Gelkis Alliance in Desolace (Friendly with
+the Magram or the Gelkis, a grind of centaur kills) and the quests after them are never planned
+(the player, 2026-12-07: "This plan wants me to do Magram Alliance, but it requires rep"), nor
+Timbermaw Hold's Runecloth (Friendly). Before, the reputation objective was lost at import, and
+an Undead Paladin and Mage at 32 were sent to Warug and on to Broken Tears.
+
 ### Class quests
 
 `class_quests` (on by default) makes class quests, those for one class only, always worth
@@ -684,7 +696,12 @@ Dungeons (one dungeon now, no target level); leveling, it has a box per dungeon 
 the way. The block (`planner::dungeon`) takes over once the level is reached:
 
 1. **Before the run:** every one of its quests goes in the log, each after its chain (every
-   `all_of`, the first `any_of` someone can take). Wailing Caverns for a Horde pair at 19: The
+   `all_of`; of `any_of`, for each character who has done none, the first it can take). Each
+   character's chain is its own: one who has done The Stone Circle leaves the other still to
+   do The Sunken Temple and The Stone Circle before Into the Depths, and the Horde's The
+   Sunken Temple, listed first, opens it for no one in an Alliance group (a tester's group,
+   2026-12-07: "One has The Stone Circle and the other is not told to do the chain").
+   Wailing Caverns for a Horde pair at 19: The
    Forgotten Pools, The Stagnant Oasis, Altered Beings, Hamuul Runetotem and Nara Wildmane
    before Leaders of the Fang; Raptor Horns before Smart Drinks; Serpentbloom, Trouble at the
    Docks, Deviate Hides and Deviate Eradication. Objectives done inside aren't worked outside,
@@ -870,6 +887,44 @@ it usually means quests are missing from the data.
 It grinds once, at 31: Torn Fin Muckdwellers in Hillsbrad Foothills to 32, about 10 minutes.
 That level is the case to look into for missing quests. The other plans don't run dry and
 don't change.
+
+## Timbermaw Hold's standing
+
+Built 2026-12-07 (the player: "A non-druid should not be told to run into moonglade before
+getting some Timermaw rep so they are no longer hostile with mobs in the tunnels").
+
+**The gate.** Timbermaw Hold's tunnels, the only way on foot into Moonglade and Winterspring,
+are walled at their three mouths and open only to a group whose every character is
+Unfriendly or better with Timbermaw Hold (docs/pathfinding.md, "Timbermaw Hold's tunnels and
+closed borders"). Until then the travel network has no way in on foot: quests there aren't
+reachable and aren't planned, and a flight there needs its flight point, learned only there.
+Druids teleport to Moonglade as before.
+
+**Quests first.** The planner doesn't go out of its way for the standing: Timbermaw Ally,
+Speak to Nafien and Deadwood of the North are planned for their XP like any other, and their
+kills and hand-ins add to the standing as they go (5 a kill, 150 and 25 a hand-in). Both give
+505 of the 500 a new character needs.
+
+**Then the last of it** (`Planner::earn_standing`, after each step, with training, flight
+paths and the hearth). The player: "I usually run the quest in south felwood, then one in
+north, then grind if I'm still missing rep". When a followed faction's walls are still shut
+to the group, it is at most `MAX_EARN_KILLS` (30) kills short, no quest in anyone's log still
+gives that faction reputation, and a camp of its kills is within `EARN_APPROACH_SECONDS`
+(90 s) of the trip there (only mobs with a spawn within `EARN_YARDS`, 700 yards in a straight
+line, are simulated), the route kills at the quickest such camp until everyone has it:
+`Step::Earn(npc, faction)`. Further short (only one of the quests done), it doesn't: the
+tunnels stay shut until the other quest. Not while a dungeon block is on or a timed quest
+runs. The improvement pass may move it; an Earn that moves leave with nothing to do is dropped
+with idle grinds (`improve::drop_idle_steps`).
+
+**Guides.** "Kill **Deadwood Den Watcher** until Unfriendly with **Timbermaw Hold** (about 4),
+to go through its tunnels", with the camp on the map. RestedXP: `.reputation 576,unfriendly`,
+which ticks itself when the standing is reached, then `.mob Deadwood Den Watcher`.
+
+**Measured** (2026-12-07, `plans/long/nightelf-hunter-1-60.ron` and `orc-rogue-1-60.ron` over
+the graphs): both do Timbermaw Ally, then Deadwood of the North, then go through, with no Earn
+step (505 is enough). Planned again with the standing already Unfriendly from the start, the
+guides come out the same, step for step: the gate costs these two routes nothing.
 
 ## Approach: level segments, not zones (milestone 5)
 

@@ -99,6 +99,8 @@
      to meet, the files) and Steps & map, built in the background once the guide shows (its
      continent maps fetched while planning, so it opens at once) and filling the window, the
      wheel stepping through the list; a search box finds a quest's steps by name or id.
+   - ✅ Tags on the steps, the search and the map: a dungeon's quests and run carry its name
+     (a diamond marker), a class's quests the class (a ring in its colour round the marker).
    - ✅ 1-60 plans, with a progress bar while planning and a step list that stays quick. The
      suggested target is 20, or 10 levels above the character when that's higher.
    - ✅ Hosted for testers on Cloudflare R2 (`wgm release`, `wgm upload`): files named by
@@ -121,6 +123,9 @@
      terrain.
    - ✅ WMOs, floors under the terrain and elevators; guide steps at elevators and zone
      borders; no straight runs, and landmarks for long searches.
+   - ✅ Locked doors with their keys (the Searing Gorge gate), Timbermaw Hold's tunnels from
+     Unfriendly with the standing earned on the way, and closed borders over the hills round
+     them.
    - ⏳ Cave entrance and swim markers, movement logging, touch-ups, and smaller graphs for
      the web (82.3 MB of web data with all three).
 9. **Static groups.** Built; see [groups.md](groups.md). Different characters leveling

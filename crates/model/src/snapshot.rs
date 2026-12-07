@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::character::Class;
 use crate::character::Faction;
 use crate::character::Race;
+use crate::ids::FactionId;
 use crate::ids::ItemId;
 use crate::ids::QuestId;
 use crate::ids::TaxiNodeId;
@@ -82,6 +83,12 @@ pub struct Snapshot {
     /// been opened with either running.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bank: BTreeMap<ItemId, u32>,
+    /// Standing with the factions whose standing opens a way (Timbermaw Hold), in the game's
+    /// reputation points (Hostile from -6000, Unfriendly from -3000, Neutral from 0), as the game
+    /// reports it: kills beyond quests count too. Empty from an addon before it said (before
+    /// 2026-12-07), and planning works the standing out from the quests then.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reputation: BTreeMap<FactionId, i32>,
 }
 
 impl Snapshot {

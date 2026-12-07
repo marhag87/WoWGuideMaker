@@ -10,6 +10,7 @@ mod journey;
 mod map;
 pub mod zip;
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -26,15 +27,19 @@ pub use map::MapLeg;
 pub use map::MapStep;
 pub use map::MapZone;
 pub use map::MarkKind;
+use model::Class;
 use model::Dataset;
+use model::DungeonId;
 use model::Endpoint;
 use model::Faction;
+use model::FactionId;
 use model::ItemId;
 use model::ItemSource;
 use model::NpcId;
 use model::Objective;
 use model::Position;
 use model::QuestId;
+use model::Standing;
 use serde::Deserialize;
 use serde::Serialize;
 use sim::Settings;
@@ -66,6 +71,22 @@ pub struct Row {
     /// Each character's level after the step, by their place in the group.
     #[serde(default)]
     pub levels: Vec<u8>,
+    /// What kind of quest the step is about, for tags beside it: a dungeon's, a class's.
+    #[serde(default)]
+    pub tags: Vec<Tag>,
+}
+
+/// What kind of quest a step is about, shown as a tag on the step and its mark on the map (the
+/// player: "Tags on the steps & map for dungeon and class quests").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tag {
+    /// One of a dungeon's quests, the ones the Plan tab lists under it (QuestieDB sorts them
+    /// there), or the dungeon's run, or getting the item a boss there is summoned with: the
+    /// dungeon's name.
+    Dungeon(String),
+    /// A quest only some classes can take: a tag for each class among those taking part that
+    /// may.
+    Class(Class),
 }
 
 /// What a step does with its quest.
@@ -272,6 +293,18 @@ pub fn member_label(settings: &Settings, index: usize) -> String {
     format!("{class} {number}")
 }
 
+/// The name wings of one dungeon share, before " - " ("Dire Maul" for "Dire Maul - East" and
+/// "Dire Maul - West"), when every one of them has it.
+fn shared_name(dungeons: &[&model::Dungeon]) -> Option<String> {
+    let mut prefixes = dungeons
+        .iter()
+        .map(|dungeon| dungeon.name.split_once(" - ").map(|(prefix, _)| prefix));
+    let first = prefixes.next()??;
+    prefixes
+        .all(|prefix| prefix == Some(first))
+        .then(|| first.to_owned())
+}
+
 /// " (x10)" after what a step counts, nothing for one (the player, of "Kill Forest Moss
 /// Creeper (x1) and Gray Bear (x1) en route": "I don't like the (x1), remove it").
 fn times(count: u32) -> String {
@@ -456,6 +489,47 @@ impl Guide<'_> {
         self.dataset
             .npc(id)
             .map_or(id.to_string(), |npc| npc.name.clone())
+    }
+
+    /// The standing that lets one through the faction's walls (Timbermaw Hold's tunnels from
+    /// Unfriendly), and its name.
+    fn gate(&self, faction: FactionId) -> Option<(Standing, String)> {
+        let standing = self
+            .dataset
+            .navigation
+            .iter()
+            .flat_map(|graph| graph.door_passes())
+            .filter_map(|pass| match pass {
+                model::Pass::Standing(of, standing) if of == faction => Some(standing),
+                _ => None,
+            })
+            .min()?;
+        let name = self
+            .dataset
+            .reputations
+            .iter()
+            .find(|reputation| reputation.faction == faction)
+            .map_or(faction.to_string(), |reputation| reputation.name.clone());
+        Some((standing, name))
+    }
+
+    /// "Kill **Deadwood Den Watcher** until Unfriendly with **Timbermaw Hold** (about 4), to go
+    /// through its tunnels" ([`Step::Earn`]).
+    fn earn_text(&self, npc: NpcId, faction: FactionId, index: usize) -> String {
+        let (standing, name) = self.gate(faction).map_or(
+            (String::from("high enough"), faction.to_string()),
+            |(standing, name)| (standing.name().to_owned(), name),
+        );
+        let kills = self.reports[index].kills;
+        let about = if kills > 0 {
+            format!(" (about {kills})")
+        } else {
+            String::new()
+        };
+        format!(
+            "Kill **{}** until {standing} with **{name}**{about}, to go through its tunnels",
+            self.npc_name(npc)
+        )
     }
 
     /// The name of the flight point an NPC is the flight master of, without its zone
@@ -1120,6 +1194,7 @@ impl Guide<'_> {
             Step::Grind(npc, level) => {
                 format!("Grind to level {level}: **{}**", self.npc_name(*npc))
             }
+            Step::Earn(npc, faction) => self.earn_text(*npc, *faction, index),
             Step::Fetch(item) => self.fetch_text(*item, index),
             // (`inner` has unwrapped steps done alone.)
             Step::Alone(..) => String::new(),
@@ -1132,6 +1207,93 @@ impl Guide<'_> {
             .map_or(id.to_string(), |dungeon| dungeon.name.clone())
     }
 
+    /// The dungeon each dungeon quest is tagged with: the one listing it (raids left out). A
+    /// quest of no wing in particular is in every wing's list: then the wing the route runs it
+    /// in, else the name the wings share ("Stratholme" for "Stratholme - Living" and
+    /// "Stratholme - Undead"), else the first.
+    pub(crate) fn dungeon_quests(&self) -> BTreeMap<QuestId, String> {
+        let mut under: BTreeMap<QuestId, Vec<&model::Dungeon>> = BTreeMap::new();
+        for dungeon in self
+            .dataset
+            .dungeons
+            .values()
+            .filter(|dungeon| !dungeon.raid)
+        {
+            for quest in &dungeon.quests {
+                under.entry(*quest).or_default().push(dungeon);
+            }
+        }
+        let mut run_in: BTreeMap<QuestId, DungeonId> = BTreeMap::new();
+        for report in self.reports {
+            if let Step::Dungeon(dungeon) = *report.step.inner() {
+                let quests = report.done_inside.iter().map(|(quest, _)| quest);
+                for quest in quests.chain(&report.started) {
+                    run_in.entry(*quest).or_insert(dungeon);
+                }
+            }
+        }
+        under
+            .into_iter()
+            .filter_map(|(quest, dungeons)| {
+                let first = dungeons.first()?;
+                let ran = run_in
+                    .get(&quest)
+                    .and_then(|id| dungeons.iter().find(|dungeon| dungeon.id == *id));
+                let name = match ran {
+                    Some(dungeon) => dungeon.name.clone(),
+                    None => shared_name(&dungeons).unwrap_or_else(|| first.name.clone()),
+                };
+                Some((quest, name))
+            })
+            .collect()
+    }
+
+    /// A step's tags (see [`Tag`]), with the dungeon quests' names from
+    /// [`Guide::dungeon_quests`].
+    pub(crate) fn tags(
+        &self,
+        report: &StepReport,
+        dungeon_quests: &BTreeMap<QuestId, String>,
+    ) -> Vec<Tag> {
+        match *report.step.inner() {
+            Step::Accept(id) | Step::Complete(id) | Step::TurnIn(id) => {
+                let mut tags: Vec<Tag> = dungeon_quests
+                    .get(&id)
+                    .map(|name| Tag::Dungeon(name.clone()))
+                    .into_iter()
+                    .collect();
+                if let Some(quest) = self
+                    .dataset
+                    .quest(id)
+                    .filter(|quest| quest.is_class_quest())
+                {
+                    let allowed = &quest.requirements.classes;
+                    let mut classes: Vec<Class> = self
+                        .members_of(report)
+                        .into_iter()
+                        .filter_map(|member| self.settings.members.get(member))
+                        .map(|member| member.class)
+                        .filter(|class| allowed.contains(class))
+                        .collect();
+                    if classes.is_empty() {
+                        classes.clone_from(allowed);
+                    }
+                    classes.sort();
+                    classes.dedup();
+                    tags.extend(classes.into_iter().map(Tag::Class));
+                }
+                tags
+            }
+            Step::Dungeon(id) => vec![Tag::Dungeon(self.dungeon_name(id))],
+            Step::Fetch(item) => self
+                .summon_by(item)
+                .map(|(dungeon, _)| Tag::Dungeon(dungeon.name.clone()))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// "Find a group of five and run Wailing Caverns all the way (about 60 minutes)", for a
     /// dungeon named `name` (`sim::DungeonRuns`).
     fn dungeon_run_text(&self, name: &str) -> String {
@@ -1141,6 +1303,7 @@ impl Guide<'_> {
 
     /// One readable row per step: what both the Markdown guide and the web app show.
     pub fn rows(&self) -> Vec<Row> {
+        let dungeon_quests = self.dungeon_quests();
         self.reports
             .iter()
             .enumerate()
@@ -1202,6 +1365,7 @@ impl Guide<'_> {
                     },
                     members: self.members_of(report),
                     levels: self.levels_after(report),
+                    tags: self.tags(report, &dungeon_quests),
                 }
             })
             .collect()
@@ -2558,6 +2722,21 @@ impl Guide<'_> {
                 format!(".xp {level} >>Grind to level {level}"),
                 format!(".mob {}", clean(&self.npc_name(*npc))),
             ],
+            // Ticked once the standing is reached: RestedXP's `.reputation <faction>,<standing>`.
+            Step::Earn(npc, faction) => {
+                let standing = self
+                    .gate(*faction)
+                    .map_or(Standing::Neutral, |(standing, _)| standing);
+                vec![
+                    format!(
+                        ".reputation {},{} >>{}",
+                        faction.0,
+                        standing.name().to_lowercase(),
+                        clean(&self.earn_text(*npc, *faction, index).replace("**", ""))
+                    ),
+                    format!(".mob {}", clean(&self.npc_name(*npc))),
+                ]
+            }
             // Ticked once the summoning item is in the bags; the button for what it's made
             // from, and the mobs that was looted from.
             Step::Fetch(item) => {
@@ -3911,6 +4090,100 @@ step
             "{text}"
         );
         assert!(!text.contains("Gruk the Breaker"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn steps_are_tagged_with_their_dungeon_and_class() -> TestResult {
+        let (data, settings, _) = route();
+        let settings = Settings::solo(
+            Member {
+                start_level: 7,
+                ..settings.main().clone()
+            },
+            settings.start,
+        );
+        let barrow = model::DungeonId(9101);
+        let crypt = model::DungeonId(9102);
+        let mut reports = {
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+            simulator
+                .run(&[
+                    // The warrior's own quest.
+                    Step::Accept(QuestId(90009)),
+                    Step::Accept(QuestId(90029)),
+                    Step::TurnIn(QuestId(90029)),
+                    // The barrow's; then one of the barrow and its crypt both.
+                    Step::Accept(QuestId(90030)),
+                    Step::Accept(QuestId(90034)),
+                    // The crypt's boss is summoned with it.
+                    Step::Fetch(model::ItemId(90324)),
+                    Step::Dungeon(barrow),
+                ])
+                .map_err(|error| format!("{error:?}"))?
+                .1
+        };
+        let tags = |reports: &[StepReport]| {
+            let guide = Guide {
+                dataset: &data,
+                name: "Tags",
+                settings: &settings,
+                reports,
+                version: 1,
+                label: None,
+                member: 0,
+                title: None,
+            };
+            let rows: Vec<Vec<Tag>> = guide.rows().into_iter().map(|row| row.tags).collect();
+            let map: Vec<Vec<Tag>> = guide
+                .map()
+                .steps
+                .into_iter()
+                .map(|step| step.tags)
+                .collect();
+            assert_eq!(rows, map, "the map's steps are tagged as the rows");
+            rows
+        };
+        let dungeon = |name: &str| vec![Tag::Dungeon(name.to_owned())];
+        assert_eq!(
+            tags(&reports),
+            [
+                vec![Tag::Class(Class::Warrior)],
+                Vec::new(),
+                Vec::new(),
+                dungeon("The Hollow Barrow"),
+                // In both lists: the one it is run in.
+                dungeon("The Hollow Barrow"),
+                dungeon("The Barrow Crypt"),
+                dungeon("The Hollow Barrow"),
+            ]
+        );
+        // Run in neither: the first.
+        assert_eq!(tags(&reports[..6])[4], dungeon("The Hollow Barrow"));
+        // Run in the crypt: the crypt's.
+        let run = reports.last_mut().ok_or("a run")?;
+        run.step = Step::Dungeon(crypt);
+        run.done_inside = vec![(QuestId(90034), 0)];
+        let tagged = tags(&reports);
+        assert_eq!(tagged[4], dungeon("The Barrow Crypt"));
+        assert_eq!(tagged[6], dungeon("The Barrow Crypt"));
+        Ok(())
+    }
+
+    #[test]
+    fn wings_share_the_name_before_the_dash() -> TestResult {
+        let data = model::fixture::thornvale();
+        let barrow = data.dungeon(model::DungeonId(9101)).ok_or("the barrow")?;
+        let named = |name: &str| model::Dungeon {
+            name: name.to_owned(),
+            ..barrow.clone()
+        };
+        let (east, west) = (named("Dire Maul - East"), named("Dire Maul - West"));
+        assert_eq!(shared_name(&[&east, &west]).as_deref(), Some("Dire Maul"));
+        let other = named("Stratholme - Living");
+        assert_eq!(shared_name(&[&east, &other]), None);
+        assert_eq!(shared_name(&[&east, barrow]), None);
         Ok(())
     }
 

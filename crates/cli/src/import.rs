@@ -77,6 +77,10 @@ pub struct ImportArgs {
     /// Hand-made dungeon runs: what a full clear kills, and the wings run on their own.
     #[arg(long, default_value = "data/forever/dungeons.ron")]
     dungeons: PathBuf,
+    /// Factions whose standing opens a way (Timbermaw Hold's tunnels): where characters
+    /// start, and what kills give.
+    #[arg(long, default_value = "data/forever/reputations.ron")]
+    reputations: PathBuf,
     /// Quest XP from elsewhere (Wowhead), for quests QuestieDB has none for.
     #[arg(long, default_value = "data/forever/quest_xp.ron")]
     quest_xp: PathBuf,
@@ -138,6 +142,7 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         hidden_quests: ron::from_str(&read_file(&args.hidden_quests)?)?,
         doors: ron::from_str(&read_file(&args.doors)?)?,
         dungeon_runs: ron::from_str(&read_file(&args.dungeons)?)?,
+        reputations: ron::from_str(&read_file(&args.reputations)?)?,
         quest_xp: ron::from_str(&read_file(&args.quest_xp)?)?,
         terrain: match &args.client {
             Some(client) => terrain_areas(client, &args.product)?,

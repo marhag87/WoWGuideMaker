@@ -15,10 +15,12 @@ use export::GuideMap;
 use export::LegKind;
 use export::MapStep;
 use export::MarkKind;
+use export::Tag;
 use gloo::render::AnimationFrame;
 use gloo::render::request_animation_frame;
 use gloo::storage::LocalStorage;
 use gloo::storage::Storage;
+use model::Class;
 use model::MapId;
 use model::Position;
 use web_sys::Element;
@@ -450,7 +452,14 @@ fn step_on_map(props: &StepOnMapProps) -> Html {
             MarkKind::Service => "service",
             MarkKind::Other => "other",
         };
-        // Its radius comes from CSS (`r`, by the map's `--unit`).
+        // A dungeon quest's mark is a diamond; a class quest's has a ring in the class's colour
+        // round it (one per class), as the tags in the list show them.
+        let dungeon = step.tags.iter().any(|tag| matches!(tag, Tag::Dungeon(_)));
+        let rings = step.tags.iter().filter_map(|tag| match tag {
+            Tag::Class(class) => Some(*class),
+            Tag::Dungeon(_) => None,
+        });
+        // Their sizes come from CSS (`r`, and the diamond's scale, by the map's `--unit`).
         html! {
             <>
                 if let (true, Some(unit)) = (focused, props.unit) {
@@ -458,7 +467,17 @@ fn step_on_map(props: &StepOnMapProps) -> Html {
                     <circle class="pulse" cx={cx.to_string()} cy={cy.to_string()}
                         r={(unit * 16.0).to_string()} />
                 }
-                <circle class={classes!("mark", kind)} cx={cx.to_string()} cy={cy.to_string()} />
+                { for rings.enumerate().map(|(index, class)| html! {
+                    <circle class="class-ring" cx={cx.to_string()} cy={cy.to_string()}
+                        style={format!("--class: {}; --ring: {index}", class_colour(class))} />
+                }) }
+                if dungeon {
+                    <g transform={format!("translate({cx} {cy})")}>
+                        <path class={classes!("mark", kind, "dungeon")} d="M0 -6L6 0L0 6L-6 0Z" />
+                    </g>
+                } else {
+                    <circle class={classes!("mark", kind)} cx={cx.to_string()} cy={cy.to_string()} />
+                }
                 if let Some(unit) = props.unit {
                     if focused {
                         <text class="callout" x={(cx + unit * 13.0).to_string()}
@@ -749,6 +768,13 @@ pub fn guide_map_view(props: &MapProps) -> Html {
     });
     let has_continent = continent.is_some();
     let with_art = has_continent || !art.is_empty();
+    // The legend's keys for the tags' marks: a class quest's ring in the first class's colour.
+    let tags = || props.map.steps.iter().flat_map(|step| &step.tags);
+    let dungeon_quests = tags().any(|tag| matches!(tag, Tag::Dungeon(_)));
+    let class_quests = tags().find_map(|tag| match tag {
+        Tag::Class(class) => Some(*class),
+        Tag::Dungeon(_) => None,
+    });
     let continent = continent.map(|(art, bounds)| {
         html! {
             <image class="continent-art" data-map={art.map.to_string()}
@@ -911,6 +937,14 @@ pub fn guide_map_view(props: &MapProps) -> Html {
                 <span class="dot complete" />{ "do" }
                 <span class="dot turnin" />{ "turn in" }
                 <span class="dot service" />{ "trainer, inn" }
+                // The tags' marks, when the route has them.
+                if dungeon_quests {
+                    <span class="key-diamond" />{ "dungeon quest" }
+                }
+                if let Some(class) = class_quests {
+                    <span class="key-ring" style={format!("--class: {}", class_colour(class))} />
+                    { "class quest" }
+                }
                 if with_art {
                     <span class="credit">{ "Map art © Blizzard Entertainment" }</span>
                 }
@@ -955,9 +989,49 @@ fn now_bar(props: &MapProps) -> Html {
             <button class="step-back" title="The step before" disabled={before.is_none()}
                 onclick={go(before)}>{ "◀" }</button>
             <span class="now-number">{ number }</span>
-            <span class="now-label">{ &step.label }</span>
+            <span class="now-label">{ &step.label }{ tag_pills(&step.tags) }</span>
             <button class="step-next" title="The next step" disabled={after.is_none()}
                 onclick={go(after)}>{ "▶" }</button>
         </div>
+    }
+}
+
+/// A class's colour, as the game writes class names.
+pub(crate) fn class_colour(class: Class) -> &'static str {
+    match class {
+        Class::Warrior => "#c69b6d",
+        Class::Paladin => "#f48cba",
+        Class::Hunter => "#aad372",
+        Class::Rogue => "#fff468",
+        Class::Priest => "#ffffff",
+        Class::Shaman => "#0070dd",
+        Class::Mage => "#3fc7eb",
+        Class::Warlock => "#8788ee",
+        Class::Druid => "#ff7c0a",
+    }
+}
+
+/// A step's tags as pills (the player: "Tags on the steps & map for dungeon and class
+/// quests"): the dungeon's name with a diamond, as its mark on the map; the class's name with a
+/// ring in its colour, as round its mark.
+pub(crate) fn tag_pills(tags: &[Tag]) -> Html {
+    html! {
+        { for tags.iter().map(|tag| match tag {
+            Tag::Dungeon(name) => html! {
+                <span class="tag dungeon" title={format!("For the dungeon {name}")}>
+                    <svg class="tag-diamond" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                        <path d="M5 0.5L9.5 5L5 9.5L0.5 5Z" />
+                    </svg>
+                    { name }
+                </span>
+            },
+            Tag::Class(class) => html! {
+                <span class="tag class" style={format!("--class: {}", class_colour(*class))}
+                    title="A class quest: only some classes can take it">
+                    <span class="tag-ring" />
+                    { class.name() }
+                </span>
+            },
+        }) }
     }
 }

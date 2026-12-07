@@ -114,7 +114,8 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   `transport_factions.ron` and `dungeons.ron` by default, locked doors' keys and the quests
   giving them from `doors.ron`, objective counts (seen in game, or
   Wowhead's) from `objective_counts.ron`, quests kept out by hand from `hidden_quests.ron`,
-  XP QuestieDB lacks from `quest_xp.ron`; run from the repo root.
+  XP QuestieDB lacks from `quest_xp.ron`, the factions whose standing opens a way (Timbermaw
+  Hold: start and kills) from `reputations.ron`; run from the repo root.
   SavedVariables are in `D:\Games\World of Warcraft\_forever_\WTF\Account\<ACCOUNT>\SavedVariables`.
 - **Simulate a route:** `cargo run --release -p cli -- simulate --dataset out/dataset.ron
   --route routes/northshire-human-warrior.ron` prints the predicted timeline.
@@ -154,16 +155,20 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
 - **Navigation graphs** (the client's terrain, local only; see docs/pathfinding.md): build one
   per continent, about 18 minutes for Kalimdor and 14 for the Eastern Kingdoms:
   `cargo run --release -p cli -- terrain graph --client "D:/Games/World of Warcraft" --map
-  Kalimdor --out out/kalimdor.nav` (`--map Azeroth --map-id 0`, `--map Zephras --map-id
-  2991`; run from the repo root, as it links the elevators in `data/forever/elevators.ron`
-  and walls off the locked doors in `data/forever/doors.ron`, such as the Searing Gorge gate,
-  with a way through for those holding the key),
+  Kalimdor --dataset out/dataset.ron --out out/kalimdor.nav` (`--map Azeroth --map-id 0`,
+  `--map Zephras --map-id 2991`; run from the repo root, as it links the elevators in
+  `data/forever/elevators.ron`, walls off the locked doors in `data/forever/doors.ron`, such
+  as the Searing Gorge gate, with a way through for those holding the key, and Timbermaw
+  Hold's tunnels, through from Unfriendly, and shuts the borders in
+  `data/forever/borders.ron`, the hills round those tunnels, along the zones' chunks from
+  `--dataset`),
   then `terrain docks --client ... --navigation out/kalimdor.nav --dataset
   out/dataset.ron` (same `--map`/`--wdt`; a few seconds) to put the zeppelins' and airships'
   boarding floors, NPC teleports' spots and the spawns in `data/forever/floors.ron` (on the
   floor seen in game, where floors are stacked) on it, then `terrain attach --dataset out/dataset.ron --navigation
   out/kalimdor.nav` for each. `terrain way --navigation <graph> --from x,y --to x,y` shows one
-  route (`--key 5396` with the Key to Searing Gorge); `terrain recode` rewrites an old graph in the current format (`--prune` also prunes
+  route (`--key 5396` with the Key to Searing Gorge, `--standing 576=Unfriendly` through
+  Timbermaw Hold); `terrain recode` rewrites an old graph in the current format (`--prune` also prunes
   it). A build works on each row's clusters with `--threads` threads (by default half the
   logical processors less two, leaving the rest free) and gives the same graph whatever the
   count. The user plays on this machine: run heavy jobs one at a time at below-normal

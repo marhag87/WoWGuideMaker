@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use model::DungeonId;
+use model::FactionId;
 use model::ItemId;
 use model::MapId;
 use model::NpcId;
@@ -316,6 +317,7 @@ pub fn stripped(snapshot: &Snapshot) -> Snapshot {
         skipped: BTreeSet::new(),
         bags: snapshot.bags.clone(),
         bank: snapshot.bank.clone(),
+        reputation: snapshot.reputation.clone(),
     }
 }
 
@@ -398,6 +400,7 @@ mod tag {
     pub const DUNGEON: u8 = 10;
     pub const GRIND: u8 = 11;
     pub const FETCH: u8 = 12;
+    pub const EARN: u8 = 13;
 }
 
 /// Steps alone within steps alone, at most: deeper is a damaged code.
@@ -439,6 +442,10 @@ fn put_step(out: &mut Vec<u8>, step: &Step) {
         Step::Grind(npc, level) => {
             id(tag::GRIND, npc.0);
             out.push(*level);
+        }
+        Step::Earn(npc, faction) => {
+            id(tag::EARN, npc.0);
+            put_varint(out, faction.0);
         }
         Step::Fetch(item) => id(tag::FETCH, item.0),
     }
@@ -539,6 +546,7 @@ impl Reader<'_> {
                 Step::GoTo(Position::new(map, self.f32()?, self.f32()?))
             }
             tag::GRIND => Step::Grind(NpcId(self.varint()?), self.byte()?),
+            tag::EARN => Step::Earn(NpcId(self.varint()?), FactionId(self.varint()?)),
             tag::DUNGEON => Step::Dungeon(DungeonId(u16::try_from(self.varint()?).ok()?)),
             _ => {
                 let id = self.varint()?;
@@ -586,6 +594,7 @@ mod tests {
             Step::Dungeon(DungeonId(43)),
             Step::Grind(NpcId(3100), 12),
             Step::Fetch(ItemId(9240)),
+            Step::Earn(NpcId(7156), FactionId(576)),
         ]
     }
 

@@ -116,6 +116,7 @@ Questie uses all of them.
 | Known flight points | Only visible at a flight master: record the node states on `TAXIMAP_OPENED`, per character (the dump addon already hooks this event). OpenMap's per-character record (`OpenMapCharDB.worldmap.flightsKnown`, by name) is added when it is there |
 | Bags | Every slot of the backpack, the bags and the keyring (`C_Container.GetContainerItemInfo`, else `GetContainerItemInfo`): `{ id, count }` pairs, stacks added up |
 | Bank | Only readable while it is open: recorded on `BANKFRAME_OPENED`, and again as things move (`PLAYERBANKSLOTS_CHANGED`, `BAG_UPDATE`) until it closes. Before that, Syndicator's record (`Syndicator.API.GetByCharacterFullName(Syndicator.API.GetCurrentCharacter()).bank`) |
+| Standing | For the factions in `data/forever/reputations.ron` (Timbermaw Hold; the addon's `FACTIONS`, kept the same by `crates/importer/tests/data_files.rs`): `GetFactionInfoByID(id)`'s sixth value, the raw standing (-3000 is the bottom of Unfriendly, 0 of Neutral), else `C_Reputation.GetFactionDataByID(id).currentStanding`; `{ faction, value }` pairs, since 2026-12-07. The client knows every faction's standing, met or not, so a new character's Timbermaw Hold should read -3500 **(verify in game)** |
 | Race, class, faction | `UnitRace`, `UnitClass`, `UnitFactionGroup` |
 | Gold | `GetMoney()` |
 
@@ -128,7 +129,10 @@ The snapshot maps directly onto the simulator's `State`:
 - known flight points;
 - held items (`MemberState::held`): of the bags, what a plan counts on (`World::bag_items`:
   quest starters, what quests' work needs first, what a boss is summoned with and what that is
-  made from); of the bank, only the summoning items, with a note to take them out.
+  made from); of the bank, only the summoning items, with a note to take them out;
+- standings with the factions that open a way (`MemberState::reputation`): the game's
+  (`Snapshot::reputation`); from an addon before 2026-12-07, worked out from the quests handed
+  in and their kills ([simulation.md](simulation.md), "Standings").
 
 ### A bonus: real objective counts
 

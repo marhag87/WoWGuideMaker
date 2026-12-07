@@ -1,0 +1,33 @@
+// Land borders no one walks across. The walk grid climbs gentle hills (about 26 degrees) from
+// north Felwood over into Moonglade and down into Winterspring, round Timbermaw Hold's tunnels;
+// the game's guides know only the tunnels (warcrafttavern.com, How to Get to Moonglade:
+// Timbermaw Hold "guards the only tunnel"), and the player picked shutting the hills
+// (2026-12-07). `wgm terrain graph --dataset` shuts every cell next to the other zone's along
+// each border, on the ground and over it; floors under the terrain (the tunnels) stay open
+// (docs/pathfinding.md, "Closed borders").
+//
+// `zones` are the two zone maps (UiMap ids) either side; which zone a cell is in is the
+// terrain's own area, as `wgm import --client` keeps it in the dataset.
+[
+    (
+        name: "Felwood and Moonglade",
+        map: 1,
+        // Felwood, Moonglade.
+        zones: (1448, 1450),
+        note: "terrain way from Nafien (Felwood) to Keeper Remulos with the tunnels walled off (2026-12-07): 1377 yards up a ramp west of the Felwood mouth and over the hills, then 1559 by another climb further west.",
+    ),
+    (
+        name: "Felwood and Winterspring",
+        map: 1,
+        // Felwood, Winterspring.
+        zones: (1448, 1452),
+        note: "terrain way from Nafien to Salfa with the tunnels walled off (2026-12-07): 796 yards over the hills above the Felwood mouth, down past the Winterspring mouth.",
+    ),
+    (
+        name: "Moonglade and Winterspring",
+        map: 1,
+        // Moonglade, Winterspring.
+        zones: (1450, 1452),
+        note: "The same hills between them: shut so neither opens the other round the tunnels.",
+    ),
+]

@@ -264,11 +264,9 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
 /// the one named `character`, or the only one in the file.
 fn load_snapshot(path: &Path, character: Option<&String>) -> Result<Snapshot, Box<dyn Error>> {
     let source = read_to_string(path)?;
-    // The addon's SavedVariables file, or a file holding a copied character string.
-    let mut snapshots = if source
-        .trim_start()
-        .starts_with(importer::snapshot::SNAPSHOT_PREFIX)
-    {
+    // The addon's SavedVariables file, or a file holding a character string: copied from the
+    // addon, or written by `wgm report`.
+    let mut snapshots = if importer::snapshot::is_string(&source) {
         let snapshot = importer::snapshot::from_string(&source)?;
         std::collections::BTreeMap::from([(snapshot.character.clone(), snapshot)])
     } else {

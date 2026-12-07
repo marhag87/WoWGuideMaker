@@ -13,8 +13,10 @@ A `Network` is built for one traveller situation:
 - faction;
 - mounted or not;
 - which flight points can be used: `FlightAccess::All`, `None`, or a `Known` set;
-- the keys held (`Traveller::keys`): the locked doors they open are gone through over the
-  navigation graph, the others stay shut (docs/pathfinding.md, "Locked doors").
+- what lets it through walls (`Traveller::passes`): the keys held, whose locked doors are gone
+  through over the navigation graph, and the standings everyone has, whose tunnels are
+  (Timbermaw Hold's from Unfriendly); the others stay shut (docs/pathfinding.md, "Locked
+  doors").
 
 It collects **hubs** (usable flight nodes and transport docks) and precomputes the fastest
 time between every pair with Floyd–Warshall (60 to 90 hubs with the full flight network). Four kinds of link connect hubs:
@@ -67,6 +69,18 @@ Skyborne), and
 `Step::FlightPath(npc)` goes to a flight master and learns its flight point (the accept time,
 4 s). Networks are built when first needed, one per set of known flight points, usable
 travel spells and door keys held, walking and riding, and kept for the simulator's lifetime.
+
+**Standings:** each character's standing with the factions that open a way
+(`MemberState::reputation`, in the game's points, for the factions in
+`Dataset::reputations`): their start value at first, then each quest handed in adds its
+reward with them (`Rewards::reputation`) and each kill adds what one gives, weighed like the
+kill's XP for a group (`World::kill_reputation`). Timbermaw Hold's tunnels
+(`World::gate`, from the graphs' links) are gone through only when everyone stands high enough
+(`Simulator::opens`); `Simulator::short_of_gate` says how far the furthest behind is.
+`restore` takes a character's standings from its snapshot (`Snapshot::reputation`, the game's,
+which the addon reads since 2026-12-07), so kills beyond the quests count. A snapshot without
+them (an older addon, or a faction it doesn't list) has them worked out from the quests handed
+in, their kill objectives, and the kills in the log, which leaves a grind for reputation out.
 
 **Door keys:** a locked door with a key (the Searing Gorge gate's, `World::door_keys`, from
 the navigation graphs' links) is gone through when anyone in the group holds the key
@@ -147,6 +161,7 @@ see `routes/`.
 | `Alone(character, step)` | That character does the step by itself, the others waiting; it stays away (`State::away`) until a step of its own ends within 5 yards of where they wait (`REJOIN_YARDS`; the report's `rejoined`) or everyone hearths, and nothing else goes on meanwhile |
 | `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless a plan file sets it, the same for every dungeon), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level. Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. Quests started by an item dropped inside (The Glowing Shard, from Mutanus) are taken, by everyone who can. A boss summoned with an item (`model::Summon`, Gahz'rilla) comes only when someone has the item: its objectives are left otherwise. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
 | `Fetch(item)` | Gets the item a dungeon's boss is summoned with: kills for what it is made from (the Sacred Mallet, from Qiaga the Keeper), goes where it is made (the Altar of Zul) and makes it (`interact_seconds`). The main keeps it; the whole group takes part. Whoever has what it is made from already (the snapshot's bags) makes it with no kill and keeps it; the report's `from_bags` names it, and the guide says "from your bags". Fails with `Held` when someone has one already, and `SummonsNothing` for an item no boss is summoned with |
+| `Earn(npc, faction)` | Kills the mob at its camps until everyone stands high enough with the faction to go through its walls (Unfriendly with Timbermaw Hold), in rounds worked out from the reputation still to go. Nothing to do when everyone does; `NoReputation` when its kills give the faction none |
 | `Grind(npc, level)` | Kills the mob at its camps until everyone is at the level, as a kill objective does (camp by camp, waiting for respawns, rested XP, XP shared by level, credit for quests in the log), in rounds worked out from the XP still to go. Nothing to do when everyone is there already; `NoXp` when the mob gives someone no XP. `Simulator::grind_candidates` lists the mobs to grind at from here, quickest first: hostile normal mobs from one above gray to one above the lowest character, in camps of 3 or more on this map |
 
 `Accept` checks, in this order:
@@ -159,9 +174,15 @@ see `routes/`.
 4. minimum level;
 5. race and class;
 6. no profession needed (`MissingProfession`: professions aren't planned);
-7. `all_of` and `any_of` prerequisites;
-8. `exclusive_with`;
-9. for a step of another quest (`Quest::parent`), that quest in the log (`ParentNotActive`).
+7. the standings it asks for (`Standing`): at least `min_standing`, at most `max_standing`,
+   and `reach_standing` already, as reputation isn't earned for a quest (Magram Alliance's
+   Friendly with the Magram never is). Factions not followed count as Neutral
+   (`MemberState::standing`), so Neutral or less is there and anything above is not. A quest
+   in the log with a standing to reach is handed in once the standing is there, or the
+   snapshot says the quest is complete;
+8. `all_of` and `any_of` prerequisites;
+9. `exclusive_with`;
+10. for a step of another quest (`Quest::parent`), that quest in the log (`ParentNotActive`).
 
 A failing step returns a `StepError` and leaves the state unchanged.
 

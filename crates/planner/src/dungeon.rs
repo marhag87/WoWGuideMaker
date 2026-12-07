@@ -158,7 +158,8 @@ pub(crate) fn blocks(
             })
     };
     // Or whose chain has such a quest: Hearts of Zeal, after Razorfen Kraul's Going, Going,
-    // Guano!, with Razorfen Kraul not planned. Of `any_of`, the first in reach is taken.
+    // Guano!, with Razorfen Kraul not planned. Of `any_of`, the first in reach someone here can
+    // take.
     let done = |id: &QuestId| {
         state
             .members
@@ -183,7 +184,12 @@ pub(crate) fn blocks(
                 todo.push(*earlier);
             }
             if !before.any_of.is_empty() && !before.any_of.iter().any(done) {
-                match before.any_of.iter().find(|earlier| !out_of_reach(earlier)) {
+                // Not the other faction's, which nobody here can take.
+                match before
+                    .any_of
+                    .iter()
+                    .find(|earlier| for_someone(earlier) && !out_of_reach(earlier))
+                {
                     Some(earlier) => {
                         if seen.insert(*earlier) {
                             todo.push(*earlier);
@@ -410,8 +416,9 @@ impl Block {
     }
 
     /// Add the quests still to do before `id` can be taken to `chain`: every one of
-    /// `all_of`, and the first of `any_of` someone can take. `false` when one of them is done
-    /// or started on the run, or skipped.
+    /// `all_of`, and of `any_of`, for those who need `id` and have done none of them, the
+    /// first one of them can take. `false` when one of them is done or started on the run, or
+    /// skipped.
     fn chain(&self, view: &View<'_, '_>, id: QuestId, chain: &mut BTreeSet<QuestId>) -> bool {
         let Some(quest) = view.simulator.world().data.quest(id) else {
             return false;
@@ -423,9 +430,30 @@ impl Block {
             .copied()
             .filter(|&earlier| !view.done(earlier))
             .collect();
-        if !before.any_of.is_empty() && !before.any_of.iter().any(|&earlier| view.done(earlier)) {
+        // Each character's own: one who has done The Stone Circle doesn't make it done for the
+        // other, and the Horde's The Sunken Temple, which nobody in an Alliance group can take,
+        // opens it for nobody (a tester's group: "One has The Stone Circle and the other is not
+        // told to do the chain").
+        let short: Vec<usize> = view
+            .for_whom(id)
+            .into_iter()
+            .filter(|&index| {
+                let character = &view.state.members[index];
+                !character.completed.contains(&id)
+                    && !character.has(id)
+                    && !before
+                        .any_of
+                        .iter()
+                        .any(|earlier| character.completed.contains(earlier))
+            })
+            .collect();
+        if !before.any_of.is_empty() && !short.is_empty() {
             match before.any_of.iter().find(|&&earlier| {
-                !view.skip.contains(&earlier) && !view.for_whom(earlier).is_empty()
+                !view.skip.contains(&earlier)
+                    && view
+                        .for_whom(earlier)
+                        .iter()
+                        .any(|index| short.contains(index))
             }) {
                 Some(&earlier) => needed.push(earlier),
                 None => return false,

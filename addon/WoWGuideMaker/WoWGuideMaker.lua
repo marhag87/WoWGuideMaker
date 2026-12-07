@@ -4,7 +4,7 @@
 -- (`wgm replan`), and a small event log for calibrating predictions later:
 --   * a snapshot of the character, refreshed on /reload and logout: level, XP, rested XP,
 --     position, completed quests, the quest log with objective progress, hearthstone,
---     known flight points, what the bags hold;
+--     known flight points, what the bags hold, the standing with Timbermaw Hold;
 --   * the hearthstone's position, recorded when you set it at an innkeeper;
 --   * known flight points, recorded when you open a flight map;
 --   * what the bank holds, recorded while it is open (or as the Syndicator addon kept it);
@@ -321,6 +321,30 @@ local function openMapFlights()
   return names
 end
 
+-- The factions whose standing opens a way (`data/forever/reputations.ron`): Timbermaw Hold,
+-- whose furbolgs attack anyone below Unfriendly in their tunnels.
+local FACTIONS = { 576 }
+
+-- The character's standing with each, in the game's reputation points (Hostile from -6000,
+-- Unfriendly from -3000, Neutral from 0), as `{ faction, value }` pairs. The client knows every
+-- faction's standing, met or not: a new character's Timbermaw Hold is Hostile 2500/3000, -3500.
+local function standings()
+  local list = {}
+  for _, id in ipairs(FACTIONS) do
+    local value
+    if GetFactionInfoByID then
+      value = select(6, GetFactionInfoByID(id))
+    elseif C_Reputation and C_Reputation.GetFactionDataByID then
+      local data = C_Reputation.GetFactionDataByID(id)
+      value = data and data.currentStanding
+    end
+    if type(value) == "number" then
+      list[#list + 1] = { id, value }
+    end
+  end
+  return list
+end
+
 local bankOpen = false
 
 -- While the bank is open: what it holds now, kept for the snapshots until the next visit.
@@ -412,6 +436,7 @@ local function snapshot()
     flightNames = safe("flightNames", openMapFlights),
     bags = safe("bags", carried),
     bank = entry.bank or safe("bank", syndicatorBank),
+    reputation = safe("reputation", standings),
     errors = errors,
   }
   -- At a real logout the client already reports XP 0, no completed quests and no position.
@@ -1336,6 +1361,22 @@ local function say(color, text, under)
   renderGuide()
 end
 
+-- Make the character string and put it in the box to copy: as the window opens, and again
+-- after a guide is imported, so a character copied right after carries that guide's skipped
+-- quests (the player: "I made a guide with skipped quests, copied it to the game. Then copied
+-- my character from the game to a reset page. The skipped quests did not load"). The error
+-- when the string can't be made.
+local function fillCharacter()
+  local ok, result = pcall(snapshotString)
+  window.characterString = ok and result or nil
+  window.copy:SetText(window.characterString or "")
+  window.copy:SetCursorPosition(0)
+  if ok then
+    return nil
+  end
+  return result
+end
+
 -- Addons can't touch the clipboard on Forever (CopyToClipboard is blocked, and reading it was
 -- never allowed), so the window does the rest: the character string is selected for Ctrl+C,
 -- which closes the window, and a guide string pasted with Ctrl+V is imported at once.
@@ -1401,6 +1442,7 @@ local function importGuide(text)
   end
   guides[guide:match("#name ([^\n]+)") or key] = guide
   store.skipped = skipsOf(guide)
+  fillCharacter()
   local ok, err = registerGuide(guide)
   if ok then
     say(GREEN, importedText(guide), "In RestedXP under WoWGuideMaker. /reload if it isn't listed yet.")
@@ -1577,11 +1619,8 @@ local function showWindow(mode)
   window.under:SetText("")
   window:Show()
   renderCharacter()
-  local ok, result = pcall(snapshotString)
-  window.characterString = ok and result or nil
-  window.copy:SetText(window.characterString or "")
-  window.copy:SetCursorPosition(0)
-  if ok then
+  local problem = fillCharacter()
+  if not problem then
     renderGuide()
     -- Flight paths are read when a flight master's map opens. Without them the guide walks,
     -- and sends you for flight paths you have.
@@ -1593,7 +1632,7 @@ local function showWindow(mode)
         "Open a flight master's map, then copy your character again.")
     end
   else
-    say(RED, "Could not make the string: " .. tostring(result))
+    say(RED, "Could not make the string: " .. tostring(problem))
   end
   if mode == "copy" then
     copyCharacter()
@@ -1611,6 +1650,13 @@ local function printStatus(current)
   print(("WoWGuideMaker: level %d, %d quests done, %d in the log, %d flight points known, %d kinds of items in the bags, hearth %s."):format(
     current.level or 0, #(current.completed or {}), #(current.log or {}), flights, #(current.bags or {}),
     current.bindPosition and current.bind or ((current.bind or "?") .. " (set it again to record where)")))
+  local standing = {}
+  for _, pair in ipairs(current.reputation or {}) do
+    standing[#standing + 1] = ("faction %d at %d"):format(pair[1], pair[2])
+  end
+  if #standing > 0 then
+    print("WoWGuideMaker: standing (0 is Neutral, -3000 Unfriendly): " .. table.concat(standing, ", ") .. ".")
+  end
   if not canEncode() then
     print("WoWGuideMaker: this client can't make copy strings; /reload and use the SavedVariables file.")
   end

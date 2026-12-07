@@ -35,7 +35,7 @@ mod tests {
     #[test]
     fn thornvale_parses_and_validates() {
         let data = thornvale();
-        assert_eq!(data.quests.len(), 43);
+        assert_eq!(data.quests.len(), 44);
         let issues: Vec<String> = data.validate().iter().map(ToString::to_string).collect();
         assert!(issues.is_empty(), "fixture has issues: {issues:#?}");
     }

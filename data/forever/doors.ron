@@ -7,7 +7,9 @@
 // does no harm); `z` is the floor's height there, read off the walk grid (`wgm terrain cells
 // --at x,y`). `key` is the item that opens the door: the graph links the wall's two sides
 // with a ride only those holding it take, and `wgm import` keeps the item and the quests
-// giving it (docs/data-sources.md, "Locked doors").
+// giving it (docs/data-sources.md, "Locked doors"). `standing` instead lets through those
+// standing high enough with a faction (`data/forever/reputations.ron`): Timbermaw Hold's
+// tunnels, whose furbolgs attack anyone below Unfriendly; the whole group needs it.
 [
     (
         name: "Searing Gorge gate",
@@ -21,5 +23,39 @@
         // Key to Searing Gorge, from Mountaineer Pebblebitty's At Last!.
         key: Some(5396),
         note: "A tester: \"Step 125 takes you through a locked door. You need a key to unlock it\" (2026-12-06; the walk from Thelsamar into Searing Gorge). The key opens it from Loch Modan; whether it opens from the Searing Gorge side without one is not known (verify), so it is shut both ways. The tunnel found on the walk grid (terrain cells --flood 293.6 round -6115,-2385: a single corridor, roofed at 300-306).",
+    ),
+    // Timbermaw Hold's tunnels, shut at each of their three mouths until Unfriendly with
+    // Timbermaw Hold: Moonglade and Winterspring by land wait for the standing (the player:
+    // "A non-druid should not be told to run into moonglade before getting some Timermaw rep so
+    // they are no longer hostile with mobs in the tunnels"; the whole tunnel, their pick).
+    (
+        name: "Timbermaw Hold, Felwood mouth",
+        map: 1,
+        // Across the tunnel north of Grazle and Nafien, where it leaves Felwood.
+        from: (6955.0, -2068.0),
+        to: (6955.0, -2092.0),
+        z: 611.5,
+        standing: Some((faction: 576, at_least: Unfriendly)),
+        note: "The tunnel's mouth on the walk grid (2026-12-07): 20 yards wide across x 6955, floor 611.5. Wardens at the mouth and furbolgs inside attack anyone below Unfriendly.",
+    ),
+    (
+        name: "Timbermaw Hold, Moonglade mouth",
+        map: 1,
+        // Across the branch running north to Moonglade, short of its end.
+        from: (7350.0, -2186.0),
+        to: (7350.0, -2214.0),
+        z: 535.6,
+        standing: Some((faction: 576, at_least: Unfriendly)),
+        note: "The Moonglade branch on the walk grid (2026-12-07): across x 7350, y -2188 to -2212, floor 535.6.",
+    ),
+    (
+        name: "Timbermaw Hold, Winterspring mouth",
+        map: 1,
+        // Across the branch running south-east to Winterspring (Salfa's side), at an angle.
+        from: (6996.8, -2229.6),
+        to: (6973.2, -2214.4),
+        z: 584.0,
+        standing: Some((faction: 576, at_least: Unfriendly)),
+        note: "The Winterspring branch on the walk grid (2026-12-07): a diagonal through 6985,-2222, floor 584.",
     ),
 ]

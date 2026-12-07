@@ -274,6 +274,29 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert_eq!(page.count(".map svg line.leg")?, 0);
     assert!(page.count(".map svg polyline.leg")? > 10);
     assert!(page.count(".map svg .area")? > 3);
+    // Tags (the player: "Tags on the steps & map for dungeon and class quests"): the Hunter's
+    // own quests, its class letter first, say so, with a ring in its colour round their marks;
+    // the legend shows the ring, and no diamond without a dungeon.
+    let hunters = tauren
+        .steps
+        .iter()
+        .filter(|step| step.tags == ["Hunter"])
+        .count();
+    assert!(hunters > 0, "no Hunter quest tagged: {:#?}", tauren.steps);
+    assert!(
+        tauren
+            .steps
+            .iter()
+            .all(|step| step.tags.is_empty() || step.tags == ["Hunter"]),
+        "{:#?}",
+        tauren.steps
+    );
+    assert_eq!(page.count(".map svg circle.class-ring")?, hunters);
+    let legend = page.text(".map .legend")?;
+    assert!(
+        legend.contains("class quest") && !legend.contains("dungeon quest"),
+        "{legend}"
+    );
     // Mulgore is named: by its outline's label, or by its art (its own, or Kalimdor's map).
     assert!(
         page.text(".map svg")?.contains("Mulgore")
@@ -1336,6 +1359,25 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     };
     assert!(at("Accept Leaders of the Fang")? < run);
     assert!(at("Turn in Leaders of the Fang")? > run);
+    // The run and the dungeon's own quests (those listed under it) are tagged with its name;
+    // the chains to them aren't.
+    let own = [914, 959, 962, 1486, 1487, 1489, 1490, 1491, 6981];
+    assert_eq!(caverns.steps[run].tags, ["Wailing Caverns"]);
+    for step in caverns.steps.iter().filter(|step| step.quest.is_some()) {
+        let tagged = step.quest.is_some_and(|quest| own.contains(&quest));
+        let tags: &[&str] = if tagged { &["Wailing Caverns"] } else { &[] };
+        assert_eq!(step.tags, tags, "{step:?}");
+    }
+    // On the map, a dungeon quest's mark is a diamond, and the bar above it shows the tag.
+    page.tab("Steps & map")?;
+    let number = run + 1;
+    page.click(&format!("li.step[data-step=\"{number}\"]"))?;
+    page.wait_for(&format!(
+        "() => document.querySelector('.map g.step.focus[data-step=\"{number}\"] path.mark.dungeon') !== null"
+    ))?;
+    assert_eq!(page.text(".now .tag.dungeon")?, "Wailing Caverns");
+    assert!(page.text(".map .legend")?.contains("dungeon quest"));
+    page.tab("Plan")?;
     // Wailing Caverns' quests, the chains to them and In Nightmares after: nothing else.
     let chains = [
         865, 870, 877, 880, 914, 959, 962, 1486, 1487, 1489, 1490, 1491, 3369, 6981,

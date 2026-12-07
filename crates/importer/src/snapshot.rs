@@ -9,6 +9,7 @@ use exchange::snapshot::addon_errors;
 use exchange::snapshot::field;
 pub use exchange::snapshot::from_string;
 use exchange::snapshot::from_value;
+pub use exchange::snapshot::is_string;
 pub use exchange::snapshot::to_string;
 use model::Snapshot;
 
@@ -64,6 +65,7 @@ pub fn parse(source: &str) -> Result<BTreeMap<String, Snapshot>, SnapshotError> 
 mod tests {
     use model::Class;
     use model::EventKind;
+    use model::FactionId;
     use model::MapId;
     use model::Position;
     use model::QuestId;
@@ -145,6 +147,12 @@ WoWGuideMakerDB = {
 				["flights"] = {
 					23, -- [1]
 				},
+				["reputation"] = {
+					{
+						576, -- [1]
+						-3500, -- [2]
+					}, -- [1]
+				},
 			},
 		},
 	},
@@ -171,6 +179,8 @@ WoWGuideMakerDB = {
         let pelts = &snapshot.log[0].objectives[0];
         assert_eq!((pelts.fulfilled, pelts.required), (Some(4), Some(10)));
         assert!(snapshot.flights.contains(&TaxiNodeId(23)));
+        // Timbermaw Hold, Hostile 2500/3000: below 0 in the file.
+        assert_eq!(snapshot.reputation, [(FactionId(576), -3500)].into());
         assert_eq!(snapshot.events.len(), 2);
         assert_eq!(snapshot.events[0].kind, EventKind::TurnIn(QuestId(747)));
         assert_eq!(snapshot.events[1].kind, EventKind::LevelUp(3));

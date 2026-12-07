@@ -3,6 +3,7 @@ use serde::Serialize;
 
 use crate::character::Class;
 use crate::character::Race;
+use crate::ids::FactionId;
 use crate::ids::ItemId;
 use crate::ids::NpcId;
 use crate::ids::ObjectId;
@@ -227,6 +228,18 @@ pub struct Requirements {
     pub classes: Vec<Class>,
     #[serde(default)]
     pub skill: Option<SkillRequirement>,
+    /// At least this standing to take the quest (QuestieDB's `requiredMinRep`): Broken Tears
+    /// asks for Friendly with the Magram.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_standing: Option<StandingNeed>,
+    /// At most this standing to take it (`requiredMaxRep`): quests for those a faction doesn't
+    /// like yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_standing: Option<StandingNeed>,
+    /// A standing to reach before handing it in (a reputation objective): Magram Alliance's
+    /// "Gain a Friendly reputation with the Magram, then speak with Warug".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach_standing: Option<StandingNeed>,
 }
 
 impl Requirements {
@@ -242,6 +255,14 @@ impl Requirements {
 pub struct SkillRequirement {
     pub skill: SkillId,
     pub min: u16,
+}
+
+/// A standing with a faction, in the game's reputation points: 0 is the bottom of Neutral, 3000
+/// of Friendly, -3000 of Unfriendly (see [`crate::Standing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandingNeed {
+    pub faction: FactionId,
+    pub value: i32,
 }
 
 /// Which quests must (or must not) be done before this one.
@@ -270,6 +291,10 @@ pub struct Rewards {
     /// Pick one.
     #[serde(default)]
     pub choice_items: Vec<ItemId>,
+    /// Reputation given (QuestieDB's): with the factions whose standing opens a way
+    /// ([`crate::Reputation`]) only, as the plan counts on those.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reputation: Vec<(FactionId, i32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -315,7 +340,7 @@ mod tests {
         let requirements = Requirements {
             races: vec![Race::Dwarf],
             classes: vec![Class::Hunter],
-            skill: None,
+            ..Requirements::default()
         };
         assert!(requirements.allows(Race::Dwarf, Class::Hunter));
         assert!(!requirements.allows(Race::NightElf, Class::Hunter));

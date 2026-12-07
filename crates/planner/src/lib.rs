@@ -506,10 +506,10 @@ fn plan_route(
     );
     if steps
         .iter()
-        .any(|step| matches!(step, Step::Grind(..) | Step::Alone(..)))
+        .any(|step| matches!(step, Step::Grind(..) | Step::Earn(..) | Step::Alone(..)))
     {
         let before = improve::states_before(simulator, &start, &steps);
-        improve::drop_idle_steps(&mut steps, &before);
+        improve::drop_idle_steps(simulator, &mut steps, &before);
     }
     if let Ok((state, reports)) = simulator.run_from(start, &steps) {
         whole.improved_by = whole
@@ -620,7 +620,7 @@ fn plan_segment(
         before.push(state.clone());
     }
     improve::cut_after_target(&mut steps, &before, options.target_level);
-    improve::drop_idle_steps(&mut steps, &before);
+    improve::drop_idle_steps(simulator, &mut steps, &before);
     match simulator.run_from(start, &steps) {
         Ok((state, reports)) => Plan {
             improved_by: Some(greedy.state.time - state.time),
@@ -703,6 +703,18 @@ const MAX_LEVEL: u8 = 60;
 /// Camps simulated when the route grinds ([`Planner::grind`]): the quickest this many by the
 /// simulator's estimate.
 const GRIND_TRIALS: usize = 3;
+
+/// The most kills the route makes for a standing its quests left short ([`Planner::
+/// earn_standing`]): 150 with Timbermaw Hold at 5 a kill. Further short, it isn't done.
+const MAX_EARN_KILLS: f32 = 30.0;
+
+/// The longest walk to a camp the route kills at for a standing ([`Planner::earn_standing`]):
+/// the camp where the last quest's kills were, or the next one along.
+const EARN_APPROACH_SECONDS: f32 = 90.0;
+
+/// How near, in a straight line, a spawn of a mob whose kills give the standing must be for
+/// its camp to be simulated ([`Planner::earn_standing`]): 90 seconds' run and some.
+const EARN_YARDS: f32 = 700.0;
 
 /// Simulated outcome of some steps.
 #[derive(Debug, Clone, Copy)]
@@ -1040,6 +1052,7 @@ impl Planner<'_, '_> {
                     Step::Accept(id) => Some(id),
                     _ => None,
                 };
+                let earning = matches!(step, Step::Earn(..));
                 self.steps.push(step);
                 self.reports.push(report);
                 if let Some(id) = accepted {
@@ -1051,6 +1064,9 @@ impl Planner<'_, '_> {
                     self.train();
                     self.get_flight_paths(self.options.here_seconds);
                     self.bind_here();
+                    if !earning {
+                        self.earn_standing();
+                    }
                 }
                 true
             }
@@ -2369,6 +2385,68 @@ impl Planner<'_, '_> {
             .collect()
     }
 
+    /// The last of the standing a faction's walls need, earned on its kills once its quests
+    /// have given what they give (the player: "I usually run the quest in south felwood, then
+    /// one in north, then grind if I'm still missing rep"). Only when the group is at most
+    /// [`MAX_EARN_KILLS`] kills short, no quest in the log still gives that faction any, and a
+    /// camp of its kills is close ([`EARN_APPROACH_SECONDS`]): the nearest. Timbermaw Ally and
+    /// Deadwood of the North, with Speak to Nafien between, give Timbermaw Hold 505 of the 500
+    /// its tunnels need, so this rarely runs; fewer than those quests leaves the tunnels shut.
+    fn earn_standing(&mut self) {
+        let simulator = self.simulator;
+        let world = simulator.world();
+        if self.dungeons.focus.is_some() || simulator.timed_active(&self.state) {
+            return;
+        }
+        for reputation in &world.data.reputations {
+            let faction = reputation.faction;
+            let Some(short) = simulator.short_of_gate(&self.state, faction) else {
+                continue;
+            };
+            let per_kill = reputation.kill.value as f32;
+            if per_kill <= 0.0 || short / per_kill > MAX_EARN_KILLS {
+                continue;
+            }
+            // Quests first: one still to hand in gives the faction more.
+            let quests_left = self.state.members.iter().any(|character| {
+                character.log.iter().any(|active| {
+                    world.data.quest(active.id).is_some_and(|quest| {
+                        quest
+                            .rewards
+                            .reputation
+                            .iter()
+                            .any(|(of, value)| *of == faction && *value > 0)
+                    })
+                })
+            });
+            if quests_left {
+                continue;
+            }
+            // Only camps a straight line puts near are simulated.
+            let here = self.state.position;
+            let best = reputation
+                .killed
+                .iter()
+                .filter(|npc| {
+                    world.data.npc(**npc).is_some_and(|npc| {
+                        npc.spawns.iter().any(|spawn| {
+                            spawn
+                                .distance(&here)
+                                .is_some_and(|yards| yards <= EARN_YARDS)
+                        })
+                    })
+                })
+                .filter_map(|npc| {
+                    let trial = self.trial(&[Step::Earn(*npc, faction)])?;
+                    (trial.approach <= EARN_APPROACH_SECONDS).then_some((trial.seconds, *npc))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            if let Some((_, npc)) = best {
+                self.apply(Step::Earn(npc, faction));
+            }
+        }
+    }
+
     /// Set the hearthstone with a hub's innkeeper right here (`here_seconds`), when there is
     /// one (see [`Planner::hub_innkeepers`]).
     fn bind_here(&mut self) {
@@ -3123,6 +3201,78 @@ mod tests {
         }
     }
 
+    /// A graph with nothing but a tunnel the Thornvale Diggers let through from Unfriendly
+    /// (as Timbermaw Hold's), on a map of its own: the world sees the gate.
+    fn diggers_tunnel() -> model::navigation::NavGraph {
+        use model::navigation::NavGraph;
+        use model::navigation::NavLink;
+        use model::navigation::NavNode;
+        let pass = model::Pass::Standing(model::FactionId(9001), model::Standing::Unfriendly);
+        let link = |from, to| NavLink {
+            from,
+            to,
+            seconds: 3.0,
+            pass: Some(pass),
+        };
+        let node = |x| NavNode { x, y: 0.0, z: 0.0 };
+        let links = vec![link(0, 1), link(1, 0)];
+        NavGraph {
+            map: MapId(5),
+            cluster_size: 100.0,
+            clusters_per_side: 4,
+            samples_per_side: 2,
+            nodes: vec![node(0.0), node(10.0)],
+            edge_start: vec![0, 1, 2],
+            edges: links.iter().map(NavLink::edge).collect(),
+            clusters: BTreeMap::new(),
+            shape_start: Vec::new(),
+            shape_points: Vec::new(),
+            links,
+            cache: model::navigation::NavCache::default(),
+        }
+    }
+
+    #[test]
+    fn the_last_standing_a_tunnel_needs_is_earned_on_kills_after_the_quests() -> TestResult {
+        // The player's routine for Timbermaw Hold: "I usually run the quest in south felwood,
+        // then one in north, then grind if I'm still missing rep". The Kobold Camp's kills and
+        // hand-in leave the diggers' standing 100 short of Unfriendly: four kobolds more.
+        let mut data = model::fixture::thornvale();
+        data.navigation.push(std::rc::Rc::new(diggers_tunnel()));
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(3), TimeModel::default());
+        let options = options();
+        let diggers = model::FactionId(9001);
+        let mut state = simulator.start();
+        state.members[0]
+            .completed
+            .extend([QuestId(90001), QuestId(90002)]);
+        let mut planner = planner_at(&simulator, &options, state);
+        assert!(planner.apply(Step::Accept(QuestId(90005))));
+        assert!(planner.apply(Step::Complete(QuestId(90005))));
+        // Its hand-in gives more: no kills for the standing before it.
+        assert!(
+            !planner
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Earn(..)))
+        );
+        assert!(planner.apply(Step::TurnIn(QuestId(90005))));
+        assert_eq!(
+            planner.steps.last(),
+            Some(&Step::Earn(model::NpcId(90121), diggers)),
+            "{:?}",
+            planner.steps
+        );
+        assert_eq!(simulator.short_of_gate(&planner.state, diggers), None);
+        // Far short, the kills aren't made: 1500 is 60 kobolds.
+        planner.state.members[0].reputation.insert(diggers, -4500.0);
+        let steps = planner.steps.len();
+        planner.earn_standing();
+        assert_eq!(planner.steps.len(), steps);
+        Ok(())
+    }
+
     /// Every quest of the fixture but `keep`, to skip.
     fn all_but(data: &model::Dataset, keep: &[u32]) -> BTreeSet<QuestId> {
         data.quests
@@ -3246,7 +3396,7 @@ mod tests {
         // The second grind has nothing left to do once the first is done.
         let mut steps = vec![Step::Grind(kobolds, 4), Step::Grind(kobolds, 4)];
         let before = improve::states_before(&simulator, &simulator.start(), &steps);
-        improve::drop_idle_steps(&mut steps, &before);
+        improve::drop_idle_steps(&simulator, &mut steps, &before);
         assert_eq!(steps, [Step::Grind(kobolds, 4)]);
     }
 
@@ -3265,7 +3415,7 @@ mod tests {
             Step::Alone(1, Box::new(Step::GoTo(abbey))),
         ];
         let before = improve::states_before(&simulator, &simulator.start(), &steps);
-        improve::drop_idle_steps(&mut steps, &before);
+        improve::drop_idle_steps(&simulator, &mut steps, &before);
         assert_eq!(
             steps,
             [Step::Alone(1, Box::new(Step::GoTo(highport))), Step::Hearth]
@@ -3842,6 +3992,39 @@ mod tests {
             assert!(index_of(steps, &Step::TurnIn(QuestId(after))) > run);
         }
         let (replayed, _) = simulator.run(steps).expect("plan replays");
+        assert_eq!(replayed, plan.state);
+    }
+
+    /// A tester's group (2026-12-07): "One has The Stone Circle and the other is not told to do
+    /// the chain". Into the Barrow takes either side's Warden's Word, the Horde's listed first:
+    /// the warrior has done the Alliance's, the mage must too before the run.
+    #[test]
+    fn a_dungeon_chain_one_has_done_is_planned_for_the_other() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, pair(5, 5), TimeModel::default());
+        let (barrow, word, into) = (DungeonId(9101), QuestId(90029), QuestId(90030));
+        let mut start = simulator.start();
+        start.members[0].completed.insert(word);
+        let options = PlanOptions {
+            target_level: 7,
+            improve_passes: 0,
+            dungeons: vec![DungeonPlan {
+                dungeon: barrow,
+                level: Some(5),
+                alone: true,
+            }],
+            ..PlanOptions::default()
+        };
+        let plan = plan(&simulator, start.clone(), &options);
+        let steps = &plan.steps;
+        let run = index_of(steps, &Step::Dungeon(barrow));
+        assert!(index_of(steps, &Step::TurnIn(word)) < run, "{steps:?}");
+        assert!(index_of(steps, &Step::Accept(into)) < run, "{steps:?}");
+        for character in &plan.state.members {
+            assert!(character.completed.contains(&into), "{steps:?}");
+        }
+        let (replayed, _) = simulator.run_from(start, steps).expect("plan replays");
         assert_eq!(replayed, plan.state);
     }
 

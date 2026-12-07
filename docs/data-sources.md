@@ -83,7 +83,15 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
   `Cast`, named by the quest's objective text. Two in the current build: The Goddess Provides
   (Night Elf: Elune's Light and Shadowmeld) and Falling With Style (Skyborne: Walk on Air from
   a watchtower). Before, they were skipped, and The Goddess Provides looked like a quest to
-  accept and hand straight back. Reputation objectives are still skipped.
+  accept and hand straight back.
+- **Standings** a quest asks for: its reputation objective (slot 4 of the objectives, one
+  `{faction, value}` pair: Magram Alliance's `{93, 3000}`, "Gain a Friendly reputation with
+  the Magram, then speak with Warug"), and the standing needed to take it (`requiredMinRep`,
+  slot 19: Broken Tears's Friendly with the Magram; `requiredMaxRep`, slot 20). They become
+  `Requirements::reach_standing`, `min_standing` and `max_standing`, in the game's points;
+  the import report counts the quests with any (since 2026-12-07). Before, the objective was
+  read as a list of pairs, so it was dropped, and Magram Alliance looked like a walk to Warug:
+  the player, "This plan wants me to do Magram Alliance, but it requires rep".
 - **Items a quest needs first** (`requiredSourceItems`, slot 21): items the work needs that
   the quest neither gives (`sourceItemId`) nor asks for. They become `Quest::needs` where the
   data has a source for the item (a drop, an object or a vendor): The Sacred Flame needs an
@@ -385,6 +393,10 @@ item, and records it as the reward of the quests QuestieDB gives it from (the it
 `questRewards`) in `Rewards::items`, the only reward items imported, so the simulator knows
 when a character gets it. `model::LockedDoor` is the file's format.
 
+A door may name a standing instead (`standing: Some((faction: 576, at_least: Unfriendly))`):
+its ride is taken only when everyone in the group stands that high with the faction
+(`Pass::Standing`); the faction is followed (see Reputation below).
+
 - **Searing Gorge gate** (the tunnel between Loch Modan and Searing Gorge): opened by the Key
   to Searing Gorge (item 5396), from Mountaineer Pebblebitty's At Last! (3201), the end of
   The Horn of the Beast (from Margol's Horn, which Margol the Rager drops in Searing Gorge)
@@ -392,7 +404,42 @@ when a character gets it. `model::LockedDoor` is the file's format.
   without the key, as whether it opens from the Searing Gorge side without one isn't known
   **(verify)** (a tester, 2026-12-06: "Step 125 takes you through a locked door. You need a
   key to unlock it").
+- **Timbermaw Hold's three mouths** (Felwood, Moonglade, Winterspring): through from
+  Unfriendly with Timbermaw Hold (docs/pathfinding.md, "Timbermaw Hold's tunnels and closed
+  borders"); the walls' spots and floors off the walk grid (2026-12-07).
 - **To add:** others as they're found.
+
+## Reputation
+
+`data/forever/reputations.ron` (ours, committed) lists the factions whose standing opens a way
+(`model::Reputation`): where a new character stands (`start`, in the game's points: 0 is the
+bottom of Neutral, -3000 of Unfriendly, -6000 of Hostile), what one kill of the NPCs in
+`killed` gives (`kill`), and a note. `wgm import` reads it (`--reputations`) into
+`Dataset::reputations`, and gives each quest QuestieDB's reputation reward with those
+factions (`reputationReward`, into `Rewards::reputation`); other factions aren't kept. The
+import prints how many quests give some.
+
+- **Timbermaw Hold** (576): starts at -3500, Hostile 2500/3000, as Classic's guides give it
+  **(verify in Forever:** the addon reads the standing since 2026-12-07, and `/wgm status` on a
+  character that has never been to Felwood prints it**)**; 5 a kill of Felwood's Deadwood Warriors, Gardeners and Pathfinders
+  (south) and Den Watchers, Avengers and Shamans (north), the player's number ("5 per kill",
+  2026-12-07; Classic's was 20). Forever's own Deadwood (Den Guardian, Fel-Tender, Totemic,
+  Warden) are left out: whether they give any isn't known. The quests: Timbermaw Ally 150,
+  Speak to Nafien 25, Deadwood of the North 150; with their 36 kills, 505 of the 500 the
+  tunnels need.
+
+## Closed borders
+
+`data/forever/borders.ron` (ours, committed) lists land borders no one walks across
+(`model::ClosedBorder`): the two zones either side, by their zone maps (UiMap ids), and a
+note. `wgm terrain graph` reads it (`--borders`) and, with `--dataset` for the zones' chunks,
+shuts the cells along each border on the ground and over it, but not the floors under the
+terrain (docs/pathfinding.md, "Timbermaw Hold's tunnels and closed borders").
+
+- **Felwood, Moonglade and Winterspring**, each with each: the hills round Timbermaw Hold's
+  tunnels, which the walk grid climbs (about 26°) but the game's guides don't (warcrafttavern
+  .com: Timbermaw Hold "guards the only tunnel"). The player: "Shut them" (2026-12-07).
+- **To add:** others where the grid walks over what isn't a way.
 
 ## Floors
 

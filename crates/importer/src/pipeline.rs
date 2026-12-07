@@ -89,6 +89,9 @@ pub struct Sources {
     pub doors: Vec<model::LockedDoor>,
     /// Hand-made dungeon runs (kills, wings), from `data/forever/dungeons.ron`.
     pub dungeon_runs: Vec<model::DungeonCorrection>,
+    /// Factions whose standing opens a way (Timbermaw Hold's tunnels), from
+    /// `data/forever/reputations.ron`: where characters start, and what kills give.
+    pub reputations: Vec<model::Reputation>,
     /// Quest XP from elsewhere where QuestieDB has none, from `data/forever/quest_xp.ron`.
     pub quest_xp: Vec<model::XpCorrection>,
     /// Optional: the client's terrain areas by continent, for the game's own zone borders.
@@ -194,6 +197,33 @@ pub fn set_transport_factions(
         }
     }
     unknown
+}
+
+/// What quests give with the factions whose standing opens a way ([`model::Reputation`]),
+/// from QuestieDB's reputation rewards: Timbermaw Ally's 150 with Timbermaw Hold. Returns how
+/// many quests give some.
+pub fn add_reputation(dataset: &mut model::Dataset, questie: &QuestieDb) -> usize {
+    let followed: Vec<u32> = dataset
+        .reputations
+        .iter()
+        .map(|reputation| reputation.faction.0)
+        .collect();
+    let mut giving = 0;
+    for (id, quest) in &mut dataset.quests {
+        let Some(raw) = questie.quests.get(&id.0) else {
+            continue;
+        };
+        quest.rewards.reputation = raw
+            .reputation_reward
+            .iter()
+            .filter(|(faction, _)| followed.contains(faction))
+            .map(|(faction, value)| (model::FactionId(*faction), *value))
+            .collect();
+        if !quest.rewards.reputation.is_empty() {
+            giving += 1;
+        }
+    }
+    giving
 }
 
 /// Add each hand-made in-world portal as a transport ([`model::TransportKind::Portal`]), its
@@ -308,6 +338,8 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
     }
     dataset.enclosures.clone_from(&sources.enclosures);
     dataset.travel_spells.clone_from(&sources.travel_spells);
+    dataset.reputations.clone_from(&sources.reputations);
+    report.quests_with_reputation = add_reputation(&mut dataset, &questie);
     report.unknown_transport_routes =
         set_transport_factions(&mut dataset, &sources.transport_factions);
     report.unknown_portal_zones = add_portals(&mut dataset, &sources.portals);

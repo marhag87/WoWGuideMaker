@@ -10,11 +10,14 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Args;
-use model::ItemId;
+use model::ClosedBorder;
 use model::LockedDoor;
 use model::MapId;
+use model::Pass;
+use model::Standing;
 use model::navigation::NavGraph;
 use serde::Deserialize;
+use terrain::borders::Borders;
 use terrain::coords::TileId;
 use terrain::doors::WALL_REACH;
 use terrain::doors::Wall;
@@ -71,6 +74,14 @@ pub struct GraphArgs {
     /// Locked doors to wall off (hand-made, RON); run from the repo root for the default.
     #[arg(long, default_value = "data/forever/doors.ron")]
     doors: PathBuf,
+    /// Land borders to shut (hand-made, RON): the hills into Moonglade and Winterspring; run
+    /// from the repo root for the default.
+    #[arg(long, default_value = "data/forever/borders.ron")]
+    borders: PathBuf,
+    /// The dataset (`wgm import`, with `--client`), for its zones' chunks: needed where a
+    /// border on this map is shut.
+    #[arg(long)]
+    dataset: Option<PathBuf>,
     /// Threads working on clusters at once; by default half the logical processors less two,
     /// leaving the rest for other work (a game). Start it at below-normal priority too.
     #[arg(long)]
@@ -111,13 +122,68 @@ fn rides(path: &PathBuf, map: u16) -> Result<Vec<navgraph::Ride>, Box<dyn Error>
             name: elevator.name,
             ends: [elevator.top, elevator.bottom],
             seconds: elevator.seconds,
-            key: None,
+            pass: None,
         })
         .collect())
 }
 
-/// A locked door by name, as a wall, with the key that opens it.
-type Door = (String, Wall, Option<ItemId>);
+/// The closed land borders on a map (`data/forever/borders.ron`), with the zones' chunks from
+/// `dataset`; `None` when the map has none.
+fn borders(
+    path: &PathBuf,
+    map: u16,
+    dataset: Option<&PathBuf>,
+) -> Result<Option<Borders>, Box<dyn Error>> {
+    let text = read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let borders: Vec<ClosedBorder> =
+        ron::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    let borders: Vec<ClosedBorder> = borders
+        .into_iter()
+        .filter(|border| border.map == MapId(map))
+        .collect();
+    if borders.is_empty() {
+        return Ok(None);
+    }
+    let Some(dataset) = dataset else {
+        return Err(format!(
+            "{}: borders on this map are shut along the zones' chunks: give --dataset",
+            path.display()
+        )
+        .into());
+    };
+    let dataset = crate::simulate::load_dataset(dataset)?;
+    let Some(zones) = dataset
+        .zone_hints
+        .terrain
+        .into_iter()
+        .find(|zones| zones.map == MapId(map))
+    else {
+        return Err(format!(
+            "the dataset has no zones' chunks for map {map}: import it with --client"
+        )
+        .into());
+    };
+    for border in &borders {
+        let names: Vec<&str> = border
+            .zones
+            .iter()
+            .map(|zone| {
+                dataset
+                    .zones
+                    .get(zone)
+                    .map_or("an unknown zone", |zone| zone.name.as_str())
+            })
+            .collect();
+        println!("{}: shut between {}", border.name, names.join(" and "));
+    }
+    Ok(Some(Borders::new(
+        zones,
+        borders.iter().map(|border| border.zones).collect(),
+    )))
+}
+
+/// A locked door by name, as a wall, with what lets one through: its key, or a standing.
+type Door = (String, Wall, Option<Pass>);
 
 /// The locked doors on a map (`data/forever/doors.ron`).
 fn doors(path: &PathBuf, map: u16) -> Result<Vec<Door>, Box<dyn Error>> {
@@ -133,7 +199,8 @@ fn doors(path: &PathBuf, map: u16) -> Result<Vec<Door>, Box<dyn Error>> {
                 to: door.to,
                 z: door.z,
             };
-            (door.name, wall, door.key)
+            let pass = door.pass();
+            (door.name, wall, pass)
         })
         .collect())
 }
@@ -190,9 +257,11 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
         })
         .collect();
     let doors = doors(&args.doors, args.map_id)?;
+    let borders = borders(&args.borders, args.map_id, args.dataset.as_ref())?;
     let mut loader = Loader::new(&storage, &wdt, false, rules)
         .cached(&args.client)
-        .walled(doors.iter().map(|(_, wall, _)| *wall).collect());
+        .walled(doors.iter().map(|(_, wall, _)| *wall).collect())
+        .bordered(borders);
     // Time spent reading tiles and building their walk grids, apart from the graph's own.
     let loading = std::cell::Cell::new(std::time::Duration::ZERO);
     // Rebuilding an area reads the tiles round it too.
@@ -207,12 +276,12 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
         }
     });
     // Where each elevator's ends land on the walk grid, and each locked door's sides where a
-    // key opens it: a ride through for those holding the key.
+    // key opens it (or a standing lets one through): a ride through for those with it.
     let mut rides = rides(&args.elevators, args.map_id)?;
     rides.extend(
         doors
             .iter()
-            .filter_map(|(name, wall, key)| key.map(|key| wall.ride(name, key))),
+            .filter_map(|(name, wall, pass)| pass.map(|pass| wall.ride(name, pass))),
     );
     for ride in &rides {
         let ends: Vec<String> = ride
@@ -598,6 +667,26 @@ pub struct WayArgs {
     /// are gone through. Without, they stay shut.
     #[arg(long)]
     key: Vec<u32>,
+    /// A faction's standing held, as `faction=standing` (`576=Unfriendly` for Timbermaw
+    /// Hold): the tunnels it lets one through are gone through. Without, they stay shut.
+    #[arg(long, value_parser = parse_standing)]
+    standing: Vec<(u32, Standing)>,
+}
+
+/// `576=Unfriendly`: a faction's id and a standing's name.
+fn parse_standing(text: &str) -> Result<(u32, Standing), String> {
+    let (faction, standing) = text
+        .split_once('=')
+        .ok_or_else(|| format!("{text}: expected faction=standing"))?;
+    let faction = faction
+        .trim()
+        .parse()
+        .map_err(|error| format!("{faction}: {error}"))?;
+    let standing = Standing::ALL
+        .into_iter()
+        .find(|known| known.name().eq_ignore_ascii_case(standing.trim()))
+        .ok_or_else(|| format!("{standing}: not a standing"))?;
+    Ok((faction, standing))
 }
 
 /// The graph's way between two points: its length and turns, or where each end is in the
@@ -610,7 +699,13 @@ pub fn way(args: WayArgs) -> Result<(), Box<dyn Error>> {
     println!("from: {}", travel::walk_describe(&graph, from.0, from.1));
     println!("to: {}", travel::walk_describe(&graph, to.0, to.1));
     let limit = args.limit.unwrap_or((straight * 4.0).max(1000.0) + 500.0);
-    let opened = graph.opened(|item| args.key.contains(&item.0));
+    let opened = graph.opened(|pass| match pass {
+        Pass::Key(item) => args.key.contains(&item.0),
+        Pass::Standing(faction, needed) => args
+            .standing
+            .iter()
+            .any(|(held, standing)| *held == faction.0 && *standing >= needed),
+    });
     match travel::walk_way(&graph, from, to, limit, opened) {
         Some((walk, turns)) => {
             let riding = if walk.riding > 0.0 {

@@ -29,8 +29,8 @@ use std::rc::Rc;
 
 use model::Dataset;
 use model::Faction;
-use model::ItemId;
 use model::MapId;
+use model::Pass;
 use model::Position;
 use model::TaxiNodeId;
 use model::UiMapId;
@@ -152,10 +152,11 @@ pub struct Traveller {
     /// druid's Teleport: Moonglade.
     #[serde(default)]
     pub teleports: Vec<Teleport>,
-    /// Keys held: the locked doors they open are passed through (the Searing Gorge gate,
-    /// [`model::LockedDoor`]); the others stay shut.
+    /// What lets the traveller through walls in the graphs: keys held (the Searing Gorge
+    /// gate, [`model::LockedDoor`]) and standings everyone has (Timbermaw Hold's tunnels).
+    /// The others stay shut.
     #[serde(default)]
-    pub keys: Vec<ItemId>,
+    pub passes: Vec<Pass>,
 }
 
 /// A spell that goes straight to `to` from anywhere but its own zone.
@@ -339,7 +340,7 @@ pub struct Network {
     params: TravelParams,
     /// The dataset's navigation graphs, by map.
     graphs: Vec<Rc<NavGraph>>,
-    /// Per graph, the locked doors the traveller's keys open there ([`NavGraph::opened`]).
+    /// Per graph, the walls the traveller's passes open there ([`NavGraph::opened`]).
     opened: Vec<u32>,
     speed: f32,
     /// With a speed ramp: the distance covered by the end of each ramp step, from a standstill.
@@ -563,7 +564,7 @@ impl Network {
             opened: dataset
                 .navigation
                 .iter()
-                .map(|graph| graph.opened(|item| traveller.keys.contains(&item)))
+                .map(|graph| graph.opened(|pass| traveller.passes.contains(&pass)))
                 .collect(),
             speed,
             ramp,
@@ -768,7 +769,7 @@ impl Network {
     /// The graph for a run, and how far to search it: as far as it takes, however winding.
     /// Skull Rock's medallion, 62 yards off in a straight line, is 1706 round by the cave's
     /// mouth; a limit at 1500 drew the straight line.
-    /// With the locked doors the traveller's keys open there.
+    /// With the walls the traveller's passes open there.
     fn walk_graph(&self, from: &Position, to: &Position) -> Option<(&NavGraph, u32, f32)> {
         from.distance(to)?;
         let index = self.graphs.iter().position(|graph| graph.map == from.map)?;
@@ -1130,6 +1131,7 @@ impl Network {
 
 #[cfg(test)]
 mod tests {
+    use model::ItemId;
     use model::MapId;
 
     use super::*;
@@ -1141,7 +1143,7 @@ mod tests {
             flights,
             speed_ramp: false,
             teleports: Vec::new(),
-            keys: Vec::new(),
+            passes: Vec::new(),
         }
     }
 
@@ -1325,7 +1327,7 @@ mod tests {
             flights: FlightAccess::None,
             speed_ramp: false,
             teleports: Vec::new(),
-            keys: Vec::new(),
+            passes: Vec::new(),
         };
         // The Highport → Brookmere boat is Alliance-only; Horde must run back.
         let network = Network::new(&data, TravelParams::default(), &horde);
@@ -1515,7 +1517,7 @@ mod tests {
         let key = ItemId(5396);
         let mut graph = nav::tests::with_elevator()?;
         for link in &mut graph.links {
-            link.key = Some(key);
+            link.pass = Some(Pass::Key(key));
         }
         let mut data = model::fixture::thornvale();
         data.navigation.push(std::rc::Rc::new(graph));
@@ -1523,7 +1525,7 @@ mod tests {
             |south: f32, east: f32| Position::new(MapId(1), HALF_MAP - south, HALF_MAP - east);
         let (place, east) = (point(25.0, 25.0), point(25.0, 125.0));
         let holder = Traveller {
-            keys: vec![key],
+            passes: vec![Pass::Key(key)],
             ..traveller(FlightAccess::None)
         };
         let network = Network::new(&data, TravelParams::default(), &holder);
@@ -1537,11 +1539,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let doors: Vec<Option<ItemId>> = runs
+        let doors: Vec<Option<Pass>> = runs
             .windows(2)
-            .filter_map(|pair| network.ride(&pair[0], &pair[1]).map(|link| link.key))
+            .filter_map(|pair| network.ride(&pair[0], &pair[1]).map(|link| link.pass))
             .collect();
-        assert_eq!(doors, vec![Some(key)], "{:?}", route.legs);
+        assert_eq!(doors, vec![Some(Pass::Key(key))], "{:?}", route.legs);
         // Without the key there is no way through it: at most a straight line, marked.
         let shut = Network::new(
             &data,

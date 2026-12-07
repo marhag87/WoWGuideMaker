@@ -19,6 +19,8 @@
 //! shafts) are links: an edge between the floors a ride stops at, taking seconds rather than
 //! yards ([`NavLink`]). So are locked doors a key opens (the Searing Gorge gate): the doorway
 //! is walled off, and a link with the key joins its two sides, taken only by those holding it.
+//! Timbermaw Hold's tunnels are walled off the same way at each mouth, their links taken only
+//! by those standing high enough with the furbolgs ([`Pass::Standing`]).
 //!
 //! The graph is large, so it serializes as one binary block (base64 text in RON).
 
@@ -33,9 +35,11 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 
+use crate::ids::FactionId;
 use crate::ids::ItemId;
 use crate::ids::MapId;
 use crate::position::yards;
+use crate::reputation::Standing;
 
 /// Yards from the map's centre to its north-west corner (32 tiles of 533⅓ yards).
 pub const HALF_MAP: f32 = 32.0 * 1600.0 / 3.0;
@@ -70,9 +74,20 @@ pub struct NavLink {
     pub to: u32,
     /// Waiting for it and riding it; unlocking and opening a door.
     pub seconds: f32,
-    /// A locked door's: the item that opens it. Ways take the link only with it
+    /// A locked door's key, or the standing a way needs: ways take the link only with it
     /// ([`NavGraph::passes`]).
-    pub key: Option<ItemId>,
+    pub pass: Option<Pass>,
+}
+
+/// What lets one through a wall in the graph ([`NavLink::pass`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Pass {
+    /// A locked door's key: the Key to Searing Gorge. Whoever holds it opens the door for the
+    /// group.
+    Key(ItemId),
+    /// A standing with a faction, at least: Timbermaw Hold's furbolgs let those Unfriendly and
+    /// above through their tunnels. Everyone in the group needs it.
+    Standing(FactionId, Standing),
 }
 
 /// Yards a second of riding costs when choosing ways: running speed.
@@ -404,38 +419,49 @@ impl NavGraph {
         &self.links[start..end]
     }
 
-    /// The keys its locked doors open with, each once, in order: the bits of
+    /// What its walls let through with, each once, in order: the bits of
     /// [`NavGraph::opened`].
-    pub fn door_keys(&self) -> Vec<ItemId> {
-        let mut keys: Vec<ItemId> = self.links.iter().filter_map(|link| link.key).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        keys
+    pub fn door_passes(&self) -> Vec<Pass> {
+        let mut passes: Vec<Pass> = self.links.iter().filter_map(|link| link.pass).collect();
+        passes.sort_unstable();
+        passes.dedup();
+        passes
     }
 
-    /// Which of its doors `held` keys open: a bit per key of [`NavGraph::door_keys`] (the
-    /// first 32), for [`NavGraph::passes`]. 0 with none, as for a graph without doors.
-    pub fn opened(&self, held: impl Fn(ItemId) -> bool) -> u32 {
-        self.door_keys()
+    /// The keys its locked doors open with, each once, in order.
+    pub fn door_keys(&self) -> Vec<ItemId> {
+        self.door_passes()
+            .into_iter()
+            .filter_map(|pass| match pass {
+                Pass::Key(key) => Some(key),
+                Pass::Standing(..) => None,
+            })
+            .collect()
+    }
+
+    /// Which of its walls `held` lets through: a bit per pass of [`NavGraph::door_passes`]
+    /// (the first 32), for [`NavGraph::passes`]. 0 with none, as for a graph without doors.
+    pub fn opened(&self, held: impl Fn(Pass) -> bool) -> u32 {
+        self.door_passes()
             .into_iter()
             .take(32)
             .enumerate()
-            .filter(|(_, key)| held(*key))
+            .filter(|(_, pass)| held(*pass))
             .fold(0, |bits, (index, _)| bits | (1 << index))
     }
 
-    /// Whether a way may take a link with the doors `opened` ([`NavGraph::opened`]): every
-    /// ride, and a locked door only with its key.
+    /// Whether a way may take a link with the walls `opened` ([`NavGraph::opened`]): every
+    /// ride, and a wall only with what lets one through.
     pub fn passes(&self, link: &NavLink, opened: u32) -> bool {
-        let Some(key) = link.key else {
+        let Some(pass) = link.pass else {
             return true;
         };
         opened != 0
             && self
-                .door_keys()
+                .door_passes()
                 .iter()
                 .take(32)
-                .position(|found| *found == key)
+                .position(|found| *found == pass)
                 .is_some_and(|index| opened & (1 << index) != 0)
     }
 
@@ -955,14 +981,31 @@ impl NavGraph {
                 }
             }
         }
-        // Links: how many, then each one's nodes, tenths of seconds and key (the item's id
-        // plus one, 0 for none; its edge is with the others).
+        // Links: how many, then each one's nodes, tenths of seconds and pass: 0 for none, 1
+        // and the item's id for a key, 2, the faction's id and the standing's place in
+        // [`Standing::ALL`] for a standing (its edge is with the others).
         out.var(self.links.len() as u64);
         for link in &self.links {
             out.var(u64::from(link.from));
             out.var(u64::from(link.to));
             out.var((link.seconds * 10.0).round() as u64);
-            out.var(link.key.map_or(0, |key| u64::from(key.0) + 1));
+            match link.pass {
+                None => out.var(0),
+                Some(Pass::Key(key)) => {
+                    out.var(1);
+                    out.var(u64::from(key.0));
+                }
+                Some(Pass::Standing(faction, standing)) => {
+                    out.var(2);
+                    out.var(u64::from(faction.0));
+                    out.var(
+                        Standing::ALL
+                            .iter()
+                            .position(|s| *s == standing)
+                            .unwrap_or(0) as u64,
+                    );
+                }
+            }
         }
         out.0
     }
@@ -1136,6 +1179,7 @@ impl NavGraph {
         let opens = version >= 6;
         let links = version >= 7;
         let keys = version >= 8;
+        let passes = version >= 9;
         let bad = |what: &str| NavGraphError(what.into());
         let map = MapId(u16::try_from(reader.u32()?).map_err(|_| bad("map id too large"))?);
         let cluster_size = reader.f32()?;
@@ -1318,10 +1362,29 @@ impl NavGraph {
                 let from = u32::try_from(reader.var()?).map_err(|_| bad("bad link"))?;
                 let to = u32::try_from(reader.var()?).map_err(|_| bad("bad link"))?;
                 let seconds = reader.var()? as f32 / 10.0;
-                let key = if keys {
+                let pass = if passes {
                     match reader.var()? {
                         0 => None,
-                        id => Some(ItemId(u32::try_from(id - 1).map_err(|_| bad("bad key"))?)),
+                        1 => Some(Pass::Key(ItemId(
+                            u32::try_from(reader.var()?).map_err(|_| bad("bad key"))?,
+                        ))),
+                        2 => {
+                            let faction =
+                                u32::try_from(reader.var()?).map_err(|_| bad("bad faction"))?;
+                            let standing = usize::try_from(reader.var()?)
+                                .ok()
+                                .and_then(|index| Standing::ALL.get(index))
+                                .ok_or_else(|| bad("bad standing"))?;
+                            Some(Pass::Standing(FactionId(faction), *standing))
+                        }
+                        _ => return Err(bad("bad pass")),
+                    }
+                } else if keys {
+                    match reader.var()? {
+                        0 => None,
+                        id => Some(Pass::Key(ItemId(
+                            u32::try_from(id - 1).map_err(|_| bad("bad key"))?,
+                        ))),
                     }
                 } else {
                     None
@@ -1333,7 +1396,7 @@ impl NavGraph {
                     from,
                     to,
                     seconds,
-                    key,
+                    pass,
                 });
             }
         }
@@ -1345,6 +1408,9 @@ impl NavGraph {
         let mut reader = Reader { data, at: 0 };
         let magic = reader.take(MAGIC.len())?;
         if magic == MAGIC {
+            return Self::decode_compact(reader, 9);
+        }
+        if magic == MAGIC_V8 {
             return Self::decode_compact(reader, 8);
         }
         if magic == MAGIC_V7 {
@@ -1490,10 +1556,11 @@ impl NavGraph {
     }
 }
 
-const MAGIC: &[u8] = b"WGMNAV8\0";
+const MAGIC: &[u8] = b"WGMNAV9\0";
 /// Graphs without doors' keys, before them without links, before them without open clusters,
 /// before them without cut-off spots, before them without anchors, and before them with
 /// full-size numbers (and, before them, without shapes): still read.
+const MAGIC_V8: &[u8] = b"WGMNAV8\0";
 const MAGIC_V7: &[u8] = b"WGMNAV7\0";
 const MAGIC_V6: &[u8] = b"WGMNAV6\0";
 const MAGIC_V5: &[u8] = b"WGMNAV5\0";
@@ -1710,9 +1777,12 @@ pub(crate) mod tests {
     use super::NavLink;
     use super::NavNode;
     use super::NavSample;
+    use super::Pass;
     use super::base64;
+    use crate::ids::FactionId;
     use crate::ids::ItemId;
     use crate::ids::MapId;
+    use crate::reputation::Standing;
 
     /// Two clusters side by side (columns 0 and 1 of row 0), one portal each, joined both
     /// ways; 2 × 2 samples per cluster.
@@ -1847,7 +1917,7 @@ pub(crate) mod tests {
             from: 0,
             to: 1,
             seconds: 20.0,
-            key: None,
+            pass: None,
         };
         graph.edges[0] = link.edge();
         graph.links = vec![link];
@@ -1869,6 +1939,10 @@ pub(crate) mod tests {
         seven[..8].copy_from_slice(b"WGMNAV7\0");
         seven.truncate(seven.len() - 1);
         assert_eq!(NavGraph::decode(&seven)?.links, graph.links);
+        // Nor version 8's here: a 0 for none, as now.
+        let mut eight = bytes.clone();
+        eight[..8].copy_from_slice(b"WGMNAV8\0");
+        assert_eq!(NavGraph::decode(&eight)?.links, graph.links);
         Ok(())
     }
 
@@ -1880,14 +1954,15 @@ pub(crate) mod tests {
             from: 0,
             to: 1,
             seconds: 3.0,
-            key: Some(key),
+            pass: Some(Pass::Key(key)),
         };
         graph.edges[0] = door.edge();
         graph.links = vec![door];
-        let back = NavGraph::decode(&graph.encode())?;
+        let bytes = graph.encode();
+        let back = NavGraph::decode(&bytes)?;
         assert_eq!(back.links, graph.links);
         assert_eq!(back.door_keys(), vec![key]);
-        let opened = back.opened(|item| item == key);
+        let opened = back.opened(|pass| pass == Pass::Key(key));
         assert_eq!(opened, 1);
         assert_eq!(back.opened(|_| false), 0);
         assert!(back.passes(&door, opened));
@@ -1895,8 +1970,47 @@ pub(crate) mod tests {
         assert!(!back.locked(0, &back.edges[0], opened));
         assert!(back.locked(0, &back.edges[0], 0));
         // Rides need no key.
-        let ride = NavLink { key: None, ..door };
+        let ride = NavLink { pass: None, ..door };
         assert!(back.passes(&ride, 0));
+        // Version 8 wrote the key's id plus one (5397: 0x95 0x2a), where now a 1 and the id
+        // (5396: 0x94 0x2a) follow.
+        assert_eq!(bytes[bytes.len() - 3..], [1, 0x94, 0x2a]);
+        let mut eight = bytes[..bytes.len() - 3].to_vec();
+        eight.extend([0x95, 0x2a]);
+        eight[..8].copy_from_slice(b"WGMNAV8\0");
+        assert_eq!(NavGraph::decode(&eight)?.links, graph.links);
+        Ok(())
+    }
+
+    #[test]
+    fn a_tunnel_lets_through_those_standing_high_enough() -> TestResult {
+        let mut graph = two_clusters();
+        let timbermaw = Pass::Standing(FactionId(576), Standing::Unfriendly);
+        let key = Pass::Key(ItemId(5396));
+        let mouth = NavLink {
+            from: 0,
+            to: 1,
+            seconds: 3.0,
+            pass: Some(timbermaw),
+        };
+        let door = NavLink {
+            from: 1,
+            to: 0,
+            seconds: 3.0,
+            pass: Some(key),
+        };
+        graph.edges[0] = mouth.edge();
+        graph.links = vec![mouth, door];
+        let back = NavGraph::decode(&graph.encode())?;
+        assert_eq!(back.links, graph.links);
+        // Keys first, then standings.
+        assert_eq!(back.door_passes(), vec![key, timbermaw]);
+        assert_eq!(back.door_keys(), vec![ItemId(5396)]);
+        let opened = back.opened(|pass| pass == timbermaw);
+        assert_eq!(opened, 2);
+        assert!(back.passes(&mouth, opened));
+        assert!(!back.passes(&door, opened));
+        assert!(back.locked(0, &back.edges[0], 0));
         Ok(())
     }
 

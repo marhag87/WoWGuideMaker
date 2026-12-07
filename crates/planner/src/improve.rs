@@ -648,14 +648,18 @@ fn is_errand(step: &Step) -> bool {
 }
 
 /// Drop the steps that moves have left with nothing to do: grinds (`Step::Grind`) once
-/// everyone is at their level, and the way back from an errand alone (`Step::Alone` with a
-/// `GoTo` where the group is) once nobody is away: a hearth moved in before it brought the
-/// character back. `before` holds the states before each step.
-pub(crate) fn drop_idle_steps(steps: &mut Vec<Step>, before: &[State]) {
+/// everyone is at their level, kills for a standing (`Step::Earn`) once everyone has it, and
+/// the way back from an errand alone (`Step::Alone` with a `GoTo` where the group is) once
+/// nobody is away: a hearth moved in before it brought the character back. `before` holds the
+/// states before each step.
+pub(crate) fn drop_idle_steps(simulator: &Simulator<'_>, steps: &mut Vec<Step>, before: &[State]) {
     let mut index = 0;
     steps.retain(|step| {
         let idle = match (step, before.get(index)) {
             (Step::Grind(_, level), Some(state)) => group::lowest_level(state) >= *level,
+            (Step::Earn(_, faction), Some(state)) => {
+                simulator.short_of_gate(state, *faction).is_none()
+            }
             (Step::Alone(_, inner), Some(state)) => match **inner {
                 Step::GoTo(to) => {
                     state.away.is_none()

@@ -79,6 +79,8 @@ pub enum Issue {
     UnknownTravelSpellZone { name: String, zone: UiMapId },
     #[error("{dungeon} has no entrance")]
     NoEntrance { dungeon: DungeonId },
+    #[error("reputation with {name} counts kills of unknown {npc}")]
+    UnknownReputationNpc { name: String, npc: NpcId },
 }
 
 impl Issue {
@@ -101,6 +103,7 @@ impl Issue {
             Issue::UnknownEnclosureZone { .. } => "unknown enclosure zone",
             Issue::UnknownTravelSpellZone { .. } => "unknown travel spell zone",
             Issue::NoEntrance { .. } => "no entrance",
+            Issue::UnknownReputationNpc { .. } => "unknown reputation npc",
         }
     }
 }
@@ -192,6 +195,16 @@ impl Dataset {
         }
         for dungeon in self.dungeons.values() {
             self.validate_dungeon(dungeon, &mut issues);
+        }
+        for reputation in &self.reputations {
+            for npc in &reputation.killed {
+                if self.npc(*npc).is_none() {
+                    issues.push(Issue::UnknownReputationNpc {
+                        name: reputation.name.clone(),
+                        npc: *npc,
+                    });
+                }
+            }
         }
         issues.extend(self.prerequisite_cycles());
         issues

@@ -8,6 +8,7 @@ use model::Dataset;
 use model::DropChance;
 use model::DungeonId;
 use model::Endpoint;
+use model::FactionId;
 use model::ItemId;
 use model::ItemSource;
 use model::MapId;
@@ -15,9 +16,12 @@ use model::NAMED_SPAWNS;
 use model::NpcId;
 use model::ObjectId;
 use model::Objective;
+use model::Pass;
 use model::Position;
 use model::QuestId;
+use model::Reputation;
 use model::Source;
+use model::Standing;
 
 /// Spawns within this many yards of a cluster's center belong to it.
 pub const CLUSTER_RADIUS: f32 = 200.0;
@@ -122,6 +126,10 @@ pub struct World<'a> {
     sure_starters: BTreeMap<NpcId, Vec<ItemId>>,
     /// See [`World::door_keys`].
     door_keys: BTreeSet<ItemId>,
+    /// See [`World::door_passes`].
+    door_passes: BTreeSet<Pass>,
+    /// What a kill of each mob gives, by faction ([`model::Reputation::killed`]).
+    kill_reputation: BTreeMap<NpcId, Vec<(FactionId, f32)>>,
 }
 
 impl<'a> World<'a> {
@@ -327,7 +335,56 @@ impl<'a> World<'a> {
                 .iter()
                 .flat_map(|graph| graph.door_keys())
                 .collect(),
+            door_passes: data
+                .navigation
+                .iter()
+                .flat_map(|graph| graph.door_passes())
+                .collect(),
+            kill_reputation: {
+                let mut kills: BTreeMap<NpcId, Vec<(FactionId, f32)>> = BTreeMap::new();
+                for reputation in &data.reputations {
+                    for npc in &reputation.killed {
+                        kills
+                            .entry(*npc)
+                            .or_default()
+                            .push((reputation.faction, reputation.kill.value as f32));
+                    }
+                }
+                kills
+            },
         }
+    }
+
+    /// What lets one through walls on the navigation graphs: keys (the Key to Searing Gorge,
+    /// whoever holds it opening the gate for the group) and standings (Timbermaw Hold's
+    /// tunnels, which everyone in the group needs).
+    pub fn door_passes(&self) -> &BTreeSet<Pass> {
+        &self.door_passes
+    }
+
+    /// The faction, when its standing opens a way ([`model::Reputation`]).
+    pub fn reputation(&self, faction: FactionId) -> Option<&Reputation> {
+        self.data
+            .reputations
+            .iter()
+            .find(|reputation| reputation.faction == faction)
+    }
+
+    /// The standing that lets one through the faction's walls: the lowest any of them needs
+    /// (Unfriendly, for Timbermaw Hold's tunnels).
+    pub fn gate(&self, faction: FactionId) -> Option<Standing> {
+        self.door_passes
+            .iter()
+            .filter_map(|pass| match pass {
+                Pass::Standing(of, standing) if *of == faction => Some(*standing),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// What one kill of `npc` gives, by faction: Felwood's Deadwood furbolgs, Timbermaw Hold.
+    pub fn kill_reputation(&self, npc: NpcId) -> &[(FactionId, f32)] {
+        self.kill_reputation.get(&npc).map_or(&[], Vec::as_slice)
     }
 
     /// The keys that open locked doors on the navigation graphs (the Key to Searing Gorge): a

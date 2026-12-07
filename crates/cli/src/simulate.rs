@@ -142,6 +142,17 @@ pub fn describe(dataset: &Dataset, step: &Step) -> String {
                 .npc(*npc)
                 .map_or(npc.to_string(), |npc| npc.name.clone())
         ),
+        Step::Earn(npc, faction) => format!(
+            "kill {} for reputation with {}",
+            dataset
+                .npc(*npc)
+                .map_or(npc.to_string(), |npc| npc.name.clone()),
+            dataset
+                .reputations
+                .iter()
+                .find(|reputation| reputation.faction == *faction)
+                .map_or(faction.to_string(), |reputation| reputation.name.clone())
+        ),
         Step::Fetch(item) => format!(
             "get {}",
             dataset

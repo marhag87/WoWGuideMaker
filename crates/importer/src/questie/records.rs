@@ -72,7 +72,8 @@ pub struct Objectives {
     pub creatures: Vec<ObjectiveTarget>,
     pub objects: Vec<ObjectiveTarget>,
     pub items: Vec<ObjectiveTarget>,
-    pub reputation: Vec<(u32, i64)>,
+    /// A standing to reach: faction (`Faction.dbc` id) and value, in the game's points.
+    pub reputation: Vec<(u32, i32)>,
     pub kill_credit: Vec<KillCredit>,
     pub spells: Vec<ObjectiveTarget>,
 }
@@ -129,6 +130,10 @@ pub struct QuestieQuest {
     pub required_max_level: Option<u8>,
     /// Reputation given: faction (`Faction.dbc` id) and amount.
     pub reputation_reward: Vec<(u32, i32)>,
+    /// The standing needed to take the quest, at least (`requiredMinRep`, slot 19) and at most
+    /// (`requiredMaxRep`, slot 20): faction and value, in the game's points.
+    pub required_min_rep: Option<(u32, i32)>,
+    pub required_max_rep: Option<(u32, i32)>,
 }
 
 impl QuestieQuest {
@@ -324,6 +329,27 @@ fn targets(group: Option<&Value>) -> Vec<ObjectiveTarget> {
         .collect()
 }
 
+/// A `{faction, value}` pair.
+fn standing(value: &Value) -> Option<(u32, i32)> {
+    Some((
+        u32::try_from(lua::int(lua::get(value, 1)?)?).ok()?,
+        i32::try_from(lua::int(lua::get(value, 2)?)?).ok()?,
+    ))
+}
+
+/// A reputation objective: QuestieDB has one `{faction, value}` pair (Magram Alliance's
+/// `{93, 3000}`); a list of them reads too.
+fn standings(value: &Value) -> Vec<(u32, i32)> {
+    if let Some(one) = standing(value) {
+        return vec![one];
+    }
+    lua::array(value)
+        .into_iter()
+        .flatten()
+        .filter_map(standing)
+        .collect()
+}
+
 fn objectives(value: Option<&Value>) -> Objectives {
     let Some(value) = value else {
         return Objectives::default();
@@ -333,18 +359,7 @@ fn objectives(value: Option<&Value>) -> Objectives {
         creatures: targets(group(1)),
         objects: targets(group(2)),
         items: targets(group(3)),
-        reputation: group(4)
-            .map(lua::array)
-            .unwrap_or_default()
-            .into_iter()
-            .flatten()
-            .filter_map(|pair| {
-                Some((
-                    u32::try_from(lua::int(lua::get(pair, 1)?)?).ok()?,
-                    lua::int(lua::get(pair, 2)?)?,
-                ))
-            })
-            .collect(),
+        reputation: group(4).map(standings).unwrap_or_default(),
         kill_credit: group(5)
             .map(lua::array)
             .unwrap_or_default()
@@ -409,6 +424,8 @@ fn quest(row: &RawRow) -> QuestieQuest {
         breadcrumb_for: optional_id(row, 27),
         breadcrumbs: ids(row, 28),
         required_max_level: Some(small(row, 32)).filter(|&level| level != 0),
+        required_min_rep: row.field(19).and_then(standing),
+        required_max_rep: row.field(20).and_then(standing),
         reputation_reward: row
             .field(26)
             .map(lua::array)
@@ -508,6 +525,28 @@ mod tests {
         assert_eq!(quest.objectives.items[0].id, 750);
         assert!(quest.objectives.creatures.is_empty());
         assert_eq!(quest.pre_quest_single, vec![783]);
+    }
+
+    #[test]
+    fn decodes_standings() {
+        // Magram Alliance (1367): a reputation objective, `{[4]={93, 3000}}`.
+        let pair = |faction, value| Value::Array(vec![int_value(faction), int_value(value)]);
+        let mut fields = BTreeMap::new();
+        fields.insert(1, bytes("Magram Alliance"));
+        fields.insert(10, Value::Map(vec![(int_value(4), pair(93, 3000))]));
+        let magram = quest(&RawRow { id: 1367, fields });
+        assert_eq!(magram.objectives.reputation, vec![(93, 3000)]);
+        assert!(!magram.objectives.is_empty());
+        assert_eq!(magram.required_min_rep, None);
+        // Broken Tears (1369): Friendly with the Magram to take it. A quest for those below
+        // Neutral (9259's shape).
+        let mut fields = BTreeMap::new();
+        fields.insert(19, pair(93, 3000));
+        fields.insert(20, pair(21, -6000));
+        let tears = quest(&RawRow { id: 1369, fields });
+        assert_eq!(tears.required_min_rep, Some((93, 3000)));
+        assert_eq!(tears.required_max_rep, Some((21, -6000)));
+        assert!(tears.objectives.reputation.is_empty());
     }
 
     #[test]

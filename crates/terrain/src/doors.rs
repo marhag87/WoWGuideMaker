@@ -4,10 +4,11 @@
 //! Searing Gorge, yet routes walked through it (a tester: "Step 125 takes you through a locked
 //! door. You need a key to unlock it"). A [`Wall`] across the doorway shuts the cells under
 //! it ([`TileGrid::shut`]), and a ride across it ([`Wall::ride`]) lets those with the key
-//! through. The doors are hand-made, in `data/forever/doors.ron` (see `docs/pathfinding.md`,
-//! "Locked doors").
+//! through. Timbermaw Hold's tunnels are walled off the same way at each mouth, their rides
+//! taken only by those standing Unfriendly or better with the furbolgs. The doors are
+//! hand-made, in `data/forever/doors.ron` (see `docs/pathfinding.md`, "Locked doors").
 
-use model::ItemId;
+use model::Pass;
 
 use crate::grid::CELL_SIZE;
 use crate::grid::CELLS_PER_TILE;
@@ -93,14 +94,14 @@ impl Wall {
         ]
     }
 
-    /// The ride through the door for those holding its key: from one side of the wall to the
-    /// other ([`Wall::sides`]), in [`DOOR_SECONDS`].
-    pub fn ride(&self, name: &str, key: ItemId) -> Ride {
+    /// The ride through the door for those holding its key (or standing high enough): from
+    /// one side of the wall to the other ([`Wall::sides`]), in [`DOOR_SECONDS`].
+    pub fn ride(&self, name: &str, pass: Pass) -> Ride {
         Ride {
             name: name.to_owned(),
             ends: self.sides(),
             seconds: DOOR_SECONDS,
-            key: Some(key),
+            pass: Some(pass),
         }
     }
 
@@ -121,6 +122,7 @@ impl Wall {
 #[cfg(test)]
 mod tests {
     use model::ItemId;
+    use model::Pass;
     use testresult::TestResult;
 
     use super::Wall;
@@ -210,7 +212,7 @@ mod tests {
             z: 10.0,
         };
         let key = ItemId(5396);
-        let ride = wall.ride("gate", key);
+        let ride = wall.ride("gate", Pass::Key(key));
         let mut grids = Grids::new(|id| {
             (id == TILE).then(|| {
                 let mut grid = TileGrid::from_fn(id, cell);
@@ -232,7 +234,12 @@ mod tests {
         );
         // A link each way, with the key, between the doorway's two sides.
         assert_eq!(graph.links.len(), 2, "{:?}", graph.links);
-        assert!(graph.links.iter().all(|link| link.key == Some(key)));
+        assert!(
+            graph
+                .links
+                .iter()
+                .all(|link| link.pass == Some(Pass::Key(key)))
+        );
         let west = TILE.west();
         let column = |node: u32| (west - graph.nodes[node as usize].y) / crate::grid::CELL_SIZE;
         let (a, b) = (column(graph.links[0].from), column(graph.links[0].to));

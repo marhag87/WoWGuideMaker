@@ -195,10 +195,51 @@ li.step {
 }
 
 .place {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   color: var(--muted);
   font-size: 0.9rem;
+}
+
+/* A step's tags (export::Tag), after its place: a dungeon's name with a diamond, a class's
+   with a ring in its colour, as their marks on the map. */
+.tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--muted) 55%, var(--line));
+  border-radius: 999px;
+  background: var(--level);
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+}
+
+.tag-diamond path {
+  fill: var(--muted);
+}
+
+.tag.class {
+  border-color: color-mix(in srgb, var(--class) 55%, var(--line));
+  background: color-mix(in srgb, var(--class) 10%, var(--panel));
+}
+
+.tag-ring {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--class) 80%, var(--text));
+}
+
+/* In a sentence: the bar over the map, a quest found in the steps. */
+.now-label .tag,
+.match-name .tag {
+  margin-left: 8px;
+  vertical-align: 1px;
 }
 
 .notes {
@@ -239,6 +280,7 @@ button.skip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  margin-left: auto;
 }
 
 button.skip:hover:not(:disabled) {
@@ -390,6 +432,21 @@ li.step.selected {
 .mark.service { fill: var(--service); }
 .mark.other { fill: var(--muted); }
 
+/* A dungeon quest's mark: a diamond (a path round 0, 0, moved there by its group), as large
+   on screen as the circles. */
+.mark.dungeon {
+  transform: scale(var(--unit));
+}
+
+/* A class quest's: a ring round it in the class's colour, one more out for each other class. */
+.class-ring {
+  r: calc(var(--unit) * (7.5px + var(--ring) * 3px));
+  fill: none;
+  stroke: var(--class);
+  stroke-width: 2.5;
+  vector-effect: non-scaling-stroke;
+}
+
 .start {
   fill: var(--text);
 }
@@ -408,6 +465,15 @@ li.step.selected {
   r: calc(var(--unit) * 8px);
   stroke: var(--text);
   stroke-width: 2;
+}
+
+.step.focus .mark.dungeon {
+  transform: scale(calc(var(--unit) * 1.75));
+}
+
+.step.focus .class-ring {
+  r: calc(var(--unit) * (12px + var(--ring) * 3.5px));
+  stroke-width: 3;
 }
 
 .step .number {
@@ -453,6 +519,25 @@ li.step.selected {
 .legend .dot.complete { background: var(--complete); }
 .legend .dot.turnin { background: var(--turnin); }
 .legend .dot.service { background: var(--service); }
+
+.legend .key-diamond {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin: 0 -4px 0 2px;
+  background: var(--muted);
+  transform: rotate(45deg);
+}
+
+.legend .key-ring {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin: 0 -3px 0 4px;
+  border-radius: 50%;
+  background: var(--muted);
+  box-shadow: 0 0 0 1.5px var(--panel), 0 0 0 3.5px var(--class);
+}
 
 .warning {
   color: var(--accent);

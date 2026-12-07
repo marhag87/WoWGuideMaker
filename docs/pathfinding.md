@@ -380,8 +380,9 @@ play.
    - **In the dataset:** `Dataset::navigation`, one graph per map behind an `Rc` (the
      networks share it and its cache), serialized as one binary block (base64 in RON).
      `wgm terrain attach --dataset ... --navigation out/kalimdor.nav` adds it.
-   - **The binary format** (now `WGMNAV8`, whose links carry a locked door's key; `WGMNAV1`
-     to `WGMNAV7` still read, and `wgm terrain recode` rewrites an old file without building
+   - **The binary format** (now `WGMNAV9`, whose links carry what lets one through a wall: a
+     locked door's key or a faction's standing; `WGMNAV1` to `WGMNAV8` still read, a
+     `WGMNAV8` link's key as a key, and `wgm terrain recode` rewrites an old file without building
      it again). Clusters come first, so an
      edge names its target by its place in the cluster's portals (one byte, mostly); edge
      lengths are quarter yards and costs the quarter yards above the length, as LEB128
@@ -785,6 +786,43 @@ onto the network.
   Mage 1-16 within 1.5 minutes; Tauren Hunter 1-10 2:58:04 → 2:51:12, the same as before for
   its first 11 steps and then another order of quests.
 
+## Timbermaw Hold's tunnels and closed borders (2026-12-07)
+
+The player: "A non-druid should not be told to run into moonglade before getting some
+Timermaw rep so they are no longer hostile with mobs in the tunnels". The furbolgs in the
+tunnels between Felwood, Moonglade and Winterspring attack anyone below Unfriendly with
+Timbermaw Hold. The player picked the whole tunnel, not only the Moonglade branch: Moonglade
+and Winterspring by land both wait for the standing.
+
+- **Walls at the three mouths**, on the locked doors' mechanism (`data/forever/doors.ron`):
+  across the Felwood mouth (x 6955, floor 611.5), the Moonglade branch (x 7350, floor 535.6)
+  and the Winterspring branch (a diagonal through 6985, -2222, floor 584), each with a ride
+  taken only by those standing Unfriendly or better (`standing`, `Pass::Standing`). The
+  whole group needs the standing, unlike a key (docs/simulation.md,
+  "Standings"). `terrain way --standing 576=Unfriendly` goes through.
+- **The hills round them.** With the mouths walled, the graph still went round: up a 35°
+  ramp west of the Felwood mouth, over hills of about 26° at 580 to 680 yards, and down into
+  Moonglade (Nafien to Keeper Remulos, 1,377 yards; then 1,559 by another climb further west
+  once the ramp was walled) and into Winterspring past its mouth (Nafien to Salfa, 796). The
+  game's guides know only the tunnels, and the player picked shutting the hills ("Shut them").
+  Walling each climb wouldn't do: the hills are wide and gentle.
+- **Closed borders** (`terrain::borders::Borders`, `data/forever/borders.ron`,
+  docs/data-sources.md#closed-borders): pairs of zones no one walks between, here Felwood,
+  Moonglade and Winterspring with each other. Each cell's zone is its terrain chunk's, as the
+  import keeps it from the client's areas (`ZoneChunks`), so `terrain graph` needs `--dataset`
+  where a border is shut. Every cell with a neighbour (diagonals too) in the other zone of a
+  closed pair is shut on the ground and over it (`TileGrid::shut` from its lowest surface not
+  under the terrain), so no step crosses; floors under the terrain, the tunnels', stay open.
+  Like the doors, only the graph's build shuts them (`Loader::bordered`); the grid cache keeps
+  the client's own grids.
+
+Over the graph rebuilt for 33_15 to 38_20 (59 s): from Nafien, with no limit on the search,
+no way to Keeper Remulos, Salfa or Everlook without the standing; with it, 1,240 yards and 6
+seconds riding to Remulos, 516 to Salfa and 2,783 to Everlook, as before the borders. The
+reach check opens the standings (anyone can earn one): Moonglade and Winterspring are
+reached through the tunnels. Whether a fresh character starts Hostile 2500/3000 and whether
+Unfriendly is enough in Forever **(verify in game)**.
+
 ## Locked doors (2026-12-06)
 
 A tester: "Step 125 takes you through a locked door. You need a key to unlock it". The walk
@@ -807,11 +845,11 @@ No rule on the map data can tell a locked door, so the doors are data,
 - **A way through with the key.** A door that names its key (`key`) gets a ride across its
   wall (`Wall::ride`): from 4 yards out on one side of its middle to 4 yards out on the
   other, 3 seconds to unlock it and go through, a link each way like an elevator's
-  (`NavLink::key`, graph format `WGMNAV8`). Searches take it only with the key
-  (`NavGraph::opened`: a bit per key, which the ways cache is keyed by too); the landmarks,
+  (`NavLink::pass`, `Pass::Key`, graph format `WGMNAV9`). Searches take it only with the key
+  (`NavGraph::opened`: a bit per pass, which the ways cache is keyed by too); the landmarks,
   worked out with every link, still never bound a way above its cost, as fewer edges only
   make ways cost more. Without the key the door stays shut, and the reach checks
-  (`walk_reach`) never count on one. Whether the gate opens from the Searing Gorge side
+  (`walk_reach`, given only the standings) never count on one. Whether the gate opens from the Searing Gorge side
   without the key isn't known **(verify)**: it's shut both ways.
 - **Who holds it** (docs/simulation.md, "Door keys"): a character with it in the bags or
   keyring (the snapshot), or from handing in At Last!, whose reward the import records; the

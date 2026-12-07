@@ -10,6 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use terrain::adt::Tile;
+use terrain::borders::Borders;
 use terrain::casc::Storage;
 use terrain::coords::TileId;
 use terrain::doors::Wall;
@@ -55,6 +56,8 @@ pub(crate) struct Loader<'a> {
     cache: Option<PathBuf>,
     /// Locked doors to wall off in every grid handed out ([`Loader::walled`]).
     walls: Vec<Wall>,
+    /// Land borders to shut in every grid handed out ([`Loader::bordered`]).
+    borders: Option<Borders>,
 }
 
 impl<'a> Loader<'a> {
@@ -72,6 +75,7 @@ impl<'a> Loader<'a> {
             meshes: HashMap::new(),
             cache: None,
             walls: Vec::new(),
+            borders: None,
         }
     }
 
@@ -79,6 +83,13 @@ impl<'a> Loader<'a> {
     /// it keeps on disk are the client's own, without them.
     pub(crate) fn walled(mut self, walls: Vec<Wall>) -> Self {
         self.walls = walls;
+        self
+    }
+
+    /// Shuts these land borders ([`terrain::borders`]) in the grids it hands out, as
+    /// [`Loader::walled`] does the doors.
+    pub(crate) fn bordered(mut self, borders: Option<Borders>) -> Self {
+        self.borders = borders;
         self
     }
 
@@ -128,12 +139,15 @@ impl<'a> Loader<'a> {
         Ok(dir)
     }
 
-    /// A tile's walk grid, read from the client, with the locked doors walled off; `None`
-    /// (with a warning) when it can't be.
+    /// A tile's walk grid, read from the client, with the locked doors walled off and the
+    /// closed borders shut; `None` (with a warning) when it can't be.
     pub(crate) fn grid(&mut self, id: TileId) -> Option<TileGrid> {
         let mut grid = self.client_grid(id)?;
         for wall in &self.walls {
             wall.shut(&mut grid);
+        }
+        if let Some(borders) = &self.borders {
+            borders.shut(&mut grid);
         }
         Some(grid)
     }

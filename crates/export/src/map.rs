@@ -14,6 +14,7 @@ use sim::Step;
 use sim::WorkArea;
 
 use crate::Guide;
+use crate::Tag;
 
 /// The route as lines and areas, step by step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,6 +45,10 @@ pub struct MapStep {
     /// The characters the step is for, as in [`crate::Row::members`].
     #[serde(default)]
     pub members: Vec<usize>,
+    /// As in [`crate::Row::tags`]: a dungeon quest's mark is a diamond, a class quest's has a
+    /// ring in the class's colour.
+    #[serde(default)]
+    pub tags: Vec<Tag>,
 }
 
 /// What a step is, for its marker.
@@ -90,6 +95,7 @@ impl Guide<'_> {
     pub fn map(&self) -> GuideMap {
         let mut from = self.settings.start;
         let mut steps = Vec::with_capacity(self.reports.len());
+        let dungeon_quests = self.dungeon_quests();
         for (index, report) in self.reports.iter().enumerate() {
             let mut path = Vec::new();
             let mut leg = |to: Position, kind: LegKind, from: &mut Position| {
@@ -163,9 +169,11 @@ impl Guide<'_> {
                         MarkKind::Complete
                     }
                     Step::Accept(_) => MarkKind::Accept,
-                    Step::Complete(_) | Step::Dungeon(_) | Step::Grind(..) | Step::Fetch(_) => {
-                        MarkKind::Complete
-                    }
+                    Step::Complete(_)
+                    | Step::Dungeon(_)
+                    | Step::Grind(..)
+                    | Step::Earn(..)
+                    | Step::Fetch(_) => MarkKind::Complete,
                     Step::TurnIn(_) => MarkKind::TurnIn,
                     Step::Train(_) | Step::FlightPath(_) | Step::SetHearth(_) => MarkKind::Service,
                     // (`inner` has unwrapped steps done alone.)
@@ -182,6 +190,7 @@ impl Guide<'_> {
                     .zone_at(&report.position)
                     .map(|(zone, ..)| zone.id),
                 members: self.members_of(report),
+                tags: self.tags(report, &dungeon_quests),
             });
         }
         GuideMap {

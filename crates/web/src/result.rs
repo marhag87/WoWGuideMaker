@@ -734,6 +734,7 @@ fn step_row(props: &StepRowProps) -> Html {
                 // link made things look messy if there is a long header and short time").
                 <span class="step-sub">
                     <span class="place">{ &row.place }</span>
+                    { crate::map::tag_pills(&row.tags) }
                     { row.quest.map(|id| {
                         let set_skip = props.set_skip.clone();
                         let skipped = props.skipped;
@@ -912,7 +913,10 @@ fn step_search(props: &StepSearchProps) -> Html {
                                 data-quest={found.id.0.to_string()} {title}
                                 onmousedown={keep_focus.clone()} onmouseenter={hover}
                                 onclick={Callback::from(move |_: MouseEvent| go.emit(first))}>
-                                <span class="match-name">{ crate::inputs::highlighted(&found.name, &text) }</span>
+                                <span class="match-name">
+                                    { crate::inputs::highlighted(&found.name, &text) }
+                                    { crate::map::tag_pills(&found.tags) }
+                                </span>
                                 <span class="match-steps">
                                     { for found.steps.iter().map(|&(number, doing)| {
                                         let go = props.go.clone();

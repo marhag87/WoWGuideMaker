@@ -56,7 +56,9 @@ last was planned without: the web app writes them into each guide (`-- WoWGuideM
 5621 90017`, from `export::SKIP_PREFIX`), the addon keeps them with the character's guide, and
 a page that has lost its skipped quests (Reset, another browser) takes them back from the
 pasted character (the player: "Save skipped quests in exports so we don't have to reenter them
-if we reset the web").
+if we reset the web"). The character string is made as the window opens and again after each
+import, so a character copied right after importing its guide, in the same window, carries
+that guide's skipped quests (before 2026-12-07 it was the string from before the import).
 `/wgm status` prints a summary instead of opening the window.
 
 RestedXP's own Import window takes only strings encrypted for your account (its protection for
@@ -71,7 +73,10 @@ It keeps, per character:
   quests, hearthstone and its cooldown, known flight points, and what the bags hold (the
   keyring too), so a re-plan knows what the character has already: Gahz'rilla's Mallet of
   Zul'Farrak isn't fetched again (the player: "Can we tell if it is already available for a
-  player when planning?").
+  player when planning?"). And the standing with Timbermaw Hold, whose furbolgs let you
+  through their tunnels from Unfriendly: a re-plan takes the game's (furbolgs killed beyond the
+  quests count too) instead of working it out from the quests (since 2026-12-07). `/wgm
+  status` prints it, in the game's points: -3000 is the bottom of Unfriendly, 0 of Neutral.
 - **What the bank holds**, recorded while it is open (the game shows the bank only then).
   With the **Syndicator** addon installed, its own record of the bank is used until this addon
   has seen the bank itself (the player: "Can we use OpenMap for flight point data and

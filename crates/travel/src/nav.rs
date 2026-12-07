@@ -661,8 +661,9 @@ pub struct Reach {
 
 /// Which of the graph's nodes can be walked to from the `entries` (world points `(x, y)`) and
 /// which lead back to one of them, each point standing on its spot as a route's ends do.
-/// Without keys: locked doors stay shut.
-pub fn reach(graph: &NavGraph, entries: &[(f32, f32)]) -> Reach {
+/// Only the walls `opened` lets through ([`NavGraph::opened`]) are gone through: with 0,
+/// locked doors and Timbermaw Hold's tunnels stay shut.
+pub fn reach(graph: &NavGraph, entries: &[(f32, f32)], opened: u32) -> Reach {
     let ends: Vec<End> = entries
         .iter()
         .filter_map(|(x, y)| end(graph, *x, *y))
@@ -686,7 +687,7 @@ pub fn reach(graph: &NavGraph, entries: &[(f32, f32)]) -> Reach {
     }
     while let Some(node) = forward.pop() {
         for edge in graph.edges_of(node) {
-            if !into[edge.to as usize] && !graph.locked(node, edge, 0) {
+            if !into[edge.to as usize] && !graph.locked(node, edge, opened) {
                 into[edge.to as usize] = true;
                 forward.push(edge.to);
             }
@@ -695,7 +696,7 @@ pub fn reach(graph: &NavGraph, entries: &[(f32, f32)]) -> Reach {
     let mut incoming: Vec<Vec<u32>> = vec![Vec::new(); count];
     for node in 0..count as u32 {
         for edge in graph.edges_of(node) {
-            if !graph.locked(node, edge, 0) {
+            if !graph.locked(node, edge, opened) {
                 incoming[edge.to as usize].push(node);
             }
         }
@@ -940,6 +941,7 @@ pub(crate) mod tests {
 
     use model::ItemId;
     use model::MapId;
+    use model::Pass;
     use model::navigation::HALF_MAP;
     use model::navigation::Landmarks;
     use model::navigation::NavCluster;
@@ -1220,13 +1222,13 @@ pub(crate) mod tests {
             from: 2,
             to: 0,
             seconds: 20.0,
-            key: None,
+            pass: None,
         };
         let back = NavLink {
             from: 0,
             to: 2,
             seconds: 20.0,
-            key: None,
+            pass: None,
         };
         // Node 0's edges: to 1, then the ride up; node 1's; node 2's: the ride down.
         graph.edges = vec![graph.edges[0], back.edge(), graph.edges[1], link.edge()];
@@ -1250,7 +1252,7 @@ pub(crate) mod tests {
         let graph = with_elevator()?;
         let place = at(25.0, 25.0);
         // From the east cluster: the place is reached by the elevator, both ways.
-        let from_east = super::reach(&graph, &[at(25.0, 125.0)]);
+        let from_east = super::reach(&graph, &[at(25.0, 125.0)], 0);
         assert_eq!(from_east.of(&graph, place.0, place.1), (true, true));
         assert_eq!(
             from_east.of(&graph, 25.0, 25.0),
@@ -1263,14 +1265,14 @@ pub(crate) mod tests {
         walled.links.clear();
         walled.edges = vec![walled.edges[0], walled.edges[2]];
         walled.edge_start = vec![0, 1, 2, 2];
-        let from_east = super::reach(&walled, &[at(25.0, 125.0)]);
+        let from_east = super::reach(&walled, &[at(25.0, 125.0)], 0);
         assert_eq!(from_east.of(&walled, place.0, place.1), (false, false));
         assert_eq!(
             from_east.of(&walled, at(75.0, 75.0).0, at(75.0, 75.0).1),
             (true, true)
         );
         // An entry on the place itself reaches its own part straight.
-        let from_place = super::reach(&walled, &[place]);
+        let from_place = super::reach(&walled, &[place], 0);
         assert_eq!(from_place.of(&walled, place.0 + 1.0, place.1), (true, true));
         Ok(())
     }
@@ -1281,10 +1283,10 @@ pub(crate) mod tests {
         let mut graph = with_elevator()?;
         let key = ItemId(5396);
         for link in &mut graph.links {
-            link.key = Some(key);
+            link.pass = Some(Pass::Key(key));
         }
         let (place, east) = (at(25.0, 25.0), at(25.0, 125.0));
-        let opened = graph.opened(|item| item == key);
+        let opened = graph.opened(|pass| pass == Pass::Key(key));
         // With the key first: the way found isn't kept for those without.
         let through = length(&graph, place, east, 10_000.0, opened).ok_or("through")?;
         assert_eq!(through.riding, 20.0);
@@ -1297,9 +1299,9 @@ pub(crate) mod tests {
             .windows(2)
             .find_map(|pair| super::ride(&graph, pair[0], pair[1]))
             .ok_or("the door")?;
-        assert_eq!(door.key, Some(key));
+        assert_eq!(door.pass, Some(Pass::Key(key)));
         // Nor do reach checks count on keys.
-        let from_east = super::reach(&graph, &[east]);
+        let from_east = super::reach(&graph, &[east], 0);
         assert_eq!(from_east.of(&graph, place.0, place.1), (false, false));
         Ok(())
     }

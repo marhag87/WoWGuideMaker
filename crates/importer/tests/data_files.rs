@@ -130,6 +130,80 @@ fn hand_made_data_files_read() -> TestResult {
     let quests: std::collections::BTreeSet<_> = xp.iter().map(|known| known.quest).collect();
     assert_eq!(quests.len(), xp.len(), "a quest once");
     assert!(xp.iter().all(|known| known.xp > 0));
+    let reputations: Vec<model::Reputation> =
+        ron::from_str(&read_to_string(data("reputations.ron"))?)?;
+    let timbermaw = reputations
+        .iter()
+        .find(|reputation| reputation.faction == model::FactionId(576))
+        .ok_or("Timbermaw Hold")?;
+    // Hostile, 500 short of Unfriendly; Deadwood Den Watchers count.
+    assert_eq!(
+        model::Standing::of(timbermaw.start.value),
+        model::Standing::Hostile
+    );
+    assert!(timbermaw.per_kill(model::NpcId(7156)) > 0);
+    let doors: Vec<model::LockedDoor> = ron::from_str(&read_to_string(data("doors.ron"))?)?;
+    let tunnels: Vec<&model::LockedDoor> = doors
+        .iter()
+        .filter(|door| {
+            door.pass()
+                == Some(model::Pass::Standing(
+                    model::FactionId(576),
+                    model::Standing::Unfriendly,
+                ))
+        })
+        .collect();
+    assert_eq!(tunnels.len(), 3, "Timbermaw Hold's three mouths");
+    // The hills round Timbermaw Hold's tunnels: Felwood, Moonglade and Winterspring, each pair
+    // once.
+    let borders: Vec<model::ClosedBorder> = ron::from_str(&read_to_string(data("borders.ron"))?)?;
+    let pairs: std::collections::BTreeSet<[u32; 2]> = borders
+        .iter()
+        .map(|border| {
+            let [a, b] = border.zones;
+            [a.0.min(b.0), a.0.max(b.0)]
+        })
+        .collect();
+    assert_eq!(pairs.len(), borders.len(), "a pair once");
+    assert!(pairs.contains(&[1448, 1450]), "Felwood and Moonglade");
+    assert!(
+        borders
+            .iter()
+            .all(|border| border.zones[0] != border.zones[1])
+    );
+    // Every faction a door needs is one followed.
+    for door in &doors {
+        if let Some(needed) = door.standing {
+            assert!(
+                reputations
+                    .iter()
+                    .any(|reputation| reputation.faction == needed.faction),
+                "{}",
+                door.name
+            );
+        }
+    }
+    // The addon reads the standing of every faction followed, and only those.
+    let addon = read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addon/WoWGuideMaker/WoWGuideMaker.lua"),
+    )?;
+    let list = addon
+        .lines()
+        .find_map(|line| line.strip_prefix("local FACTIONS = {"))
+        .and_then(|rest| rest.split_once('}'))
+        .ok_or("the addon's FACTIONS")?
+        .0;
+    let read: std::collections::BTreeSet<u32> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
+    let followed: std::collections::BTreeSet<u32> = reputations
+        .iter()
+        .map(|reputation| reputation.faction.0)
+        .collect();
+    assert_eq!(read, followed, "the addon's FACTIONS and reputations.ron");
     Ok(())
 }
 

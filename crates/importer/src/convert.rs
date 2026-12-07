@@ -14,6 +14,7 @@ use model::DropChance;
 use model::DungeonId;
 use model::Endpoint;
 use model::Faction;
+use model::FactionId;
 use model::GameObject;
 use model::Item;
 use model::ItemId;
@@ -40,6 +41,7 @@ use model::SkillRequirement;
 use model::Source;
 use model::Sourced;
 use model::SpellId;
+use model::StandingNeed;
 use model::TaxiNode;
 use model::TaxiNodeId;
 use model::TaxiPath;
@@ -193,7 +195,9 @@ pub struct ImportReport {
     pub levels_raised_to_min: usize,
     /// Quests without a race mask kept to one faction, by a reputation only it can earn.
     pub factions_from_reputation: usize,
-    pub objectives_skipped: usize,
+    /// Quests needing a standing: to take them (at least, or at most) or to hand them in (a
+    /// reputation objective).
+    pub standing_needs: usize,
     /// Creature objectives whose target is friendly: speak with, not kill.
     pub talk_objectives: usize,
     /// Targets marked friendly that the text asks to kill: kills.
@@ -281,6 +285,8 @@ pub struct ImportReport {
     pub unknown_transport_routes: Vec<String>,
     /// Hand-made portals left out: a zone map they name isn't in the dataset.
     pub unknown_portal_zones: Vec<String>,
+    /// Quests giving reputation with a faction whose standing opens a way (Timbermaw Hold).
+    pub quests_with_reputation: usize,
     /// Placed spawns whose QuestieDB zone has a zone map, and how many of them
     /// `Dataset::zone_at` puts back in that zone.
     pub zone_lookup_checked: usize,
@@ -363,8 +369,8 @@ impl fmt::Display for ImportReport {
             f,
             "objectives: {} talk to a friendly NPC ({} friendly but to kill, {} friendly to use \
              on several), {} use an item on a creature, {} visit a marker; counts (all \
-             heuristic): {} from name, {} from the only number, {} defaulted to 1; {} \
-             reputation objectives skipped",
+             heuristic): {} from name, {} from the only number, {} defaulted to 1; {} quests \
+             need a standing",
             self.talk_objectives,
             self.friendly_kills,
             self.friendly_uses,
@@ -373,7 +379,7 @@ impl fmt::Display for ImportReport {
             self.counts_from_name,
             self.counts_from_single_number,
             self.counts_defaulted,
-            self.objectives_skipped
+            self.standing_needs
         )?;
         writeln!(
             f,
@@ -617,6 +623,11 @@ impl fmt::Display for ImportReport {
                     self.unknown_transport_routes.join(", ")
                 )?;
             }
+            writeln!(
+                f,
+                "reputation that opens a way: {} quests give some",
+                self.quests_with_reputation
+            )?;
             Ok(())
         } else {
             writeln!(
@@ -1477,6 +1488,18 @@ impl<'a> Converter<'a> {
                 .push((quest.id, quest.name.clone(), seconds));
             Sourced::new(seconds, Source::Heuristic)
         });
+        // The standings it asks for: to take it, and its reputation objective (one at most in
+        // QuestieDB), to reach before handing it in.
+        let need = |(faction, value): (u32, i32)| StandingNeed {
+            faction: FactionId(faction),
+            value,
+        };
+        let min_standing = quest.required_min_rep.map(need);
+        let max_standing = quest.required_max_rep.map(need);
+        let reach_standing = quest.objectives.reputation.first().copied().map(need);
+        if min_standing.is_some() || max_standing.is_some() || reach_standing.is_some() {
+            self.report.standing_needs += 1;
+        }
         Some(Quest {
             id: QuestId(quest.id),
             name: quest.name.clone(),
@@ -1493,6 +1516,9 @@ impl<'a> Converter<'a> {
                     skill: SkillId(skill),
                     min,
                 }),
+                min_standing,
+                max_standing,
+                reach_standing,
             },
             prerequisites: Prerequisites {
                 all_of: quest
@@ -1772,7 +1798,6 @@ impl<'a> Converter<'a> {
                 text: target.text.clone().or_else(|| spell_text.clone()),
             });
         }
-        self.report.objectives_skipped += objectives.reputation.len();
         converted
     }
 
@@ -2688,6 +2713,8 @@ mod tests {
             breadcrumbs: Vec::new(),
             required_max_level: None,
             reputation_reward: Vec::new(),
+            required_min_rep: None,
+            required_max_rep: None,
         };
         let mut questie = QuestieDb::default();
         questie.quests.insert(7, quest);
@@ -3721,6 +3748,61 @@ mod tests {
     }
 
     #[test]
+    fn standings_a_quest_asks_for_are_kept() {
+        let (mut questie, dump) = inputs_fixture();
+        // Magram Alliance: Friendly with the Magram before handing it in. Broken Tears:
+        // Friendly to take it, and (for the test) at most Exalted.
+        let mut alliance = questie.quests[&7].clone();
+        alliance.id = 8;
+        alliance.objectives.reputation = vec![(93, 3000)];
+        let mut tears = questie.quests[&7].clone();
+        tears.id = 9;
+        tears.required_min_rep = Some((93, 3000));
+        tears.required_max_rep = Some((93, 42999));
+        questie.quests.extend([(8, alliance), (9, tears)]);
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
+            dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
+            hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
+            dump: &dump,
+            openmap: None,
+        });
+        let requirements = |id| dataset.quests[&QuestId(id)].requirements.clone();
+        let friendly = Some(StandingNeed {
+            faction: FactionId(93),
+            value: 3000,
+        });
+        assert_eq!(requirements(8).reach_standing, friendly);
+        assert_eq!(requirements(8).min_standing, None);
+        assert_eq!(requirements(9).min_standing, friendly);
+        assert_eq!(
+            requirements(9).max_standing,
+            Some(StandingNeed {
+                faction: FactionId(93),
+                value: 42999,
+            })
+        );
+        let none = requirements(7);
+        assert!(
+            none.min_standing
+                .or(none.max_standing)
+                .or(none.reach_standing)
+                .is_none()
+        );
+        assert_eq!(report.standing_needs, 2);
+    }
+
+    #[test]
     fn friendly_targets_the_text_asks_to_kill_stay_kills() {
         let (mut questie, dump) = inputs_fixture();
         questie.quests.get_mut(&7).expect("quest").required_races = 1;
@@ -4096,7 +4178,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(report.objectives_skipped, 0);
+        assert_eq!(report.standing_needs, 0);
     }
 
     #[test]

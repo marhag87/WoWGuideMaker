@@ -12,6 +12,7 @@ use std::rc::Rc;
 use model::DungeonId;
 use model::Endpoint;
 use model::Faction;
+use model::FactionId;
 use model::ItemId;
 use model::ItemSource;
 use model::MapId;
@@ -19,6 +20,7 @@ use model::Npc;
 use model::NpcId;
 use model::ObjectId;
 use model::Objective;
+use model::Pass;
 use model::Position;
 use model::Quest;
 use model::QuestId;
@@ -203,6 +205,10 @@ pub struct MemberState {
     /// ([`Step::Fetch`]), kept. A snapshot starts it with those its bags hold
     /// ([`crate::World::bag_items`]).
     pub held: BTreeSet<ItemId>,
+    /// Standing with the factions whose standing opens a way ([`model::Reputation`]), in the
+    /// game's points (Hostile 2500/3000 is -3500): from quests handed in and kills, expected
+    /// kills counted in part.
+    pub reputation: BTreeMap<FactionId, f32>,
 }
 
 impl MemberState {
@@ -214,6 +220,28 @@ impl MemberState {
     pub fn has(&self, id: QuestId) -> bool {
         self.active(id).is_some()
     }
+
+    /// Standing with a faction, in the game's points; 0 (Neutral) for one not followed.
+    pub fn standing(&self, faction: FactionId) -> f32 {
+        self.reputation.get(&faction).copied().unwrap_or(0.0)
+    }
+}
+
+/// The faction whose standing keeps a character from taking a quest, if any: below the least it
+/// asks for, or below what it asks to reach before handing it in (never earned for the quest),
+/// or above the most.
+fn standing_short(
+    requirements: &model::Requirements,
+    character: &MemberState,
+) -> Option<FactionId> {
+    let below = [requirements.min_standing, requirements.reach_standing]
+        .into_iter()
+        .flatten()
+        .find(|need| character.standing(need.faction) < need.value as f32);
+    let above = requirements
+        .max_standing
+        .filter(|need| character.standing(need.faction) > need.value as f32);
+    below.or(above).map(|need| need.faction)
 }
 
 /// A spawn killed on the way: `spawn` indexes the NPC's spawn list; `at` is the kill time.
@@ -263,6 +291,12 @@ pub enum Step {
     /// Kill this mob at its camps until everyone is at this level: where no quest is left
     /// worth doing. Nothing to do when everyone is there already.
     Grind(NpcId, u8),
+    /// Kill this mob at its camps until everyone stands high enough with the faction to go
+    /// through its walls ([`crate::World::gate`]): the Deadwood furbolgs, until Unfriendly
+    /// with Timbermaw Hold, for its tunnels to Winterspring and Moonglade (the player: "I
+    /// usually run the quest in south felwood, then one in north, then grind if I'm still
+    /// missing rep"). Nothing to do when everyone is there already.
+    Earn(NpcId, FactionId),
 }
 
 impl Step {
@@ -329,6 +363,12 @@ pub enum StepError {
         quest: QuestId,
         skill: model::SkillId,
     },
+    /// A standing the quest asks for, to take it or to hand it in, that the character doesn't
+    /// have ([`model::Requirements::min_standing`] and the others). Reputation isn't earned for
+    /// a quest, so one is taken only once the standing is there: Magram Alliance never is
+    /// (Friendly with the Magram, from a long grind). Factions not followed count as Neutral.
+    #[error("{quest} needs another standing with faction {faction}")]
+    Standing { quest: QuestId, faction: FactionId },
     #[error("no hearthstone location is set")]
     NoBindPoint,
     #[error("the hearthstone is ready in {0:.0} s")]
@@ -341,6 +381,8 @@ pub enum StepError {
     Apart(usize),
     #[error("{0} gives no XP")]
     NoXp(NpcId),
+    #[error("{0} gives no reputation that opens a way")]
+    NoReputation(NpcId),
     #[error("{0} summons no boss")]
     SummonsNothing(ItemId),
     #[error("someone has {0} already")]
@@ -496,8 +538,8 @@ pub struct EnRouteKills {
 type Networks = [Option<Rc<Network>>; 2];
 
 /// Travel networks by the flight points they may use, then by the travel spells (indices in
-/// `Dataset::travel_spells`) and the keys held to locked doors ([`World::door_keys`]).
-type NetworkCache = BTreeMap<BTreeSet<TaxiNodeId>, BTreeMap<(Vec<usize>, Vec<ItemId>), Networks>>;
+/// `Dataset::travel_spells`) and the walls the group goes through ([`World::door_passes`]).
+type NetworkCache = BTreeMap<BTreeSet<TaxiNodeId>, BTreeMap<(Vec<usize>, Vec<Pass>), Networks>>;
 
 pub struct Simulator<'w> {
     world: &'w World<'w>,
@@ -698,6 +740,13 @@ impl<'w> Simulator<'w> {
                     flights: self.starting_flights(member),
                     ran: BTreeSet::new(),
                     held: BTreeSet::new(),
+                    reputation: self
+                        .world
+                        .data
+                        .reputations
+                        .iter()
+                        .map(|reputation| (reputation.faction, reputation.start.value as f32))
+                        .collect(),
                 })
                 .collect(),
         }
@@ -756,6 +805,7 @@ impl<'w> Simulator<'w> {
             Step::Dungeon(id) => self.run_dungeon(&mut next, *id, &mut tally)?,
             Step::Fetch(item) => self.fetch(&mut next, *item, &mut tally)?,
             Step::Grind(npc, level) => self.grind(&mut next, *npc, *level, &mut tally)?,
+            Step::Earn(npc, faction) => self.earn(&mut next, *npc, *faction, &mut tally)?,
             // Handled above.
             Step::Alone(..) => {}
             Step::Abandon(id) => {
@@ -1005,9 +1055,11 @@ impl<'w> Simulator<'w> {
     }
 
     /// The travel network for this state: walking, or riding once everyone has a mount, over
-    /// the flight points everyone knows. The group goes at its slowest character's speed, and
+    /// the flight points everyone knows. The group goes at its slowest character's speed,
     /// through the locked doors anyone's keys open (whoever holds the key unlocks the gate and
-    /// the rest follow; verify that it stays open for them).
+    /// the rest follow; verify that it stays open for them), and through the tunnels whose
+    /// faction everyone stands high enough with (Timbermaw Hold's furbolgs attack whoever is
+    /// below Unfriendly).
     pub(crate) fn network(&self, state: &State) -> Rc<Network> {
         let mounted = state
             .members
@@ -1015,19 +1067,14 @@ impl<'w> Simulator<'w> {
             .all(|character| character.level >= self.model.mount_level);
         let flights = self.shared_flights(state);
         let spells = self.travel_spells(state);
-        let keys: Vec<ItemId> = self
+        let passes: Vec<Pass> = self
             .world
-            .door_keys()
+            .door_passes()
             .iter()
-            .filter(|key| {
-                state
-                    .members
-                    .iter()
-                    .any(|character| character.held.contains(key))
-            })
+            .filter(|pass| self.opens(state, **pass))
             .copied()
             .collect();
-        let found = (spells, keys);
+        let found = (spells, passes);
         let mut networks = self.networks.borrow_mut();
         if let Some(network) = networks
             .get(&*flights)
@@ -1036,7 +1083,7 @@ impl<'w> Simulator<'w> {
         {
             return network;
         }
-        let (spells, keys) = found;
+        let (spells, passes) = found;
         let data = self.world.data;
         let teleports = spells
             .iter()
@@ -1068,13 +1115,13 @@ impl<'w> Simulator<'w> {
                     .iter()
                     .all(|member| member.race == Race::Tauren),
             teleports,
-            keys: keys.clone(),
+            passes: passes.clone(),
         };
         let network = Rc::new(Network::new(self.world.data, self.model.travel, &traveller));
         networks
             .entry(flights.into_owned())
             .or_default()
-            .entry((spells, keys))
+            .entry((spells, passes))
             .or_default()[usize::from(mounted)] = Some(network.clone());
         network
     }
@@ -1180,8 +1227,10 @@ impl<'w> Simulator<'w> {
                 Leg::Run { to: end } => {
                     advance(state, network.run_time(&from, end).unwrap_or(0.0));
                     tally.trail.push((tally.rides.len() as u32, *end));
-                    match network.ride(&from, end).map(|link| link.key) {
-                        Some(Some(key)) => tally.doors.push((from, *end, key)),
+                    match network.ride(&from, end).map(|link| link.pass) {
+                        Some(Some(Pass::Key(key))) => tally.doors.push((from, *end, key)),
+                        // A tunnel's mouth: walked through.
+                        Some(Some(Pass::Standing(..))) => {}
                         Some(None) => tally.elevators.push((from, *end)),
                         None => {}
                     }
@@ -1803,6 +1852,9 @@ impl<'w> Simulator<'w> {
                 skill: skill.skill,
             });
         }
+        if let Some(faction) = standing_short(&quest.requirements, character) {
+            return Err(StepError::Standing { quest: id, faction });
+        }
         let prerequisites = &quest.prerequisites;
         if let Some(&missing) = prerequisites
             .all_of
@@ -1875,6 +1927,14 @@ impl<'w> Simulator<'w> {
         }
         if quest.has_tag(model::QuestTag::UnknownWork) {
             return active.finished;
+        }
+        // A standing to reach before handing it in: the game says when it is (a snapshot's
+        // log), or the standing shows it.
+        if let Some(need) = &quest.requirements.reach_standing
+            && !active.finished
+            && character.standing(need.faction) < need.value as f32
+        {
+            return false;
         }
         quest
             .objectives
@@ -2792,6 +2852,62 @@ impl<'w> Simulator<'w> {
         }
     }
 
+    /// Kills the Deadwood furbolgs until everyone stands high enough with Timbermaw Hold for
+    /// its tunnels ([`Step::Earn`]).
+    fn earn(
+        &self,
+        state: &mut State,
+        npc: NpcId,
+        faction: FactionId,
+        tally: &mut Tally,
+    ) -> Result<(), StepError> {
+        let per_kill = self
+            .world
+            .kill_reputation(npc)
+            .iter()
+            .find(|(of, _)| *of == faction)
+            .map(|(_, value)| *value)
+            .filter(|value| *value > 0.0)
+            .ok_or(StepError::NoReputation(npc))?;
+        for _ in 0..GRIND_ROUNDS {
+            let Some(short) = self.short_of_gate(state, faction) else {
+                return Ok(());
+            };
+            self.kill(state, npc, (short / per_kill).ceil().max(1.0), tally)?;
+        }
+        match self.short_of_gate(state, faction) {
+            None => Ok(()),
+            Some(_) => Err(StepError::NoReputation(npc)),
+        }
+    }
+
+    /// How much reputation the one furthest from the faction's walls ([`World::gate`]) still
+    /// needs to go through; `None` when everyone can, or no wall needs it.
+    pub fn short_of_gate(&self, state: &State, faction: FactionId) -> Option<f32> {
+        let needed = self.world.gate(faction)?.bottom() as f32;
+        let short = state
+            .members
+            .iter()
+            .map(|character| needed - character.standing(faction))
+            .fold(0.0, f32::max);
+        (short > 0.0).then_some(short)
+    }
+
+    /// Whether the group goes through walls that `pass` lets through: someone holds the key,
+    /// or everyone stands high enough with the faction.
+    pub fn opens(&self, state: &State, pass: Pass) -> bool {
+        match pass {
+            Pass::Key(key) => state
+                .members
+                .iter()
+                .any(|character| character.held.contains(&key)),
+            Pass::Standing(faction, standing) => state
+                .members
+                .iter()
+                .all(|character| character.standing(faction) >= standing.bottom() as f32),
+        }
+    }
+
     /// Kills of `npc` for everyone to reach `level` at the XP a kill gives now, rested XP
     /// counted (at least one); infinite when it gives someone no XP, `None` when everyone is
     /// there.
@@ -3049,6 +3165,14 @@ impl<'w> Simulator<'w> {
         }
         tally.kills += weight;
         self.credit_kill(state, npc.id, weight);
+        // Reputation a kill gives everyone: the Deadwood furbolgs, with Timbermaw Hold.
+        for (faction, value) in self.world.kill_reputation(npc.id) {
+            for character in &mut state.members {
+                if let Some(standing) = character.reputation.get_mut(faction) {
+                    *standing += value * weight;
+                }
+            }
+        }
         // A named mob's quest starter: everyone loots one, kept for its quest.
         if weight >= 1.0 {
             for item in self.world.sure_starters(npc.id) {
@@ -3423,6 +3547,12 @@ impl<'w> Simulator<'w> {
             tally.xp[index] += gained;
             character.log.remove(at);
             character.completed.insert(id);
+            // Reputation with a faction that opens a way: Timbermaw Hold's.
+            for (faction, value) in &quest.rewards.reputation {
+                if let Some(standing) = character.reputation.get_mut(faction) {
+                    *standing += *value as f32;
+                }
+            }
             // A door's key (At Last!'s, to the Searing Gorge gate): the way through is open.
             for item in &quest.rewards.items {
                 if self.world.door_keys().contains(item) {

@@ -360,14 +360,17 @@ mod tests {
             doing,
             members: vec![0],
             levels: Vec::new(),
+            tags: Vec::new(),
         };
-        let rows = [
+        let mut rows = [
             row(1, Some(90017), Some(Doing::Accept)),
             row(2, None, None),
             row(3, Some(90018), Some(Doing::Accept)),
             row(4, Some(90017), Some(Doing::Complete)),
             row(5, Some(90017), Some(Doing::TurnIn)),
         ];
+        // A quest's tags come from its first step.
+        rows[0].tags = vec![export::Tag::Class(model::Class::Warrior)];
         let all = [0, 1, 2, 3, 4];
         // In any case, in the order the steps come to them, each with its steps.
         let (found, more) = step_matches(&rows, &all, Some(&data), "BANDIT", 8);
@@ -384,12 +387,14 @@ mod tests {
                         (4, Some(Doing::Complete)),
                         (5, Some(Doing::TurnIn))
                     ],
+                    tags: vec![export::Tag::Class(model::Class::Warrior)],
                 },
                 StepMatch {
                     id: QuestId(90018),
                     name: "The Bandit Captain".to_owned(),
                     level: data.quest(QuestId(90018)).map(|quest| quest.level),
                     steps: vec![(3, Some(Doing::Accept))],
+                    tags: Vec::new(),
                 },
             ]
         );
@@ -916,6 +921,8 @@ pub struct StepMatch {
     pub level: Option<u8>,
     /// Its steps among those shown, in order: their numbers, and what each does with it.
     pub steps: Vec<(usize, Option<export::Doing>)>,
+    /// Its tags, as on its first step: a dungeon's, a class's.
+    pub tags: Vec<export::Tag>,
 }
 
 /// The quests of the steps shown (`shown`, indices into `rows`) whose name holds `text` (in any
@@ -952,6 +959,7 @@ pub fn step_matches(
                         .map_or_else(|| format!("Quest {}", quest.0), |named| named.name.clone()),
                     level: named.map(|named| named.level),
                     steps: Vec::new(),
+                    tags: row.tags.clone(),
                 });
                 found.len() - 1
             })

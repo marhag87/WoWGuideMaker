@@ -70,6 +70,12 @@ id_type!(
     DungeonId(u16),
     "dungeon"
 );
+id_type!(
+    /// Faction id, as the game's `Faction.dbc` and QuestieDB's reputation rewards have it (576
+    /// for Timbermaw Hold).
+    FactionId(u32),
+    "faction"
+);
 
 #[cfg(test)]
 mod tests {

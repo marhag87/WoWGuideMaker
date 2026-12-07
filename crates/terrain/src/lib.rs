@@ -12,6 +12,7 @@
 //! - [`path`]: fastest paths over the grid.
 
 pub mod adt;
+pub mod borders;
 mod bytes;
 pub mod casc;
 mod chunks;

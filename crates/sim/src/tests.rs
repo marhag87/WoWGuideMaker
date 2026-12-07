@@ -2,13 +2,17 @@
 
 use model::Class;
 use model::Dataset;
+use model::FactionId;
 use model::ItemId;
 use model::MapId;
 use model::NpcId;
+use model::Pass;
 use model::Position;
 use model::QuestId;
 use model::Race;
 use model::Snapshot;
+use model::Standing;
+use model::StandingNeed;
 use model::navigation::NavGraph;
 use model::navigation::NavLink;
 use model::navigation::NavNode;
@@ -716,6 +720,103 @@ fn quests_needing_a_profession_are_never_taken() -> TestResult {
         sim.step(&mut state, &Step::Accept(q(90001))),
         Err(StepError::MissingProfession { .. })
     ));
+    Ok(())
+}
+
+/// A quest asking for a standing is taken only with it: reputation isn't earned for a quest. The
+/// player: "This plan wants me to do Magram Alliance, but it requires rep" (Friendly with the
+/// Magram, a faction not followed, which counts as Neutral). A logged one is handed in once the
+/// standing is reached, or the game says it is.
+#[test]
+fn quests_asking_for_a_standing_are_taken_only_with_it() -> TestResult {
+    use model::SnapshotQuest;
+
+    let magram = FactionId(93);
+    let with = |need: fn(&mut model::Requirements)| -> TestResult<Dataset> {
+        let mut data = thornvale();
+        need(
+            &mut data
+                .quests
+                .get_mut(&q(90001))
+                .ok_or("Welcome")?
+                .requirements,
+        );
+        Ok(data)
+    };
+    let accept = |data: &Dataset, standing: Option<f32>| {
+        let world = World::new(data);
+        let sim = simulator(&world, settings(ABBEY, 1));
+        let mut state = sim.start();
+        if let Some(standing) = standing {
+            state.members[0].reputation.insert(DIGGERS, standing);
+        }
+        sim.step(&mut state, &Step::Accept(q(90001))).map(|_| ())
+    };
+    let short = |faction| {
+        Err(StepError::Standing {
+            quest: q(90001),
+            faction,
+        })
+    };
+    // Friendly with the Magram to hand it in: never taken.
+    let magram_alliance = with(|requirements| {
+        requirements.reach_standing = Some(StandingNeed {
+            faction: FactionId(93),
+            value: 3000,
+        });
+    })?;
+    assert_eq!(accept(&magram_alliance, None), short(magram));
+    // Unfriendly with the diggers to take it: from -3000.
+    let unfriendly = with(|requirements| {
+        requirements.min_standing = Some(StandingNeed {
+            faction: DIGGERS,
+            value: -3000,
+        });
+    })?;
+    assert_eq!(accept(&unfriendly, Some(-3500.0)), short(DIGGERS));
+    assert_eq!(accept(&unfriendly, Some(-3000.0)), Ok(()));
+    // Neutral with a faction not followed: taken.
+    let neutral = with(|requirements| {
+        requirements.min_standing = Some(StandingNeed {
+            faction: FactionId(93),
+            value: 0,
+        });
+    })?;
+    assert_eq!(accept(&neutral, None), Ok(()));
+    // At most Hostile with the diggers.
+    let hostile = with(|requirements| {
+        requirements.max_standing = Some(StandingNeed {
+            faction: DIGGERS,
+            value: -3001,
+        });
+    })?;
+    assert_eq!(accept(&hostile, Some(-3500.0)), Ok(()));
+    assert_eq!(accept(&hostile, Some(-3000.0)), short(DIGGERS));
+
+    // In the log from the game: handed in only once the game says the standing is reached.
+    let world = World::new(&magram_alliance);
+    let sim = simulator(&world, settings(ABBEY, 1));
+    let logged = |complete| Snapshot {
+        level: 1,
+        xp_max: 400,
+        position: Some(ABBEY),
+        log: vec![SnapshotQuest {
+            id: q(90001),
+            title: "Welcome to Thornvale".to_owned(),
+            complete,
+            objectives: Vec::new(),
+            time_left: None,
+        }],
+        ..Snapshot::default()
+    };
+    let mut state = sim.restore(&logged(false)).state;
+    assert_eq!(
+        sim.step(&mut state, &Step::TurnIn(q(90001))),
+        Err(StepError::ObjectivesIncomplete(q(90001)))
+    );
+    let mut state = sim.restore(&logged(true)).state;
+    sim.step(&mut state, &Step::TurnIn(q(90001)))?;
+    assert!(state.main().completed.contains(&q(90001)));
     Ok(())
 }
 
@@ -2212,13 +2313,14 @@ fn gray_mobs_are_not_ground() {
     );
 }
 
-/// A graph with nothing but a locked door: a link each way between two nodes, opened by `key`.
-fn door(key: ItemId) -> NavGraph {
+/// A graph with nothing but a locked door: a link each way between two nodes, opened by `pass`
+/// (a key, or a standing).
+fn door(pass: Pass) -> NavGraph {
     let link = |from, to| NavLink {
         from,
         to,
         seconds: 3.0,
-        key: Some(key),
+        pass: Some(pass),
     };
     let node = |x| NavNode { x, y: 0.0, z: 0.0 };
     let links = vec![link(0, 1), link(1, 0)];
@@ -2244,7 +2346,7 @@ fn a_door_key_given_by_a_quest_is_held() -> TestResult {
     let mut data = thornvale();
     let key = ItemId(5396);
     data.quests.get_mut(&q(90001)).ok_or("quest")?.rewards.items = vec![key];
-    data.navigation.push(std::rc::Rc::new(door(key)));
+    data.navigation.push(std::rc::Rc::new(door(Pass::Key(key))));
     let world = World::new(&data);
     assert!(world.door_keys().contains(&key));
     assert!(world.bag_items().contains(&key));
@@ -2265,4 +2367,111 @@ fn a_door_key_given_by_a_quest_is_held() -> TestResult {
     };
     assert_eq!(sim.restore(&snapshot).state.main().held, [key].into());
     Ok(())
+}
+
+/// The Thornvale Diggers, as Timbermaw Hold: Hostile 2500/3000 to start, their tunnels open from
+/// Unfriendly.
+const DIGGERS: FactionId = FactionId(9001);
+
+fn tunnel() -> Pass {
+    Pass::Standing(DIGGERS, Standing::Unfriendly)
+}
+
+/// The Kobold Camp quest's kills and its hand-in give reputation with the diggers; what they
+/// leave short, the kobolds' camp makes up ([`Step::Earn`]), and then the tunnels let the
+/// character through.
+#[test]
+fn reputation_from_quests_and_kills_opens_a_tunnel() -> TestResult {
+    let mut data = thornvale();
+    data.navigation.push(std::rc::Rc::new(door(tunnel())));
+    let world = World::new(&data);
+    assert_eq!(world.gate(DIGGERS), Some(Standing::Unfriendly));
+    let sim = simulator(&world, settings(ABBEY, 3));
+    let mut state = sim.start();
+    assert_eq!(state.main().standing(DIGGERS), -3500.0);
+    assert!(!sim.opens(&state, tunnel()));
+    state.members[0].completed.extend([q(90001), q(90002)]);
+    for step in [
+        Step::Accept(q(90005)),
+        Step::Complete(q(90005)),
+        Step::TurnIn(q(90005)),
+    ] {
+        sim.step(&mut state, &step)?;
+    }
+    // 10 kills at 25 and the hand-in's 150: 100 short of Unfriendly.
+    let standing = state.main().standing(DIGGERS);
+    assert!((standing - -3100.0).abs() < 0.5, "{standing}");
+    assert!(
+        sim.short_of_gate(&state, DIGGERS)
+            .is_some_and(|short| (short - 100.0).abs() < 0.5)
+    );
+    assert!(!sim.opens(&state, tunnel()));
+    let report = sim.step(&mut state, &Step::Earn(NpcId(90121), DIGGERS))?;
+    assert!(report.seconds > 0.0);
+    assert!(report.hunted.iter().any(|(npc, _)| *npc == NpcId(90121)));
+    assert!(state.main().standing(DIGGERS) >= -3000.0);
+    assert_eq!(sim.short_of_gate(&state, DIGGERS), None);
+    assert!(sim.opens(&state, tunnel()));
+    // Nothing more to do.
+    let again = sim.step(&mut state, &Step::Earn(NpcId(90121), DIGGERS))?;
+    assert_eq!(again.seconds, 0.0);
+    // Wolves give the diggers nothing.
+    assert_eq!(
+        sim.step(&mut state, &Step::Earn(NpcId(90120), DIGGERS)),
+        Err(StepError::NoReputation(NpcId(90120)))
+    );
+    Ok(())
+}
+
+/// Everyone in a group needs the standing: the furbolgs attack whoever is below it. A key one
+/// of them holds opens a door for all.
+#[test]
+fn a_tunnel_needs_everyones_standing() {
+    let mut data = thornvale();
+    data.navigation.push(std::rc::Rc::new(door(tunnel())));
+    let world = World::new(&data);
+    let sim = simulator(&world, pair(ABBEY, 3));
+    let mut state = sim.start();
+    state.members[0].reputation.insert(DIGGERS, -2000.0);
+    assert!(!sim.opens(&state, tunnel()));
+    assert!(
+        sim.short_of_gate(&state, DIGGERS)
+            .is_some_and(|short| (short - 500.0).abs() < 0.5)
+    );
+    state.members[1].reputation.insert(DIGGERS, -3000.0);
+    assert!(sim.opens(&state, tunnel()));
+    let key = ItemId(5396);
+    state.members[1].held.insert(key);
+    assert!(sim.opens(&state, Pass::Key(key)));
+}
+
+/// A snapshot without the game's standings (an addon from before 2026-12-07) has them follow from
+/// the quests it has handed in and the kills in its log. With them, the game's count: kills
+/// beyond the quests (a grind for reputation) too.
+#[test]
+fn a_snapshots_standing_is_the_games_or_follows_from_its_quests() {
+    let mut data = thornvale();
+    data.navigation.push(std::rc::Rc::new(door(tunnel())));
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 4));
+    let snapshot = Snapshot {
+        character: "Brannoc".to_owned(),
+        level: 4,
+        xp_max: 1400,
+        position: Some(ABBEY),
+        completed: [q(90001), q(90002), q(90005)].into(),
+        ..Snapshot::default()
+    };
+    let derived = sim.restore(&snapshot).state;
+    let standing = derived.main().standing(DIGGERS);
+    assert!((standing - -3100.0).abs() < 0.5, "{standing}");
+    assert!(!sim.opens(&derived, tunnel()));
+    // Four more kobolds than the quest's ten, in game: Unfriendly, and through.
+    let read = Snapshot {
+        reputation: [(DIGGERS, -3000)].into(),
+        ..snapshot
+    };
+    let restored = sim.restore(&read).state;
+    assert_eq!(restored.main().standing(DIGGERS), -3000.0);
+    assert!(sim.opens(&restored, tunnel()));
 }

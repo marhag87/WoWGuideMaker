@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use model::FactionId;
 use model::ItemId;
+use model::NpcId;
 use model::Objective;
 use model::Position;
 use model::Quest;
@@ -274,8 +276,11 @@ impl Simulator<'_> {
                 id: quest.id,
                 progress,
                 accepted_at,
-                // Work the data doesn't list is done when the game says so.
-                finished: known.has_tag(model::QuestTag::UnknownWork) && quest.complete,
+                // Work the data doesn't list, and a standing to reach, are done when the game
+                // says so.
+                finished: (known.has_tag(model::QuestTag::UnknownWork)
+                    || known.requirements.reach_standing.is_some())
+                    && quest.complete,
                 found: true,
             });
         }
@@ -314,7 +319,63 @@ impl Simulator<'_> {
         // Class spells: assume trained up to the current level.
         character.trained_level = character.level;
         character.held = self.held_from(snapshot, notes);
+        self.reputation_from(snapshot, &mut character);
         character
+    }
+
+    /// Standing with the factions that open a way (Timbermaw Hold): the game's, when the
+    /// snapshot has it ([`Snapshot::reputation`], from an addon of 2026-12-07 on), kills beyond
+    /// quests (a grind for reputation) included. Else from what the character has done: the
+    /// reputation its quests handed in gave, and the kills their objectives and those in the log
+    /// took, which may fall short of the game's.
+    fn reputation_from(&self, snapshot: &Snapshot, character: &mut MemberState) {
+        let world = self.world();
+        let kills = |quest: &Quest, done: &dyn Fn(usize, u16) -> f32| -> Vec<(NpcId, f32)> {
+            quest
+                .objectives
+                .iter()
+                .enumerate()
+                .filter_map(|(index, objective)| match objective {
+                    Objective::Kill { npc, count } => Some((*npc, done(index, count.value))),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut gained: Vec<(NpcId, f32)> = Vec::new();
+        let mut rewards: Vec<(FactionId, i32)> = Vec::new();
+        for id in &character.completed {
+            let Some(quest) = world.data.quest(*id) else {
+                continue;
+            };
+            rewards.extend(quest.rewards.reputation.iter().copied());
+            gained.extend(kills(quest, &|_, count| f32::from(count)));
+        }
+        for active in &character.log {
+            let Some(quest) = world.data.quest(active.id) else {
+                continue;
+            };
+            gained.extend(kills(quest, &|index, _| {
+                active.progress.get(index).copied().unwrap_or(0.0)
+            }));
+        }
+        for (faction, standing) in &mut character.reputation {
+            if let Some(read) = snapshot.reputation.get(faction) {
+                *standing = *read as f32;
+                continue;
+            }
+            *standing += rewards
+                .iter()
+                .filter(|(of, _)| of == faction)
+                .map(|(_, value)| *value as f32)
+                .sum::<f32>();
+            for (npc, count) in &gained {
+                for (of, value) in world.kill_reputation(*npc) {
+                    if of == faction {
+                        *standing += value * count;
+                    }
+                }
+            }
+        }
     }
 
     /// What the plan counts on having ([`crate::World::bag_items`]) that the snapshot's bags

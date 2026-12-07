@@ -5,12 +5,15 @@ use serde::Serialize;
 
 use crate::character::Class;
 use crate::character::Faction;
+use crate::ids::FactionId;
 use crate::ids::ItemId;
 use crate::ids::MapId;
 use crate::ids::NpcId;
 use crate::ids::TaxiNodeId;
 use crate::ids::UiMapId;
+use crate::navigation::Pass;
 use crate::position::Position;
+use crate::reputation::Standing;
 use crate::source::Source;
 use crate::source::Sourced;
 
@@ -113,10 +116,12 @@ pub struct WorldPortal {
 }
 
 /// A locked door the client's map data doesn't show (a door is the server's object, so its
-/// doorway looks open): the Searing Gorge gate. Hand-made, from `data/forever/doors.ron`.
-/// `wgm terrain graph` walls its doorway off and, where a key opens it, joins its two sides
-/// with a link only those holding the key take ([`crate::navigation::NavLink::key`]); `wgm
-/// import` keeps the key and the quests that give it.
+/// doorway looks open): the Searing Gorge gate. Or a way only those standing high enough with
+/// a faction take: Timbermaw Hold's tunnels, walled off at each mouth. Hand-made, from
+/// `data/forever/doors.ron`. `wgm terrain graph` walls its doorway off and, where a key or a
+/// standing lets one through, joins its two sides with a link only those with it take
+/// ([`crate::navigation::NavLink::pass`]); `wgm import` keeps the key and the quests that
+/// give it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockedDoor {
@@ -131,9 +136,46 @@ pub struct LockedDoor {
     /// The item that opens it; `None` for a door that never opens.
     #[serde(default)]
     pub key: Option<ItemId>,
+    /// Or the standing that lets one through: Timbermaw Hold's tunnels, where the furbolgs
+    /// attack anyone below Unfriendly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<StandingNeeded>,
     /// How the door was found.
     #[serde(default)]
     pub note: String,
+}
+
+impl LockedDoor {
+    /// What lets one through: its key, or the standing; `None` for a door that never opens.
+    pub fn pass(&self) -> Option<Pass> {
+        self.key.map(Pass::Key).or(self
+            .standing
+            .map(|needed| Pass::Standing(needed.faction, needed.at_least)))
+    }
+}
+
+/// A land border no one walks across: the hills between Felwood and Moonglade, which the walk
+/// grid climbs but the game's guides don't (only Timbermaw Hold's tunnels, under them, lead
+/// in). Hand-made, from `data/forever/borders.ron`. `wgm terrain graph` shuts the cells along
+/// it, on the ground and over it, but not the floors under the terrain (the tunnels).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosedBorder {
+    pub name: String,
+    pub map: MapId,
+    /// The two zones (their zone maps) on either side, either way round.
+    pub zones: [UiMapId; 2],
+    /// How it was found.
+    #[serde(default)]
+    pub note: String,
+}
+
+/// The standing with a faction a way needs ([`LockedDoor::standing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandingNeeded {
+    pub faction: FactionId,
+    pub at_least: Standing,
 }
 
 /// A spot on a zone map, as percentages, the way the game's map and guides give it.

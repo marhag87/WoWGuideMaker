@@ -20,6 +20,7 @@ use crate::navigation::NavGraph;
 use crate::position::Position;
 use crate::quest::Endpoint;
 use crate::quest::Quest;
+use crate::reputation::Reputation;
 use crate::travel::TaxiNode;
 use crate::travel::TaxiPath;
 use crate::travel::Transport;
@@ -66,6 +67,10 @@ pub struct Dataset {
     /// Instances, with their quests and what is found inside.
     #[serde(default, with = "keyed_seq")]
     pub dungeons: BTreeMap<DungeonId, Dungeon>,
+    /// Factions whose standing opens a way (Timbermaw Hold's tunnels), with where characters
+    /// start and what kills give.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reputations: Vec<Reputation>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

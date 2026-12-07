@@ -15,6 +15,7 @@ use std::path::Path;
 
 use model::Dataset;
 use model::MapId;
+use model::Pass;
 use model::Position;
 use model::quest::Endpoint;
 use model::starts::STARTS;
@@ -35,7 +36,9 @@ fn dataset() -> TestResult<Dataset> {
 
 /// Where a character can get on foot from a start, per map with a graph: the starts, then
 /// every transport's arrival and flight path's end whose departure is reached, again until
-/// nothing is added. Factions aside: a place counts when anyone can get there.
+/// nothing is added. Factions aside: a place counts when anyone can get there, through
+/// Timbermaw Hold's tunnels too (anyone can earn the standing); locked doors stay shut, so a
+/// place behind one needs another way in.
 fn reach_from_starts(data: &Dataset) -> BTreeMap<MapId, Reach> {
     let mut entries: BTreeMap<MapId, BTreeSet<(u32, u32)>> = BTreeMap::new();
     let key = |position: &Position| (position.x.to_bits(), position.y.to_bits());
@@ -53,7 +56,8 @@ fn reach_from_starts(data: &Dataset) -> BTreeMap<MapId, Reach> {
                     .flatten()
                     .map(|(x, y)| (f32::from_bits(*x), f32::from_bits(*y)))
                     .collect();
-                (graph.map, walk_reach(graph, &points))
+                let standings = graph.opened(|pass| matches!(pass, Pass::Standing(..)));
+                (graph.map, walk_reach(graph, &points, standings))
             })
             .collect();
         let reached = |position: &Position| {

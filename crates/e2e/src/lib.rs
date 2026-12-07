@@ -569,6 +569,7 @@ impl Page {
                     place: step.querySelector('.place').textContent,
                     time: step.querySelector('.time').textContent,
                     quest: Number(step.querySelector('button.skip')?.dataset.quest ?? 0),
+                    tags: [...step.querySelectorAll('.tag')].map(tag => tag.textContent),
                 })),
             })",
         )?;
@@ -593,6 +594,10 @@ impl Page {
                                 .as_u64()
                                 .and_then(|id| u32::try_from(id).ok())
                                 .filter(|id| *id != 0),
+                            tags: step["tags"]
+                                .as_array()
+                                .map(|tags| tags.iter().map(text).collect())
+                                .unwrap_or_default(),
                         })
                         .collect()
                 })
@@ -734,4 +739,6 @@ pub struct Step {
     pub time: String,
     /// The step's quest, from its Skip button.
     pub quest: Option<u32>,
+    /// Its tags' text: a dungeon's name, a class's.
+    pub tags: Vec<String>,
 }

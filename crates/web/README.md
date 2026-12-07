@@ -178,7 +178,17 @@ takes about 3 minutes.
   you can drag quickly and see where you are"). The handle lights up when it is hovered or
   dragged, not when the pointer is elsewhere on the bar. Each quest step has a link to the
   quest on Wowhead's WoW Forever database by its Skip button, both at the end of the step's
-  place line, so they never widen the time's column under a long title. The steps stay left
+  place line, so they never widen the time's column under a long title. After the place,
+  tags say what kind of quest a step is about (`export::Tag`; the player: "Tags on the steps &
+  map for dungeon and class quests"): a dungeon's quest (one the Plan tab lists under it), its
+  run and the item a boss there is summoned with get the dungeon's name with a diamond (a
+  quest in every wing's list gets the wing the route runs it in, else the name the wings share,
+  "Dire Maul"); a quest only some classes can take gets the class's name with a ring in its
+  colour (the game's class colours). The map draws them the same way: a dungeon quest's marker
+  is a diamond, a class quest's has a ring round it, and the legend adds both when the route
+  has them; the bar above the map shows the current step's tags too. "Find a quest…" over the
+  list finds a quest of the steps shown by name or id, with its tags and a button for each of
+  its steps. The steps stay left
   of the map at any width: the page is for desktops (the old phone layout put the map first
   below 900 px).
 - **Guide tab** (`src/result.rs`): the plan's name, four figures (predicted time, levels,

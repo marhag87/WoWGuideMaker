@@ -7,6 +7,7 @@ use ciborium::Value;
 use model::Class;
 use model::EventKind;
 use model::Faction;
+use model::FactionId;
 use model::Following;
 use model::GameEvent;
 use model::ItemId;
@@ -65,6 +66,13 @@ pub fn from_string(string: &str) -> Result<Snapshot, StringError> {
         .map(QuestId)
         .collect();
     Ok(parsed)
+}
+
+/// Whether `text` is a character string [`from_string`] reads: the addon's, or one a page kept
+/// from a shared guide (which a tester's report holds), rather than a SavedVariables file.
+pub fn is_string(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with(SNAPSHOT_PREFIX) || text.starts_with(SHARED_SNAPSHOT_PREFIX)
 }
 
 /// The guide RestedXP had the character on (`following`), when it named one.
@@ -207,7 +215,28 @@ fn character(name: &str, entry: &Value) -> Snapshot {
         skipped: Default::default(),
         bags: items(entry, "bags"),
         bank: items(entry, "bank"),
+        reputation: standings(entry),
     }
+}
+
+/// Standing by faction, from the addon's list of `{ faction, value }` pairs (`reputation`); the
+/// value may be below 0 (Unfriendly, Hostile).
+fn standings(entry: &Value) -> BTreeMap<FactionId, i32> {
+    field(entry, "reputation")
+        .map(lua::array)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| {
+            let faction = lua::get(pair, 1)
+                .and_then(lua::int)
+                .and_then(|id| u32::try_from(id).ok())?;
+            let value = lua::get(pair, 2)
+                .and_then(lua::int)
+                .and_then(|value| i32::try_from(value).ok())?;
+            Some((FactionId(faction), value))
+        })
+        .collect()
 }
 
 /// Items and how many, from the addon's list of `{ id, count }` pairs (`bags`, `bank`). The
@@ -380,6 +409,8 @@ mod tests {
                 pairs(&[(6948, 1), (2589, 20), (2589, 7), (4, 0)]),
             ),
             (key("bank"), pairs(&[(9240, 1)])),
+            // `{ faction, value }` pairs: Timbermaw Hold, Hostile 150/3000.
+            (key("reputation"), pairs(&[(576, -5850)])),
             // OpenMap's record of the flight points learned.
             (
                 key("flightNames"),
@@ -441,6 +472,7 @@ mod tests {
             "stacks added up, nothing of none"
         );
         assert_eq!(snapshot.bank, [(ItemId(9240), 1)].into());
+        assert_eq!(snapshot.reputation, [(FactionId(576), -5850)].into());
         assert_eq!(
             snapshot.flight_names,
             ["Sun Rock Retreat, Stonetalon Mountains".to_owned()].into()
@@ -459,6 +491,9 @@ mod tests {
             from_string("WGM1P:not base64!"),
             Err(StringError::Damaged(_))
         ));
+        // Both kinds are told from a SavedVariables file (`wgm replan --snapshot`).
+        assert!(is_string(&shared) && is_string(&format!("\n{string}")));
+        assert!(!is_string("WoWGuideMakerDB = {}"));
         Ok(())
     }
 

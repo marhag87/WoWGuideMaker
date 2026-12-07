@@ -275,7 +275,10 @@ A quest's **difficulty** is its level, or its mobs' top level if higher: The Zhe
 - **Never offered:** raid quests; dungeon quests unless a ticked dungeon needs them; skipped
   quests; profession quests; elite quests outside a group of 2 or more (`group_quests`); a quest
   that is a step of another, which comes with that one (Witch Doctor Unbagwa's Stranglethorn
-  Fever, with Fin Fizracket's).
+  Fever, with Fin Fizracket's); a quest that needs a reputation you don't have, as the route
+  never grinds reputation for a quest (Magram Alliance in Desolace wants Friendly with the
+  Magram; the player: "This plan wants me to do Magram Alliance, but it requires rep"). The
+  planner knows your standing with Timbermaw Hold only, and takes every other as Neutral.
 - **In a group**, a quest is open when anyone can take it within their own window.
 
 **Above your level counts for less:** ×0.8 per level (`above_level_factor`), ×0.64 at two
@@ -412,6 +415,19 @@ mesa's ramp, 2 min 33 s; the real run took 2 min 40 s.
 
 New characters know their home city's flight point and learn others as the route passes them.
 
+**Timbermaw Hold's tunnels**, between Felwood, Moonglade and Winterspring, are the only way in
+on foot, and their furbolgs attack anyone below Unfriendly with Timbermaw Hold. So the route
+goes through only once *everyone* in the group is Unfriendly; the hills round the tunnels are
+never walked. A new character starts 500 short. Timbermaw Ally in south Felwood, Speak to
+Nafien and Deadwood of the North in the north give 505, kills included (5 a furbolg), and are
+planned for their XP like any quest. As the player does it ("I usually run the quest in south
+felwood, then one in north, then grind if I'm still missing rep"), when the quests leave the
+group at most 30 kills short, the route kills Deadwood furbolgs at a camp close by for the
+rest ([Timbermaw Hold's standing](planner.md#timbermaw-holds-standing)). Druids teleport to
+Moonglade. When you paste your character, the route starts from the standing the game shows:
+the addon reads it, so furbolgs you killed beyond the quests count. (Characters copied with an
+addon from before 2026-12-07 have it worked out from their quests instead.)
+
 **The hearthstone** is a step: 25 s, then an hour's cooldown. The route hearths when that gets
 the next step done at least 3 minutes sooner (`hearth_min_saving_seconds`), or to get out of a
 camp of hostile mobs when it is no slower than running. It is set at
@@ -502,7 +518,10 @@ built.
 you are: its chains, quests, run and hand-ins, nothing else. Along the way, its quests are
 picked up as the route passes, and at its level (18 for Wailing Caverns on the Horde side) the
 route does a **block**: the dungeon's quests not yet taken and their work outside, then the
-run, then the hand-ins. The planner never asks whether a dungeon is worth it. The player: "If a
+run, then the hand-ins. In a group, each character gets the quests before them it hasn't
+done: when one of you has done The Stone Circle and the other hasn't, the other is sent to do
+it, and The Sunken Temple before it, before Into the Depths. The planner never asks whether a
+dungeon is worth it. The player: "If a
 dungeon is ticked, it means the user wants to run it. It should be run even without quests". A
 run is an hour by default, with the XP of a full clear shared as a group of five.
 
@@ -582,6 +601,8 @@ navigation graphs, so it was left out.
 | A long trip for one quest | The plan's own quests are seen through; class quests always count | Skip it and plan again |
 | The hearthstone set somewhere odd | It binds where 2 or more of your unfinished quests end | |
 | "The plan stops at level N" | No quest left and no camp to grind at: quests are probably missing from the data | Send a report |
+| A quest that needs reputation you don't have | The data doesn't say it needs it | Skip it and plan again; send a report |
+| Moonglade or Winterspring never visited, or late | The tunnels open only once everyone is Unfriendly with Timbermaw Hold, from the two Felwood quests ([Timbermaw](#travel-how-a-trip-is-timed)) | Paste your character from an up-to-date addon, which reads your standing; report it if the guide still expects another |
 
 The guide doesn't say which rule picked a step. To test a hunch, skip a quest or change a
 setting, plan again and compare.
