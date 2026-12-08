@@ -1566,8 +1566,8 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         "{text:.300}"
     );
 
-    // A group: the others are added as cards, of the main's faction. Two of a kind each get a
-    // guide string of their own; others one for all (to level 3, to stay quick).
+    // A group: the others are added as cards, of the main's faction. Two of a kind doing
+    // everything together share one guide string, as do others (to level 3, to stay quick).
     let group_quests = || -> Result<bool, Error> {
         Ok(page
             .eval("document.querySelector('label.group-quests input').checked")?
@@ -1600,28 +1600,27 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
             .map(|(label, _)| label)
             .collect())
     };
+    // RestedXP can't tell two Tauren Hunters apart, but nothing in the guide is for one of
+    // them alone: one guide for both (the player, of five Orc Warlocks given a guide each:
+    // "check why this is giving me 10 guides instead of 2 shared").
     let strings = page.guide_strings()?;
     let labels: Vec<&str> = strings.iter().map(|(label, _)| label.as_str()).collect();
-    assert_eq!(
-        labels,
-        ["Copy Hunter 1's guide", "Copy Hunter 2's guide"],
-        "a guide each for two of a kind"
-    );
-    assert_eq!(page.count(".guide-card tbody tr")?, 2, "a row each");
-    let text = export::decode_game_string(export::GUIDE_PREFIX, &strings[1].1)
+    assert_eq!(labels, ["Copy the guide"], "one guide for two of a kind");
+    assert_eq!(page.count(".guide-card tbody tr")?, 1, "one row");
+    let text = export::decode_game_string(export::GUIDE_PREFIX, &strings[0].1)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .ok_or("the second character's string decodes")?;
-    // Named short for RestedXP's header, the character first.
+        .ok_or("the group's string decodes")?;
     assert!(
-        text.contains("\n#name Hunter 2 & Hunter 1 1-"),
+        text.contains("<< Horde Hunter\n") && text.contains("\n#name Hunter 1 & Hunter 2 1-"),
         "{text:.300}"
     );
-    // Both from one plan: the same fingerprint at the end of their set lines, so the addons
-    // know they're on one guide, and each step's place in the plan (the player: "lets give a
+    assert!(
+        !text.contains("step << "),
+        "nothing for one alone: {text:.400}"
+    );
+    // From one plan: its fingerprint at the end of the set line, for the addons to know
+    // they're on one guide, and each step's place in the plan (the player: "lets give a
     // warning if we're not on the same steps as well, with some leeway").
-    let first = export::decode_game_string(export::GUIDE_PREFIX, &strings[0].1)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .ok_or("the first character's string decodes")?;
     let plan = |text: &str| -> Option<String> {
         text.lines()
             .find_map(|line| line.strip_prefix(export::SET_PREFIX))
@@ -1632,11 +1631,7 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         plan(&text).is_some_and(|plan| plan.len() == 16),
         "{text:.400}"
     );
-    assert_eq!(plan(&first), plan(&text));
-    assert!(
-        first.contains("\n    #wgmstep ") && text.contains("\n    #wgmstep "),
-        "{text:.400}"
-    );
+    assert!(text.contains("\n    #wgmstep "), "{text:.400}");
     // The other one a Warrior instead: named for its class, in the guide's name too.
     page.eval(
         "(() => {

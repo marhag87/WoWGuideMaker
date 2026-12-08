@@ -57,7 +57,8 @@ minutes, in two parts:
 
 1. **Build a first route** step by step. This is **greedy** planning: always take the step that
    looks best right now, and never go back on a choice.
-2. **Polish it** with the improvement pass: try moving steps around, keep what helps.
+2. **Polish it** with the improvement pass: try moving steps around, and taking a visit's
+   quests out and putting them back elsewhere; keep what helps.
 
 ## The two tools behind every decision
 
@@ -279,6 +280,7 @@ A quest's **difficulty** is its level, or its mobs' top level if higher: The Zhe
   never grinds reputation for a quest (Magram Alliance in Desolace wants Friendly with the
   Magram; the player: "This plan wants me to do Magram Alliance, but it requires rep"). The
   planner knows your standing with Timbermaw Hold only, and takes every other as Neutral.
+  One already in your log from an older guide is abandoned at the start, like a skipped one.
 - **In a group**, a quest is open when anyone can take it within their own window.
 
 **Above your level counts for less:** ×0.8 per level (`above_level_factor`), ×0.64 at two
@@ -464,6 +466,22 @@ sooner** (by at least a second).
 - **Long moves:** an accept whose walk and talk take 30 s or more can move to an earlier visit
   near its giver, the quest then carried, or to a later run that passes the giver.
 - **Up to 3 passes** (`improve_passes`).
+- **Then rebuild visits** (`rebuild_passes`, one pass). Moving one step at a time can't take out
+  a trip back to a zone: if the route goes back to Westfall for three quests, moving any one of
+  them elsewhere still leaves the trip for the other two, so no single move is faster. So for
+  each visit to a zone the route comes back to, all the quests worked on it come out of the
+  route at once, and each of their steps goes back where it adds the least walking, usually
+  into another visit to the same zone. The walking is counted to where each step's work
+  begins: an escort that starts at the abbey and ends at the farm is cheap while you're at
+  the abbey, not while you're at the farm. It keeps track of levels as it goes: a hand-in put back
+  later brings its XP later, so it can't go past an accept that needed that level. Nor can
+  work go past the level a 10-level piece ends at when another piece follows: that one would
+  have to come back for it. The simulator replays the result to the end of the route, as a
+  quest moved changes when you level from then on, and it is kept only if you reach the
+  target sooner; then the moves run once more. Over the six 1-60s this saved 2.8% in all
+  (20 hours), with 8% fewer trips back into a zone. Five plans are faster; the Tauren
+  Hunter is ahead until 59, then 1% slower in all, as the quests left for its last level are
+  slow ones ([rebuilding visits](planner.md#rebuilding-visits)).
 - **Then hand in and pick up when passing**: each hand-in and accept moves to the first earlier
   time the route stood within 60 yards of the NPC and could do it. The one move kept even when
   it costs a little, up to 10 s, because the player asked: "If I will be doing the quest in the
@@ -484,7 +502,7 @@ first route's time on the short plans, and the web page always runs it:
 | Plan | Saved |
 |---|---|
 | Human Warrior 1-10 | 17 min 44 s (10%) |
-| Night Elf Priest 1-10 | 21 min 19 s (12%) |
+| Night Elf Priest 1-10 | 24 min 56 s (14%) |
 | Tauren Hunter 1-10 | 25 min 49 s (13%) |
 | Orc Rogue 1-6 | 9 min 45 s (18%) |
 | Tauren Druid 1-6 | 9 min 58 s (17%) |
@@ -545,7 +563,9 @@ when and where they meet ([starting apart](groups.md#starting-apart)).
 - **Local polishing.** The improvement pass moves steps a few places, or to nearby visits, keeps
   the first move that helps rather than the best, and can't swap one quest for another. It
   judges real time only, without the zone weight, so it can undo some zone finishing: the Human
-  Warrior 1-60's returns for work left behind went from 78 to 118 after the pass.
+  Warrior 1-60's returns for work left behind went from 78 to 118 after the pass. Rebuilding
+  visits takes some of those trips out again, but only inside a 10-level piece, and only one
+  visit at a time.
 - **Small changes move routes.** A tiny change to what counts as on the way moved the Orc Rogue
   1-6 from 43 to 70 minutes. A change that helps one plan can hurt another, so every change is
   measured on many.
@@ -596,12 +616,13 @@ navigation graphs, so it was left out.
 | A quest you'd do is never taken | From where the route stood it never beat the threshold (most often deliveries and far-off quests), or it is above your level, or 10 or more below | "Highest quest level" for quests above you; a lower `min_efficiency` in a plan file |
 | A quest done later than you'd expect | It failed from across the zone and passed once the route came close ([where you stand](#the-yardstick-xp-per-second-against-grinding)) | Nothing: that is meant |
 | No quests above your level | The window is at your level until nothing else is left | "Highest quest level" |
-| The route leaves a zone and comes back | Polishing orders steps for time alone and can undo zone finishing; work more than a level above waits | Expected, unless it is a long trip back for little: report that |
+| The route leaves a zone and comes back | Polishing orders steps for time alone and can undo zone finishing; work more than a level above waits; a trip back stays when doing its quests on another visit isn't faster, or would leave a step short of the level it needs | Expected, unless it is a long trip back for little: report that |
 | It crosses to another continent | Moving on looks at your level everywhere before a level up next door ([Teldrassil](#why-the-human-warrior-sails-to-teldrassil)) | Skip the quest that takes it there and plan again; report it |
 | A long trip for one quest | The plan's own quests are seen through; class quests always count | Skip it and plan again |
 | The hearthstone set somewhere odd | It binds where 2 or more of your unfinished quests end | |
 | "The plan stops at level N" | No quest left and no camp to grind at: quests are probably missing from the data | Send a report |
 | A quest that needs reputation you don't have | The data doesn't say it needs it | Skip it and plan again; send a report |
+| Hundreds of kills for a few quest items | The drop chance in the data is too low. Wowhead's counts every kill, also by players not on the quest: the warlocks' Vile Familiar Head was 4.8%, now set to 50% by hand | Send a report with how many kills it took |
 | Moonglade or Winterspring never visited, or late | The tunnels open only once everyone is Unfriendly with Timbermaw Hold, from the two Felwood quests ([Timbermaw](#travel-how-a-trip-is-timed)) | Paste your character from an up-to-date addon, which reads your standing; report it if the guide still expects another |
 
 The guide doesn't say which rule picked a step. To test a hunch, skip a quest or change a
@@ -643,6 +664,7 @@ The rest only in plan files:
 | `batch_zones` | on | Move on by zones, not single steps |
 | `segment_levels` | 10 | Levels per segment (0: all at once) |
 | `improve_passes`, `improve_window` | 3, 12 | Polishing passes (0: off), how far a short move goes |
+| `rebuild_passes` | 1 | Passes rebuilding visits after polishing (0: off) |
 | `collect_factor` | 1.0 | Below 1, quests with items still to collect count less |
 | `max_steps` | 20,000 | Safety limit on route length |
 
@@ -692,7 +714,8 @@ planned with `cargo run --release -p cli -- plan --dataset out/dataset.ron --pla
   `plans_never_run_straight` fails on a straight run where a graph is. Real runs in
   `data/reference/` show whether times are plausible.
 - **The code:** `crates/planner/src/lib.rs` (options, segments, the round, worth, moving on, the
-  level window), `improve.rs` (polishing), `travel_cost.rs`, `group.rs`, `dungeon.rs`,
+  level window), `improve.rs` (polishing), `improve/rebuild.rs` (rebuilding visits),
+  `travel_cost.rs`, `group.rs`, `dungeon.rs`,
   `journey.rs` (starting apart); `crates/sim/src/simulator.rs`, `time_model.rs`, `xp.rs`;
   `crates/travel/src/lib.rs`.
 - **More detail:** [what's built](planner.md#whats-built-the-greedy-planner-milestone-4),

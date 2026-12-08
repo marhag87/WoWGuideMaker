@@ -1464,9 +1464,10 @@ impl Guide<'_> {
     /// The group's one RestedXP guide, for every character in it: what everyone does once, and
     /// a step that differs (one's training, its wait in the other's guide) once per character,
     /// shown only to it (`step << Mage`). For a group whose characters RestedXP can tell apart
-    /// by class, or race and class; `None` alone or when it can't: then a guide each.
+    /// by class, or race and class, or whose every step is the same for everyone (five Orc
+    /// Warlocks together all the way); `None` alone or otherwise: then a guide each.
     pub fn group_parts(&self) -> Option<Vec<GuidePart>> {
-        let tags = self.member_tags()?;
+        let tags = self.member_tags().or_else(|| self.alike_tags())?;
         let main = self.for_member(0);
         let naming = Naming::Group {
             who: main.group_who(),
@@ -1474,11 +1475,14 @@ impl Guide<'_> {
             title: main.title.map(clean),
         };
         let faction = main.faction();
-        let shown_for = tags
-            .iter()
-            .map(|tag| format!("{faction} {tag}"))
-            .collect::<Vec<_>>()
-            .join("/");
+        let mut shown: Vec<String> = Vec::new();
+        for tag in &tags {
+            let tag = format!("{faction} {tag}");
+            if !shown.contains(&tag) {
+                shown.push(tag);
+            }
+        }
+        let shown_for = shown.join("/");
         Some(main.parts_shared(&naming, &shown_for, &tags))
     }
 
@@ -1525,6 +1529,33 @@ impl Guide<'_> {
         distinct(&races).then_some(races)
     }
 
+    /// For a group RestedXP can't tell apart ([`Guide::member_tags`]: copies, five Orc
+    /// Warlocks) whose every step reads the same in each character's guide, but for the
+    /// predicted levels: each one's class. One guide fits them all, as nothing in it is for
+    /// one of them alone, and a guide each was five strings to copy where one would do.
+    fn alike_tags(&self) -> Option<Vec<String>> {
+        let members = &self.settings.members;
+        if members.len() < 2 {
+            return None;
+        }
+        let range = 0..self.reports.len();
+        let main = self.for_member(0).report_chunks(range.clone());
+        let alike = (1..members.len()).all(|member| {
+            let chunks = self.for_member(member).report_chunks(range.clone());
+            chunks.len() == main.len()
+                && chunks
+                    .iter()
+                    .zip(&main)
+                    .all(|(chunk, main)| doing(chunk) == doing(main))
+        });
+        alike.then(|| {
+            members
+                .iter()
+                .map(|member| member.class.name().to_owned())
+                .collect()
+        })
+    }
+
     /// Each route step's text in `range` in this character's guide, its header left out.
     fn report_chunks(&self, range: std::ops::Range<usize>) -> Vec<String> {
         let header = Header {
@@ -1563,14 +1594,6 @@ impl Guide<'_> {
         let chunks: Vec<Vec<String>> = (0..self.group_size())
             .map(|member| self.for_member(member).report_chunks(range.clone()))
             .collect();
-        // The predicted level is each character's own: not a difference in what to do.
-        let doing = |chunk: &str| -> Vec<String> {
-            chunk
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("-- predicted:"))
-                .map(str::to_owned)
-                .collect()
-        };
         for index in 0..range.len() {
             let main = &chunks[0][index];
             let same = chunks[1..]
@@ -3055,6 +3078,15 @@ pub fn restedxp_toc(title: &str, guide_file: &str) -> String {
     )
 }
 
+/// What a step's text in a guide says to do: its lines but the predicted level, which is each
+/// character's own.
+fn doing(chunk: &str) -> Vec<&str> {
+    chunk
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("-- predicted:"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use model::Class;
@@ -3578,6 +3610,63 @@ mod tests {
                 .text
                 .contains("<< Alliance Human Mage/Alliance Dwarf Mage\n")
         );
+    }
+
+    /// Copies RestedXP can't tell apart, doing every step together: one guide for all of them
+    /// (the player, of five Orc Warlocks given a guide each: "check why this is giving me 10
+    /// guides instead of 2 shared").
+    #[test]
+    fn copies_doing_everything_together_share_one_guide() -> TestResult {
+        let data = model::fixture::thornvale();
+        let mage = Member {
+            race: Race::Human,
+            class: Class::Mage,
+            flights: FlightAccess::All,
+            start_level: 4,
+            rested: 0,
+        };
+        let settings = Settings {
+            members: Members::copies(mage, 3),
+            start: Position::new(MapId(0), 400.0, 400.0),
+            dungeon_runs: Default::default(),
+        };
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+        let (_, reports) = simulator
+            .run(&[
+                Step::Accept(QuestId(90001)),
+                Step::Accept(QuestId(90010)),
+                Step::TurnIn(QuestId(90001)),
+            ])
+            .map_err(|(index, error)| format!("step {index}: {error:?}"))?;
+        let guide = Guide {
+            dataset: &data,
+            name: "Triplets",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        let parts = guide.group_parts().ok_or("one guide for all three")?;
+        assert_eq!(parts.len(), 1);
+        let text = &parts[0].text;
+        assert!(text.contains("<< Alliance Mage\n"), "{text}");
+        assert!(!text.contains("step << "), "nothing for one alone: {text}");
+        assert_eq!(
+            text.matches(".accept 90010 >>Accept Arcane Study").count(),
+            1
+        );
+        assert_eq!(
+            guide.restedxp().matches("RXPGuides.RegisterGuide").count(),
+            1
+        );
+        assert_eq!(
+            guide.group_game_strings().map(|strings| strings.len()),
+            Some(1)
+        );
+        Ok(())
     }
 
     #[test]

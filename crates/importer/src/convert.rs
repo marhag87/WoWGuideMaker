@@ -248,6 +248,10 @@ pub struct ImportReport {
     /// quest in the dataset.
     pub xp_corrections_applied: usize,
     pub xp_corrections_unused: Vec<String>,
+    /// Loot chances set by hand (`data/forever/drop_rates.ron`) applied, and entries naming
+    /// no item dropped by that NPC.
+    pub drop_corrections_applied: usize,
+    pub drop_corrections_unused: Vec<String>,
     /// Questie zones whose spawns couldn't be placed, with spawn counts.
     pub unplaced_zones: BTreeMap<u16, usize>,
     /// Droppers without a rate, given the item's lowest known rate.
@@ -458,6 +462,17 @@ impl fmt::Display for ImportReport {
                 String::new()
             } else {
                 format!(" ({})", self.xp_corrections_unused.join(", "))
+            }
+        )?;
+        writeln!(
+            f,
+            "loot chances set by hand: {} applied, {} unused{}",
+            self.drop_corrections_applied,
+            self.drop_corrections_unused.len(),
+            if self.drop_corrections_unused.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", self.drop_corrections_unused.join(", "))
             }
         )?;
         if !self.escorts.is_empty() {

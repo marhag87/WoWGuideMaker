@@ -29,8 +29,9 @@ crates/
   travel/     Hub network (flights, boats, zeppelins, running), walking and riding speeds,
               and running over the navigation graphs (A* with landmarks).
   sim/        Simulator: XP rules, time model, hotspots, steps; route files (RON).
-  planner/    Greedy planner with an improvement pass, in level segments; groups, split
-              starts and dungeons. Beam search and ALNS later. See planner.md.
+  planner/    Greedy planner with an improvement pass and visits rebuilt (a first piece of
+              ALNS), in level segments; groups, split starts and dungeons. Beam search and
+              the rest of ALNS later. See planner.md.
   export/     Guides from a simulated route: Markdown and a RestedXP guide addon.
   exchange/   What passes between the game and the app: guide and character strings, the
               addon's snapshot tables (CBOR values of Lua tables), testers' reports. Pure,

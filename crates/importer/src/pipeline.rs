@@ -94,6 +94,9 @@ pub struct Sources {
     pub reputations: Vec<model::Reputation>,
     /// Quest XP from elsewhere where QuestieDB has none, from `data/forever/quest_xp.ron`.
     pub quest_xp: Vec<model::XpCorrection>,
+    /// Loot chances set by hand where the imported ones are wrong, from
+    /// `data/forever/drop_rates.ron`.
+    pub drop_rates: Vec<model::DropCorrection>,
     /// Optional: the client's terrain areas by continent, for the game's own zone borders.
     /// Without it, zones come from QuestieDB's spawns and the zone maps alone.
     pub terrain: Vec<convert::TerrainAreas>,
@@ -369,6 +372,26 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
             None => report
                 .xp_corrections_unused
                 .push(correction.quest.to_string()),
+        }
+    }
+    for correction in &sources.drop_rates {
+        let chance = dataset.items.get_mut(&correction.item).and_then(|item| {
+            item.sources.iter_mut().find_map(|source| match source {
+                model::ItemSource::Drop { npc, chance } if *npc == correction.npc => Some(chance),
+                _ => None,
+            })
+        });
+        match chance {
+            Some(chance) => {
+                *chance = model::Sourced::new(
+                    model::DropChance::new(correction.chance, correction.samples),
+                    correction.source,
+                );
+                report.drop_corrections_applied += 1;
+            }
+            None => report
+                .drop_corrections_unused
+                .push(format!("{} from {}", correction.item, correction.npc)),
         }
     }
     let issues = dataset.validate();

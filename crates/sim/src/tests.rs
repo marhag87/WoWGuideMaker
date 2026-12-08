@@ -814,6 +814,12 @@ fn quests_asking_for_a_standing_are_taken_only_with_it() -> TestResult {
         sim.step(&mut state, &Step::TurnIn(q(90001))),
         Err(StepError::ObjectivesIncomplete(q(90001)))
     );
+    // Nor is its work done: the standing isn't the quest's to earn. Doing it did nothing,
+    // over and over, until the guide ran out of steps.
+    assert_eq!(
+        sim.step(&mut state, &Step::Complete(q(90001))).map(|_| ()),
+        short(magram)
+    );
     let mut state = sim.restore(&logged(true)).state;
     sim.step(&mut state, &Step::TurnIn(q(90001)))?;
     assert!(state.main().completed.contains(&q(90001)));
@@ -1130,8 +1136,16 @@ fn people_to_talk_to_are_visited_nearest_first() -> TestResult {
         "{}",
         accept.approach_seconds
     );
+    assert_eq!(accept.began, Some(ABBEY), "began where the dwarf stood");
     let report = sim.step(&mut state, &Step::Complete(rounds))?;
     assert_eq!(report.position, Position::new(MapId(0), 1400.0, 300.0));
+    // It began at the abbey, a thousand yards from Brookmere, where it ended: a step after
+    // it starts from Brookmere, but one before it goes to the abbey.
+    let began = report.began.ok_or("began somewhere")?;
+    assert!(
+        began.distance(&ABBEY).is_some_and(|yards| yards < 100.0),
+        "{began:?}"
+    );
     // Its approach is the few steps to the first of them; the travel goes on to Brookmere.
     assert!(
         report.approach_seconds > 0.0 && report.approach_seconds * 10.0 < report.travel_seconds,

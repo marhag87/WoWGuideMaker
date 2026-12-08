@@ -287,6 +287,7 @@ mod tests {
             en_route_xp: 0,
             travel_seconds: 0.0,
             approach_seconds: 0.0,
+            began: None,
             waypoints: Vec::new(),
             trail: Vec::new(),
             elevators: Vec::new(),

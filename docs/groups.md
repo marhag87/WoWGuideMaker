@@ -182,8 +182,15 @@ were, byte for byte.
   alone "Paladin & Mage: Wailing Caverns now v1" (`Guide::title`). One string to import in
   every character's game: `wgm plan --restedxp` writes `guide-string.txt` (`-1`, `-2`, ... for
   parts) and the web page one row, "Everyone", in its Guide tab **(verify in game)**.
-- **RestedXP, a guide each**, when two can't be told apart (two Orc Rogues), and for a split
-  group's parts alone: `Guide.lua` registers every character's guide, shown only for its class
+- **RestedXP, one guide for copies doing everything together** (`Guide::alike_tags`): when
+  RestedXP can't tell them apart (two Orc Rogues, five Orc Warlocks) but every step reads the
+  same in each one's guide (but the predicted level), the group's one guide fits them all,
+  shown for their class (`<< Horde Warlock`) with nothing in it for one alone. Five Orc
+  Warlocks to 20 got a guide each, ten strings in two parts (the player: "check why this is
+  giving me 10 guides instead of 2 shared"); now two.
+- **RestedXP, a guide each**, when two can't be told apart (two Orc Rogues) and some step is
+  for one of them alone, and for a split group's parts alone: `Guide.lua` registers every
+  character's guide, shown only for its class
   (`<< Horde Rogue`) when no one else in the group has it. Each is named with the character
   first and its own levels: "Rogue & Druid 14-19 v1", " (1/2)" after it for a part; a split
   group's guide alone is "Rogue alone 1-6 v1". RestedXP shows only "14-19 v1 (1/2)"
@@ -227,7 +234,7 @@ were, byte for byte.
   (`sim::group_settings_from` and `restore_group` take an optional snapshot per character).
   The guide is named for everyone ("Tauren Hunter and Tauren Warrior 1-20"), with one copy
   button for the group's guide, or one per character when RestedXP can't tell them apart
-  (see Guides).
+  and some step is for one alone (see Guides).
 
 ## Hard cases, for later
 

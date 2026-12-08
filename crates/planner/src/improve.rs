@@ -8,8 +8,9 @@
 //! was above the character on the first visit is carried instead of fetched later. Last, every
 //! finished quest is handed in, and every quest picked up, the first time the route stands at
 //! its ender or giver (see [`Search::hand_in_early`] and [`Search::pick_up_early`]), even when
-//! that saves no time. Every candidate route is replayed in the simulator, so kept moves are
-//! valid routes.
+//! that saves no time. Before that, visits to zones the route comes back to are rebuilt (see
+//! [`rebuild`]): what moves of a few steps can't reach. Every candidate route is replayed in
+//! the simulator, so kept moves are valid routes.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -26,6 +27,8 @@ use sim::Step;
 
 use crate::PlanOptions;
 use crate::group;
+
+mod rebuild;
 
 /// Longest block of consecutive steps moved at once.
 const MAX_BLOCK: usize = 3;
@@ -72,10 +75,25 @@ pub(crate) fn improve(
     moves: Moves,
     progress: &mut dyn FnMut(u8, f32),
 ) -> Vec<Step> {
+    improve_segment(simulator, start, steps, options, moves, false, progress)
+}
+
+/// [`improve`], for a segment that another follows when `followed`: rebuilding visits then
+/// puts no work past the target, where it would be cut and left to the next segment. At the
+/// end of the route, work past the target isn't needed.
+pub(crate) fn improve_segment(
+    simulator: &Simulator<'_>,
+    start: &State,
+    steps: Vec<Step>,
+    options: &PlanOptions,
+    moves: Moves,
+    followed: bool,
+    progress: &mut dyn FnMut(u8, f32),
+) -> Vec<Step> {
     // The level the planner accepted each quest at: moves may not do its objectives at a
     // lower level when the quest is above the level window there. Accepts may move: a quest
     // accepted early is only carried.
-    let before = states_before(simulator, start, &steps);
+    let (before, began) = replay(simulator, start, &steps);
     let worked_at: BTreeMap<QuestId, u8> = steps
         .iter()
         .zip(&before)
@@ -89,6 +107,7 @@ pub(crate) fn improve(
         best: f32::INFINITY,
         offset: 0,
         region_end: usize::MAX,
+        shift: 0,
         reference: &[],
         must_reach: false,
         worked_at: &worked_at,
@@ -101,6 +120,7 @@ pub(crate) fn improve(
     let mut search = Search {
         simulator,
         options,
+        followed,
         // A route that reaches the target must keep reaching it.
         must_reach: before
             .last()
@@ -114,6 +134,7 @@ pub(crate) fn improve(
         best: first.time,
         steps,
         before,
+        began,
     };
     for pass in 1..=options.improve_passes {
         // Short moves take nearly all the time when they run; long moves are reported only
@@ -129,16 +150,46 @@ pub(crate) fn improve(
             break;
         }
     }
+    // Visits rebuilt (see `rebuild.rs`): what moves of a few steps can't reach. Then the moves
+    // once more, over the steps put back. Reported as one more pass (see [`passes`]): the
+    // rebuilding its first half, the moves the second.
+    if moves == Moves::All && passes(options) > options.improve_passes {
+        let pass = passes(options);
+        let rounds = f32::from(options.rebuild_passes);
+        let mut rebuilt = false;
+        for round in 0..options.rebuild_passes {
+            let kept = search.rebuild_visits(&mut |scanned| {
+                progress(pass, (f32::from(round) + scanned) / rounds / 2.0);
+            });
+            if !kept {
+                break;
+            }
+            rebuilt = true;
+        }
+        if rebuilt {
+            search.short_moves(&mut |scanned| progress(pass, 0.5 + scanned / 2.0));
+            search.long_moves(&mut |_| {});
+        }
+    }
     // Hand-ins first: one moved earlier can put its follow-up on offer there.
     search.hand_in_early();
     search.pick_up_early();
     search.steps
 }
 
+/// The passes [`improve`] reports with [`Moves::All`]: `improve_passes`, and one more for
+/// rebuilding visits when that is on.
+pub(crate) fn passes(options: &PlanOptions) -> u8 {
+    let rebuilding = options.improve_passes > 0 && options.rebuild_passes > 0;
+    options.improve_passes.saturating_add(u8::from(rebuilding))
+}
+
 /// The route being improved, and what every candidate is checked against.
 struct Search<'a, 's> {
     simulator: &'a Simulator<'s>,
     options: &'a PlanOptions,
+    /// Another segment follows this one (see [`improve_segment`]).
+    followed: bool,
     must_reach: bool,
     errands: Errands,
     worked_at: &'a BTreeMap<QuestId, u8>,
@@ -148,6 +199,9 @@ struct Search<'a, 's> {
     steps: Vec<Step>,
     /// States before each step of the current route.
     before: Vec<State>,
+    /// Where each step of the current route began its work, as far as it replays (see
+    /// [`replay`]).
+    began: Vec<Position>,
 }
 
 impl Search<'_, '_> {
@@ -196,6 +250,7 @@ impl Search<'_, '_> {
             },
             offset: changed,
             region_end,
+            shift: self.steps.len().saturating_sub(moved.len()),
             reference: &self.before,
             must_reach: self.must_reach,
             worked_at: self.worked_at,
@@ -226,16 +281,16 @@ impl Search<'_, '_> {
         self.best = time;
         // Nothing before `changed` moved: replay from there only.
         self.before.truncate(changed + 1);
+        self.began.truncate(changed);
         let from = self.before[changed].clone();
-        self.before.extend(
-            states_before(self.simulator, &from, &self.steps[changed..])
-                .into_iter()
-                .skip(1),
-        );
+        let (states, began) = replay(self.simulator, &from, &self.steps[changed..]);
+        self.before.extend(states.into_iter().skip(1));
+        self.began.extend(began);
         // Steps after the target are no longer checked by `finish`: cut them, so the route
         // always replays to the end.
         if cut_after_target(&mut self.steps, &self.before, self.options.target_level) {
             self.before.truncate(self.steps.len() + 1);
+            self.began.truncate(self.steps.len());
         }
     }
 
@@ -596,16 +651,28 @@ pub(crate) fn states_before(
     start: &State,
     steps: &[Step],
 ) -> Vec<State> {
+    replay(simulator, start, steps).0
+}
+
+/// [`states_before`], and where each step that replayed began its work
+/// ([`sim::StepReport::began`]; where it ended, for one that began nowhere).
+pub(crate) fn replay(
+    simulator: &Simulator<'_>,
+    start: &State,
+    steps: &[Step],
+) -> (Vec<State>, Vec<Position>) {
     let mut states = Vec::with_capacity(steps.len() + 1);
+    let mut began = Vec::with_capacity(steps.len());
     let mut state = start.clone();
     states.push(state.clone());
     for step in steps {
-        if simulator.step(&mut state, step).is_err() {
+        let Ok(report) = simulator.step(&mut state, step) else {
             break;
-        }
+        };
+        began.push(report.began.unwrap_or(report.position));
         states.push(state.clone());
     }
-    states
+    (states, began)
 }
 
 /// Steps that give no XP but must happen before the target, so moves can't push them past it.
@@ -785,6 +852,10 @@ struct Bounds<'a> {
     offset: usize,
     /// Index just past the moved steps; from there on, compare with `reference`.
     region_end: usize,
+    /// How many steps fewer the replayed route has than the current one (a rebuild drops
+    /// hearths), all before `region_end`: past it, step `i` of the replay is step
+    /// `i + shift` of the current route.
+    shift: usize,
     /// States before each step of the current route.
     reference: &'a [State],
     /// Reject routes that end below the target level.
@@ -874,7 +945,7 @@ fn finish(
         }
         let after = bounds.offset + index + 1;
         if after >= bounds.region_end
-            && let Some(reference) = bounds.reference.get(after)
+            && let Some(reference) = bounds.reference.get(after + bounds.shift)
         {
             if state.time > reference.time + BEHIND_SLACK {
                 return None;
@@ -1089,6 +1160,7 @@ mod tests {
                 best: f32::INFINITY,
                 offset: 0,
                 region_end: usize::MAX,
+                shift: 0,
                 reference: &[],
                 must_reach: false,
                 worked_at: &worked_at,
@@ -1156,6 +1228,7 @@ mod tests {
                 best: f32::INFINITY,
                 offset: 0,
                 region_end: usize::MAX,
+                shift: 0,
                 reference: &[],
                 must_reach: false,
                 worked_at: &BTreeMap::new(),
@@ -1566,6 +1639,7 @@ mod tests {
                 best: f32::INFINITY,
                 offset: 0,
                 region_end: usize::MAX,
+                shift: 0,
                 reference: &[],
                 must_reach: false,
                 worked_at: &none,
@@ -1594,5 +1668,79 @@ mod tests {
             improved.iter().all(|step| steps.contains(step)),
             "moves, and steps cut after the target, only: {improved:?}"
         );
+    }
+
+    #[test]
+    fn a_route_a_step_shorter_is_compared_step_for_step() -> testresult::TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        // A new character's hearthstone is set to where it starts: Brookmere's inn.
+        let brookmere = Position::new(MapId(0), 1400.0, 300.0);
+        let simulator = Simulator::new(
+            &world,
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 1,
+                    rested: 0,
+                },
+                brookmere,
+            ),
+            TimeModel::default(),
+        );
+        let q = QuestId;
+        // A hearth to where the character stands, then the walk to the abbey's quests.
+        let steps = vec![
+            Step::Hearth,
+            Step::Accept(q(90001)),
+            Step::TurnIn(q(90001)),
+            Step::Accept(q(90002)),
+            Step::Complete(q(90002)),
+            Step::TurnIn(q(90002)),
+        ];
+        let options = PlanOptions {
+            target_level: 10,
+            ..PlanOptions::default()
+        };
+        let start = simulator.start();
+        let (before, began) = replay(&simulator, &start, &steps);
+        let worked_at = BTreeMap::new();
+        let runs = BTreeMap::new();
+        let unbounded = Bounds {
+            best: f32::INFINITY,
+            offset: 0,
+            region_end: usize::MAX,
+            shift: 0,
+            reference: &[],
+            must_reach: false,
+            worked_at: &worked_at,
+            runs: &runs,
+            rejoin: None,
+        };
+        let best = finish(&simulator, start.clone(), &steps, &options, &unbounded)
+            .ok_or("the route replays")?
+            .time;
+        let search = Search {
+            simulator: &simulator,
+            options: &options,
+            followed: false,
+            must_reach: false,
+            errands: Errands::at_target(&before, options.target_level),
+            worked_at: &worked_at,
+            runs: &runs,
+            best,
+            steps: steps.clone(),
+            before,
+            began,
+        };
+        // Without the hearth (as a rebuild drops one), every step comes a hearth sooner. Each
+        // is compared with the same step of the current route, not the one before it, which
+        // the walk to the abbey would leave far behind.
+        let moved = steps[1..].to_vec();
+        let time = search.judge(&moved, 0, 0, None);
+        assert!(time.is_some_and(|time| time < best), "{time:?} vs {best}");
+        Ok(())
     }
 }

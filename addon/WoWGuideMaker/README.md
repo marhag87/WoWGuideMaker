@@ -45,7 +45,8 @@ WoWGuideMaker guides out of RestedXP, after asking; other characters keep theirs
 no way to drop a guide it has loaded, so the game reloads to finish. Importing another plan
 replaces the character's saved one too, but the old plan's parts stay in RestedXP's list
 until the next reload. Each plan's parts are in a submenu of
-their own under WoWGuideMaker ("Paladin & Mage 27-37").
+their own under WoWGuideMaker ("Paladin & Mage 27-37"). The character keeps its skipped
+quests (below) through Remove guides: before 2026-12-08 they went with the guides.
 
 Both strings are base64 of Deflate-compressed data, made with the client's `C_EncodingUtil`;
 the character string holds CBOR of the snapshot and the last 500 logged events, the addon's

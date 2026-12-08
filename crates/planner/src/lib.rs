@@ -120,6 +120,14 @@ pub struct PlanOptions {
     pub improve_passes: u8,
     /// How many places a step or block may move in one improvement.
     pub improve_window: usize,
+    /// Passes of rebuilding visits after the improvement passes (see `improve/rebuild.rs`): the
+    /// quests worked on one visit to a zone the route works in more than once are taken out of
+    /// the route together, each step is put back where it adds the least travel, and the new
+    /// route is kept when it reaches the target sooner. A trip back to a zone for leftover work
+    /// can go that way, which moving a few steps at a time never finds. 0 turns it off; it needs
+    /// `improve_passes`. One pass by default: the six 1-60s 1.6% faster (two: 1.8%, but one of
+    /// them slower than with none).
+    pub rebuild_passes: u8,
     /// Plan in segments of this many levels (1-10, 10-20, ...), each from where the last one
     /// ended, with its own improvement pass, then long moves over the whole route (accepts
     /// back across segment ends); 0 plans the whole route at once. Segments plan better routes
@@ -173,6 +181,7 @@ impl Default for PlanOptions {
             class_quests: true,
             improve_passes: 3,
             improve_window: 12,
+            rebuild_passes: 1,
             segment_levels: 10,
             dungeons: Vec::new(),
             travel_cost: TravelCost::default(),
@@ -373,7 +382,14 @@ pub fn plan_with_progress(
             ..options.clone()
         };
         let working = work_zone(simulator, &plan.reports);
-        let tail = plan_segment(simulator, plan.state.clone(), &rest, working, &mut |_| {});
+        let tail = plan_segment(
+            simulator,
+            plan.state.clone(),
+            &rest,
+            working,
+            false,
+            &mut |_| {},
+        );
         plan.steps.extend(tail.steps);
         plan.reports.extend(tail.reports);
         plan.state = tail.state;
@@ -435,12 +451,19 @@ fn plan_route(
     };
     if size == 0 {
         let (offset, width) = share(first, target);
-        return plan_segment(simulator, start, options, None, &mut |inner: Progress| {
-            progress(Progress {
-                done: offset + inner.done * width,
-                ..inner
-            });
-        });
+        return plan_segment(
+            simulator,
+            start,
+            options,
+            None,
+            false,
+            &mut |inner: Progress| {
+                progress(Progress {
+                    done: offset + inner.done * width,
+                    ..inner
+                });
+            },
+        );
     }
     let mut whole = Plan {
         steps: Vec::new(),
@@ -465,6 +488,7 @@ fn plan_route(
             whole.state.clone(),
             &segment,
             work_zone(simulator, &whole.reports),
+            end < options.target_level,
             &mut |inner: Progress| {
                 progress(Progress {
                     done: offset + inner.done * width,
@@ -541,17 +565,18 @@ fn work_zone(simulator: &Simulator<'_>, reports: &[StepReport]) -> Option<UiMapI
 
 /// Plan one segment: the greedy route to the target, then the improvement pass over it.
 /// `progress.done` runs from 0 to 1 over the segment. `working`: the zone the route before
-/// it was working in.
+/// it was working in. `followed`: another segment comes after this one.
 fn plan_segment(
     simulator: &Simulator<'_>,
     start: State,
     options: &PlanOptions,
     working: Option<UiMapId>,
+    followed: bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Plan {
     let from_level = group::lowest_level(&start);
     let to_level = options.target_level;
-    let passes = options.improve_passes;
+    let passes = improve::passes(options);
     let planning_share = if passes == 0 { 1.0 } else { PLANNING_SHARE };
     let span = f32::from(to_level.saturating_sub(from_level)).max(1.0);
     let mut on_level = |level: u8| {
@@ -590,12 +615,13 @@ fn plan_segment(
         return greedy;
     }
     let level = group::lowest_level(&greedy.state);
-    let mut steps = improve::improve(
+    let mut steps = improve::improve_segment(
         simulator,
         &start,
         greedy.steps.clone(),
         options,
         improve::Moves::All,
+        followed,
         &mut |pass, scanned| {
             progress(Progress {
                 from_level,
@@ -2011,11 +2037,30 @@ impl Planner<'_, '_> {
             .collect()
     }
 
-    /// Quests in the log the player skipped: abandon them, so the route doesn't work on them.
+    /// Quests in the log the player skipped, or that ask for a standing nothing in the data
+    /// gives (Magram Alliance's Friendly with the Magram, taken from an older guide): abandon
+    /// them, so the route doesn't work on them.
     fn drop_unwanted(&mut self) {
+        let data = self.simulator.world().data;
+        let out_of_reach = |id: &QuestId| {
+            data.quest(*id)
+                .and_then(|quest| quest.requirements.reach_standing)
+                .filter(|need| {
+                    !data
+                        .reputations
+                        .iter()
+                        .any(|reputation| reputation.faction == need.faction)
+                })
+                .is_some_and(|need| {
+                    self.state.members.iter().any(|character| {
+                        character.active(*id).is_some_and(|active| !active.finished)
+                            && character.standing(need.faction) < need.value as f32
+                    })
+                })
+        };
         let unwanted: Vec<QuestId> = group::logged(&self.state)
             .into_iter()
-            .filter(|id| self.options.skip.contains(id))
+            .filter(|id| self.options.skip.contains(id) || out_of_reach(id))
             .collect();
         for id in unwanted {
             if self.apply(Step::Abandon(id)) {
@@ -4455,7 +4500,7 @@ mod tests {
         assert!(stages(|stage| *stage == Stage::Planning));
         assert!(stages(|stage| matches!(
             stage,
-            Stage::Improving { pass: 1, passes: 3 }
+            Stage::Improving { pass: 1, passes: 4 }
         )));
         assert!(stages(|stage| *stage == Stage::LongMoves));
         // Segments report their own levels: 1-3, then 3-6.
@@ -4573,6 +4618,45 @@ mod tests {
                 .count()
                 == 0
         );
+    }
+
+    /// A quest in the log asking for a standing nothing in the data gives is abandoned, not
+    /// done over and over. An Undead Paladin and Mage still had Magram Alliance (Friendly with
+    /// the Magram) from a guide made before such quests were left out, and the plan to 37 was
+    /// 20,000 steps of doing it, each taking no time (the player: "Something is very wrong").
+    #[test]
+    fn a_logged_quest_asking_for_a_standing_out_of_reach_is_abandoned() -> testresult::TestResult {
+        let mut data = model::fixture::thornvale();
+        data.quests
+            .get_mut(&QuestId(90017))
+            .ok_or("a quest")?
+            .requirements
+            .reach_standing = Some(model::StandingNeed {
+            faction: model::FactionId(93),
+            value: 3000,
+        });
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(3), TimeModel::default());
+        let options = options();
+        let mut state = simulator.start();
+        state.main_mut().log.push(sim::ActiveQuest {
+            id: QuestId(90017),
+            progress: vec![2.0],
+            accepted_at: 0.0,
+            finished: false,
+            found: true,
+        });
+        let planned = plan(&simulator, state, &options);
+        assert!(planned.steps.contains(&Step::Abandon(QuestId(90017))));
+        assert!(
+            !planned.steps.iter().any(
+                |step| matches!(step, Step::Complete(id) | Step::TurnIn(id) if *id == QuestId(90017))
+            ),
+            "{:?}",
+            planned.steps
+        );
+        assert_ne!(planned.stop, StopReason::StepLimit);
+        Ok(())
     }
 
     /// A quest found in the snapshot's log is no reason to move on to it when the trip isn't

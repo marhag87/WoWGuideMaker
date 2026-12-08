@@ -419,6 +419,12 @@ pub struct StepReport {
     /// stood). What an order of steps changes is these trips, not the work.
     #[serde(default)]
     pub approach_seconds: f32,
+    /// Where the step's work began: the end of that trip, or where the group stood when it
+    /// began without one. `None` for a step that made no trip and began nowhere (a hearth,
+    /// an abandon). Another step's trip goes to here, not to where this one ends: a quest's
+    /// work can end camps away from where it began. For the planner's estimates; not saved.
+    #[serde(skip)]
+    pub began: Option<Position>,
     /// When kills roamed between camps: the camps, in the order visited.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waypoints: Vec<Position>,
@@ -573,6 +579,8 @@ struct Tally {
     travel_seconds: f32,
     /// The first trip's seconds ([`StepReport::approach_seconds`]): set by the first `go`.
     approach: Option<f32>,
+    /// Where the work began ([`StepReport::began`]): set with `approach`.
+    began: Option<Position>,
     /// Camps visited in order when kills roamed between several.
     waypoints: Vec<Position>,
     trail: Vec<(u32, Position)>,
@@ -862,6 +870,7 @@ impl<'w> Simulator<'w> {
             en_route_xp: tally.en_route_xp[0],
             travel_seconds: tally.travel_seconds,
             approach_seconds: tally.approach.unwrap_or(0.0),
+            began: tally.began,
             waypoints: tally.waypoints,
             trail: tally.trail,
             elevators: tally.elevators,
@@ -1279,6 +1288,7 @@ impl<'w> Simulator<'w> {
         state.time += (route.seconds - travelled).max(0.0);
         tally.travel_seconds += route.seconds;
         tally.approach.get_or_insert(route.seconds);
+        tally.began.get_or_insert(to);
         state.position = to;
         Ok(())
     }
@@ -2009,6 +2019,21 @@ impl<'w> Simulator<'w> {
         if let Some(&step) = self.pending_steps(state, id).first() {
             return Err(StepError::StepPending { quest: id, step });
         }
+        // A standing to reach before the hand-in isn't the quest's work: it is never earned
+        // for a quest (see `StepError::Standing`). Magram Alliance, taken before the planner
+        // knew, was done over and over, each time doing nothing (the player's two characters
+        // had it in their logs: "Something is very wrong").
+        if let Some(need) = quest.requirements.reach_standing.filter(|need| {
+            state.members.iter().any(|character| {
+                character.active(id).is_some_and(|active| !active.finished)
+                    && character.standing(need.faction) < need.value as f32
+            })
+        }) {
+            return Err(StepError::Standing {
+                quest: id,
+                faction: need.faction,
+            });
+        }
         tally.took_part = Some(state.members.iter().map(|c| c.has(id)).collect());
         let pending: Vec<usize> = quest
             .objectives
@@ -2050,6 +2075,11 @@ impl<'w> Simulator<'w> {
                     character.held.remove(item);
                 }
             }
+        }
+        // Done for everyone who has it, or the step fails: one that left it undone would be
+        // taken again and again.
+        if !self.is_complete(state, id) {
+            return Err(StepError::ObjectivesIncomplete(id));
         }
         Ok(())
     }
@@ -3061,6 +3091,7 @@ impl<'w> Simulator<'w> {
         if state.position == to {
             // The work begins here: no trip to it.
             tally.approach.get_or_insert(0.0);
+            tally.began.get_or_insert(to);
             Ok(())
         } else {
             self.go(state, to, tally)

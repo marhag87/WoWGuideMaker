@@ -138,9 +138,9 @@
      class, plan files starting after solo plans. Tauren Druid and Orc Rogue 6-12 in the
      baseline.
    - ✅ Guides for a group: names in the Markdown guide; one RestedXP guide for the group,
-     each character seeing its own steps (a guide each when two can't be told apart, and
-     for a split group's parts alone, which lead on to one guide together), guide strings to
-     match.
+     each character seeing its own steps (a guide each when two can't be told apart and one
+     does a step alone, and for a split group's parts alone, which lead on to one guide
+     together), guide strings to match.
    - ✅ Snapshots per character: `wgm replan --snapshot` per account, calibration from every
      character's log.
    - ✅ The web app's list of characters, and copy buttons for the guide strings.

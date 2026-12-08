@@ -319,6 +319,13 @@ the Magram or the Gelkis, a grind of centaur kills) and the quests after them ar
 Timbermaw Hold's Runecloth (Friendly). Before, the reputation objective was lost at import, and
 an Undead Paladin and Mage at 32 were sent to Warug and on to Broken Tears.
 
+One already in the log, short of the standing it asks to reach, is abandoned at the start,
+as skipped quests are, when nothing in the data gives that faction's standing. The same
+pair, still carrying Magram Alliance from that older guide, got a plan to 37 of 20,000 steps
+of doing it, each taking no time (the player, 2026-12-08: "Something is very wrong with the
+8081 instance"): `Complete` had no objectives to work and succeeded doing nothing. It now
+fails, and so does any `Complete` that leaves its quest undone.
+
 ### Class quests
 
 `class_quests` (on by default) makes class quests, those for one class only, always worth
@@ -477,6 +484,119 @@ minutes) are real detours out to the giver and back; 17 are on the way to what c
 and 33 are the first stop in a new zone, where the route goes for the objectives anyway. So
 picking quests up earlier has little left to gain on this route.
 
+### Rebuilding visits
+
+Moves change a step, or a block of up to three, at a time. A trip back to a zone for work left
+there survives them: taking any one of its quests elsewhere still leaves the others needing the
+trip, so no single move is faster. Rebuilding visits (`improve/rebuild.rs`, `rebuild_passes`,
+one pass by default since 2026-12-08) is the first piece of the large neighbourhood search
+planned below ([ALNS](#improvement-alns-adaptive-large-neighbourhood-search)): take a part of
+the route out (destroy), put it back another way (repair), keep it if the replay is faster.
+
+- **Visits:** runs of consecutive steps that end in one zone, with quest work in them. Every
+  such run in a zone the segment works in on two or more of them is rebuilt in turn, earliest
+  first; after a kept rebuild the visits are counted again.
+- **Destroy:** every step of every quest accepted, worked or handed in on the visit comes out,
+  wherever in the route it is. Not quests done alone or abandoned, timed quests, quests done in
+  a dungeon run, or a quest's steps offered only while another is in the log
+  ([`Quest::parent`](../crates/model/src/quest.rs)). Other steps (training, flight paths,
+  hearths) stay.
+- **Repair, by cheapest insertion:** the quests go back one at a time, in the order the route
+  first had them. Each step goes into a gap between two steps: next to a step that ends in its
+  own zone or within 500 yards of where it ends, or where the visit was. Of all the ways that
+  keep a quest's steps in order, the one whose detours add up to the least travel: from where
+  the step before the gap ends to where this one's work begins, and on from where it ends to
+  where the next one's begins, less the way between those two (a hearth after the gap goes
+  from anywhere; a step after another of its quest's in the same gap goes on from where that
+  one ends). A small dynamic programme over the gaps finds it. It is an estimate: the work's
+  own walking, and where it begins, are what the current route had there
+  (`StepReport::began`). Measured from where steps ended, as before 2026-12-08, a quest's
+  work looked free wherever the route stood where it ends: Fizzwick's escort, from the abbey
+  to the farm, went in while at the farm, with the walk back to the abbey for it unseen. Steps keep to what the route allows: the accept after the hand-ins
+  it needs, at the quest's minimum level, with room in the log for the longer carry; the
+  objectives within the level window as moves are (not at a lower level than the planner took
+  them on when above it); the hand-in before any accept that needs it, with room in the log;
+  nothing while someone is away alone or a timed quest is running; and where another segment
+  follows, nothing past where the route reaches the segment's target (cut there, the next
+  segment would have to come back for it). At the end of the route, work past the target isn't
+  needed, and leaving it out is fine.
+- **Levels follow the XP:** a quest taken out takes its XP from every step after it, and put
+  back it gives it there. Levels at a gap are the current route's, with the quests put back
+  already where they now are and the one going back taken out. A step that brings XP (the
+  objectives' kills, the hand-in) goes no later past a step that needs it: an accept its
+  quest's minimum level, objectives the level window, training a level reached.
+- **Chains and shared work:** a hand-in goes before the first accept that needs it, down a chain
+  of the quests taken out (put back late, a quest would leave its follow-up no place). A quest
+  whose work another step did (another quest's kills, or ones on the way) is accepted before
+  that step and handed in after it.
+- **Hearths:** taking work out between two hearths brings the second one sooner, maybe before
+  the stone is ready. Such a hearth is dropped, and the route walks.
+- **Accept:** the rebuilt route replays in the simulator like a move, with the same checks,
+  and is kept when it reaches the target at least a second sooner. Unlike a move, it
+  replays to the end: a move's replay stops once it is more than 30 s behind the current
+  route past the steps that changed, but a rebuild moves XP and levels, which play out over
+  the rest of the route. Of the rebuilds that cut-off dropped over three 1-60s, one in eleven
+  (31 of 343) reached the target sooner after all, 69 minutes in all. When a hearth was
+  dropped, the replay is a step shorter: it is compared with the current route step for
+  step from there on (before 2026-12-08 it was compared one step off, and 7 of those 31 were
+  dropped for that alone).
+- After a pass that kept a rebuild, the short and long moves run once more, over the steps put
+  back: the Night Elf Priest 1-10 is 2¼ minutes faster for it (3½ minutes in all, not 1½). Progress
+  reports it all as one more improving pass.
+- It runs inside each segment only: a trip back across a segment's end stays.
+
+Measured on 2026-12-08 over the six 1-60s with the navigation graphs (`travel_costs`, the
+"no rebuild" and "rebuild x2" variants; the reports are kept as
+`out/rebuild-visits-2026-12-08.md` and `out/rebuild-levels-2026-12-08.md`, local). The first
+slice had the rules above except the levels, chains, shared work, hearths and the target:
+
+| | Time | Zone changes | Back to a zone | Trips of 5 min or more | Rides |
+|---|---:|---:|---:|---:|---:|
+| No rebuild | 707:26 | 1721 | 1493 | 953 | 1440 |
+| First slice, one pass | 695:56 (-1.6%) | 1644 | 1416 | 897 | 1346 |
+| First slice, two passes | 694:54 (-1.8%) | 1617 | 1391 | 891 | 1334 |
+| One pass, cut off when behind | 691:04 (-2.3%) | 1629 | 1401 | 871 | 1333 |
+| One pass, replayed to the end | 688:20 (-2.7%) | 1598 | 1371 | 849 | 1288 |
+| One pass, travel to where work begins (default) | 687:47 (-2.8%) | 1594 | 1367 | 832 | 1302 |
+
+With the cut-off, every plan is faster than without rebuilding: the Tauren Hunter by 47
+minutes (0.7%), the Night Elf Hunter by 6 h 58 min (5.4%). Against the first slice, the Dwarf Paladin is a minute
+slower and the others 18 minutes to 2 h 36 min faster. Replayed to the end, every plan is
+still faster than without rebuilding, the Undead Mage by 41 minutes (0.7%), the Night Elf
+Hunter by 8 h 22 min (6.5%). Against the cut-off, five plans are 12 minutes (Orc Rogue) to
+1 h 24 min (Night Elf Hunter) faster and the Undead Mage 1 h 4 min slower (a faster segment
+can leave the next a worse start, as with a second pass below).
+
+With travel measured to where each step's work begins: 33 minutes faster in all, with 3 h 18
+min less travel. Four plans are 4 minutes (Dwarf Paladin) to 2 h 6 min (Undead Mage) faster,
+the Night Elf Hunter 39 minutes and the Tauren Hunter 2 h 44 min slower. The Tauren Hunter is
+ahead at every level to 59 (33 minutes at 59), then takes 8 h 28 min to 60 against 5 h 11
+min: the quests the route before still had at 59 were done sooner, and what is left is slow
+(Siphoned Ephemeral Essence, 1 h 46 min for 7,260 XP). It is now 1% slower than without
+rebuilding; the other five are 2.4% to 6.0% faster.
+
+Most of the first slice's rebuilds failed on levels. Over three of the plans (the Night Elf
+Hunter, Orc Rogue and Undead Mage) it kept 59 of 718 tried; 195 failed because XP moved later
+left a step short of a level it needed (an accept too low, objectives below the window,
+training not due), and 70 on a hearth not ready. With the levels and the hearths, 95 of 1,064
+are kept and 37 fail on levels, one on a hearth (more are tried as the routes get faster).
+Work put past the target made the Undead Mage 1-60 1 h 7 min slower than the first slice
+(each segment starts where the one before ended: work cut from one is left to the next); kept
+before it where another segment follows, the plan is 23 minutes faster. A second try for a visit that put work back where
+the visit was, with that place shut, was kept once in 346 and left out.
+
+A second pass made the first slice's Tauren Hunter 17 minutes slower than without rebuilding
+(a faster segment can leave the next a worse start), so the default is one. Of the short
+plans, only the Night Elf Priest 1-10 changes, as with the first slice: 2:37:47 to 2:34:10, one
+quest fewer, left past level 10. With work kept before the target there too, it lost that.
+
+Planning takes longer: the Night Elf Hunter 1-60 alone, in a fresh process, 8 min 27 s
+without rebuilding and 10 min 11 s to 11 min 25 s with, over four runs (the same plan varies
+that much from run to run). Timed inside, the rebuilding took 15 s (half of it replaying up
+to the hearths that might come too soon) and the moves run again after it 33 s. Replayed to
+the end, it took 13 min 9 s (one run), and the six 1-60s 4,458 s on three threads against 3,633
+s and 3,949 s in two runs with the cut-off. With travel to where work begins, 4,042 s.
+
 ### Known limits
 
 - Grinding only as the fallback, where no quest is left anywhere
@@ -485,12 +605,13 @@ picking quests up earlier has little left to gain on this route.
   is used for trips back to a hub (see [The hearthstone](#the-hearthstone)).
 - Flight paths are only got when the route passes or nears a flight master, never as a
   long trip of their own, even when one would pay off later.
-- Only moves are tried in the improvement pass. Removing or swapping quests, beam search and
-  ALNS (milestone 5) come later.
+- The improvement pass only reorders: moves, and rebuilding visits. Removing or swapping
+  quests, beam search and the rest of ALNS (milestone 5) come later.
 - The improvement pass orders steps for time alone. Moving an accept or a hand-in to where the
   route is fastest can leave work in a zone for a later visit. Finishing zones, the Human
   Warrior 1-60's greedy route came back to a zone for work left 78 times; after the pass it
-  was 118, mostly for hand-ins and for objectives a level above.
+  was 118, mostly for hand-ins and for objectives a level above. Rebuilding visits takes some
+  back out: over the six 1-60s, trips back into a zone went from 1,493 to 1,401 (2026-12-08).
 - Moving on sees only the level window until nothing in it is worth a trip from anywhere. So
   a zone of quests at the character's level across the sea beats one a level above next door:
   the Human Warrior 1-10 sails to Teldrassil at 9 rather than go to Westfall, in the baseline
@@ -994,6 +1115,16 @@ Each operator destroys part of the route and repairs it. Accept the result based
 
 Operator weights adapt to how often each operator succeeds, as in standard ALNS. Moves could
 be evaluated in parallel on native.
+
+Built so far: one destroy operator (a zone visit's quests) with a cheapest-insertion repair
+that follows the levels as XP moves and measures travel to where each step's work begins,
+tried for every visit in turn rather than at random, keeping only what replays faster
+([rebuilding visits](#rebuilding-visits)). Of the rebuilds replayed slower over three
+1-60s, 198 of 251 lost on travel, the replay's travel a median 30 s over the estimate and a
+quarter of them over 4 minutes, measured from where steps ended (before 2026-12-08). Next
+candidates: take out a whole zone's quests, or a quest without putting it back (charged its
+XP at the grind rate, as a route ending short is); repair by regret; random choices from a
+seeded generator with simulated annealing.
 
 ## Output
 

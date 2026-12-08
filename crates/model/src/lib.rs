@@ -34,6 +34,7 @@ pub use dungeon::DungeonRun;
 pub use dungeon::Summon;
 pub use dungeon::WingOf;
 pub use enclosure::Enclosure;
+pub use entity::DropCorrection;
 pub use entity::GameObject;
 pub use entity::Item;
 pub use entity::ItemSource;

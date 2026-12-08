@@ -537,6 +537,22 @@ Snakewrithe (Horde) for 660 at 60. Pages ending the same books agree: 38 books. 
 pages, Forever's Crest of Lordaeron (2600). Every quest on those pages that QuestieDB has XP for
 has the same XP there, so the pages and QuestieDB agree where both have it.
 
+## Loot chances set by hand
+
+`data/forever/drop_rates.ron` (ours, committed) replaces an item's imported loot chance from
+one NPC where it is known to be wrong, each with why. `Manual` is a guess, `Log` a count in
+game with the kills it was counted over (`samples`). `wgm import` (`--drop-rates` for another
+file) applies each over the imported chance; the import report lists any naming no drop of
+that item from that NPC.
+
+Wowhead's rate is drops over all kills of the NPC. For an item only some players loot, while
+everyone kills the NPC, that rate is diluted. The Vile Familiar Head drops only for warlocks
+on their Vile Familiars (1485), but every Orc and Troll in the Valley of Trials kills the
+familiars for the other Vile Familiars (792). At Wowhead's 4.8%, five Orc Warlocks were
+planned 619 kills and 1 h 25 min for six heads each, and levels 3 to 6 went on it
+(2026-12-08). It is set to 50%, the player's guess until counted in game (60 kills and
+10 minutes for the five).
+
 ## Wowhead
 
 Read by hand so far: quest XP from saved NPC pages ([Quest XP from

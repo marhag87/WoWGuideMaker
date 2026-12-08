@@ -179,7 +179,10 @@ see `routes/`.
    Friendly with the Magram never is). Factions not followed count as Neutral
    (`MemberState::standing`), so Neutral or less is there and anything above is not. A quest
    in the log with a standing to reach is handed in once the standing is there, or the
-   snapshot says the quest is complete;
+   snapshot says the quest is complete. Until then `Complete` of it fails with `Standing`:
+   the standing isn't its work. `Complete` also fails (`ObjectivesIncomplete`) whenever it
+   would leave the quest undone for someone who has it, so a step doing nothing can't be
+   taken over and over;
 8. `all_of` and `any_of` prerequisites;
 9. `exclusive_with`;
 10. for a step of another quest (`Quest::parent`), that quest in the log (`ParentNotActive`).
@@ -319,7 +322,9 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
   `straight` the runs drawn in a straight line where a graph is. `travel_seconds` is all the
   step's travel; `approach_seconds` the part before its work began (to the giver or ender, or
   to a quest's first place; none when it began where the group stood), which a dungeon block
-  orders its steps by (docs/planner.md, "From the block's level").
+  orders its steps by (docs/planner.md, "From the block's level"). `began` is where that
+  trip ended, or where the group stood: rebuilding visits measures trips to it, as a quest's
+  work can end far from where it began (docs/planner.md, "Rebuilding visits"). Not saved.
 
 ## Time model (`sim::TimeModel`)
 

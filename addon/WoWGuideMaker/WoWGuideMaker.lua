@@ -923,13 +923,14 @@ end
 -- Remove this character's imported guides: RestedXP has no way to drop one it has loaded, so
 -- the game reloads, and the guides are gone from its list (the player: "a button in the addon
 -- for clearing all guides"). Its memory of your place in each stays in its own data. Other
--- characters' guides stay theirs.
+-- characters' guides stay theirs. The skipped quests stay with the character: they are the
+-- player's choice, not the guide's, and the next page pasted to takes them back (the player:
+-- "I pressed the remove guides button in the addon, now the skipped quests are gone").
 local function clearGuides()
   local store = guideStore()
   wipe(store.guides)
   store.guideSet = nil
   store.guideParts = nil
-  store.skipped = nil
   ReloadUI()
 end
 

@@ -23,6 +23,20 @@
       "port": 8082
     },
     {
+      "name": "demo",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8081",
+        "--bind",
+        "127.0.0.1",
+        "--directory",
+        "out/demo"
+      ],
+      "port": 8081
+    },
+    {
       "name": "release-site",
       "runtimeExecutable": "python",
       "runtimeArgs": [

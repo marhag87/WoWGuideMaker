@@ -12,6 +12,7 @@ use crate::ids::TaxiNodeId;
 use crate::position::LevelRange;
 use crate::position::Position;
 use crate::source::DropChance;
+use crate::source::Source;
 use crate::source::Sourced;
 
 /// The most spawn points a named mob has: one of it, seen at any of them. Owatanka and the
@@ -89,6 +90,23 @@ pub struct Item {
     /// Where the item can be looted. Empty for items that are only handed out by quests.
     #[serde(default)]
     pub sources: Vec<ItemSource>,
+}
+
+/// An item's loot chance from one NPC, set by hand in place of the imported one
+/// (`data/forever/drop_rates.ron`): where the imported rate is known to be wrong.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DropCorrection {
+    pub item: ItemId,
+    pub npc: NpcId,
+    /// Probability in `0.0..=1.0`.
+    pub chance: f32,
+    /// Kills it was counted over, when counted.
+    #[serde(default)]
+    pub samples: Option<u32>,
+    /// `Manual` for a guess, `Log` for a count in game.
+    pub source: Source,
+    /// Why the imported rate was wrong, for the next person to read the list.
+    pub why: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

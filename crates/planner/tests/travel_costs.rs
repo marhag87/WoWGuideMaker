@@ -164,6 +164,18 @@ fn variants() -> Vec<Variant> {
                 options.travel_cost.double_at = 600.0;
             },
         },
+        // Not ways of weighing travel: rebuilding visits (the large neighbourhood search,
+        // `PlanOptions::rebuild_passes`), one pass by default since 2026-12-08.
+        Variant {
+            name: "no rebuild",
+            about: "no rebuilding of visits to zones the route comes back to, as before 2026-12-08",
+            change: |options| options.rebuild_passes = 0,
+        },
+        Variant {
+            name: "rebuild x2",
+            about: "two passes rebuilding visits",
+            change: |options| options.rebuild_passes = 2,
+        },
     ]
 }
 

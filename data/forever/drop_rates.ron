@@ -1,0 +1,13 @@
+// Loot chances set by hand, in place of the imported ones (Wowhead's, through QuestieDB) where
+// those are known to be wrong. `source`: `Manual` for a guess, `Log` for a count in game, with
+// `samples` the kills counted. Read by `wgm import` (`--drop-rates` for another file).
+[
+    (
+        // Vile Familiar Head, from Vile Familiars in the Valley of Trials.
+        item: 6487,
+        npc: 3101,
+        chance: 0.5,
+        source: Manual,
+        why: "Wowhead's 4.8% looks diluted: the head drops only for warlocks on their Vile Familiars (1485), while everyone in the Valley kills the familiars for the other Vile Familiars (792). At 4.8%, five Orc Warlocks were planned 619 kills and 1 h 25 min for six heads each (2026-12-08). 50% is the player's guess until counted in game.",
+    ),
+]

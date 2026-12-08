@@ -36,6 +36,23 @@ fn hand_made_data_files_read() -> TestResult {
             .all(|observed| observed.source == model::Source::Log),
         "the game's counts are Log, left out of the file"
     );
+    let drops: Vec<model::DropCorrection> =
+        ron::from_str(&read_to_string(data("drop_rates.ron"))?)?;
+    assert!(
+        drops.iter().any(|drop| drop.item == model::ItemId(6487)
+            && drop.npc == model::NpcId(3101)
+            && !drop.why.is_empty()),
+        "Vile Familiar Head from Vile Familiars, Wowhead's rate diluted"
+    );
+    assert!(
+        drops
+            .iter()
+            .all(|drop| drop.chance > 0.0 && drop.chance <= 1.0),
+        "chances in 0..=1, none 0"
+    );
+    let pairs: std::collections::BTreeSet<_> =
+        drops.iter().map(|drop| (drop.item, drop.npc)).collect();
+    assert_eq!(pairs.len(), drops.len(), "an item from an NPC once");
     let hidden: Vec<model::HiddenQuest> =
         ron::from_str(&read_to_string(data("hidden_quests.ron"))?)?;
     assert!(
