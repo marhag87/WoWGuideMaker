@@ -1884,6 +1884,7 @@ impl<'w> Planner<'_, 'w> {
                         npc_near(*npc)
                     }
                     model::ItemSource::Object { object, .. } => object_near(*object),
+                    model::ItemSource::WorldDrop { .. } => false,
                 })
             }),
             model::Objective::Cast { .. } => true,
@@ -4321,6 +4322,35 @@ mod tests {
                 "{quest}: {steps:#?}"
             );
         }
+    }
+
+    /// A quest started by a world drop (any mob, a very low chance) isn't planned: the drop
+    /// can't be farmed (the player, of the Pendant of Myzrael: "It should not be used in any
+    /// guide since there it can't be grinded"). With one in the bags it is.
+    #[test]
+    fn a_world_drops_quest_is_planned_only_with_it_in_the_bags() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(4), TimeModel::default());
+        let options = PlanOptions {
+            target_level: 7,
+            improve_passes: 0,
+            ..PlanOptions::default()
+        };
+        let locket = QuestId(90046);
+        let without = plan(&simulator, simulator.start(), &options);
+        assert!(
+            !without.steps.contains(&Step::Accept(locket)),
+            "{:#?}",
+            without.steps
+        );
+        let mut start = simulator.start();
+        start.members[0].held.insert(ItemId(90326));
+        let with = plan(&simulator, start, &options);
+        assert!(
+            index_of(&with.steps, &Step::Accept(locket))
+                < index_of(&with.steps, &Step::TurnIn(locket))
+        );
     }
 
     #[test]

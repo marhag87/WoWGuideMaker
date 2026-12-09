@@ -996,6 +996,9 @@ impl Guide<'_> {
                 ItemSource::Vendor { npc } => data
                     .npc(*npc)
                     .map(|npc| (distance(&npc.spawns), format!("sold by {}", npc.name))),
+                ItemSource::WorldDrop { .. } => {
+                    Some((f32::INFINITY, "a rare drop from any mob".to_owned()))
+                }
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, text)| text)

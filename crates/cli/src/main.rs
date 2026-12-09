@@ -35,7 +35,7 @@ struct Opts {
 enum Command {
     /// Build a dataset from QuestieDB and an in-game dump, and print the import and
     /// validation reports.
-    Import(import::ImportArgs),
+    Import(Box<import::ImportArgs>),
     /// Play a route file against a dataset and print the predicted timeline.
     Simulate(simulate::SimulateArgs),
     /// Plan a route from a plan file (settings and options).
@@ -81,7 +81,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_writer(std::io::stderr)
         .init();
     match Opts::parse().command {
-        Command::Import(args) => import::run(args),
+        Command::Import(args) => import::run(*args),
         Command::Simulate(args) => simulate::run(args),
         Command::Plan(args) => plan::run(args),
         Command::Replan(args) => replan::run(args),

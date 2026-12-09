@@ -262,7 +262,7 @@ impl<'a> World<'a> {
                             .or_default()
                             .push((item.id, expected_chance(&chance.value)));
                     }
-                    ItemSource::Vendor { .. } => {}
+                    ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => {}
                 }
             }
         }
@@ -292,7 +292,7 @@ impl<'a> World<'a> {
                     item.sources.iter().any(|source| match source {
                         ItemSource::Drop { npc, .. } => dungeon.npcs.contains(npc),
                         ItemSource::Object { object, .. } => dungeon.objects.contains(object),
-                        ItemSource::Vendor { .. } => false,
+                        ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => false,
                     })
                 })
             };
@@ -463,7 +463,7 @@ impl<'a> World<'a> {
                 item.sources.iter().any(|source| match source {
                     ItemSource::Drop { npc: id, .. } => npc(id),
                     ItemSource::Object { object: id, .. } => object(id),
-                    ItemSource::Vendor { .. } => false,
+                    ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => false,
                 })
             }),
             Objective::Explore { .. } | Objective::Escort { .. } | Objective::Cast { .. } => false,
@@ -490,7 +490,9 @@ impl<'a> World<'a> {
                 for source in &self.data.item(*item)?.sources {
                     match source {
                         ItemSource::Drop { npc, .. } => on.push(*npc),
-                        ItemSource::Object { .. } | ItemSource::Vendor { .. } => return None,
+                        ItemSource::Object { .. }
+                        | ItemSource::Vendor { .. }
+                        | ItemSource::WorldDrop { .. } => return None,
                     }
                 }
             }

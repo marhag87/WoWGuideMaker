@@ -109,6 +109,15 @@ pub struct DropCorrection {
     pub why: String,
 }
 
+/// An item any mob in a level range may drop, at a very low chance, marked by hand
+/// (`data/forever/world_drops.ron`): it can't be farmed, so no guide counts on getting one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldDrop {
+    pub item: ItemId,
+    /// Why, for the next person to read the list.
+    pub why: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum ItemSource {
     Drop {
@@ -121,14 +130,20 @@ pub enum ItemSource {
     },
     /// Bought from a vendor.
     Vendor { npc: NpcId },
+    /// Dropped by any mob in a level range at a very low chance, in place of the mobs
+    /// QuestieDB lists (a [`WorldDrop`]): never farmed, nor counted on from a dungeon run. A
+    /// quest it starts is planned only for a character already holding one (the player, of
+    /// the Pendant of Myzrael: "It should not be used in any guide since there it can't be
+    /// grinded").
+    WorldDrop { source: Source },
 }
 
 impl ItemSource {
-    /// Loot chance, or `None` for items that are bought.
+    /// Loot chance, or `None` for items that are bought, or world drops.
     pub const fn chance(&self) -> Option<&Sourced<DropChance>> {
         match self {
             ItemSource::Drop { chance, .. } | ItemSource::Object { chance, .. } => Some(chance),
-            ItemSource::Vendor { .. } => None,
+            ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => None,
         }
     }
 }

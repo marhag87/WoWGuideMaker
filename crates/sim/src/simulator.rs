@@ -2378,6 +2378,8 @@ impl<'w> Simulator<'w> {
                         .npc(*npc)
                         .and_then(|npc| self.nearest(state, &npc.spawns))
                         .map_or(f32::INFINITY, |(_, seconds)| seconds + buying),
+                    // Can't be farmed: never a way to get one.
+                    ItemSource::WorldDrop { .. } => f32::INFINITY,
                 };
                 if cost.is_finite() && best.is_none_or(|(current, _)| cost < current) {
                     best = Some((cost, source));
@@ -2410,6 +2412,7 @@ impl<'w> Simulator<'w> {
                 state.time += buying;
                 Ok(())
             }
+            ItemSource::WorldDrop { .. } => Err(StepError::Unreachable(item.name.clone())),
         }
     }
 

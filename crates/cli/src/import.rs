@@ -87,6 +87,9 @@ pub struct ImportArgs {
     /// Loot chances set by hand where the imported ones are wrong.
     #[arg(long, default_value = "data/forever/drop_rates.ron")]
     drop_rates: PathBuf,
+    /// Items any mob in a level range drops at a very low chance, never farmed.
+    #[arg(long, default_value = "data/forever/world_drops.ron")]
+    world_drops: PathBuf,
     /// The Battle.net install (the folder with `.build.info` and `Data/`, e.g.
     /// `D:\Games\World of Warcraft`): the continents' terrain names each spot's area, the
     /// game's own zone borders. Without it, zones come from QuestieDB's spawns and the zone
@@ -148,6 +151,7 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         reputations: ron::from_str(&read_file(&args.reputations)?)?,
         quest_xp: ron::from_str(&read_file(&args.quest_xp)?)?,
         drop_rates: ron::from_str(&read_file(&args.drop_rates)?)?,
+        world_drops: ron::from_str(&read_file(&args.world_drops)?)?,
         terrain: match &args.client {
             Some(client) => terrain_areas(client, &args.product)?,
             None => Vec::new(),

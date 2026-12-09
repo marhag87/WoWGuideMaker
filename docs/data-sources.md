@@ -553,6 +553,24 @@ planned 619 kills and 1 h 25 min for six heads each, and levels 3 to 6 went on i
 (2026-12-08). It is set to 50%, the player's guess until counted in game (60 kills and
 10 minutes for the five).
 
+## World drops set by hand
+
+`data/forever/world_drops.ron` (ours, committed) lists items any mob in a level range may
+drop, at a very low chance, each with why. They can't be farmed, so no guide counts on
+getting one: `wgm import` (`--world-drops` for another file) replaces the mobs QuestieDB
+lists for them with one `ItemSource::WorldDrop` (`Manual`), and the import report lists any
+naming no item. The planner never farms one, a dungeon run never offers the quest it starts,
+and that quest is planned only for a character already holding one (in its bags, from the
+snapshot).
+
+The Pendant of Myzrael, which starts Crystal in the Mountains: QuestieDB lists 287 mobs of
+levels 28 to 43 without a rate, so each got the guessed 25% (see Drops without a rate above),
+and a Scarlet Monastery Graveyard run told the player to use one (2026-12-09). The player:
+"Pendant of Myzrael can drop from any mob in that level range with a very low drop chance. It
+should not be used in any guide since there it can't be grinded". It is the only one listed:
+other quest starters QuestieDB lists on many mobs (the OOX distress beacons, An Old History
+Book) are left as they are until someone knows them to be the same.
+
 ## Wowhead
 
 Read by hand so far: quest XP from saved NPC pages ([Quest XP from

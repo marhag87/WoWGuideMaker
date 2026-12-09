@@ -281,6 +281,9 @@ A quest's **difficulty** is its level, or its mobs' top level if higher: The Zhe
   Magram; the player: "This plan wants me to do Magram Alliance, but it requires rep"). The
   planner knows your standing with Timbermaw Hold only, and takes every other as Neutral.
   One already in your log from an older guide is abandoned at the start, like a skipped one.
+  And a quest started by an item any mob may drop at a very low chance (the Pendant of
+  Myzrael's Crystal in the Mountains): it can't be farmed, so it is planned only when you
+  have one in your bags already.
 - **In a group**, a quest is open when anyone can take it within their own window.
 
 **Above your level counts for less:** ×0.8 per level (`above_level_factor`), ×0.64 at two

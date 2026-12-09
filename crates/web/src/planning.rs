@@ -1154,7 +1154,9 @@ pub fn summon_hint(data: &Dataset, item: ItemId) -> Option<(String, String)> {
         .and_then(|from| {
             from.sources.iter().find_map(|source| match source {
                 ItemSource::Drop { npc, .. } => data.npc(*npc),
-                ItemSource::Object { .. } | ItemSource::Vendor { .. } => None,
+                ItemSource::Object { .. }
+                | ItemSource::Vendor { .. }
+                | ItemSource::WorldDrop { .. } => None,
             })
         })
         .map(|npc| format!(", dropped by {}", npc.name))

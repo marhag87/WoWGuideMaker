@@ -53,6 +53,15 @@ fn hand_made_data_files_read() -> TestResult {
     let pairs: std::collections::BTreeSet<_> =
         drops.iter().map(|drop| (drop.item, drop.npc)).collect();
     assert_eq!(pairs.len(), drops.len(), "an item from an NPC once");
+    let world: Vec<model::WorldDrop> = ron::from_str(&read_to_string(data("world_drops.ron"))?)?;
+    assert!(
+        world
+            .iter()
+            .any(|drop| drop.item == model::ItemId(4614) && !drop.why.is_empty()),
+        "the Pendant of Myzrael, from any mob of its levels"
+    );
+    let items: std::collections::BTreeSet<_> = world.iter().map(|drop| drop.item).collect();
+    assert_eq!(items.len(), world.len(), "an item once");
     let hidden: Vec<model::HiddenQuest> =
         ron::from_str(&read_to_string(data("hidden_quests.ron"))?)?;
     assert!(

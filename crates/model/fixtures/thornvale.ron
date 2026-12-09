@@ -564,6 +564,17 @@
             prerequisites: (all_of: [90030]),
             tags: [Dungeon],
         ),
+        (
+            // Started by a world drop, as Crystal in the Mountains by the Pendant of Myzrael:
+            // never planned unless the character holds one.
+            id: 90046,
+            name: "The Tarnished Locket",
+            level: 5,
+            min_level: 3,
+            xp: (value: 450, source: Fixture),
+            starts: [Item(90326)],
+            ends: [Npc(90107)],
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -955,6 +966,12 @@
             id: 90325,
             name: "Cracked Horn",
             sources: [Drop(npc: 90126, chance: (value: (chance: 1.0), source: Fixture))],
+        ),
+        // Any mob may drop it, at a very low chance: never farmed.
+        (
+            id: 90326,
+            name: "Tarnished Locket",
+            sources: [WorldDrop(source: Fixture)],
         ),
     ],
     taxi_nodes: [

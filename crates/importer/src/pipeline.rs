@@ -97,6 +97,10 @@ pub struct Sources {
     /// Loot chances set by hand where the imported ones are wrong, from
     /// `data/forever/drop_rates.ron`.
     pub drop_rates: Vec<model::DropCorrection>,
+    /// Items any mob in a level range drops at a very low chance, from
+    /// `data/forever/world_drops.ron`: their droppers are replaced by
+    /// [`model::ItemSource::WorldDrop`].
+    pub world_drops: Vec<model::WorldDrop>,
     /// Optional: the client's terrain areas by continent, for the game's own zone borders.
     /// Without it, zones come from QuestieDB's spawns and the zone maps alone.
     pub terrain: Vec<convert::TerrainAreas>,
@@ -392,6 +396,19 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
             None => report
                 .drop_corrections_unused
                 .push(format!("{} from {}", correction.item, correction.npc)),
+        }
+    }
+    for world in &sources.world_drops {
+        match dataset.items.get_mut(&world.item) {
+            Some(item) => {
+                item.sources
+                    .retain(|source| !matches!(source, model::ItemSource::Drop { .. }));
+                item.sources.push(model::ItemSource::WorldDrop {
+                    source: model::Source::Manual,
+                });
+                report.world_drops_applied += 1;
+            }
+            None => report.world_drops_unused.push(world.item.to_string()),
         }
     }
     let issues = dataset.validate();

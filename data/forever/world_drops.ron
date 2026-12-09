@@ -1,0 +1,11 @@
+// Items any mob in a level range may drop, at a very low chance: they can't be farmed, so
+// no guide counts on getting one. The mobs QuestieDB lists for them are dropped, and a quest
+// such an item starts is planned only for a character already holding one. Read by
+// `wgm import` (`--world-drops` for another file).
+[
+    (
+        // Pendant of Myzrael, which starts Crystal in the Mountains (635).
+        item: 4614,
+        why: "The player: \"Pendant of Myzrael can drop from any mob in that level range with a very low drop chance. It should not be used in any guide since there it can't be grinded\". QuestieDB lists 287 mobs of levels 28 to 43 without a rate, so each got the guessed 25%: a Scarlet Monastery Graveyard run offered it (2026-12-09).",
+    ),
+]

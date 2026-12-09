@@ -252,6 +252,10 @@ pub struct ImportReport {
     /// no item dropped by that NPC.
     pub drop_corrections_applied: usize,
     pub drop_corrections_unused: Vec<String>,
+    /// World drops marked by hand (`data/forever/world_drops.ron`) applied, and entries
+    /// naming no item in the dataset.
+    pub world_drops_applied: usize,
+    pub world_drops_unused: Vec<String>,
     /// Questie zones whose spawns couldn't be placed, with spawn counts.
     pub unplaced_zones: BTreeMap<u16, usize>,
     /// Droppers without a rate, given the item's lowest known rate.
@@ -473,6 +477,17 @@ impl fmt::Display for ImportReport {
                 String::new()
             } else {
                 format!(" ({})", self.drop_corrections_unused.join(", "))
+            }
+        )?;
+        writeln!(
+            f,
+            "world drops marked by hand: {} applied, {} unused{}",
+            self.world_drops_applied,
+            self.world_drops_unused.len(),
+            if self.world_drops_unused.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", self.world_drops_unused.join(", "))
             }
         )?;
         if !self.escorts.is_empty() {
@@ -856,6 +871,7 @@ impl<'a> Converter<'a> {
                     item.sources.iter().any(|source| match source {
                         ItemSource::Drop { chance, .. } => chance.value.chance >= NEED_MIN_DROP,
                         ItemSource::Object { .. } | ItemSource::Vendor { .. } => true,
+                        ItemSource::WorldDrop { .. } => false,
                     })
                 })
             });
@@ -2357,7 +2373,7 @@ fn objective_targets(
                 match source {
                     ItemSource::Drop { npc: id, .. } => npc(*id),
                     ItemSource::Object { object: id, .. } => object(*id),
-                    ItemSource::Vendor { .. } => {}
+                    ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => {}
                 }
             }
         }

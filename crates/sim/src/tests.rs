@@ -370,6 +370,26 @@ fn item_started_quests_need_their_item() -> TestResult {
 }
 
 #[test]
+fn a_world_drop_is_never_farmed_but_used_from_the_bags() -> TestResult {
+    // The Tarnished Locket, which any mob may drop at a very low chance, starts The Tarnished
+    // Locket: no kills are planned for it (the player, of the Pendant of Myzrael: "It should
+    // not be used in any guide since there it can't be grinded").
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(BROOKMERE, 5));
+    let mut state = sim.start();
+    assert!(sim.step(&mut state, &Step::Accept(q(90046))).is_err());
+    // One already in the bags is used where the character is.
+    let locket = ItemId(90326);
+    state.members[0].held.insert(locket);
+    let report = sim.step(&mut state, &Step::Accept(q(90046)))?;
+    assert_eq!(report.kills, 0);
+    assert_eq!(report.from_bags, vec![locket]);
+    assert!(!state.main().held.contains(&locket), "used");
+    Ok(())
+}
+
+#[test]
 fn a_named_mobs_quest_starter_is_kept_from_its_kill() -> TestResult {
     // Gruk the Breaker, killed for The Old Mine, always drops the Bloodied Orders that start
     // Gruk's Orders: taken right after, with no kill of its own (the player: "I got this when

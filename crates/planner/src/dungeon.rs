@@ -654,7 +654,7 @@ fn only_inside(world: &World<'_>, dungeon: &model::Dungeon, objective: &Objectiv
                 && item.sources.iter().all(|source| match source {
                     ItemSource::Drop { npc: id, .. } => npc(id),
                     ItemSource::Object { object: id, .. } => object(id),
-                    ItemSource::Vendor { .. } => false,
+                    ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => false,
                 })
         }),
         Objective::Explore { .. } | Objective::Escort { .. } | Objective::Cast { .. } => false,
