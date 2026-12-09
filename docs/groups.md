@@ -179,7 +179,7 @@ were, byte for byte.
   RestedXP leaves out when loading the guide for anyone else): the rogue's training for the
   rogue, its `+Rogue:` wait for the druid. The guide shows for all of them (`<< Horde
   Druid/Horde Rogue`), named with the main first: "Druid & Rogue 14-19 v1", or for a dungeon
-  alone "Paladin & Mage: Wailing Caverns now v1" (`Guide::title`). One string to import in
+  alone "Paladin & Mage: Wailing Caverns v1" (`Guide::title`). One string to import in
   every character's game: `wgm plan --restedxp` writes `guide-string.txt` (`-1`, `-2`, ... for
   parts) and the web page one row, "Everyone", in its Guide tab **(verify in game)**.
 - **RestedXP, one guide for copies doing everything together** (`Guide::alike_tags`): when
@@ -275,7 +275,7 @@ anyway.
   training due at its class's trainer, its quests to hand in there or whose objectives are all
   there, and quests to take there that go on from one just handed in or are done there. It
   goes when that trains, does a pinned quest (a class quest), or its XP beats the threshold.
-  While a dungeon block is on, only the block's quests: dungeons now have no others (the mage
+  While a dungeon block is on, only the block's quests: dungeons alone have no others (the mage
   went off to Orgrimmar for Meal Appeal in the middle of Blackfathom Deeps). Accepts are
   within its level window, and in a group only what is its own: no trainer another uses, no
   quest another has in its log or could take too. Done alone, those leave the others a trip of

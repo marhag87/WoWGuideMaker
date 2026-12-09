@@ -781,12 +781,14 @@ Dungeons are chosen in one of two ways. The player: "I want a "NOW" mode that
 is just the guide for the dungeon and one mode that picks them up and does the instance along
 the way at a level appropriate time".
 
-- **"Now"**: a guide for those dungeons alone, one or several, from where the group is: every
-  quest for them, every pre-quest chain first, then the runs and every hand-in, and no other
+- **Alone** (the Dungeons goal): a guide for those dungeons alone, one or several, from where
+  the group is: every quest for them, every pre-quest chain first, then the runs and every hand-in, and no other
   quest; the guide ends there, whatever the target level. The player's words: "I want a guide
   for all the dungeon quests, including doing the pre-quest chains", "a guide for nothing but
   Wailing Caverns. It should ignore all other quests", and later "Lets add the ability to plan
-  multiple dungeons in one go in the dungeon planner" (see [Several now](#several-now)).
+  multiple dungeons in one go in the dungeon planner" (see [Several at once](#several-at-once)).
+  The page and the guides don't call it "now" (the player: "Remove now from the texts, it's a
+  vibe not a descriptor").
 - **Along the way**: inside a leveling guide, the dungeon's quests and the chains leading to
   them are picked up when the route passes them ("pick up quests while we do other stuff"),
   within the usual level window, and carried. The run comes at the level of the dungeon's
@@ -796,7 +798,7 @@ the way at a level appropriate time".
 ### The dungeon block
 
 `PlanOptions::dungeons` lists `DungeonPlan`s: a dungeon, the level the block starts at (the
-lowest in the group), and `alone` for "now". By default the block's level is that of the
+lowest in the group), and `alone` for the Dungeons goal. By default the block's level is that of the
 dungeon's own quests the group can take, those started inside left out: their middle level,
 so most are at the group's level and none grey, kept within the lower half of the group
 finder's levels (later, its mobs give little), and at least the highest level any can be taken
@@ -813,11 +815,11 @@ already done (in the log, from a snapshot) don't count.
 With dungeons alone, only those are planned: from the start, whatever the level, in one
 segment with no target level, without class training ("Skip training spells in these as
 well"), and the plan stops when they are done (`StopReason::DungeonsDone`). Its guide is named
-for them: "Paladin & Mage: Wailing Caverns now", "Wailing Caverns and Razorfen Kraul now",
-or for wings of one "Scarlet Monastery: Graveyard, Library and Armory now". The web page's
-goal is Level up or Dungeons (no target level); both show the same list of dungeons in level
-bands, a box each, "Dungeons along the way" or "Dungeons now", and each goal keeps its own
-ticks (the player: "Reuse the leveling view"). Dungeons now starts with the one at the
+for them (`export::dungeons_name`): "Paladin & Mage: Wailing Caverns", "Wailing Caverns and
+Razorfen Kraul", or for wings of one "Scarlet Monastery: Graveyard, Library and Armory". The
+web page's goal is Level up or Dungeons (no target level); both show the same list of dungeons in level
+bands, a box each, "Dungeons along the way" or "Dungeons", and each goal keeps its own
+ticks (the player: "Reuse the leveling view"). The Dungeons goal starts with the one at the
 character's level ticked; with none ticked, Plan waits. The block (`planner::dungeon`) takes
 over once the level is reached:
 
@@ -897,17 +899,17 @@ a level too high) are left out, and the block goes on without them.
 The improvement pass keeps every quest the run was planned with in the log at the run: a move
 may not leave one out, since its hand-in may come after the target level, where moves aren't
 checked. While leveling, it may still bring other quests' steps into the block when that is
-quicker overall; "now" has no other quests to bring. When the plan reaches its target before
+quicker overall; dungeons alone have no other quests to bring. When the plan reaches its target before
 the block is done (a run late in a segment), the block is finished from where the route ends.
 
-For the Undead pair from 19, Wailing Caverns now was 34 steps, about 2:57 (over the terrain),
+For the Undead pair from 19, Wailing Caverns alone was 34 steps, about 2:57 (over the terrain),
 one guide for both, when a run took 70 minutes (before the player's run time setting).
-Too low for its chains ("now" at level 1), nothing can be done: the web page says so, naming
+Too low for its chains (the Dungeons goal at level 1), nothing can be done: the web page says so, naming
 each dungeon with no run ("No run of Wailing Caverns or Razorfen Kraul planned from here").
 
-### Several now
+### Several at once
 
-Asked how several dungeons now should go, the player chose "Gather all, run back to back":
+Asked how several dungeons alone should go, the player chose "Gather all, run back to back":
 one trip for everything, not one dungeon after the other (`Planner::next_together`, when
 more than one dungeon is planned alone).
 
@@ -925,7 +927,7 @@ more than one dungeon is planned alone).
    one run. A quest needed on several runs (Into the Scarlet Monastery) is handed in after
    the last.
 
-An Undead Warrior at 40 in Undercity with all four Scarlet Monastery wings now: Into the
+An Undead Warrior at 40 in Undercity with all four Scarlet Monastery wings: Into the
 Scarlet Monastery and Test of Lore's chain (Thousand Needles, Stonetalon and Ashenvale) and
 Vorrel's Revenge first, then the Graveyard, Library, Armory and Cathedral one after another,
 then a hearth to Undercity for the hand-ins: 34 steps, 5:14:16. Each wing in turn, as before,
@@ -937,7 +939,7 @@ The player: "It should be possible to select which quests to do, preferably with
 exp you'd gain for the chain, maybe even expected exp/time". `dungeon::choices` lists each
 planned dungeon's quests the group can still do, from where it is: each with its chain (the
 quests before it still to do, earliest first), the quests that follow straight on from it, and
-the main's XP for all of it, at its own level for "now" and the run's along the way. A quest in
+the main's XP for all of it, at its own level for the Dungeons goal and the run's along the way. A quest in
 another's chain is listed with that one (Hamuul Runetotem and Nara Wildmane, sorted under
 Wailing Caverns too, are on the way to Leaders of the Fang). A quest not wanted goes in the
 plan's `skip`, like any other: the block leaves it and its chain out, and the list still shows
@@ -947,10 +949,10 @@ the run, as XP an hour, and the dungeon as a whole. A quest done inside costs on
 and hand-in: the run happens anyway.
 
 `wgm plan` and `wgm replan` print it after the summary; a Tauren Hunter at 16, Wailing Caverns
-now:
+alone:
 
 ```
-Wailing Caverns, now (quest XP at level 16):
+Wailing Caverns (quest XP at level 16):
   the run: 12000 XP, 1:02:58, 11434 XP/h
   Leaders of the Fang, after The Forgotten Pools, ..., Nara Wildmane: 5585 XP; planned 6892 XP in 20:18, 20372 XP/h
   Smart Drinks, after Raptor Horns: 2700 XP; planned 5221 XP in 15:57, 19636 XP/h
@@ -960,7 +962,7 @@ Wailing Caverns, now (quest XP at level 16):
 
 The web page shows the list under the dungeon choices ("Wailing Caverns quests", folded), a
 box each, ticked unless skipped; unticking one skips it without re-planning. A quest's chain
-and follow-ups say "chain first" and "follow-ups", their names on hover. For a dungeon now it
+and follow-ups say "chain first" and "follow-ups", their names on hover. For the Dungeons goal it
 warns about quests far from the main's level, "For now it should ignore level, but warn if some quests
 are high/low": 3 or more levels above ("3 levels above you"), or low enough to give less XP
 ("80% XP"), in the list (its chain's and follow-ups' once, "chain far from your level",
@@ -973,7 +975,7 @@ change.
 The player: "Scarlet monastery is a special case, as they are very spread out it level range but
 have quests that span all wings". Dire Maul (East, West, North), Blackrock Spire (Lower, Upper)
 and Stratholme (Living, Undead) are split the same way. Each wing is a dungeon of its own (see
-[data-sources.md](data-sources.md#dungeons)), chosen, planned and run on its own, now or along
+[data-sources.md](data-sources.md#dungeons)), chosen, planned and run on its own, alone or along
 the way: Graveyard, Library, Armory and Cathedral. A quest done on several wings (Into the
 Scarlet Monastery: Houndmaster Loksey in the Library, Herod in the Armory, Mograine and
 Whitemane in the Cathedral) is in each of their blocks. It is carried from run to run: after a

@@ -249,7 +249,7 @@ pub fn run(args: ReplanArgs) -> Result<(), Box<dyn Error>> {
     write_outputs(
         &dataset,
         &name,
-        crate::plan::now_title(&dataset, &request.options).as_deref(),
+        crate::plan::dungeons_title(&dataset, &request.options).as_deref(),
         &settings,
         &plan,
         elapsed,

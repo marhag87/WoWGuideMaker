@@ -491,21 +491,21 @@ mod tests {
             dungeon(10008, "Scarlet Monastery - Library"),
             dungeon(10009, "Scarlet Monastery - Armory"),
         );
-        assert_eq!(dungeons_name(&[&caverns]), "Wailing Caverns");
+        assert_eq!(export::dungeons_name(&[&caverns]), "Wailing Caverns");
         assert_eq!(
-            dungeons_name(&[&caverns, &kraul]),
+            export::dungeons_name(&[&caverns, &kraul]),
             "Wailing Caverns and Razorfen Kraul"
         );
         assert_eq!(
-            dungeons_name(&[&graveyard, &library, &armory]),
+            export::dungeons_name(&[&graveyard, &library, &armory]),
             "Scarlet Monastery: Graveyard, Library and Armory"
         );
         assert_eq!(
-            dungeons_name(&[&graveyard]),
+            export::dungeons_name(&[&graveyard]),
             "Scarlet Monastery - Graveyard"
         );
         assert_eq!(
-            dungeons_name(&[&caverns, &graveyard]),
+            export::dungeons_name(&[&caverns, &graveyard]),
             "Wailing Caverns and Scarlet Monastery - Graveyard"
         );
     }
@@ -831,37 +831,6 @@ pub fn plannable_dungeons(data: &Dataset) -> Vec<&model::Dungeon> {
     dungeons
 }
 
-/// The dungeons of a Dungeons goal, for the guide's name: "Wailing Caverns", "Wailing
-/// Caverns and Razorfen Kraul", or wings of one, "Scarlet Monastery: Graveyard and Library".
-pub fn dungeons_name(dungeons: &[&model::Dungeon]) -> String {
-    let wings: Vec<Option<(&str, &str)>> = dungeons
-        .iter()
-        .map(|dungeon| dungeon.name.split_once(" - "))
-        .collect();
-    if let [Some((prefix, _)), _, ..] = wings.as_slice()
-        && wings
-            .iter()
-            .all(|wing| wing.is_some_and(|(other, _)| other == *prefix))
-    {
-        let names: Vec<&str> = wings.iter().flatten().map(|(_, wing)| *wing).collect();
-        return format!("{prefix}: {}", listed(&names, "and"));
-    }
-    let names: Vec<&str> = dungeons
-        .iter()
-        .map(|dungeon| dungeon.name.as_str())
-        .collect();
-    listed(&names, "and")
-}
-
-/// "A", "A and B", "A, B and C" (or `or`).
-fn listed(items: &[&str], word: &str) -> String {
-    match items {
-        [] => String::new(),
-        [one] => (*one).to_owned(),
-        [first @ .., last] => format!("{} {word} {last}", first.join(", ")),
-    }
-}
-
 /// One guide string for the game, and what it covers when the guide is in parts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GamePart {
@@ -1152,7 +1121,7 @@ fn lowest_level(report: &sim::StepReport) -> u8 {
         .unwrap_or(report.level)
 }
 
-/// Why a quest is far from a character's level, for a dungeon "now" ("warn if some quests are
+/// Why a quest is far from a character's level, for the Dungeons goal ("warn if some quests are
 /// high/low"): 3 or more levels above ("3 levels above you"), or low enough to give less XP
 /// ("80% XP").
 pub fn level_warning(data: &Dataset, quest: QuestId, level: u8) -> Option<String> {
@@ -1548,11 +1517,11 @@ fn together_output(
         note.push_str(&format!(
             "No run of {} planned from here: {} quests and the chains to them need a higher \
              level, or are done. ",
-            listed(&unrun, "or"),
+            export::listed(&unrun, "or"),
             if unrun.len() == 1 { "its" } else { "their" }
         ));
     }
-    let title = (!now.is_empty()).then(|| format!("{} now", dungeons_name(&now)));
+    let title = (!now.is_empty()).then(|| export::dungeons_name(&now));
     let mut name = match &title {
         Some(title) => format!("{}: {title}", who.join(" and ")),
         None => format!("{} 1-{}", who.join(" and "), form.target_level),

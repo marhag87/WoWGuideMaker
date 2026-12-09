@@ -1324,14 +1324,14 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert!(page.exists(".card.main .no-flights")?);
     page.press(".goal-mode", "Dungeons")?;
     page.wait_for(
-        "() => document.querySelector('section.dungeons h2')?.textContent === 'Dungeons now'",
+        "() => document.querySelector('section.dungeons h2')?.textContent === 'Dungeons'",
     )?;
     // One ticked to start from, the one at the character's level.
     assert_eq!(page.count("label.dungeon.ticked")?, 1);
     page.tick_only(&[718])?;
     assert!(
         !page.exists("label.to-level")? && !page.exists("section.quest-settings")?,
-        "no target level or quest settings for dungeons now"
+        "no target level or quest settings for the Dungeons goal"
     );
     let caverns = page.plan()?;
     assert!(
@@ -1441,7 +1441,8 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     let head = page.text(&format!("{quests} summary"))?;
     assert!(
         head.contains(" of ")
-            && head.contains("now")
+            && !head.contains("now")
+            && !head.contains("run at")
             && head.contains("planned ")
             && head.contains("XP/h"),
         "{head}"
@@ -1510,8 +1511,7 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert_eq!(page.text("section.dungeons .count")?, "2");
     let both = page.plan()?;
     assert!(
-        both.title
-            .contains("Wailing Caverns and Razorfen Kraul now"),
+        both.title.contains(": Wailing Caverns and Razorfen Kraul") && !both.title.contains(" now"),
         "{}",
         both.title
     );

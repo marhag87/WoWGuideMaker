@@ -124,7 +124,7 @@ pub struct Guide<'a> {
     /// The character whose RestedXP guide this is, by its place in the settings: 0, the main,
     /// for a solo guide.
     pub member: usize,
-    /// What the guide is for when it isn't leveling: "Wailing Caverns now". A group's RestedXP
+    /// What the guide is for when it isn't leveling: "Wailing Caverns". A group's RestedXP
     /// guide is named for it in place of its levels.
     pub title: Option<&'a str>,
 }
@@ -291,6 +291,35 @@ pub fn member_label(settings: &Settings, index: usize) -> String {
     }
     let number = members[..=index].iter().filter(same).count();
     format!("{class} {number}")
+}
+
+/// What a guide for dungeons alone is for (`Guide::title`): "Wailing Caverns", "Wailing
+/// Caverns and Razorfen Kraul", or wings of one, "Scarlet Monastery: Graveyard and Library".
+/// No "now" after it (the player: "Remove now from the texts, it's a vibe not a descriptor").
+pub fn dungeons_name(dungeons: &[&model::Dungeon]) -> String {
+    if dungeons.len() > 1
+        && let Some(prefix) = shared_name(dungeons)
+    {
+        let wings: Vec<&str> = dungeons
+            .iter()
+            .filter_map(|dungeon| dungeon.name.split_once(" - ").map(|(_, wing)| wing))
+            .collect();
+        return format!("{prefix}: {}", listed(&wings, "and"));
+    }
+    let names: Vec<&str> = dungeons
+        .iter()
+        .map(|dungeon| dungeon.name.as_str())
+        .collect();
+    listed(&names, "and")
+}
+
+/// "A", "A and B", "A, B and C" (or another `word`).
+pub fn listed(items: &[&str], word: &str) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [first @ .., last] => format!("{} {word} {last}", first.join(", ")),
+    }
 }
 
 /// The name wings of one dungeon share, before " - " ("Dire Maul" for "Dire Maul - East" and
@@ -2874,7 +2903,7 @@ enum Naming {
     Solo { name: String, tag: String },
     /// In a group, short enough for RestedXP's header: "Paladin & Mage 14-19 7c4fc4b+", the
     /// levels this character's own, and " (1/2)" for a part. With a title, it instead of the
-    /// levels: "Paladin & Mage: Wailing Caverns now 7c4fc4b+".
+    /// levels: "Paladin & Mage: Wailing Caverns 7c4fc4b+".
     Group {
         who: String,
         tag: String,
@@ -2917,7 +2946,7 @@ impl Naming {
 
 impl Naming {
     /// The plan its parts belong to, for RestedXP's submenu (`#subgroup`), from level
-    /// `levels.0` to `levels.1`: "Paladin & Mage 27-37", "Paladin & Mage: Wailing Caverns now",
+    /// `levels.0` to `levels.1`: "Paladin & Mage 27-37", "Paladin & Mage: Wailing Caverns",
     /// the guide's name alone. Without the version tag: the parts' names keep it, and a new
     /// plan for the same characters joins the same submenu until the old one goes (the player:
     /// "A way to clean up guides, this gets very confusing").
@@ -3674,17 +3703,17 @@ mod tests {
         let (data, settings, reports) = pair_route();
         let guide = Guide {
             dataset: &data,
-            name: "Thornvale pair: The Hollow Barrow now",
+            name: "Thornvale pair: The Hollow Barrow",
             settings: &settings,
             reports: &reports,
             version: 1,
             label: None,
             member: 0,
-            title: Some("The Hollow Barrow now"),
+            title: Some("The Hollow Barrow"),
         };
         let lua = guide.restedxp();
         assert!(
-            lua.contains("#name Warrior & Mage: The Hollow Barrow now v1\n"),
+            lua.contains("#name Warrior & Mage: The Hollow Barrow v1\n"),
             "{lua}"
         );
     }
@@ -4273,6 +4302,13 @@ step
         let other = named("Stratholme - Living");
         assert_eq!(shared_name(&[&east, &other]), None);
         assert_eq!(shared_name(&[&east, barrow]), None);
+        assert_eq!(dungeons_name(&[&east, &west]), "Dire Maul: East and West");
+        assert_eq!(dungeons_name(&[&east]), "Dire Maul - East");
+        assert_eq!(
+            dungeons_name(&[&east, &other, barrow]),
+            "Dire Maul - East, Stratholme - Living and The Hollow Barrow"
+        );
+        assert_eq!(listed(&["A", "B"], "or"), "A or B");
         Ok(())
     }
 

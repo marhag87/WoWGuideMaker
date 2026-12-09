@@ -131,7 +131,7 @@ pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
     write_outputs(
         &dataset,
         &request.name,
-        now_title(&dataset, &request.options).as_deref(),
+        dungeons_title(&dataset, &request.options).as_deref(),
         &settings,
         &plan,
         elapsed,
@@ -184,10 +184,10 @@ pub fn print_dungeons(
             .dungeon(choices.dungeon)
             .map_or(choices.dungeon.to_string(), |dungeon| dungeon.name.clone());
         let when = match choices.level {
-            0 => "now".to_owned(),
-            level => format!("run at level {level}"),
+            0 => String::new(),
+            level => format!(", run at level {level}"),
         };
-        println!("{name}, {when} (quest XP at level {}):", choices.xp_level);
+        println!("{name}{when} (quest XP at level {}):", choices.xp_level);
         let times = planner::dungeon::times(reports, &choices);
         match times.run {
             Some(run) => println!(
@@ -253,11 +253,20 @@ pub struct Outputs {
     pub quiet: bool,
 }
 
-/// What a guide for a dungeon alone is for: "Wailing Caverns now" (`Guide::title`).
-pub fn now_title(dataset: &model::Dataset, options: &planner::PlanOptions) -> Option<String> {
-    let plan = options.dungeons.iter().find(|plan| plan.alone)?;
-    let dungeon = dataset.dungeon(plan.dungeon)?;
-    Some(format!("{} now", dungeon.name))
+/// What a guide for dungeons alone is for: "Wailing Caverns", "Scarlet Monastery: Graveyard
+/// and Library" (`Guide::title`), lowest first.
+pub fn dungeons_title(dataset: &model::Dataset, options: &planner::PlanOptions) -> Option<String> {
+    let mut dungeons: Vec<&model::Dungeon> = options
+        .dungeons
+        .iter()
+        .filter(|plan| plan.alone)
+        .filter_map(|plan| dataset.dungeon(plan.dungeon))
+        .collect();
+    if dungeons.is_empty() {
+        return None;
+    }
+    dungeons.sort_by_key(|dungeon| (dungeon.levels.map(|levels| levels.min), dungeon.id));
+    Some(export::dungeons_name(&dungeons))
 }
 
 /// Runs in a straight line where the map has a navigation graph (`StepReport::straight`), a
@@ -308,7 +317,7 @@ pub fn print_grinds(dataset: &model::Dataset, reports: &[sim::StepReport]) {
 }
 
 /// Print a plan and write its Markdown and RestedXP guides; `title` for a guide that isn't
-/// leveling (see [`now_title`]).
+/// leveling (see [`dungeons_title`]).
 #[allow(clippy::too_many_arguments)]
 pub fn write_outputs(
     dataset: &model::Dataset,

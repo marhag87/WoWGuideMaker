@@ -532,8 +532,8 @@ built.
 
 ## Dungeons and groups, briefly
 
-**Dungeons** ([planner.md](planner.md#dungeons)). "Now" is a guide for the dungeons you tick,
-from where you are: their chains, quests, runs and hand-ins, nothing else. With several, you
+**Dungeons** ([planner.md](planner.md#dungeons)). The Dungeons goal is a guide for the dungeons
+you tick, from where you are: their chains, quests, runs and hand-ins, nothing else. With several, you
 gather everything for all of them first, then run them one after another, lowest first, then
 hand it all in: one trip out and one back (a dungeon whose quests start in another's run
 goes after that one). Along the way, a dungeon's quests are
@@ -548,7 +548,7 @@ run is an hour by default, with the XP of a full clear shared as a group of five
 
 To help you choose, the web page lists each dungeon's quests to untick, and the command line
 prints XP an hour ([picking quests](planner.md#picking-quests)). A Tauren Hunter at 16 doing
-Wailing Caverns now: the run gives 11,434 XP an hour and Leaders of the Fang's chain 20,372,
+Wailing Caverns alone: the run gives 11,434 XP an hour and Leaders of the Fang's chain 20,372,
 against about 18,400 for grinding at 16 and a threshold of about 11,000. The run barely clears
 the bar; the chain beats grinding.
 
@@ -626,7 +626,7 @@ navigation graphs, so it was left out.
 | "The plan stops at level N" | No quest left and no camp to grind at: quests are probably missing from the data | Send a report |
 | A quest that needs reputation you don't have | The data doesn't say it needs it | Skip it and plan again; send a report |
 | Hundreds of kills for a few quest items | The drop chance in the data is too low. Wowhead's counts every kill, also by players not on the quest: the warlocks' Vile Familiar Head was 4.8%, now set to 50% by hand | Send a report with how many kills it took |
-| Dungeons now: a run comes before another dungeon's quests are taken | Those quests start in that run, or their chain goes through it, so they wait for it; the other runs keep their order, lowest first | Nothing: that is meant |
+| The Dungeons goal: a run comes before another dungeon's quests are taken | Those quests start in that run, or their chain goes through it, so they wait for it; the other runs keep their order, lowest first | Nothing: that is meant |
 | Moonglade or Winterspring never visited, or late | The tunnels open only once everyone is Unfriendly with Timbermaw Hold, from the two Felwood quests ([Timbermaw](#travel-how-a-trip-is-timed)) | Paste your character from an up-to-date addon, which reads your standing; report it if the guide still expects another |
 
 The guide doesn't say which rule picked a step. To test a hunch, skip a quest or change a
@@ -644,7 +644,7 @@ on the web page:
 | `above_level_factor` | 0.8 | How much less a quest counts per level above | "Prefer quests at your level" |
 | `group_quests` | by group size | Elite quests (on for 2 or more) | "Group quests (elites)" |
 | `skip` | none | Quests never to plan | Skipped quests |
-| `dungeons` | none | Dungeons, now (one or several) or along the way | Goal "Dungeons" and its boxes, or the boxes along the way |
+| `dungeons` | none | Dungeons, alone (one or several) or along the way | Goal "Dungeons" and its boxes, or the boxes along the way |
 
 The rest only in plan files:
 

@@ -905,7 +905,7 @@ pub fn view_dungeons(
         .collect();
     let (heading, about) = if now {
         (
-            "Dungeons now",
+            "Dungeons",
             "From where you are: their quests and the chains to them first, then the runs one after another, lowest first, then the hand-ins",
         )
     } else {
@@ -931,15 +931,15 @@ pub fn view_dungeons(
                             .dungeon(dungeon.dungeon)
                             .map_or(dungeon.dungeon.to_string(), |found| short_name(&found.name));
                         let when = match dungeon.level {
-                            0 => "now".to_owned(),
-                            level => format!("run at {level}"),
+                            0 => String::new(),
+                            level => format!(" · run at {level}"),
                         };
                         html! {
                             <details class="dungeon-quests" data-dungeon={dungeon.dungeon.0.to_string()} open={now}>
                                 <summary>
                                     <span class="title">{ format!("{name} quests") }</span>
                                     <span class="muted small" title={run_line(times)}>
-                                        { format!("{} · {when}{}", picked(form, dungeon), total_line(times)) }
+                                        { format!("{}{when}{}", picked(form, dungeon), total_line(times)) }
                                     </span>
                                 </summary>
                                 { quest_rows(dataset, form, dungeon, times, now, pick) }
