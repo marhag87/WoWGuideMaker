@@ -467,7 +467,8 @@ fn app() -> Html {
         let companions = companions.clone();
         let key = (
             form.dungeons.clone(),
-            form.dungeon_now,
+            form.dungeons_now.clone(),
+            form.dungeons_goal(),
             form.race,
             form.class,
             form.others.clone(),
@@ -476,8 +477,13 @@ fn app() -> Html {
             matches!(*data, Data::Ready(_)),
         );
         use_effect_with(key, move |key| {
-            let (dungeons, now, .., ready) = key;
-            if !*ready || (dungeons.is_empty() && now.is_none()) {
+            let (dungeons, now, goal, .., ready) = key;
+            let none = if *goal {
+                now.is_empty()
+            } else {
+                dungeons.is_empty()
+            };
+            if !*ready || none {
                 choices.set(None);
             } else {
                 let number = *choices_requested.borrow() + 1;
@@ -1042,9 +1048,11 @@ fn app() -> Html {
         },
     };
 
-    let ready = matches!(*data, Data::Ready(_));
-    let busy = *planning;
     let current = (*form).clone();
+    // The Dungeons goal with none ticked has nothing to plan.
+    let no_dungeon = current.dungeons_goal() && current.dungeons_now.is_empty();
+    let ready = matches!(*data, Data::Ready(_)) && !no_dungeon;
+    let busy = *planning;
 
     let shown = *view;
     let tab = |to: View| {
@@ -1097,6 +1105,11 @@ fn app() -> Html {
     let plan_note = output
         .as_ref()
         .and_then(|guide| inputs::skip_note(&current.skip, &guide.skip));
+    let plan_note = if no_dungeon {
+        Some("Tick a dungeon to plan".to_owned())
+    } else {
+        plan_note
+    };
     // The skips waiting for Plan, counted on the Plan tab, with the Plan bar's note as hover.
     let waiting = output
         .as_ref()
@@ -1244,15 +1257,11 @@ fn app() -> Html {
                 { inputs::view_characters(&form, &character, &companions, &pasting, &target_edited) }
                 <div class="pair">
                     { inputs::view_goal(&data, &form, on_target, start_level) }
-                    if current.dungeon_now.is_none() {
+                    if !current.dungeons_goal() {
                         { inputs::view_quest_settings(&form) }
                     }
                 </div>
-                if current.dungeon_now.is_some() {
-                    { inputs::view_dungeon_now_quests(&data, &current, choices.as_deref(), output.as_deref(), &set_skip) }
-                } else {
-                    { inputs::view_dungeons(&data, &form, choices.as_deref(), output.as_deref(), &set_skip) }
-                }
+                { inputs::view_dungeons(&data, &form, choices.as_deref(), output.as_deref(), &set_skip) }
                 <inputs::SkippedPanel dataset={dataset.clone()} form={current.clone()}
                     done={done.clone()} in_guide={in_guide.clone()} on_skip={set_skip.clone()} />
                 { inputs::view_plan_bar(ready, busy, progress.as_ref(), plan_note, on_plan) }

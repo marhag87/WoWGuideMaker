@@ -549,6 +549,21 @@
             ends: [Npc(90128)],
             requirements: (races: [Orc, Undead, Tauren, Troll]),
         ),
+        (
+            // The crypt's, after the barrow's Into the Barrow: a chain through another run, as
+            // one dungeon's quests after another's. Run together, the barrow goes first and
+            // Into the Barrow is handed in between the runs.
+            id: 90045,
+            name: "Down to the Crypt",
+            level: 8,
+            min_level: 6,
+            xp: (value: 800, source: Fixture),
+            starts: [Npc(90128)],
+            ends: [Npc(90128)],
+            objectives: [Kill(npc: 90132, count: (value: 1, source: Fixture))],
+            prerequisites: (all_of: [90030]),
+            tags: [Dungeon],
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -1043,7 +1058,7 @@
             name: "The Barrow Crypt",
             entrances: [(map: 0, x: 200.0, y: 800.0)],
             levels: Some((min: 7, max: 10)),
-            quests: [90034],
+            quests: [90034, 90045],
             npcs: [90130, 90132],
             run: Some((
                 kills: 30,

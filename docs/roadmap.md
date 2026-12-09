@@ -49,8 +49,9 @@
    - ✅ Dungeons "now" (a guide for one dungeon alone) and along the way (its quests and chains
      picked up in passing, the run at the level of its quests): every quest for a dungeon and
      the chains leading there, then the run, then the hand-ins
-     ([planner.md](planner.md#dungeons)). The web page has "Dungeons" (one now) and a box
-     per dungeon along the way; a run takes an hour. (Boosted runs and the minutes at a
+     ([planner.md](planner.md#dungeons)). The web page has "Dungeons" (now, one or several:
+     every quest first, the runs back to back, then the hand-ins) and "Level up", each with
+     a box per dungeon; a run takes an hour. (Boosted runs and the minutes at a
      dungeon were on the page once; the player dropped them: dungeon XP is "low enough to be
      noise", and a re-plan fixes the rest.)
    - ✅ Picking which quests to do, each with its chain's XP and, once planned, its time and

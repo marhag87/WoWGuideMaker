@@ -163,7 +163,8 @@ It is hand-made, not game data, so it carries no licensing concerns. It covers:
 - two timed delivery quests, one with enough time and one without;
 - a dungeon, the Hollow Barrow: a pre-quest, a kill and a drop inside, a quest started by the
   boss's drop and its follow-up outside, and a hand-made run;
-- a wing of it run on its own, the Barrow Crypt, sharing a quest with it (The Barrow Lords);
+- a wing of it run on its own, the Barrow Crypt, sharing a quest with it (The Barrow Lords),
+  and with a quest whose chain goes through the Hollow Barrow's run (Down to the Crypt);
 - a mage's teleport and, later, portal to Highport;
 - an item a quest wants one of, which drops for the whole group (The Bandit Captain's Seal);
 - hidden markers to visit with the quest's item used at each (Beacons on the Ridge);

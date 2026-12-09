@@ -275,7 +275,7 @@ anyway.
   training due at its class's trainer, its quests to hand in there or whose objectives are all
   there, and quests to take there that go on from one just handed in or are done there. It
   goes when that trains, does a pinned quest (a class quest), or its XP beats the threshold.
-  While a dungeon block is on, only the block's quests: a dungeon now has no others (the mage
+  While a dungeon block is on, only the block's quests: dungeons now have no others (the mage
   went off to Orgrimmar for Meal Appeal in the middle of Blackfathom Deeps). Accepts are
   within its level window, and in a group only what is its own: no trainer another uses, no
   quest another has in its log or could take too. Done alone, those leave the others a trip of

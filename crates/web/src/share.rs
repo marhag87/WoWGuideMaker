@@ -142,8 +142,11 @@ impl Shared {
             [one] => one.clone(),
             [first @ .., last] => format!("{} and {last}", first.join(", ")),
         };
-        if form.dungeon_now.is_some() {
-            format!("{who}, a dungeon")
+        if form.dungeons_goal() {
+            match form.dungeons_now.len() {
+                1 => format!("{who}, a dungeon"),
+                count => format!("{who}, {count} dungeons"),
+            }
         } else {
             format!("{who}, to level {}", form.target_level)
         }
@@ -695,10 +698,15 @@ mod tests {
             race: Race::Orc,
             class: Class::Rogue,
         });
-        new.form.dungeon_now = Some(DungeonId(43));
+        new.form.dungeons_now = BTreeSet::from([DungeonId(43)]);
         assert_eq!(
             new.describe(),
             "Undead Paladin, Undead Mage and Orc Rogue, a dungeon"
+        );
+        new.form.dungeons_now.insert(DungeonId(47));
+        assert_eq!(
+            new.describe(),
+            "Undead Paladin, Undead Mage and Orc Rogue, 2 dungeons"
         );
     }
 

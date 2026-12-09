@@ -8,7 +8,9 @@
 //!   summoned with when a quest needs the boss and nobody has it (Gahz'rilla's mallet), then
 //!   the run, then every hand-in, nothing else in between.
 //! - **Now:** the guide is the block alone: it starts where the group is and ends when the
-//!   dungeon is done.
+//!   dungeon is done. Several now (the player chose "Gather all, run back to back"): every
+//!   quest and chain for all of them first, then the runs one after another, then the
+//!   hand-ins (`Planner::next_together`).
 //!
 //! See `docs/planner.md` (dungeons).
 //!
@@ -364,18 +366,36 @@ impl Block {
                 for_the_run: self.inside.clone(),
             });
         }
-        if !view.no_run {
-            if let Some(item) = self.fetch_due(view) {
-                return Some(Next::Fetch(item));
-            }
-            if self.run_due(view) {
-                return Some(Next::Run(self.dungeon));
-            }
+        if let Some(next) = self.run_next(view) {
+            return Some(next);
         }
-        // After it: finish and hand in what's in the log, and take what follows on; not what
-        // another run still does.
-        let after: BTreeSet<QuestId> = self
-            .quests
+        let after = self.after(view);
+        (!after.is_empty()).then(|| Next::Quests {
+            quests: after,
+            for_the_run: BTreeSet::new(),
+        })
+    }
+
+    /// The run, or the summoning item to get right before it, when it is due.
+    pub(crate) fn run_next(&self, view: &View<'_, '_>) -> Option<Next> {
+        if view.no_run {
+            return None;
+        }
+        if let Some(item) = self.fetch_due(view) {
+            return Some(Next::Fetch(item));
+        }
+        self.run_due(view).then_some(Next::Run(self.dungeon))
+    }
+
+    /// The run is still to come ([`Block::run_due`]), and there is a way there.
+    pub(crate) fn pending(&self, view: &View<'_, '_>) -> bool {
+        !view.no_run && self.run_due(view)
+    }
+
+    /// After the run: what's in the log to finish and hand in, and what follows on to take;
+    /// not what another run still does.
+    pub(crate) fn after(&self, view: &View<'_, '_>) -> BTreeSet<QuestId> {
+        self.quests
             .iter()
             .copied()
             .filter(|&id| !view.dropped.contains(&id) && !view.elsewhere.contains(&id))
@@ -385,17 +405,23 @@ impl Block {
                         && (0..view.state.members.len())
                             .any(|index| view.simulator.can_accept_for(view.state, index, id)))
             })
-            .collect();
-        (!after.is_empty()).then(|| Next::Quests {
-            quests: after,
-            for_the_run: BTreeSet::new(),
-        })
+            .collect()
     }
 
     /// The quests still to take before the run: each of its quests someone is missing, and the
     /// chain before it. A quest whose chain goes through the run itself waits for it (In
     /// Nightmares). Along the way, these are taken when passed.
     pub(crate) fn gather(&self, view: &View<'_, '_>) -> BTreeSet<QuestId> {
+        self.gather_before(view, &BTreeSet::new())
+    }
+
+    /// [`Block::gather`], but for chains through `waiting`, quests other runs still to come
+    /// do: those wait for their run, like a chain through this one's own.
+    pub(crate) fn gather_before(
+        &self,
+        view: &View<'_, '_>,
+        waiting: &BTreeSet<QuestId>,
+    ) -> BTreeSet<QuestId> {
         let mut gather = BTreeSet::new();
         for &id in &self.quests {
             if view.dropped.contains(&id)
@@ -406,7 +432,7 @@ impl Block {
                 continue;
             }
             let mut chain = BTreeSet::new();
-            if self.chain(view, id, &mut chain) {
+            if self.chain(view, id, &mut chain, waiting) {
                 gather.extend(chain);
                 gather.insert(id);
             }
@@ -415,11 +441,36 @@ impl Block {
         gather
     }
 
+    /// Whether a quest of this dungeon still to take has one of `waiting` in its chain: one
+    /// another run still to come does. That run goes first, so the chain is done before
+    /// this one's.
+    pub(crate) fn waits_for(&self, view: &View<'_, '_>, waiting: &BTreeSet<QuestId>) -> bool {
+        self.quests.iter().any(|&id| {
+            if view.dropped.contains(&id)
+                || self.starts.contains(&id)
+                || view.done(id)
+                || !view.missing(id)
+            {
+                return false;
+            }
+            let mut chain = BTreeSet::new();
+            // Where it stops doesn't matter: what it went through does.
+            let _ = self.chain(view, id, &mut chain, &BTreeSet::new());
+            !chain.is_disjoint(waiting)
+        })
+    }
+
     /// Add the quests still to do before `id` can be taken to `chain`: every one of
     /// `all_of`, and of `any_of`, for those who need `id` and have done none of them, the
     /// first one of them can take. `false` when one of them is done or started on the run, or
-    /// skipped.
-    fn chain(&self, view: &View<'_, '_>, id: QuestId, chain: &mut BTreeSet<QuestId>) -> bool {
+    /// skipped, or is one of `waiting`.
+    fn chain(
+        &self,
+        view: &View<'_, '_>,
+        id: QuestId,
+        chain: &mut BTreeSet<QuestId>,
+        waiting: &BTreeSet<QuestId>,
+    ) -> bool {
         let Some(quest) = view.simulator.world().data.quest(id) else {
             return false;
         };
@@ -463,10 +514,11 @@ impl Block {
             if self.inside.contains(&earlier)
                 || self.starts.contains(&earlier)
                 || view.skip.contains(&earlier)
+                || waiting.contains(&earlier)
             {
                 return false;
             }
-            if chain.insert(earlier) && !self.chain(view, earlier, chain) {
+            if chain.insert(earlier) && !self.chain(view, earlier, chain, waiting) {
                 return false;
             }
         }
@@ -694,7 +746,7 @@ pub fn choices(
                 .filter(|id| block.quests.contains(id) && !view.done(*id))
                 .map(|id| {
                     let mut chain = BTreeSet::new();
-                    if view.missing(id) && !block.chain(&view, id, &mut chain) {
+                    if view.missing(id) && !block.chain(&view, id, &mut chain, &BTreeSet::new()) {
                         chain.clear();
                     }
                     let chain = in_order(data, chain);

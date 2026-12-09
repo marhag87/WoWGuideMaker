@@ -777,15 +777,16 @@ while it comes off cooldown (some guides say so), which grinding steps could now
 
 ## Dungeons
 
-Dungeons are chosen one at a time, in one of two ways. The player: "I want a "NOW" mode that
+Dungeons are chosen in one of two ways. The player: "I want a "NOW" mode that
 is just the guide for the dungeon and one mode that picks them up and does the instance along
 the way at a level appropriate time".
 
-- **"Now"**: a guide for that dungeon alone, from where the group is: every quest for it, every
-  pre-quest chain first, then the run and every hand-in, and no other quest; the guide ends
-  there, whatever the target level. The player's words: "I want a guide for all the dungeon
-  quests, including doing the pre-quest chains", "a guide for nothing but Wailing Caverns. It
-  should ignore all other quests".
+- **"Now"**: a guide for those dungeons alone, one or several, from where the group is: every
+  quest for them, every pre-quest chain first, then the runs and every hand-in, and no other
+  quest; the guide ends there, whatever the target level. The player's words: "I want a guide
+  for all the dungeon quests, including doing the pre-quest chains", "a guide for nothing but
+  Wailing Caverns. It should ignore all other quests", and later "Lets add the ability to plan
+  multiple dungeons in one go in the dungeon planner" (see [Several now](#several-now)).
 - **Along the way**: inside a leveling guide, the dungeon's quests and the chains leading to
   them are picked up when the route passes them ("pick up quests while we do other stuff"),
   within the usual level window, and carried. The run comes at the level of the dungeon's
@@ -809,12 +810,16 @@ Scarlet Monastery, with the Cathedral planned alone, still needs the Armory's He
 chain has such a quest (Hearts of Zeal, after Razorfen Kraul's Going, Going, Guano!). Objectives
 already done (in the log, from a snapshot) don't count.
 
-With one alone, only those are planned: from the start, whatever the level, in one
+With dungeons alone, only those are planned: from the start, whatever the level, in one
 segment with no target level, without class training ("Skip training spells in these as
 well"), and the plan stops when they are done (`StopReason::DungeonsDone`). Its guide is named
-for the dungeon: "Paladin & Mage: Wailing Caverns now". The web page's goal is Level up or
-Dungeons (one dungeon now, no target level); leveling, it has a box per dungeon to run along
-the way. The block (`planner::dungeon`) takes over once the level is reached:
+for them: "Paladin & Mage: Wailing Caverns now", "Wailing Caverns and Razorfen Kraul now",
+or for wings of one "Scarlet Monastery: Graveyard, Library and Armory now". The web page's
+goal is Level up or Dungeons (no target level); both show the same list of dungeons in level
+bands, a box each, "Dungeons along the way" or "Dungeons now", and each goal keeps its own
+ticks (the player: "Reuse the leveling view"). Dungeons now starts with the one at the
+character's level ticked; with none ticked, Plan waits. The block (`planner::dungeon`) takes
+over once the level is reached:
 
 1. **Before the run:** every one of its quests goes in the log, each after its chain (every
    `all_of`; of `any_of`, for each character who has done none, the first it can take). Each
@@ -897,7 +902,34 @@ the block is done (a run late in a segment), the block is finished from where th
 
 For the Undead pair from 19, Wailing Caverns now was 34 steps, about 2:57 (over the terrain),
 one guide for both, when a run took 70 minutes (before the player's run time setting).
-Too low for its chains ("now" at level 1), nothing can be done: the web page says so.
+Too low for its chains ("now" at level 1), nothing can be done: the web page says so, naming
+each dungeon with no run ("No run of Wailing Caverns or Razorfen Kraul planned from here").
+
+### Several now
+
+Asked how several dungeons now should go, the player chose "Gather all, run back to back":
+one trip for everything, not one dungeon after the other (`Planner::next_together`, when
+more than one dungeon is planned alone).
+
+1. **Gather:** every quest of every dungeon and every chain before them, as one block would
+   for one (`Block::gather_before`), the nearest step each time across all of them. A chain
+   that goes through another dungeon's run (a quest given or started inside it, or one only
+   its run finishes) stops there: the rest waits for that run. On the test world, Down to the
+   Crypt follows Into the Barrow, handed in after the Hollow Barrow's run.
+2. **Run them back to back,** lowest first (the page's order: by the group finder's lowest
+   level), each with its summoning item fetched first. One whose missing quests wait for
+   another's run (`Block::waits_for`) goes after it: the run that opens them, then their
+   accepts and work, then the run. A run with nothing left to gather comes straight after
+   the one before.
+3. **Hand in** everything of all of them, and take and do what follows straight on, as after
+   one run. A quest needed on several runs (Into the Scarlet Monastery) is handed in after
+   the last.
+
+An Undead Warrior at 40 in Undercity with all four Scarlet Monastery wings now: Into the
+Scarlet Monastery and Test of Lore's chain (Thousand Needles, Stonetalon and Ashenvale) and
+Vorrel's Revenge first, then the Graveyard, Library, Armory and Cathedral one after another,
+then a hearth to Undercity for the hand-ins: 34 steps, 5:14:16. Each wing in turn, as before,
+was 35 steps and 5:20:09, with the Library last and a hearth between runs.
 
 ### Picking quests
 

@@ -240,6 +240,25 @@ impl Page {
         Ok(())
     }
 
+    /// Tick just these dungeons in the list (by id), one click at a time, each waited for.
+    pub fn tick_only(&self, ids: &[u32]) -> Result<(), Error> {
+        let ticked: Vec<u32> = serde_json::from_value(self.eval(
+            "[...document.querySelectorAll('label.dungeon.ticked')].map(label => Number(label.dataset.dungeon))",
+        )?)?;
+        let changes = ticked
+            .iter()
+            .filter(|id| !ids.contains(id))
+            .chain(ids.iter().filter(|id| !ticked.contains(id)));
+        for id in changes {
+            let on = !ticked.contains(id);
+            self.tick_dungeon(*id)?;
+            self.wait_for(&format!(
+                "() => document.querySelector('label.dungeon[data-dungeon=\"{id}\"]').classList.contains('ticked') === {on}"
+            ))?;
+        }
+        Ok(())
+    }
+
     /// Paste a character string into a character's card (0: the main), its paste box opened
     /// with the card's button; empty text clears the card.
     pub fn paste(&self, card: usize, text: &str) -> Result<(), Error> {

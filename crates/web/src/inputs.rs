@@ -669,15 +669,6 @@ fn suggested_dungeon(dataset: &Dataset, level: u8) -> Option<DungeonId> {
         .map(|dungeon| dungeon.id)
 }
 
-/// "Wailing Caverns (15–24)".
-fn dungeon_label(dungeon: &model::Dungeon) -> String {
-    let name = short_name(&dungeon.name);
-    match dungeon.levels {
-        Some(levels) => format!("{name} ({}–{})", levels.min, levels.max),
-        None => name,
-    }
-}
-
 /// A dungeon's name as the page lists it: Scarlet Monastery's wings as "SM - Graveyard" and so
 /// on (the player: "Abbreviate Scarlet Monastery to SM so they're on one line").
 fn short_name(name: &str) -> String {
@@ -687,8 +678,8 @@ fn short_name(name: &str) -> String {
     }
 }
 
-/// The goal: leveling to a level, or a guide for one dungeon now (its quests, the chains to
-/// them, the run and the hand-ins, from where you are).
+/// The goal: leveling to a level, or a guide for dungeons now (their quests, the chains to
+/// them, the runs and the hand-ins, from where you are), ticked in the list below.
 pub fn view_goal(
     data: &Data,
     form: &UseStateHandle<Form>,
@@ -707,62 +698,45 @@ pub fn view_goal(
         let form = form.clone();
         Callback::from(move |_: MouseEvent| {
             let mut next = (*form).clone();
-            next.dungeon_now = None;
+            next.dungeons_goal = Some(false);
             form.set(next);
         })
     };
+    // The first time, one is ticked to start from: the one at the character's level.
     let to_dungeons = {
         let form = form.clone();
         let dataset = dataset.clone();
         Callback::from(move |_: MouseEvent| {
-            if form.dungeon_now.is_some() {
+            if form.dungeons_goal() {
                 return;
             }
             let mut next = (*form).clone();
-            next.dungeon_now = dataset
-                .as_deref()
-                .and_then(|dataset| suggested_dungeon(dataset, level));
-            form.set(next);
-        })
-    };
-    let on_dungeon = {
-        let form = form.clone();
-        Callback::from(move |event: Event| {
-            let Some(select) = event.target_dyn_into::<HtmlSelectElement>() else {
-                return;
-            };
-            let mut next = (*form).clone();
-            if let Ok(id) = select.value().parse() {
-                next.dungeon_now = Some(DungeonId(id));
+            next.dungeons_goal = Some(true);
+            if next.dungeons_now.is_empty() {
+                next.dungeons_now.extend(
+                    dataset
+                        .as_deref()
+                        .and_then(|dataset| suggested_dungeon(dataset, level)),
+                );
             }
             form.set(next);
         })
     };
-    let now = form.dungeon_now;
+    let now = form.dungeons_goal();
     html! {
         <section class="panel goal" aria-labelledby="goal">
             <h2 id="goal">{ "Goal" }</h2>
             <div class="segmented goal-mode" role="group" aria-label="Goal">
-                <button type="button" aria-pressed={now.is_none().to_string()} onclick={level_up}>
+                <button type="button" aria-pressed={(!now).to_string()} onclick={level_up}>
                     { "Level up" }
                 </button>
-                <button type="button" aria-pressed={now.is_some().to_string()}
+                <button type="button" aria-pressed={now.to_string()}
                     disabled={dungeons.is_empty()} onclick={to_dungeons}
-                    title="A guide for one dungeon, from where you are: its quests, the chains to them, the run with a group of five and the hand-ins">
+                    title="A guide for the dungeons you tick, from where you are: their quests and the chains to them first, then the runs with a group of five one after another, then the hand-ins">
                     { "Dungeons" }
                 </button>
             </div>
-            if now.is_some() {
-                <label class="inline dungeon">{ "Dungeon" }
-                    <select onchange={on_dungeon}>
-                        { for dungeons.iter().map(|dungeon| html! {
-                            <option value={dungeon.id.0.to_string()} selected={now == Some(dungeon.id)}>
-                                { dungeon_label(dungeon) }
-                            </option>
-                        }) }
-                    </select>
-                </label>
-            } else {
+            if !now {
                 <label class="inline to-level">{ "To level" }
                     <input type="number" min="2" max="60" value={form.target_level.to_string()}
                         onchange={on_target} />
@@ -855,10 +829,12 @@ fn band_of(dungeon: &model::Dungeon) -> usize {
         .unwrap_or(BANDS.len() - 1)
 }
 
-/// Dungeons to run along the way, in level bands, every one always shown (the page keeps its
-/// height whatever the target level: the player didn't like it changing), then each ticked
-/// one's quests to pick from. Their quests and the chains to them are taken as the route
-/// passes, and each is run at the level of its quests.
+/// Dungeons to run, in level bands, every one always shown (the page keeps its height whatever
+/// the target level: the player didn't like it changing), then each ticked one's quests to
+/// pick from. Leveling, they are run along the way: their quests and the chains to them taken
+/// as the route passes, each run at the level of its quests. For the Dungeons goal, now (the
+/// player: "Reuse the leveling view"), with their own ticks: every quest and chain first,
+/// then the runs one after another, then the hand-ins.
 pub fn view_dungeons(
     data: &Data,
     form: &UseStateHandle<Form>,
@@ -873,12 +849,23 @@ pub fn view_dungeons(
     if dungeons.is_empty() {
         return html! {};
     }
+    let now = form.dungeons_goal();
+    let ticked_ones = if now {
+        &form.dungeons_now
+    } else {
+        &form.dungeons
+    };
     let toggle = |id: DungeonId| {
         let form = form.clone();
         Callback::from(move |_: Event| {
             let mut next = (*form).clone();
-            if !next.dungeons.remove(&id) {
-                next.dungeons.insert(id);
+            let ticked = if now {
+                &mut next.dungeons_now
+            } else {
+                &mut next.dungeons
+            };
+            if !ticked.remove(&id) {
+                ticked.insert(id);
             }
             form.set(next);
         })
@@ -897,7 +884,7 @@ pub fn view_dungeons(
             <div class="band" data-band={band.to_string()}>
                 <h3>{ format!("Levels {}–{top}", lowest.max(*bottom)) }</h3>
                 { for inside.iter().map(|dungeon| {
-                    let ticked = form.dungeons.contains(&dungeon.id);
+                    let ticked = ticked_ones.contains(&dungeon.id);
                     html! {
                         <label class={classes!("check", "dungeon", ticked.then_some("ticked"))}
                             data-dungeon={dungeon.id.0.to_string()}>
@@ -910,18 +897,27 @@ pub fn view_dungeons(
             </div>
         })
     });
-    let ticked = form.dungeons.len();
+    let ticked = ticked_ones.len();
     let shown: Vec<&DungeonChoices> = choices
         .into_iter()
         .flatten()
-        .filter(|dungeon| form.dungeons.contains(&dungeon.dungeon))
+        .filter(|dungeon| ticked_ones.contains(&dungeon.dungeon))
         .collect();
+    let (heading, about) = if now {
+        (
+            "Dungeons now",
+            "From where you are: their quests and the chains to them first, then the runs one after another, lowest first, then the hand-ins",
+        )
+    } else {
+        (
+            "Dungeons along the way",
+            "Their quests and the chains to them are taken as you pass, and each is run at the level of its quests: what's missing first, then the run, then the hand-ins",
+        )
+    };
     html! {
         <section class="panel dungeons" aria-labelledby="dungeons">
             <div class="panel-head">
-                <h2 id="dungeons" title="Their quests and the chains to them are taken as you pass, and each is run at the level of its quests: what's missing first, then the run, then the hand-ins">
-                    { "Dungeons along the way" }
-                </h2>
+                <h2 id="dungeons" title={about}>{ heading }</h2>
                 if ticked > 0 {
                     <span class="count">{ ticked }</span>
                 }
@@ -939,51 +935,19 @@ pub fn view_dungeons(
                             level => format!("run at {level}"),
                         };
                         html! {
-                            <details class="dungeon-quests" data-dungeon={dungeon.dungeon.0.to_string()}>
+                            <details class="dungeon-quests" data-dungeon={dungeon.dungeon.0.to_string()} open={now}>
                                 <summary>
                                     <span class="title">{ format!("{name} quests") }</span>
                                     <span class="muted small" title={run_line(times)}>
                                         { format!("{} · {when}{}", picked(form, dungeon), total_line(times)) }
                                     </span>
                                 </summary>
-                                { quest_rows(dataset, form, dungeon, times, false, pick) }
+                                { quest_rows(dataset, form, dungeon, times, now, pick) }
                             </details>
                         }
                     }) }
                 </div>
             }
-        </section>
-    }
-}
-
-/// The dungeon now's quests to pick from, each with how far it is from the character's level.
-pub fn view_dungeon_now_quests(
-    data: &Data,
-    form: &Form,
-    choices: Option<&Vec<DungeonChoices>>,
-    output: Option<&Output>,
-    pick: &Callback<(QuestId, bool)>,
-) -> Html {
-    let (Data::Ready(dataset), Some(now)) = (data, form.dungeon_now) else {
-        return html! {};
-    };
-    let Some(dungeon) = choices
-        .into_iter()
-        .flatten()
-        .find(|dungeon| dungeon.dungeon == now)
-    else {
-        return html! {};
-    };
-    let times = planned_times(output, now);
-    html! {
-        <section class="panel dungeon-quests" data-dungeon={now.0.to_string()} aria-labelledby="dungeon-quests">
-            <div class="panel-head">
-                <h2 id="dungeon-quests">{ "Quests" }</h2>
-                <span class="muted small" title={run_line(times)}>
-                    { format!("{}{}", picked(form, dungeon), total_line(times)) }
-                </span>
-            </div>
-            { quest_rows(dataset, form, dungeon, times, true, pick) }
         </section>
     }
 }

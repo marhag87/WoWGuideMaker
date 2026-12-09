@@ -768,7 +768,7 @@ impl Trial {
     }
 }
 
-impl Planner<'_, '_> {
+impl<'w> Planner<'_, 'w> {
     fn run(&mut self) -> StopReason {
         let mut reported = 0;
         loop {
@@ -917,28 +917,114 @@ impl Planner<'_, '_> {
     }
 
     /// What the first dungeon block whose level is reached wants next. Blocks go in order: a
-    /// later one waits until the one before is done.
+    /// later one waits until the one before is done. Several dungeons now go together
+    /// ([`Planner::next_together`]).
     fn next_block(&self) -> Option<dungeon::Next> {
+        if self.dungeons.alone && self.dungeons.blocks.len() > 1 {
+            return self.next_together();
+        }
         let level = group::lowest_level(&self.state);
         for block in &self.dungeons.blocks {
             if level < block.level {
                 return None;
             }
             let elsewhere = self.carried_elsewhere(block.dungeon);
-            let view = dungeon::View {
-                simulator: self.simulator,
-                state: &self.state,
-                skip: &self.options.skip,
-                dropped: &self.dungeons.dropped,
-                no_run: self.dungeons.no_run.contains(&block.dungeon),
-                no_fetch: &self.dungeons.no_fetch,
-                elsewhere: &elsewhere,
-            };
-            if let Some(next) = block.next(&view) {
+            if let Some(next) = block.next(&self.block_view(block, &elsewhere)) {
                 return Some(next);
             }
         }
         None
+    }
+
+    /// Several dungeons now, as a player does a dungeon evening (the player chose "Gather
+    /// all, run back to back" over one dungeon at a time, which hearthed back to Undercity
+    /// between Scarlet Monastery's wings): every quest and chain for the runs still to come
+    /// first, then the runs one after another, in the order planned, then the hand-ins and
+    /// what follows on. A chain through another run still to come waits for it, and that
+    /// dungeon is run first: its quest is handed in between the runs.
+    fn next_together(&self) -> Option<dungeon::Next> {
+        let blocks = &self.dungeons.blocks;
+        let elsewhere: Vec<BTreeSet<QuestId>> = blocks
+            .iter()
+            .map(|block| self.carried_elsewhere(block.dungeon))
+            .collect();
+        let views: Vec<dungeon::View<'_, '_>> = blocks
+            .iter()
+            .zip(&elsewhere)
+            .map(|(block, elsewhere)| self.block_view(block, elsewhere))
+            .collect();
+        let pending: Vec<bool> = blocks
+            .iter()
+            .zip(&views)
+            .map(|(block, view)| block.pending(view))
+            .collect();
+        // What the other runs still to come do, for each block.
+        let waiting = |index: usize| -> BTreeSet<QuestId> {
+            blocks
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index && pending[*other])
+                .flat_map(|(_, block)| block.inside.iter().chain(&block.starts).copied())
+                .collect()
+        };
+        // Every quest and chain for the runs to come.
+        let mut quests = BTreeSet::new();
+        let mut for_the_run = BTreeSet::new();
+        for (index, block) in blocks.iter().enumerate() {
+            if pending[index] {
+                quests.extend(block.gather_before(&views[index], &waiting(index)));
+                for_the_run.extend(block.inside.iter().copied());
+            }
+        }
+        if !quests.is_empty() {
+            return Some(dungeon::Next::Quests {
+                quests,
+                for_the_run,
+            });
+        }
+        // The next run: the first in order whose chains wait for no other run, else the first.
+        let due: Vec<usize> = (0..blocks.len()).filter(|&index| pending[index]).collect();
+        let first = due
+            .iter()
+            .copied()
+            .find(|&index| !blocks[index].waits_for(&views[index], &waiting(index)))
+            .or_else(|| due.first().copied());
+        if let Some(next) = first.and_then(|index| blocks[index].run_next(&views[index])) {
+            return Some(next);
+        }
+        // Then every hand-in, and what follows on.
+        let mut quests = BTreeSet::new();
+        let mut for_the_run = BTreeSet::new();
+        for (block, view) in blocks.iter().zip(&views) {
+            let gather = block.gather(view);
+            if !gather.is_empty() {
+                for_the_run.extend(block.inside.iter().copied());
+            }
+            quests.extend(gather);
+            quests.extend(block.after(view));
+        }
+        (!quests.is_empty()).then_some(dungeon::Next::Quests {
+            quests,
+            for_the_run,
+        })
+    }
+
+    /// What `block` sees of the plan, with the quests carried to other runs (`elsewhere`,
+    /// [`Planner::carried_elsewhere`]).
+    fn block_view<'v>(
+        &'v self,
+        block: &dungeon::Block,
+        elsewhere: &'v BTreeSet<QuestId>,
+    ) -> dungeon::View<'v, 'w> {
+        dungeon::View {
+            simulator: self.simulator,
+            state: &self.state,
+            skip: &self.options.skip,
+            dropped: &self.dungeons.dropped,
+            no_run: self.dungeons.no_run.contains(&block.dungeon),
+            no_fetch: &self.dungeons.no_fetch,
+            elsewhere,
+        }
     }
 
     /// The quests of the dungeons ahead (their level not reached yet) and the chains to them:
@@ -951,16 +1037,7 @@ impl Planner<'_, '_> {
                 continue;
             }
             let elsewhere = self.carried_elsewhere(block.dungeon);
-            let view = dungeon::View {
-                simulator: self.simulator,
-                state: &self.state,
-                skip: &self.options.skip,
-                dropped: &self.dungeons.dropped,
-                no_run: self.dungeons.no_run.contains(&block.dungeon),
-                no_fetch: &self.dungeons.no_fetch,
-                elsewhere: &elsewhere,
-            };
-            along.extend(block.gather(&view));
+            along.extend(block.gather(&self.block_view(block, &elsewhere)));
         }
         along
     }
@@ -4181,6 +4258,90 @@ mod tests {
             &BTreeSet::new(),
         );
         assert!(listed[0].quests.iter().all(|choice| choice.quest != lords));
+    }
+
+    /// Several dungeons now (the player chose "Gather all, run back to back"): every quest and
+    /// chain first, the runs one after another, the hand-ins after. The crypt's Down to the
+    /// Crypt follows the barrow's Into the Barrow, so that one is handed in between the runs.
+    fn together(first: DungeonId, second: DungeonId) -> (Plan, Settings) {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let settings = at_level(7);
+        let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+        let now = |dungeon| DungeonPlan {
+            dungeon,
+            level: None,
+            alone: true,
+        };
+        let options = PlanOptions {
+            improve_passes: 0,
+            dungeons: vec![now(first), now(second)],
+            ..PlanOptions::default()
+        };
+        let plan = plan(&simulator, simulator.start(), &options);
+        let (replayed, _) = simulator.run(&plan.steps).expect("plan replays");
+        assert_eq!(replayed, plan.state);
+        (plan, settings)
+    }
+
+    #[test]
+    fn several_dungeons_now_gather_everything_then_run_back_to_back() {
+        let (barrow, crypt) = (DungeonId(9101), DungeonId(9102));
+        let (plan, _) = together(barrow, crypt);
+        let steps = &plan.steps;
+        assert_eq!(plan.stop, StopReason::DungeonsDone);
+        let runs = |dungeon| {
+            steps
+                .iter()
+                .filter(|step| **step == Step::Dungeon(dungeon))
+                .count()
+        };
+        assert_eq!((runs(barrow), runs(crypt)), (1, 1), "{steps:#?}");
+        let (first, second) = (
+            index_of(steps, &Step::Dungeon(barrow)),
+            index_of(steps, &Step::Dungeon(crypt)),
+        );
+        assert!(first < second);
+        // Everything for both before the first run: Into the Barrow's chain, Ghoul Dust, the
+        // lords on both.
+        for quest in [90029, 90030, 90031, 90034] {
+            assert!(
+                index_of(steps, &Step::Accept(QuestId(quest))) < first,
+                "{quest}: {steps:#?}"
+            );
+        }
+        // Between the runs only what the crypt's chain needs.
+        let into = index_of(steps, &Step::TurnIn(QuestId(90030)));
+        let down = index_of(steps, &Step::Accept(QuestId(90045)));
+        assert!(first < into && into < down && down < second, "{steps:#?}");
+        // The rest handed in after both.
+        for quest in [90031, 90034, 90045] {
+            assert!(
+                index_of(steps, &Step::TurnIn(QuestId(quest))) > second,
+                "{quest}: {steps:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dungeon_whose_chain_goes_through_another_run_waits_for_it() {
+        let (barrow, crypt) = (DungeonId(9101), DungeonId(9102));
+        // The crypt asked for first: its Down to the Crypt needs the barrow's run.
+        let (plan, _) = together(crypt, barrow);
+        let steps = &plan.steps;
+        let first = index_of(steps, &Step::Dungeon(barrow));
+        let second = index_of(steps, &Step::Dungeon(crypt));
+        assert!(first < second, "{steps:#?}");
+        assert!(index_of(steps, &Step::Accept(QuestId(90045))) < second);
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|step| matches!(step, Step::Dungeon(_)))
+                .count(),
+            2,
+            "one run each: {steps:#?}"
+        );
+        assert!(index_of(steps, &Step::TurnIn(QuestId(90045))) > second);
     }
 
     #[test]

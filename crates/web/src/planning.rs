@@ -27,6 +27,7 @@ use planner::Progress;
 use planner::dungeon::DungeonChoices;
 use planner::dungeon::DungeonTimes;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sim::Member;
@@ -444,6 +445,71 @@ mod tests {
         Ok(replayed)
     }
 
+    /// A form kept when the Dungeons goal took one dungeon (`dungeon_now`) reads as the goal
+    /// with that one; one with none, as leveling.
+    #[test]
+    fn a_form_kept_with_one_dungeon_now_reads() -> testresult::TestResult {
+        let kept = |now: ciborium::Value| -> testresult::TestResult<Form> {
+            let ciborium::Value::Map(mut fields) =
+                ciborium::Value::serialized(&Form::new(BTreeSet::new()))?
+            else {
+                return Err("a map".into());
+            };
+            fields.retain(|(key, _)| {
+                !matches!(key.as_text(), Some("dungeons_now" | "dungeons_goal"))
+            });
+            fields.push(("dungeon_now".into(), now));
+            Ok(ciborium::Value::Map(fields).deserialized()?)
+        };
+        let one = kept(ciborium::Value::Integer(718.into()))?;
+        assert!(one.dungeons_goal());
+        assert_eq!(one.dungeons_now, BTreeSet::from([DungeonId(718)]));
+        let none = kept(ciborium::Value::Null)?;
+        assert!(!none.dungeons_goal() && none.dungeons_now.is_empty());
+        // And the new shape, both ways.
+        let mut form = Form::new(BTreeSet::new());
+        form.dungeons_goal = Some(true);
+        form.dungeons_now = BTreeSet::from([DungeonId(718), DungeonId(722)]);
+        let again: Form = ciborium::Value::serialized(&form)?.deserialized()?;
+        assert_eq!(again, form);
+        Ok(())
+    }
+
+    #[test]
+    fn dungeons_now_are_named_together() {
+        let dungeon = |id: u16, name: &str| model::Dungeon {
+            id: DungeonId(id),
+            name: name.to_owned(),
+            ..model::fixture::thornvale().dungeons[&DungeonId(9101)].clone()
+        };
+        let (caverns, kraul) = (
+            dungeon(718, "Wailing Caverns"),
+            dungeon(491, "Razorfen Kraul"),
+        );
+        let (graveyard, library, armory) = (
+            dungeon(796, "Scarlet Monastery - Graveyard"),
+            dungeon(10008, "Scarlet Monastery - Library"),
+            dungeon(10009, "Scarlet Monastery - Armory"),
+        );
+        assert_eq!(dungeons_name(&[&caverns]), "Wailing Caverns");
+        assert_eq!(
+            dungeons_name(&[&caverns, &kraul]),
+            "Wailing Caverns and Razorfen Kraul"
+        );
+        assert_eq!(
+            dungeons_name(&[&graveyard, &library, &armory]),
+            "Scarlet Monastery: Graveyard, Library and Armory"
+        );
+        assert_eq!(
+            dungeons_name(&[&graveyard]),
+            "Scarlet Monastery - Graveyard"
+        );
+        assert_eq!(
+            dungeons_name(&[&caverns, &graveyard]),
+            "Wailing Caverns and Scarlet Monastery - Graveyard"
+        );
+    }
+
     fn quick_form(race: Race, class: Class, target_level: u8) -> Form {
         let mut form = Form::new([QuestId(90017)].into());
         form.race = race;
@@ -498,7 +564,7 @@ mod tests {
         let world = World::new(&data);
         let warrior = at_the_abbey(Class::Warrior);
         let form = quick_form(Race::Human, Class::Warrior, 4);
-        let (settings, options) = setup(&form, &[Some(&warrior)]);
+        let (settings, options) = setup(&data, &form, &[Some(&warrior)]);
         let simulator = Simulator::new(&world, settings, TimeModel::default());
         let mut stopped = planner::Plan {
             steps: Vec::new(),
@@ -644,10 +710,34 @@ pub struct Form {
     /// the level of its quests (see `planner::DungeonPlan`).
     #[serde(default)]
     pub dungeons: BTreeSet<DungeonId>,
-    /// A dungeon "now": the guide is that dungeon alone (its chains, its quests, the run and
-    /// the hand-ins), from where the character is, whatever the target level.
+    /// The Dungeons goal: the guide is the dungeons in `dungeons_now` alone (their chains,
+    /// their quests, the runs and the hand-ins), from where the characters are, whatever the
+    /// target level. Unset in a form kept before it was its own: on with a dungeon picked.
     #[serde(default)]
-    pub dungeon_now: Option<DungeonId>,
+    pub dungeons_goal: Option<bool>,
+    /// The dungeons to run now, for the Dungeons goal: apart from those along the way, so
+    /// each goal keeps its own. A form kept when the goal took one dungeon (`dungeon_now`)
+    /// reads too.
+    #[serde(default, alias = "dungeon_now", deserialize_with = "one_or_more")]
+    pub dungeons_now: BTreeSet<DungeonId>,
+}
+
+/// [`Form::dungeons_now`], or `dungeon_now` of a form kept when the Dungeons goal took one
+/// dungeon: one, or none.
+fn one_or_more<'de, D>(deserializer: D) -> Result<BTreeSet<DungeonId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Kept {
+        More(BTreeSet<DungeonId>),
+        One(Option<DungeonId>),
+    }
+    Ok(match Kept::deserialize(deserializer)? {
+        Kept::More(more) => more,
+        Kept::One(one) => one.into_iter().collect(),
+    })
 }
 
 /// Another character in the group: multiboxing, or a static group.
@@ -691,6 +781,12 @@ impl Form {
         self.group_quests.unwrap_or(!self.others.is_empty())
     }
 
+    /// Whether the goal is Dungeons: the player's choice, else on with dungeons picked for it
+    /// (a form kept when the goal was one dungeon).
+    pub fn dungeons_goal(&self) -> bool {
+        self.dungeons_goal.unwrap_or(!self.dungeons_now.is_empty())
+    }
+
     /// The page's defaults, with these quests skipped.
     pub fn new(skip: BTreeSet<QuestId>) -> Self {
         Self {
@@ -704,7 +800,8 @@ impl Form {
             prefer_lower: PlanOptions::default().above_level_factor,
             skip,
             dungeons: BTreeSet::new(),
-            dungeon_now: None,
+            dungeons_goal: None,
+            dungeons_now: BTreeSet::new(),
         }
     }
 
@@ -732,6 +829,37 @@ pub fn plannable_dungeons(data: &Dataset) -> Vec<&model::Dungeon> {
         .collect();
     dungeons.sort_by_key(|dungeon| (dungeon.levels.map(|levels| levels.min), dungeon.id));
     dungeons
+}
+
+/// The dungeons of a Dungeons goal, for the guide's name: "Wailing Caverns", "Wailing
+/// Caverns and Razorfen Kraul", or wings of one, "Scarlet Monastery: Graveyard and Library".
+pub fn dungeons_name(dungeons: &[&model::Dungeon]) -> String {
+    let wings: Vec<Option<(&str, &str)>> = dungeons
+        .iter()
+        .map(|dungeon| dungeon.name.split_once(" - "))
+        .collect();
+    if let [Some((prefix, _)), _, ..] = wings.as_slice()
+        && wings
+            .iter()
+            .all(|wing| wing.is_some_and(|(other, _)| other == *prefix))
+    {
+        let names: Vec<&str> = wings.iter().flatten().map(|(_, wing)| *wing).collect();
+        return format!("{prefix}: {}", listed(&names, "and"));
+    }
+    let names: Vec<&str> = dungeons
+        .iter()
+        .map(|dungeon| dungeon.name.as_str())
+        .collect();
+    listed(&names, "and")
+}
+
+/// "A", "A and B", "A, B and C" (or `or`).
+fn listed(items: &[&str], word: &str) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [first @ .., last] => format!("{} {word} {last}", first.join(", ")),
+    }
 }
 
 /// One guide string for the game, and what it covers when the guide is in parts.
@@ -1080,7 +1208,7 @@ pub fn dungeon_choices(
     form: &Form,
     pasted: &[Option<&Snapshot>],
 ) -> Vec<DungeonChoices> {
-    let (settings, options) = setup(form, pasted);
+    let (settings, options) = setup(world.data, form, pasted);
     if options.dungeons.is_empty() {
         return Vec::new();
     }
@@ -1099,7 +1227,7 @@ fn start_state(simulator: &Simulator<'_>, pasted: &[Option<&Snapshot>]) -> State
 }
 
 /// The group and the planner's options, from the form and the pasted characters.
-fn setup(form: &Form, pasted: &[Option<&Snapshot>]) -> (Settings, PlanOptions) {
+fn setup(data: &Dataset, form: &Form, pasted: &[Option<&Snapshot>]) -> (Settings, PlanOptions) {
     let fresh = |race: Race, class: Class| Member {
         race,
         class,
@@ -1133,21 +1261,31 @@ fn setup(form: &Form, pasted: &[Option<&Snapshot>]) -> (Settings, PlanOptions) {
         skip: form.skip.clone(),
         max_levels_above: form.max_above,
         above_level_factor: form.prefer_lower,
-        dungeons: match form.dungeon_now {
-            Some(dungeon) => vec![planner::DungeonPlan {
-                dungeon,
-                level: None,
-                alone: true,
-            }],
-            None => form
-                .dungeons
+        dungeons: if form.dungeons_goal() {
+            // Lowest first, as the page lists them: the runs go in this order, but for one
+            // whose chain needs another's run.
+            let mut now: Vec<&model::Dungeon> = form
+                .dungeons_now
+                .iter()
+                .filter_map(|id| data.dungeon(*id))
+                .collect();
+            now.sort_by_key(|dungeon| (dungeon.levels.map(|levels| levels.min), dungeon.id));
+            now.iter()
+                .map(|dungeon| planner::DungeonPlan {
+                    dungeon: dungeon.id,
+                    level: None,
+                    alone: true,
+                })
+                .collect()
+        } else {
+            form.dungeons
                 .iter()
                 .map(|&dungeon| planner::DungeonPlan {
                     dungeon,
                     level: None,
                     alone: false,
                 })
-                .collect(),
+                .collect()
         },
         ..PlanOptions::default()
     };
@@ -1164,7 +1302,7 @@ pub fn plan(
     pasted: &[Option<&Snapshot>],
     progress: &mut dyn FnMut(Progress),
 ) -> Output {
-    let (settings, options) = setup(form, pasted);
+    let (settings, options) = setup(world.data, form, pasted);
     let mut note = String::new();
     if form.starts_apart(pasted) && settings.members.len() > 1 {
         match planner::journey::plan_journey(
@@ -1248,7 +1386,7 @@ pub fn replay(world: &World<'_>, code: &str, number: u32) -> Result<Output, Stri
     let shared = Shared::decode(code).map_err(|error| error.to_string())?;
     let form = &shared.form;
     let pasted: Vec<Option<&Snapshot>> = shared.pasted.iter().map(Option::as_ref).collect();
-    let (settings, options) = setup(form, &pasted);
+    let (settings, options) = setup(world.data, form, &pasted);
     let model = TimeModel::default();
     let mut output = match &shared.route {
         Route::Together(steps) => {
@@ -1364,8 +1502,16 @@ fn together_output(
         .iter()
         .map(|choices| planner::dungeon::times(reports, choices))
         .collect();
-    let now = form.dungeon_now.and_then(|id| data.dungeon(id));
-    if now.is_some() {
+    let now: Vec<&model::Dungeon> = if form.dungeons_goal() {
+        options
+            .dungeons
+            .iter()
+            .filter_map(|plan| data.dungeon(plan.dungeon))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !now.is_empty() {
         // "For now it should ignore level, but warn if some quests are high/low".
         let mut far: Vec<String> = Vec::new();
         for dungeon in &choices {
@@ -1389,16 +1535,24 @@ fn together_output(
             note.push_str(&format!("Far from your level: {}. ", far.join(", ")));
         }
     }
-    if let Some(dungeon) = now
-        && !steps.iter().any(|step| matches!(step, Step::Dungeon(_)))
-    {
+    let unrun: Vec<&str> = now
+        .iter()
+        .filter(|dungeon| {
+            !steps
+                .iter()
+                .any(|step| *step.inner() == Step::Dungeon(dungeon.id))
+        })
+        .map(|dungeon| dungeon.name.as_str())
+        .collect();
+    if !unrun.is_empty() {
         note.push_str(&format!(
-            "No run of {} planned from here: its quests and the chains to them need a higher \
+            "No run of {} planned from here: {} quests and the chains to them need a higher \
              level, or are done. ",
-            dungeon.name
+            listed(&unrun, "or"),
+            if unrun.len() == 1 { "its" } else { "their" }
         ));
     }
-    let title = now.map(|dungeon| format!("{} now", dungeon.name));
+    let title = (!now.is_empty()).then(|| format!("{} now", dungeons_name(&now)));
     let mut name = match &title {
         Some(title) => format!("{}: {title}", who.join(" and ")),
         None => format!("{} 1-{}", who.join(" and "), form.target_level),

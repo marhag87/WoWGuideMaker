@@ -1301,11 +1301,6 @@ label.to-level input {
   width: 84px;
 }
 
-label.dungeon select {
-  min-width: 260px;
-  font-weight: 400;
-}
-
 .quest-settings .row {
   display: flex;
   flex-wrap: wrap;

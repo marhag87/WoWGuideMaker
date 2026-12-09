@@ -1243,8 +1243,9 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
 
     // Dungeons with a run to plan, lowest first, in level bands, all of them whatever the target
     // (the player: "I don't like the page changing height when you change target level"). The
-    // Dungeons goal is a guide for one alone. A level 19 at the Crossroads gets Wailing Caverns'
-    // chains, its quests, the run and the hand-ins, and no other quest.
+    // Dungeons goal is a guide for the ones ticked alone, in the same list (the player: "Reuse
+    // the leveling view"), with ticks of its own. A level 19 at the Crossroads gets Wailing
+    // Caverns' chains, its quests, the run and the hand-ins, and no other quest.
     let dungeons = page.dungeons()?;
     // A level range never wraps (the player: "make sure the level ranges in the dungeons view
     // never wrap"): each is one line high, a long name wrapping instead.
@@ -1322,13 +1323,15 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     // player: "We should have a warning for that").
     assert!(page.exists(".card.main .no-flights")?);
     page.press(".goal-mode", "Dungeons")?;
-    page.wait_for("() => document.querySelector('label.dungeon select') !== null")?;
-    page.select("Dungeon", "718")?;
+    page.wait_for(
+        "() => document.querySelector('section.dungeons h2')?.textContent === 'Dungeons now'",
+    )?;
+    // One ticked to start from, the one at the character's level.
+    assert_eq!(page.count("label.dungeon.ticked")?, 1);
+    page.tick_only(&[718])?;
     assert!(
-        !page.exists("section.dungeons")?
-            && !page.exists("label.to-level")?
-            && !page.exists("section.quest-settings")?,
-        "no target level, quest settings or dungeons along the way for a dungeon alone"
+        !page.exists("label.to-level")? && !page.exists("section.quest-settings")?,
+        "no target level or quest settings for dungeons now"
     );
     let caverns = page.plan()?;
     assert!(
@@ -1435,9 +1438,12 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         ) && shard["follow"].as_str() == Some("Then In Nightmares"),
         "{shard}"
     );
-    let head = page.text(&format!("{quests} .panel-head"))?;
+    let head = page.text(&format!("{quests} summary"))?;
     assert!(
-        head.contains(" of ") && head.contains("planned ") && head.contains("XP/h"),
+        head.contains(" of ")
+            && head.contains("now")
+            && head.contains("planned ")
+            && head.contains("XP/h"),
         "{head}"
     );
     // Unticked: not planned, nor the chain before it (Raptor Horns), and kept as skipped.
@@ -1459,7 +1465,7 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     // Zul'Farrak's Gahz'rilla is summoned with the Mallet of Zul'Farrak, which no quest gives
     // (the player: "you need it to summon Gahz'rilla"): her quest's row says so, and how it's
     // made on hover.
-    page.select("Dungeon", "1176")?;
+    page.tick_only(&[1176])?;
     let farrak = ".dungeon-quests[data-dungeon='1176']";
     page.wait_for(&format!(
         "() => document.querySelector(\"{farrak} label.quest-choice\") !== null"
@@ -1493,9 +1499,45 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         }}"
     ))?;
     assert!(!page.exists(".card.main .no-flights")?);
-    page.select("Dungeon", "718")?;
+
+    // Several at once (the player chose "Gather all, run back to back"): Wailing Caverns and
+    // Razorfen Kraul, lowest first, every quest for both before the first run and the
+    // hand-ins after the last. None ticked, there is nothing to plan.
+    page.tick_only(&[])?;
+    page.wait_for("() => document.querySelector('button.plan').disabled")?;
+    assert_eq!(page.text(".plan-note")?, "Tick a dungeon to plan");
+    page.tick_only(&[491, 718])?;
+    assert_eq!(page.text("section.dungeons .count")?, "2");
+    let both = page.plan()?;
+    assert!(
+        both.title
+            .contains("Wailing Caverns and Razorfen Kraul now"),
+        "{}",
+        both.title
+    );
+    let run_of = |name: &str| {
+        both.steps
+            .iter()
+            .position(|step| step.text.contains(&format!("{name} all the way")))
+            .ok_or_else(|| format!("no run of {name} in {:#?}", both.steps))
+    };
+    let (caverns_run, kraul_run) = (run_of("Wailing Caverns")?, run_of("Razorfen Kraul")?);
+    assert!(caverns_run < kraul_run, "{:#?}", both.steps);
+    let leaders = |verb: &str| {
+        both.steps
+            .iter()
+            .position(|step| step.text.contains(&format!("{verb} Leaders of the Fang")))
+            .ok_or_else(|| format!("{verb} Leaders of the Fang missing"))
+    };
+    assert!(leaders("Accept")? < caverns_run);
+    assert!(leaders("Turn in")? > kraul_run, "{:#?}", both.steps);
+    page.tick_only(&[718])?;
     page.press(".goal-mode", "Level up")?;
-    page.wait_for("() => document.querySelector('section.dungeons') !== null")?;
+    page.wait_for(
+        "() => document.querySelector('section.dungeons h2')?.textContent === 'Dungeons along the way'",
+    )?;
+    // Each goal keeps its own ticks: none along the way.
+    assert_eq!(page.count("label.dungeon.ticked")?, 0);
 
     // Along the way, from 16 at the Crossroads: Wailing Caverns' quests and the chains to them
     // are taken as the route passes, among other quests, and the run comes at 18.
