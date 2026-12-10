@@ -103,7 +103,8 @@ The QuestieDB addon is at `D:\Games\World of Warcraft\_forever_\Interface\AddOns
   OpenMap addon is at `Interface/AddOns/OpenMap`. Both OpenMap flags are optional. `--client`
   reads the terrain's areas for zone borders (a few seconds); without it, zones come from
   QuestieDB's spawns and the zone maps alone. Questie's
-  quest blacklist (quests QuestieDB has that aren't in Forever, such as Season of Discovery's)
+  quest blacklist (quests QuestieDB has that aren't in Forever, such as Season of Discovery's
+  and those of content phases not out yet, from its `ContentPhases` files)
   is read from the `Questie` addon next to QuestieDB (`--questie-addon` for another). Hand-made
   enclosures (mesas), travel spells (teleports, portals), in-world portals (Rut'theran's up to
   Darnassus; Sanath Lim-yo's teleport up Xylem's tower), which faction may take each boat,

@@ -131,8 +131,18 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
   Forever (its own project with Era's content: not Classic, not any season), without running
   anything. `true` hides the quest; `HIDE_ON_MAP` only keeps its start off the map, so those
   quests stay. Quests that need a hidden one first go too, and any entry it can't evaluate is
-  kept and named in the import report. 156 quests in the current build (233 counting
-  repeatable and unplayable ones). Without the file the import warns, and keeps them all.
+  kept and named in the import report. On Forever the list also hides the quests of content
+  phases Forever hasn't reached: a branch `elseif Questie.IsForever then` calls
+  `ContentPhases.BlacklistForeverQuestsByPhase` with Forever's active phase, which hides every
+  quest listed for a later phase. Both come from Questie's phase files next to the list,
+  `Database/Corrections/ContentPhases/ContentPhases.lua` (`activePhases.Forever`, 1 in
+  December 2026) and `Forever.lua` (`questsToBlacklistByPhase`: Molten Core's in phase 2,
+  then Blackwing Lair, Zul'Gurub, Ahn'Qiraj, Naxxramas and the Scourge Invasion), read the
+  same way; a branch doing anything else, or without those files (older Questie versions),
+  is named in the report and its quests kept. 472 quests of later phases, nearly all at
+  level 60: the leveling ones are Duke Hydraxis's Poisoned Water and Stormers and Rumblers in
+  Azshara (55-57). 753 quests in QuestieDB 1.1.12, counting repeatable ones. Without the
+  file the import warns, and keeps them all.
   Quests Forever has but that can't be done as QuestieDB describes them are kept out by hand
   the same way, from `data/forever/hidden_quests.ron` (`--hidden-quests`), each with why:
   Friend of the Library and the two Greater Friend of the Library quests (the level-58 one

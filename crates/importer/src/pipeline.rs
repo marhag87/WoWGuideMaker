@@ -34,6 +34,9 @@ pub mod files {
 
     /// Relative to the Questie addon folder.
     pub const QUESTIE_BLACKLIST: &str = "Database/Corrections/QuestieQuestBlacklist.lua";
+    /// Each game's active content phase, and Forever's quests by phase, for the blacklist.
+    pub const QUESTIE_ACTIVE_PHASES: &str = "Database/Corrections/ContentPhases/ContentPhases.lua";
+    pub const QUESTIE_FOREVER_PHASES: &str = "Database/Corrections/ContentPhases/Forever.lua";
 
     /// Relative to the OpenMap addon folder.
     pub const OPENMAP_FLIGHTS: &str = "Data/Forever/FlightData.lua";
@@ -46,6 +49,14 @@ pub struct OpenMapSources {
     pub places: String,
     /// `WTF/Account/<account>/SavedVariables/OpenMap.lua`, for measured flight times.
     pub saved_variables: Option<String>,
+}
+
+/// Questie's content phase files (`Database/Corrections/ContentPhases/`).
+pub struct QuestPhases {
+    /// `ContentPhases.lua`: each game's active phase.
+    pub active: String,
+    /// `Forever.lua`: Forever's quests by the phase they come out in.
+    pub forever: String,
 }
 
 /// The text of every input file. See [`files`] for the QuestieDB paths.
@@ -66,6 +77,10 @@ pub struct Sources {
     /// Optional: Questie's quest blacklist, for the quests not in Forever that QuestieDB still
     /// has (Season of Discovery's). Without it, every QuestieDB quest may be planned.
     pub quest_blacklist: Option<String>,
+    /// Optional, with the blacklist: Questie's content phase files, for the quests of phases
+    /// Forever hasn't reached (Molten Core's and on), which the blacklist hides on Forever.
+    /// Without them, that part of the list isn't understood and those quests are kept.
+    pub quest_phases: Option<QuestPhases>,
     /// `WTF/Account/<account>/SavedVariables/WoWGuideMakerDump.lua`.
     pub dump: String,
     /// Hand-made enclosures (mesas and similar), from `data/forever/enclosures.ron`.
@@ -285,7 +300,16 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
     let blacklist = sources
         .quest_blacklist
         .as_deref()
-        .map(blacklist::forever)
+        .map(|source| {
+            let phases = sources
+                .quest_phases
+                .as_ref()
+                .map(|phases| blacklist::Phases {
+                    active: &phases.active,
+                    forever: &phases.forever,
+                });
+            blacklist::forever(source, phases)
+        })
         .transpose()?;
     let openmap = sources
         .openmap
@@ -342,6 +366,9 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
     if let Some(blacklist) = blacklist {
         report.blacklist_read = true;
         report.blacklist_not_understood = blacklist.not_understood;
+        report.blacklist_later_phases = blacklist
+            .later_phases
+            .map(|(phase, quests)| (phase, quests.len()));
     }
     dataset.enclosures.clone_from(&sources.enclosures);
     dataset.travel_spells.clone_from(&sources.travel_spells);

@@ -12,6 +12,7 @@ use importer::convert::TerrainAreas;
 use importer::pipeline;
 use importer::pipeline::IssueSummary;
 use importer::pipeline::OpenMapSources;
+use importer::pipeline::QuestPhases;
 use importer::pipeline::Sources;
 use importer::pipeline::files;
 use model::MapId;
@@ -33,7 +34,8 @@ pub struct ImportArgs {
     #[arg(long)]
     questie: PathBuf,
     /// The Questie addon folder (`Interface/AddOns/Questie`), for its quest blacklist: quests
-    /// QuestieDB has that aren't in Forever (Season of Discovery's). By default the `Questie`
+    /// QuestieDB has that aren't in Forever (Season of Discovery's, and those of content phases
+    /// not out yet, from its `ContentPhases` files). By default the `Questie`
     /// folder next to QuestieDB's, if there is one.
     #[arg(long)]
     questie_addon: Option<PathBuf>,
@@ -126,9 +128,23 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         }
         None => None,
     };
+    // Older Questie versions have no phase files for Forever.
+    let quest_phases = match &questie_addon {
+        Some(folder)
+            if folder.join(files::QUESTIE_ACTIVE_PHASES).is_file()
+                && folder.join(files::QUESTIE_FOREVER_PHASES).is_file() =>
+        {
+            Some(QuestPhases {
+                active: read_file(&folder.join(files::QUESTIE_ACTIVE_PHASES))?,
+                forever: read_file(&folder.join(files::QUESTIE_FOREVER_PHASES))?,
+            })
+        }
+        _ => None,
+    };
     let sources = Sources {
         openmap,
         quest_blacklist,
+        quest_phases,
         toc: read(files::TOC)?,
         xp_classic: read(files::XP_CLASSIC)?,
         xp_traces: read(files::XP_TRACES)?,

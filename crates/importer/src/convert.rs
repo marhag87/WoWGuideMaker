@@ -190,6 +190,8 @@ pub struct ImportReport {
     /// Whether Questie's blacklist was read, and its entries this couldn't evaluate.
     pub blacklist_read: bool,
     pub blacklist_not_understood: Vec<String>,
+    /// Forever's content phase, and how many quests of later phases the blacklist hides.
+    pub blacklist_later_phases: Option<(i64, usize)>,
     /// Ids of imported quests with no XP data.
     pub quests_without_xp: Vec<u32>,
     pub levels_raised_to_min: usize,
@@ -347,6 +349,13 @@ impl fmt::Display for ImportReport {
                 f,
                 "Questie's quest blacklist not read: quests not in Forever (Season of Discovery's) \
                  may be planned"
+            )?;
+        }
+        if let Some((phase, quests)) = self.blacklist_later_phases {
+            writeln!(
+                f,
+                "Questie's content phases: Forever in phase {phase}, {quests} quests of later \
+                 phases hidden (Molten Core's and on)"
             )?;
         }
         if !self.blacklist_not_understood.is_empty() {
