@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 pub use dungeon::DungeonPlan;
+pub use improve::camp_returns;
 use model::DungeonId;
 use model::ItemId;
 use model::NpcId;
@@ -128,6 +129,14 @@ pub struct PlanOptions {
     /// `improve_passes`. One pass by default: the six 1-60s 1.6% faster (two: 1.8%, but one of
     /// them slower than with none).
     pub rebuild_passes: u8,
+    /// When the improvement pass judges a route, each return to a camp it worked and left
+    /// (work within 150 yards of it, after a step ended more than 300 yards away) counts
+    /// this many seconds more: a route coming back fewer times is kept even when it is up
+    /// to this much slower for each. The player, of Thunder Ridge: "I was asked to kill
+    /// Halicore and Frizzle, going in and out of this place kills a lot of lizards. A couple
+    /// of steps later I get the quest to kill lizards again for thunder organs. This is
+    /// higly inefficient". Simulated times don't change; 0 turns it off.
+    pub revisit_seconds: f32,
     /// Plan in segments of this many levels (1-10, 10-20, ...), each from where the last one
     /// ended, with its own improvement pass, then long moves over the whole route (accepts
     /// back across segment ends); 0 plans the whole route at once. Segments plan better routes
@@ -182,6 +191,7 @@ impl Default for PlanOptions {
             improve_passes: 3,
             improve_window: 12,
             rebuild_passes: 1,
+            revisit_seconds: 120.0,
             segment_levels: 10,
             dungeons: Vec::new(),
             travel_cost: TravelCost::default(),
@@ -372,6 +382,7 @@ pub fn plan_with_progress(
     } else {
         options
     };
+    let start = plan_start(simulator, options, start);
     let mut plan = plan_route(simulator, start.clone(), options, progress);
     // A dungeon block carries on past the target, but improving cuts the steps after it: its
     // hand-ins, when the run reached the target. Finish it from where the route ends.
@@ -403,6 +414,27 @@ pub fn plan_with_progress(
         plan.state = state;
     }
     plan
+}
+
+/// The state a plan starts from: `start`, but in a guide for dungeons alone, the quests in
+/// the log that are neither the dungeons' nor on their chains are set aside ([`State::aside`]).
+/// The guide never works them, so nothing is killed on the way for them (the player, of a
+/// Wailing Caverns guide that killed plainstriders for Plainstrider Menace: "Why is the
+/// Wailing Caverns guide telling me to do unrelated quests?"). A route replayed from where it
+/// was planned from starts here too.
+pub fn plan_start(simulator: &Simulator<'_>, options: &PlanOptions, mut start: State) -> State {
+    if dungeon::alone(&options.dungeons) {
+        let related = dungeon::related(simulator, &options.dungeons, &options.skip, &start);
+        let aside: Vec<QuestId> = start
+            .members
+            .iter()
+            .flat_map(|character| &character.log)
+            .map(|active| active.id)
+            .filter(|id| !related.contains(id))
+            .collect();
+        start.aside.extend(aside);
+    }
+    start
 }
 
 /// Drop hearthstone binds the route never hearths back to before it binds again or ends: the
@@ -1864,7 +1896,8 @@ impl<'w> Planner<'_, 'w> {
     /// Whether every objective of a quest can be done where `near` says: its creatures,
     /// objects, items' sources and places. Casts go anywhere.
     fn objectives_near(&self, quest: &model::Quest, near: &dyn Fn(&[Position]) -> bool) -> bool {
-        let data = self.simulator.world().data;
+        let world = self.simulator.world();
+        let data = world.data;
         let npc_near = |npc: model::NpcId| data.npc(npc).is_some_and(|npc| near(&npc.spawns));
         let object_near = |object: model::ObjectId| {
             data.object(object)
@@ -1880,9 +1913,13 @@ impl<'w> Planner<'_, 'w> {
             | model::Objective::Escort { to: position, .. } => near(std::slice::from_ref(position)),
             model::Objective::Collect { item, .. } => data.item(*item).is_some_and(|item| {
                 item.sources.iter().any(|source| match source {
-                    model::ItemSource::Drop { npc, .. } | model::ItemSource::Vendor { npc } => {
-                        npc_near(*npc)
+                    // Not a kind that hardly drops it: Elder Mottled Boars, all over Durotar,
+                    // for Fizzle's Claw.
+                    model::ItemSource::Drop { npc, chance } => {
+                        world.fair_drop(item.id, sim::world::expected_chance(&chance.value))
+                            && npc_near(*npc)
                     }
+                    model::ItemSource::Vendor { npc } => npc_near(*npc),
                     model::ItemSource::Object { object, .. } => object_near(*object),
                     model::ItemSource::WorldDrop { .. } => false,
                 })
@@ -4518,6 +4555,69 @@ mod tests {
         assert!(!steps.iter().any(|step| matches!(step, Step::Train(_))));
         let (replayed, _) = simulator.run(steps).expect("plan replays");
         assert_eq!(replayed, plan.state);
+    }
+
+    #[test]
+    fn a_dungeon_now_leaves_the_logs_other_quests_alone() -> TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        // Wolves at the Fence in the log, nothing to do with the barrow.
+        let (start, _) = simulator
+            .run(&[
+                Step::Accept(QuestId(90001)),
+                Step::TurnIn(QuestId(90001)),
+                Step::Accept(QuestId(90002)),
+            ])
+            .map_err(|(_, error)| error)?;
+        let options = PlanOptions {
+            dungeons: vec![DungeonPlan {
+                dungeon: DungeonId(9101),
+                level: None,
+                alone: true,
+            }],
+            ..PlanOptions::default()
+        };
+        let prepared = plan_start(&simulator, &options, start.clone());
+        assert_eq!(prepared.aside, BTreeSet::from([QuestId(90002)]));
+        // Along the way, the log is worked as ever.
+        let along = PlanOptions {
+            dungeons: vec![DungeonPlan {
+                alone: false,
+                ..options.dungeons[0].clone()
+            }],
+            ..options.clone()
+        };
+        assert!(
+            plan_start(&simulator, &along, start.clone())
+                .aside
+                .is_empty()
+        );
+        // The guide kills nothing on the way for it, and replays from the same start.
+        let for_wolves = |reports: &[StepReport]| {
+            reports
+                .iter()
+                .flat_map(|report| &report.en_route)
+                .filter(|kills| {
+                    kills
+                        .objectives
+                        .iter()
+                        .any(|(quest, _)| *quest == QuestId(90002))
+                })
+                .count()
+        };
+        let plan = plan(&simulator, start.clone(), &options);
+        assert_eq!(for_wolves(&plan.reports), 0);
+        let (replayed, _) = simulator
+            .run_from(prepared, &plan.steps)
+            .map_err(|(_, error)| error)?;
+        assert_eq!(replayed, plan.state);
+        // Not set aside, the same route kills wolves for it on the way.
+        let (_, reports) = simulator
+            .run_from(start, &plan.steps)
+            .map_err(|(_, error)| error)?;
+        assert!(for_wolves(&reports) > 0);
+        Ok(())
     }
 
     #[test]

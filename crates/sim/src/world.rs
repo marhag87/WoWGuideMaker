@@ -26,6 +26,16 @@ use model::Standing;
 /// Spawns within this many yards of a cluster's center belong to it.
 pub const CLUSTER_RADIUS: f32 = 200.0;
 
+/// A mob counts as dropping an item when it drops it at no less than this share of the item's
+/// best dropper's chance ([`World::fair_drop`]): Elder Mottled Boars drop Fizzle's Claw once
+/// in 40,000 kills (1% as [`expected_chance`] has it), Fizzle Darkstorm 88 times in 100.
+/// Those boars were killed on the way for it, and fought at for the rest of an expected
+/// claw.
+pub const FAIR_DROP_SHARE: f32 = 0.1;
+
+/// The cells [`World::hostile_near`] files hostile spawns in, in yards.
+const HOSTILE_CELL: f32 = 50.0;
+
 /// A group of spawns close enough to work through in one visit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hotspot {
@@ -105,6 +115,8 @@ pub struct World<'a> {
     quest_xp: BTreeMap<QuestId, (u32, bool)>,
     /// Items each NPC drops, with the chance per kill.
     npc_drops: BTreeMap<NpcId, Vec<(ItemId, f32)>>,
+    /// Each dropped item's best chance per kill, of any NPC.
+    best_drop: BTreeMap<ItemId, f32>,
     /// Items each object gives, with the chance per use.
     object_drops: BTreeMap<ObjectId, Vec<(ItemId, f32)>>,
     /// See [`World::quest_difficulty`].
@@ -130,6 +142,8 @@ pub struct World<'a> {
     door_passes: BTreeSet<Pass>,
     /// What a kill of each mob gives, by faction ([`model::Reputation::killed`]).
     kill_reputation: BTreeMap<NpcId, Vec<(FactionId, f32)>>,
+    /// See [`World::hostile_near`]: spawns by `HOSTILE_CELL` cell.
+    hostile: BTreeMap<(MapId, i32, i32), Vec<(NpcId, usize)>>,
 }
 
 impl<'a> World<'a> {
@@ -199,6 +213,26 @@ impl<'a> World<'a> {
                 collected.chain(starters).collect::<Vec<_>>()
             })
             .collect();
+        let best_drop: BTreeMap<ItemId, f32> = data
+            .items
+            .values()
+            .filter_map(|item| {
+                let best = item
+                    .sources
+                    .iter()
+                    .filter_map(|source| match source {
+                        ItemSource::Drop { chance, .. } => Some(expected_chance(&chance.value)),
+                        _ => None,
+                    })
+                    .fold(None, |best: Option<f32>, chance| {
+                        Some(best.map_or(chance, |best| best.max(chance)))
+                    })?;
+                Some((item.id, best))
+            })
+            .collect();
+        let fair = |item: ItemId, chance: f32| {
+            chance >= FAIR_DROP_SHARE * best_drop.get(&item).copied().unwrap_or(0.0)
+        };
         let mut item_camps = BTreeMap::new();
         for id in quest_items {
             let Some(item) = data.item(id) else {
@@ -208,7 +242,9 @@ impl<'a> World<'a> {
                 .sources
                 .iter()
                 .filter_map(|source| match source {
-                    ItemSource::Drop { npc, chance } => {
+                    ItemSource::Drop { npc, chance }
+                        if fair(id, expected_chance(&chance.value)) =>
+                    {
                         let found = data.npc(*npc)?;
                         let spawns = distinct(&outside(&found.spawns, inside_npcs.get(npc)));
                         Some((*npc, expected_chance(&chance.value), spawns))
@@ -250,12 +286,16 @@ impl<'a> World<'a> {
         for item in data.items.values() {
             for source in &item.sources {
                 match source {
-                    ItemSource::Drop { npc, chance } => {
+                    // Kills of a kind that hardly drops it don't count towards it.
+                    ItemSource::Drop { npc, chance }
+                        if fair(item.id, expected_chance(&chance.value)) =>
+                    {
                         npc_drops
                             .entry(*npc)
                             .or_default()
                             .push((item.id, expected_chance(&chance.value)));
                     }
+                    ItemSource::Drop { .. } => {}
                     ItemSource::Object { object, chance } => {
                         object_drops
                             .entry(*object)
@@ -285,6 +325,7 @@ impl<'a> World<'a> {
                 }
             }
         }
+        let hostile = hostile_spawns(data, &inside_npcs, &roaming);
         let mut dungeon_starts: BTreeMap<DungeonId, Vec<QuestId>> = BTreeMap::new();
         for dungeon in data.dungeons.values() {
             let drops_inside = |item: &ItemId| {
@@ -318,6 +359,7 @@ impl<'a> World<'a> {
             item_camps,
             quest_xp: estimate_quest_xp(data),
             npc_drops,
+            best_drop,
             object_drops,
             quest_difficulty: data
                 .quests
@@ -327,6 +369,7 @@ impl<'a> World<'a> {
             inside_npcs,
             dungeon_starts,
             roaming,
+            hostile,
             children,
             follow_ups,
             sure_starters,
@@ -423,6 +466,46 @@ impl<'a> World<'a> {
     /// when it is one (see `roaming_npcs`).
     pub fn roaming(&self, npc: NpcId) -> Option<&[Position]> {
         self.roaming.get(&npc).map(Vec::as_slice)
+    }
+
+    /// Spawns of mobs that attack on sight in the cells within `reach` yards of the line from
+    /// `from` to `to` (on its map), as NPC and spawn index, some further off: the caller
+    /// measures. Mobs friendly to no faction, with no services, that no quest starts at,
+    /// ends at or sends you to (a quest giver isn't fought), not elite (gone round), not
+    /// roaming, outside dungeons; QuestieDB has neutral beasts, which attack only when
+    /// attacked, friendly to both factions. In cell order, each cell's in spawn order.
+    pub fn hostile_near(&self, from: &Position, to: &Position, reach: f32) -> Vec<(NpcId, usize)> {
+        if from.map != to.map {
+            return Vec::new();
+        }
+        let cell = |value: f32| (value / HOSTILE_CELL).floor() as i32;
+        let (x0, x1) = (
+            cell(from.x.min(to.x) - reach),
+            cell(from.x.max(to.x) + reach),
+        );
+        let (y0, y1) = (
+            cell(from.y.min(to.y) - reach),
+            cell(from.y.max(to.y) + reach),
+        );
+        // A cell whose centre is further from the leg than this holds no spawn in reach.
+        let beyond = reach + HOSTILE_CELL * std::f32::consts::FRAC_1_SQRT_2;
+        let mut found = Vec::new();
+        for x in x0..=x1 {
+            for (&(map, x, y), spawns) in self.hostile.range((from.map, x, y0)..=(from.map, x, y1))
+            {
+                let centre = Position::new(
+                    map,
+                    (x as f32 + 0.5) * HOSTILE_CELL,
+                    (y as f32 + 0.5) * HOSTILE_CELL,
+                );
+                if crate::simulator::offset_from_segment(from, to, &centre)
+                    .is_some_and(|offset| offset <= beyond)
+                {
+                    found.extend(spawns);
+                }
+            }
+        }
+        found
     }
 
     /// Whether this spawn of an NPC stands for one inside a dungeon (placed at its entrance).
@@ -549,7 +632,16 @@ impl<'a> World<'a> {
             .unwrap_or_else(|| self.data.quest(id).map_or(0, |quest| quest.level))
     }
 
-    /// Items an NPC drops, with the expected chance per kill.
+    /// Whether a mob dropping `item` at `chance` a kill (as [`expected_chance`] has it)
+    /// counts as dropping it: at least [`FAIR_DROP_SHARE`] of the item's best dropper's
+    /// chance. The others aren't killed for it, on the way or at their camps, and their
+    /// kills don't count towards it ([`World::npc_drops`] leaves them out).
+    pub fn fair_drop(&self, item: ItemId, chance: f32) -> bool {
+        chance > 0.0
+            && chance >= FAIR_DROP_SHARE * self.best_drop.get(&item).copied().unwrap_or(0.0)
+    }
+
+    /// The items an NPC drops ([`World::fair_drop`]), with the expected chance a kill.
     pub fn npc_drops(&self, npc: NpcId) -> &[(ItemId, f32)] {
         self.npc_drops.get(&npc).map_or(&[], Vec::as_slice)
     }
@@ -721,6 +813,12 @@ fn drop_camps(
             .into_iter()
             .filter(|&(_, _, chance)| chance >= best / 2.0)
             .collect();
+        // The kind itself drops it too seldom here: the camp is the others', found from
+        // their own spawns. An Elder Mottled Boar's spawn 175 yards from Fizzle Darkstorm
+        // was where Dark Storms' claw was fought for.
+        if !kinds.iter().any(|&(kind, _, _)| kind == npc) {
+            continue;
+        }
         shared |= kinds.len() > 1;
         let count: u16 = kinds.iter().map(|&(_, count, _)| count).sum();
         // More mobs on the same ground stand closer together.
@@ -782,6 +880,59 @@ impl Grid {
             })
         })
     }
+}
+
+/// The spawns [`World::hostile_near`] finds, by cell.
+fn hostile_spawns(
+    data: &Dataset,
+    inside: &BTreeMap<NpcId, Vec<Position>>,
+    roaming: &BTreeMap<NpcId, Vec<Position>>,
+) -> BTreeMap<(MapId, i32, i32), Vec<(NpcId, usize)>> {
+    // Quest givers and enders, and those a quest sends you to: not fought on the way.
+    let mut wanted = BTreeSet::new();
+    for quest in data.quests.values() {
+        for endpoint in quest.starts.iter().chain(&quest.ends) {
+            if let Endpoint::Npc(npc) = endpoint {
+                wanted.insert(*npc);
+            }
+        }
+        for objective in &quest.objectives {
+            match objective {
+                Objective::Talk { npc } | Objective::UseOn { npc, .. } => {
+                    wanted.insert(*npc);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut cells: BTreeMap<(MapId, i32, i32), Vec<(NpcId, usize)>> = BTreeMap::new();
+    for npc in data.npcs.values() {
+        if !npc.friendly_to.is_empty()
+            || !npc.services.is_empty()
+            || npc.rank.is_elite()
+            || wanted.contains(&npc.id)
+            || roaming.contains_key(&npc.id)
+            // Markers, not mobs: "[DNT] Kill Credit: ...".
+            || npc.name.starts_with('[')
+        {
+            continue;
+        }
+        for (index, spawn) in npc.spawns.iter().enumerate() {
+            if inside
+                .get(&npc.id)
+                .is_some_and(|inside| inside.contains(spawn))
+            {
+                continue;
+            }
+            let cell = (
+                spawn.map,
+                (spawn.x / HOSTILE_CELL).floor() as i32,
+                (spawn.y / HOSTILE_CELL).floor() as i32,
+            );
+            cells.entry(cell).or_default().push((npc.id, index));
+        }
+    }
+    cells
 }
 
 /// See [`World::quest_difficulty`].

@@ -262,6 +262,33 @@ pub(crate) fn blocks(
     blocks
 }
 
+/// The quests a guide for dungeons alone may work: every block's ([`Block::quests`]) and
+/// every quest on their chains, `all_of` and `any_of` alike. The log's others are set aside
+/// ([`crate::plan_start`]).
+pub(crate) fn related(
+    simulator: &Simulator<'_>,
+    plans: &[DungeonPlan],
+    skip: &BTreeSet<QuestId>,
+    state: &State,
+) -> BTreeSet<QuestId> {
+    let data = simulator.world().data;
+    let mut related = BTreeSet::new();
+    let mut todo: Vec<QuestId> = blocks(simulator, plans, skip, state)
+        .into_iter()
+        .flat_map(|block| block.quests)
+        .collect();
+    while let Some(id) = todo.pop() {
+        if !related.insert(id) {
+            continue;
+        }
+        if let Some(quest) = data.quest(id) {
+            let before = &quest.prerequisites;
+            todo.extend(before.all_of.iter().chain(&before.any_of).copied());
+        }
+    }
+    related
+}
+
 /// The level to run a dungeon at along the way, when the plan sets none: the middle level of
 /// its own quests the group can take (those started inside left out), so most are at the
 /// group's level and none grey, within the lower half of the group finder's levels, and at

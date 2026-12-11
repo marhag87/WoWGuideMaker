@@ -24,11 +24,16 @@ use sim::MemberState;
 use sim::Simulator;
 use sim::State;
 use sim::Step;
+use sim::WorkArea;
 
 use crate::PlanOptions;
 use crate::group;
 
 mod rebuild;
+mod revisits;
+
+use revisits::Places;
+pub use revisits::camp_returns;
 
 /// Longest block of consecutive steps moved at once.
 const MAX_BLOCK: usize = 3;
@@ -93,7 +98,13 @@ pub(crate) fn improve_segment(
     // The level the planner accepted each quest at: moves may not do its objectives at a
     // lower level when the quest is above the level window there. Accepts may move: a quest
     // accepted early is only carried.
-    let (before, began) = replay(simulator, start, &steps);
+    let Replayed {
+        states: before,
+        began,
+        areas,
+    } = replay(simulator, start, &steps);
+    let places = Places::new(&steps, &before, &areas);
+    let revisits = places.revisits(&steps);
     let worked_at: BTreeMap<QuestId, u8> = steps
         .iter()
         .zip(&before)
@@ -113,6 +124,7 @@ pub(crate) fn improve_segment(
         worked_at: &worked_at,
         runs: &runs,
         rejoin: None,
+        allowance: 0.0,
     };
     let Some(first) = finish(simulator, start.clone(), &steps, options, &unbounded) else {
         return steps;
@@ -135,6 +147,9 @@ pub(crate) fn improve_segment(
         steps,
         before,
         began,
+        areas,
+        places,
+        revisits,
     };
     for pass in 1..=options.improve_passes {
         // Short moves take nearly all the time when they run; long moves are reported only
@@ -202,6 +217,13 @@ struct Search<'a, 's> {
     /// Where each step of the current route began its work, as far as it replays (see
     /// [`replay`]).
     began: Vec<Position>,
+    /// The camps each step of the current route worked, as far as it replays.
+    areas: Vec<Vec<WorkArea>>,
+    /// Where the current route's steps ended and worked, to count a candidate's returns to
+    /// camps with ([`revisits`]).
+    places: Places,
+    /// The current route's returns to camps it left.
+    revisits: usize,
 }
 
 impl Search<'_, '_> {
@@ -223,8 +245,7 @@ impl Search<'_, '_> {
         let Some(time) = self.judge(&moved, changed, region_end, slack) else {
             return false;
         };
-        self.keep(moved, changed, time);
-        true
+        self.keep(moved, changed, time, slack)
     }
 
     /// The time to the target of `moved`, as [`Search::attempt_within`] judges it, when it
@@ -237,10 +258,16 @@ impl Search<'_, '_> {
         slack: Option<f32>,
     ) -> Option<f32> {
         let state = self.before.get(changed)?;
-        let limit = match slack {
-            Some(slack) => self.best + slack,
-            None => self.best - MIN_GAIN,
-        };
+        // Each return to a camp the route left counts `revisit_seconds` more: a route
+        // coming back fewer times may be that much slower, one coming back more must be
+        // that much faster.
+        let fewer = self.revisits as f32 - self.places.revisits(moved) as f32;
+        let allowance = self.options.revisit_seconds * fewer;
+        let limit = allowance
+            + match slack {
+                Some(slack) => self.best + slack,
+                None => self.best - MIN_GAIN,
+            };
         let bounds = Bounds {
             // Over the limit (by any amount, with slack) is too late.
             best: if slack.is_some() {
@@ -259,6 +286,7 @@ impl Search<'_, '_> {
                 slack,
                 current: self.best,
             }),
+            allowance,
         };
         let done = finish(
             self.simulator,
@@ -274,24 +302,61 @@ impl Search<'_, '_> {
         (!late && self.errands.kept(moved, changed, &done)).then_some(done.time)
     }
 
+    /// The current route's score: its time to the target, and `revisit_seconds` for each
+    /// return to a camp it left.
+    fn score(&self) -> f32 {
+        self.best + self.options.revisit_seconds * self.revisits as f32
+    }
+
     /// Make `moved` the current route, reaching the target in `time`; nothing before `changed`
-    /// differs.
-    fn keep(&mut self, moved: Vec<Step>, changed: usize, time: f32) {
-        self.steps = moved;
-        self.best = time;
+    /// differs. Kept only when its returns to camps, counted on it as replayed, leave its score
+    /// lower by [`MIN_GAIN`], or with `slack`, no more than that higher: [`Search::judge`]
+    /// counts them from where the current route's steps ended, which a move can change. Moves
+    /// kept on a count that was off once undid each other for ever. Returns whether it was
+    /// kept; if not, the route is as before.
+    fn keep(&mut self, moved: Vec<Step>, changed: usize, time: f32, slack: Option<f32>) -> bool {
+        let score = self.score();
+        let steps = std::mem::replace(&mut self.steps, moved);
+        let best = std::mem::replace(&mut self.best, time);
         // Nothing before `changed` moved: replay from there only.
-        self.before.truncate(changed + 1);
-        self.began.truncate(changed);
+        let began_from = changed.min(self.began.len());
+        let areas_from = changed.min(self.areas.len());
+        let before = self.before.split_off(changed + 1);
+        let began = self.began.split_off(began_from);
+        let areas = self.areas.split_off(areas_from);
         let from = self.before[changed].clone();
-        let (states, began) = replay(self.simulator, &from, &self.steps[changed..]);
-        self.before.extend(states.into_iter().skip(1));
-        self.began.extend(began);
+        let replayed = replay(self.simulator, &from, &self.steps[changed..]);
+        self.before.extend(replayed.states.into_iter().skip(1));
+        self.began.extend(replayed.began);
+        self.areas.extend(replayed.areas);
         // Steps after the target are no longer checked by `finish`: cut them, so the route
         // always replays to the end.
         if cut_after_target(&mut self.steps, &self.before, self.options.target_level) {
             self.before.truncate(self.steps.len() + 1);
             self.began.truncate(self.steps.len());
+            self.areas.truncate(self.steps.len());
         }
+        let places = Places::new(&self.steps, &self.before, &self.areas);
+        let revisits = places.revisits(&self.steps);
+        let kept = time + self.options.revisit_seconds * revisits as f32;
+        let better = match slack {
+            Some(slack) => kept <= score + slack,
+            None => kept < score - MIN_GAIN,
+        };
+        if better {
+            self.places = places;
+            self.revisits = revisits;
+        } else {
+            self.steps = steps;
+            self.best = best;
+            self.before.truncate(changed + 1);
+            self.before.extend(before);
+            self.began.truncate(began_from);
+            self.began.extend(began);
+            self.areas.truncate(areas_from);
+            self.areas.extend(areas);
+        }
+        better
     }
 
     /// Move the step at `index` back to whichever of `places` (each before that step of the
@@ -312,8 +377,7 @@ impl Search<'_, '_> {
         let Some((time, to, moved)) = best else {
             return false;
         };
-        self.keep(moved, to, time);
-        true
+        self.keep(moved, to, time, Some(slack))
     }
 
     /// Move each step, or block of up to `MAX_BLOCK`, up to `improve_window` places earlier
@@ -651,18 +715,26 @@ pub(crate) fn states_before(
     start: &State,
     steps: &[Step],
 ) -> Vec<State> {
-    replay(simulator, start, steps).0
+    replay(simulator, start, steps).states
 }
 
-/// [`states_before`], and where each step that replayed began its work
-/// ([`sim::StepReport::began`]; where it ended, for one that began nowhere).
-pub(crate) fn replay(
-    simulator: &Simulator<'_>,
-    start: &State,
-    steps: &[Step],
-) -> (Vec<State>, Vec<Position>) {
+/// A route replayed, as far as it goes ([`replay`]).
+pub(crate) struct Replayed {
+    /// The state before each step that replayed, and after the last.
+    pub(crate) states: Vec<State>,
+    /// Where each step began its work ([`sim::StepReport::began`]; where it ended, for one
+    /// that began nowhere).
+    pub(crate) began: Vec<Position>,
+    /// The camps each step worked ([`sim::StepReport::areas`]).
+    pub(crate) areas: Vec<Vec<WorkArea>>,
+}
+
+/// [`states_before`], with where each step that replayed began its work and the camps it
+/// worked.
+pub(crate) fn replay(simulator: &Simulator<'_>, start: &State, steps: &[Step]) -> Replayed {
     let mut states = Vec::with_capacity(steps.len() + 1);
     let mut began = Vec::with_capacity(steps.len());
+    let mut areas = Vec::with_capacity(steps.len());
     let mut state = start.clone();
     states.push(state.clone());
     for step in steps {
@@ -670,9 +742,14 @@ pub(crate) fn replay(
             break;
         };
         began.push(report.began.unwrap_or(report.position));
+        areas.push(report.areas);
         states.push(state.clone());
     }
-    (states, began)
+    Replayed {
+        states,
+        began,
+        areas,
+    }
 }
 
 /// Steps that give no XP but must happen before the target, so moves can't push them past it.
@@ -870,6 +947,10 @@ struct Bounds<'a> {
     /// seconds behind it is done, the rest playing out the same, shifted. `None` for moves that
     /// must be faster, which a replay back on the route can't be.
     rejoin: Option<Rejoin>,
+    /// How much later than the current route the replay may be for its fewer returns to
+    /// camps ([`PlanOptions::revisit_seconds`]; less than nothing for more): added to the
+    /// cut-offs against `reference`.
+    allowance: f32,
 }
 
 /// See [`Bounds::rejoin`].
@@ -947,7 +1028,7 @@ fn finish(
         if after >= bounds.region_end
             && let Some(reference) = bounds.reference.get(after + bounds.shift)
         {
-            if state.time > reference.time + BEHIND_SLACK {
+            if state.time > reference.time + BEHIND_SLACK + bounds.allowance {
                 return None;
             }
             match bounds.rejoin {
@@ -956,7 +1037,8 @@ fn finish(
                 // which makes this an estimate: it only ever rejects. A move that looks better
                 // replays to the end.
                 None => {
-                    if state.time > reference.time - MIN_GAIN && rejoined(&state, reference, false)
+                    if state.time > reference.time + bounds.allowance - MIN_GAIN
+                        && rejoined(&state, reference, false)
                     {
                         return None;
                     }
@@ -965,7 +1047,8 @@ fn finish(
                 // slack. The quests in the log may be in another order: an accept moved.
                 Some(rejoin) => {
                     if rejoined(&state, reference, true) {
-                        return (state.time <= reference.time + rejoin.slack).then_some(Finished {
+                        let within = reference.time + rejoin.slack + bounds.allowance;
+                        return (state.time <= within).then_some(Finished {
                             time: rejoin.current + (state.time - reference.time),
                             reached: None,
                         });
@@ -1166,6 +1249,7 @@ mod tests {
                 worked_at: &worked_at,
                 runs: &BTreeMap::new(),
                 rejoin: None,
+                allowance: 0.0,
             };
             let options = PlanOptions {
                 target_level: 10,
@@ -1234,6 +1318,7 @@ mod tests {
                 worked_at: &BTreeMap::new(),
                 runs: &BTreeMap::new(),
                 rejoin: None,
+                allowance: 0.0,
             };
             finish(&simulator, start.clone(), steps, &options, &bounds)
         };
@@ -1645,6 +1730,7 @@ mod tests {
                 worked_at: &none,
                 runs: &BTreeMap::new(),
                 rejoin: None,
+                allowance: 0.0,
             };
             finish(&simulator, start.clone(), steps, &options, &unbounded)
                 .expect("valid")
@@ -1705,7 +1791,13 @@ mod tests {
             ..PlanOptions::default()
         };
         let start = simulator.start();
-        let (before, began) = replay(&simulator, &start, &steps);
+        let Replayed {
+            states: before,
+            began,
+            areas,
+        } = replay(&simulator, &start, &steps);
+        let places = Places::new(&steps, &before, &areas);
+        let revisits = places.revisits(&steps);
         let worked_at = BTreeMap::new();
         let runs = BTreeMap::new();
         let unbounded = Bounds {
@@ -1718,6 +1810,7 @@ mod tests {
             worked_at: &worked_at,
             runs: &runs,
             rejoin: None,
+            allowance: 0.0,
         };
         let best = finish(&simulator, start.clone(), &steps, &options, &unbounded)
             .ok_or("the route replays")?
@@ -1734,6 +1827,9 @@ mod tests {
             steps: steps.clone(),
             before,
             began,
+            areas,
+            places,
+            revisits,
         };
         // Without the hearth (as a rebuild drops one), every step comes a hearth sooner. Each
         // is compared with the same step of the current route, not the one before it, which

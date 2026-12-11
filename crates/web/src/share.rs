@@ -313,6 +313,7 @@ pub fn stripped(snapshot: &Snapshot) -> Snapshot {
         log: snapshot.log.clone(),
         flights: snapshot.flights.clone(),
         flight_names: snapshot.flight_names.clone(),
+        flight_masters: snapshot.flight_masters.clone(),
         played: None,
         events: Vec::new(),
         addon: snapshot.addon.clone(),

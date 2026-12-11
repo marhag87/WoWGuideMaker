@@ -12,6 +12,7 @@ use model::Following;
 use model::GameEvent;
 use model::ItemId;
 use model::MapId;
+use model::NpcId;
 use model::Position;
 use model::QuestId;
 use model::Race;
@@ -207,6 +208,12 @@ fn character(name: &str, entry: &Value) -> Snapshot {
             .flatten()
             .filter_map(lua::text)
             .map(|name| name.into_owned())
+            .collect(),
+        flight_masters: field(entry, "flightMasters")
+            .map(lua::ids)
+            .unwrap_or_default()
+            .into_iter()
+            .map(NpcId)
             .collect(),
         played: optional_count(entry, "played"),
         events: Vec::new(),
@@ -416,6 +423,11 @@ mod tests {
                 key("flightNames"),
                 Value::Array(vec![key("Sun Rock Retreat, Stonetalon Mountains")]),
             ),
+            // A flight master that taught one without its map opening: Michael Garrett.
+            (
+                key("flightMasters"),
+                Value::Array(vec![Value::Integer(4551.into())]),
+            ),
         ]);
         let events = Value::Array(vec![Value::Map(vec![
             (key("t"), Value::Integer(100.into())),
@@ -477,6 +489,7 @@ mod tests {
             snapshot.flight_names,
             ["Sun Rock Retreat, Stonetalon Mountains".to_owned()].into()
         );
+        assert_eq!(snapshot.flight_masters, [NpcId(4551)].into());
         assert!(snapshot.has_item(ItemId(9240)) && !snapshot.has_item(ItemId(9241)));
         assert!(matches!(from_string("hello"), Err(StringError::NotAString)));
         assert!(matches!(

@@ -42,12 +42,21 @@ pub struct TimeModel {
     /// Hearthstone cast plus loading screen.
     pub hearth_seconds: f32,
     pub hearth_cooldown: f32,
+    /// A hearth this many seconds or less before the stone is ready waits for it; one
+    /// earlier can't be taken.
+    #[serde(default = "default_hearth_wait_seconds")]
+    pub hearth_wait_seconds: f32,
     /// Level at which the character rides (mount bought and trained).
     pub mount_level: u8,
     /// Mobs that quests in the log need are killed on the way when they are at most this
     /// many yards off a running leg.
     #[serde(default = "default_en_route_reach")]
     pub en_route_reach: f32,
+    /// Mobs that attack on sight within this many yards of a run are fought on the way,
+    /// unless the group rides ([`World::hostile_near`](crate::World::hostile_near)). 0
+    /// turns it off.
+    #[serde(default = "default_aggro_yards")]
+    pub aggro_yards: f32,
     /// Talking to a class trainer and buying the new spells.
     #[serde(default = "default_train_seconds")]
     pub train_seconds: f32,
@@ -115,6 +124,21 @@ fn default_escort_wait_seconds() -> f32 {
     120.0
 }
 
+/// A minute: the player stands there until the stone is ready. A route that moves work
+/// around can bring a hearth a few seconds sooner than the hour allows; failing it there
+/// threw away a faster route (five warlocks' rebuilt Durotar, 3.5 s short).
+fn default_hearth_wait_seconds() -> f32 {
+    60.0
+}
+
+/// (verify): the player, of Thunder Ridge in Durotar, "You can jump down to Frizzle, but you
+/// have to fight 10-15 lizards on the way out". The way out passes 10 hostile spawns within
+/// 15 yards (7 lizards), 19 on to Skull Rock. Mobs aggro from further at the same level;
+/// the player steers round some.
+fn default_aggro_yards() -> f32 {
+    15.0
+}
+
 fn default_first_rank_level() -> u8 {
     4
 }
@@ -139,7 +163,7 @@ fn default_switch_seconds() -> f32 {
 
 /// (verify): a Taming Rod channels for a while with the beast hitting you.
 fn default_use_on_seconds() -> f32 {
-    15.0
+    0.0
 }
 
 fn default_pace() -> f32 {
@@ -174,8 +198,10 @@ impl Default for TimeModel {
             default_respawn: 300.0,
             hearth_seconds: 25.0,
             hearth_cooldown: 3600.0,
+            hearth_wait_seconds: default_hearth_wait_seconds(),
             mount_level: 40,
             en_route_reach: default_en_route_reach(),
+            aggro_yards: default_aggro_yards(),
             train_seconds: default_train_seconds(),
             npc_factor: BTreeMap::new(),
             pace: default_pace(),

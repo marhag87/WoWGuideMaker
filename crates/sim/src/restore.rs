@@ -110,7 +110,8 @@ fn member_from(snapshot: &Snapshot, planned: &Member) -> Member {
 
 /// What planning reads of a pasted character: the flight points OpenMap named
 /// ([`Snapshot::flight_names`]) added by id, every flight point of that name (as OpenMap counts
-/// them), and of the bags and bank only what a plan counts on ([`World::bag_items`]), which
+/// them), and those of the flight masters that taught one ([`Snapshot::flight_masters`]), and
+/// of the bags and bank only what a plan counts on ([`World::bag_items`]), which
 /// keeps a shared guide's link short. Names no flight point has are left out.
 pub fn resolved(snapshot: &Snapshot, world: &World) -> Snapshot {
     let named = world
@@ -119,6 +120,16 @@ pub fn resolved(snapshot: &Snapshot, world: &World) -> Snapshot {
         .values()
         .filter(|node| snapshot.flight_names.contains(&node.name))
         .map(|node| node.id);
+    let taught = snapshot
+        .flight_masters
+        .iter()
+        .filter_map(|npc| world.data.npc(*npc))
+        .flat_map(|npc| &npc.services)
+        .filter_map(|service| match service {
+            Service::FlightMaster(node) => Some(*node),
+            _ => None,
+        })
+        .filter(|node| world.data.taxi_node(*node).is_some());
     let counted = world.bag_items();
     let kept = |items: &BTreeMap<ItemId, u32>| {
         items
@@ -128,8 +139,15 @@ pub fn resolved(snapshot: &Snapshot, world: &World) -> Snapshot {
             .collect()
     };
     Snapshot {
-        flights: snapshot.flights.iter().copied().chain(named).collect(),
+        flights: snapshot
+            .flights
+            .iter()
+            .copied()
+            .chain(named)
+            .chain(taught)
+            .collect(),
         flight_names: BTreeSet::new(),
+        flight_masters: BTreeSet::new(),
         bags: kept(&snapshot.bags),
         bank: kept(&snapshot.bank),
         ..snapshot.clone()

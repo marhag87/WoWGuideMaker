@@ -286,6 +286,13 @@ fn hearthstone_has_a_cooldown() -> TestResult {
         sim.step(&mut state, &Step::SetHearth(NpcId(90107))),
         Err(StepError::NotInnkeeper(NpcId(90107)))
     );
+    // Half a minute before the stone is ready, the hearth waits for it.
+    sim.step(&mut state, &Step::GoTo(ABBEY))?;
+    let ready = state.main().hearth_ready_at;
+    state.time = ready - 30.0;
+    sim.step(&mut state, &Step::Hearth)?;
+    assert_eq!(state.position, inn);
+    assert!(state.time >= ready, "{} vs {ready}", state.time);
     Ok(())
 }
 
@@ -599,6 +606,33 @@ fn no_en_route_kills_off_the_path_or_without_a_quest() -> TestResult {
     }
     let report = sim.step(&mut state, &Step::GoTo(BROOKMERE))?;
     assert!(report.en_route.is_empty(), "{:?}", report.en_route);
+    Ok(())
+}
+
+#[test]
+fn a_quest_set_aside_gets_no_kills_on_the_way() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 1));
+    let mut state = sim.start();
+    for step in [
+        Step::Accept(q(90001)),
+        Step::TurnIn(q(90001)),
+        Step::Accept(q(90002)),
+    ] {
+        sim.step(&mut state, &step)?;
+    }
+    state.aside.insert(q(90002));
+    // Through the wolf den: none killed for Wolves at the Fence.
+    let through = sim.step(
+        &mut state,
+        &Step::GoTo(Position::new(MapId(0), 250.0, 720.0)),
+    )?;
+    assert!(through.en_route.is_empty(), "{:?}", through.en_route);
+    assert_eq!(state.main().log[0].progress[0], 0.0);
+    // Worked all the same when a step does it.
+    let camp = sim.step(&mut state, &Step::Complete(q(90002)))?;
+    assert_eq!(camp.kills, 8);
     Ok(())
 }
 
@@ -2252,6 +2286,22 @@ fn a_pasted_character_is_read_with_openmaps_flight_points_and_the_items_that_cou
 }
 
 #[test]
+fn a_flight_point_learned_without_its_map_counts() {
+    // The first talk to a flight master teaches its flight point and opens no map: the addon
+    // keeps the flight master. Highport's teaches 902; a weaponsmith and an NPC not in the data
+    // teach none.
+    let data = thornvale();
+    let world = World::new(&data);
+    let pasted = Snapshot {
+        flight_masters: [NpcId(90111), NpcId(90113), NpcId(1)].into(),
+        ..Snapshot::default()
+    };
+    let read = crate::resolved(&pasted, &world);
+    assert_eq!(read.flights, [model::TaxiNodeId(902)].into());
+    assert!(read.flight_masters.is_empty());
+}
+
+#[test]
 fn a_run_takes_the_minutes_a_plan_sets() -> TestResult {
     let data = thornvale();
     let world = World::new(&data);
@@ -2508,4 +2558,123 @@ fn a_snapshots_standing_is_the_games_or_follows_from_its_quests() {
     let restored = sim.restore(&read).state;
     assert_eq!(restored.main().standing(DIGGERS), -3000.0);
     assert!(sim.opens(&restored, tunnel()));
+}
+
+#[test]
+fn mobs_that_attack_on_sight_are_fought_on_the_way() -> TestResult {
+    // A run straight through the Ashgrove Bandits' camp: three of its five spawns stand within
+    // 15 yards of it (the other two 20 yards off). The player, of Thunder Ridge: "you have to
+    // fight 10-15 lizards on the way out".
+    let data = thornvale();
+    let world = World::new(&data);
+    let above = Position::new(MapId(0), 1200.0, 650.0);
+    let below = Position::new(MapId(0), 1200.0, 800.0);
+    let through = |level: u8, model: TimeModel| -> Result<_, StepError> {
+        let sim = Simulator::new(&world, settings(above, level), model);
+        let mut state = sim.start();
+        let there = sim.step(&mut state, &Step::GoTo(below))?;
+        // Straight back: the three are dead until they respawn.
+        let back = sim.step(&mut state, &Step::GoTo(above))?;
+        Ok((there, back))
+    };
+    let (there, back) = through(5, TimeModel::default())?;
+    assert_eq!(there.fought, vec![(NpcId(90124), 3)]);
+    assert_eq!(there.kills, 3);
+    assert!(there.xp_gained > 0);
+    let run = there.travel_seconds;
+    assert!(
+        (there.seconds - run - there.fought_seconds).abs() < 1e-3,
+        "the fights on top of the run"
+    );
+    assert!(there.fought_seconds > 30.0, "{}", there.fought_seconds);
+    assert!(back.fought.is_empty());
+    // Bandits of 5 and 6 are let be at 9, three levels above the highest.
+    assert!(through(9, TimeModel::default())?.0.fought.is_empty());
+    // Riding, nothing catches the group.
+    let riding = TimeModel {
+        mount_level: 5,
+        ..TimeModel::default()
+    };
+    assert!(through(5, riding)?.0.fought.is_empty());
+    // Off, none.
+    let off = TimeModel {
+        aggro_yards: 0.0,
+        ..TimeModel::default()
+    };
+    assert!(through(5, off)?.0.fought.is_empty());
+    Ok(())
+}
+
+#[test]
+fn mobs_far_above_are_not_fought_on_the_way() -> TestResult {
+    // The Ashgrove Bandits made 7 to 8: five or more levels above a level 2, who couldn't
+    // fight through them (a level 2 Warrior once won its way through the Barrens' level 10s).
+    let mut data = thornvale();
+    data.npcs.get_mut(&NpcId(90124)).ok_or("bandits")?.level = model::LevelRange { min: 7, max: 8 };
+    let world = World::new(&data);
+    let above = Position::new(MapId(0), 1200.0, 650.0);
+    let below = Position::new(MapId(0), 1200.0, 800.0);
+    let through = |level: u8| -> Result<_, StepError> {
+        let sim = Simulator::new(&world, settings(above, level), TimeModel::default());
+        let mut state = sim.start();
+        sim.step(&mut state, &Step::GoTo(below))
+    };
+    assert!(through(2)?.fought.is_empty());
+    assert_eq!(through(3)?.fought, vec![(NpcId(90124), 3)]);
+    Ok(())
+}
+
+/// A kind that hardly drops an item, as Elder Mottled Boars drop Fizzle's Claw once in 40,000
+/// kills (1% after the floor), doesn't count as dropping it: its kills give none.
+#[test]
+fn a_mob_that_hardly_drops_an_item_gives_none() -> TestResult {
+    let mut data = thornvale();
+    let pelt = ItemId(90305);
+    let (wolf, bandit) = (NpcId(90120), NpcId(90124));
+    data.items
+        .get_mut(&pelt)
+        .ok_or("Wolf Pelt")?
+        .sources
+        .push(model::ItemSource::Drop {
+            npc: bandit,
+            chance: model::Sourced::new(
+                model::DropChance {
+                    chance: 0.000_025,
+                    samples: Some(100_000),
+                },
+                model::Source::Fixture,
+            ),
+        });
+    let world = World::new(&data);
+    assert!(
+        world
+            .npc_drops(bandit)
+            .iter()
+            .all(|(item, _)| *item != pelt)
+    );
+    assert!(world.npc_drops(wolf).iter().any(|(item, _)| *item == pelt));
+    // With Wolf Pelts in the log, through the bandits' camp: three fought, no pelt.
+    let above = Position::new(MapId(0), 1200.0, 650.0);
+    let below = Position::new(MapId(0), 1200.0, 800.0);
+    let sim = simulator(&world, settings(above, 5));
+    let mut state = sim.start();
+    let pelts = q(90020);
+    sim.step(&mut state, &Step::Accept(pelts))?;
+    sim.step(&mut state, &Step::GoTo(above))?;
+    let report = sim.step(&mut state, &Step::GoTo(below))?;
+    assert_eq!(report.fought, vec![(bandit, 3)]);
+    let progress = state
+        .main()
+        .log
+        .iter()
+        .find(|quest| quest.id == pelts)
+        .ok_or("Wolf Pelts in the log")?
+        .progress
+        .clone();
+    assert_eq!(progress, vec![0.0]);
+    // Collected from the wolves alone.
+    let report = sim.step(&mut state, &Step::Complete(pelts))?;
+    let hunted: Vec<NpcId> = report.hunted.iter().map(|(npc, _)| *npc).collect();
+    assert_eq!(hunted, vec![wolf]);
+    Ok(())
 }

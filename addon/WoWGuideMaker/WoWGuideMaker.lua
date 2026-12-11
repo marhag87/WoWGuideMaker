@@ -410,6 +410,11 @@ local function snapshot()
     known[#known + 1] = id
   end
   table.sort(known)
+  local taught = {}
+  for id in pairs(entry.flightMasters or {}) do
+    taught[#taught + 1] = id
+  end
+  table.sort(taught)
   local taken = {
     version = VERSION,
     time = time(),
@@ -434,6 +439,7 @@ local function snapshot()
     log = safe("log", questLog),
     flights = known,
     flightNames = safe("flightNames", openMapFlights),
+    flightMasters = taught,
     bags = safe("bags", carried),
     bank = entry.bank or safe("bank", syndicatorBank),
     reputation = safe("reputation", standings),
@@ -486,9 +492,28 @@ local function recordFlights()
   end
 end
 
+-- A flight master taught one ("New flight path discovered!", or "You don't know any flight
+-- locations connected to this one" at a flight point known): the first talk to one teaches it and
+-- opens no map, so recordFlights never sees it (five Orc warlocks were sent back for Undercity's
+-- and The Sepulcher's). Kept by the flight master's NPC id, the one talked to or targeted;
+-- planning knows its flight point.
+local function recordTaught()
+  for _, unit in ipairs({ "npc", "target" }) do
+    local kind, _, _, _, _, id = strsplit("-", UnitGUID(unit) or "")
+    id = tonumber(id)
+    if kind == "Creature" and id then
+      local entry = character()
+      entry.flightMasters = entry.flightMasters or {}
+      entry.flightMasters[id] = true
+      return
+    end
+  end
+end
+
 local frame = CreateFrame("Frame")
 frame:RegisterEvent("PLAYER_LOGOUT")
 frame:RegisterEvent("TAXIMAP_OPENED")
+frame:RegisterEvent("UI_INFO_MESSAGE")
 frame:RegisterEvent("HEARTHSTONE_BOUND")
 frame:RegisterEvent("QUEST_ACCEPTED")
 frame:RegisterEvent("QUEST_TURNED_IN")
@@ -526,6 +551,13 @@ frame:SetScript("OnEvent", function(_, event, ...)
       end
     elseif event == "TAXIMAP_OPENED" then
       recordFlights()
+    elseif event == "UI_INFO_MESSAGE" then
+      -- Classic passes (type, message); older clients the message alone.
+      local first, second = ...
+      local message = second or first
+      if message == ERR_NEWTAXIPATH or message == ERR_TAXINOPATHS then
+        recordTaught()
+      end
     elseif event == "BANKFRAME_OPENED" then
       bankOpen = true
       recordBank()
@@ -1623,11 +1655,12 @@ local function showWindow(mode)
   local problem = fillCharacter()
   if not problem then
     renderGuide()
-    -- Flight paths are read when a flight master's map opens. Without them the guide walks,
-    -- and sends you for flight paths you have.
+    -- Flight paths are read when a flight master's map opens, or teaches one. Without them the
+    -- guide walks, and sends you for flight paths you have.
     -- (OpenMap's record of them counts too.)
     local named = openMapFlights()
-    if next(character().flights) == nil and not (named and #named > 0)
+    if next(character().flights) == nil and next(character().flightMasters or {}) == nil
+        and not (named and #named > 0)
         and (UnitLevel("player") or 0) >= FLIGHTS_EXPECTED_LEVEL then
       say(GOLD, "No flight paths recorded yet",
         "Open a flight master's map, then copy your character again.")
@@ -1644,12 +1677,15 @@ end
 
 -- Print what the addon knows; for /wgm status, and when the client can't make strings.
 local function printStatus(current)
-  local flights = 0
+  local flights, taught = 0, 0
   for _ in pairs(character().flights) do
     flights = flights + 1
   end
-  print(("WoWGuideMaker: level %d, %d quests done, %d in the log, %d flight points known, %d kinds of items in the bags, hearth %s."):format(
-    current.level or 0, #(current.completed or {}), #(current.log or {}), flights, #(current.bags or {}),
+  for _ in pairs(character().flightMasters or {}) do
+    taught = taught + 1
+  end
+  print(("WoWGuideMaker: level %d, %d quests done, %d in the log, %d flight points from flight maps, %d flight masters that taught one, %d kinds of items in the bags, hearth %s."):format(
+    current.level or 0, #(current.completed or {}), #(current.log or {}), flights, taught, #(current.bags or {}),
     current.bindPosition and current.bind or ((current.bind or "?") .. " (set it again to record where)")))
   local standing = {}
   for _, pair in ipairs(current.reputation or {}) do

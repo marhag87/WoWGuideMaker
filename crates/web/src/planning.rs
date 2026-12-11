@@ -750,14 +750,15 @@ pub struct Companion {
 /// From this level a character has flight paths: a pasted one with none recorded is warned.
 const FLIGHTS_EXPECTED_LEVEL: u8 = 10;
 
-/// Whether a pasted character's flight paths are missing: none recorded, by the addon or by
-/// OpenMap, at a level that has some. The addon records them when a flight master's map opens;
+/// Whether a pasted character's flight paths are missing: none recorded, by the addon (at a
+/// flight master's map, or as one taught it) or by OpenMap, at a level that has some. The addon records them when a flight master's map opens;
 /// without them the plan walks and sends the character for flight paths it has (the player, of
 /// a tester's level 42 guide: "the player had not opened a flight master with the addon
 /// enabled. We should have a warning for that").
 pub fn flights_missing(snapshot: &Snapshot) -> bool {
     snapshot.flights.is_empty()
         && snapshot.flight_names.is_empty()
+        && snapshot.flight_masters.is_empty()
         && snapshot.level >= FLIGHTS_EXPECTED_LEVEL
 }
 
@@ -1364,7 +1365,10 @@ pub fn replay(world: &World<'_>, code: &str, number: u32) -> Result<Output, Stri
             let simulator = Simulator::new(world, settings, model);
             let start = start_state(&simulator, &pasted);
             let (_, reports) = simulator
-                .run_from(start.clone(), steps)
+                .run_from(
+                    planner::plan_start(&simulator, &options, start.clone()),
+                    steps,
+                )
                 .map_err(|(step, error)| format!("step {} doesn't run here: {error}", step + 1))?;
             together_output(
                 &simulator,

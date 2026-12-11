@@ -147,6 +147,9 @@ WoWGuideMakerDB = {
 				["flights"] = {
 					23, -- [1]
 				},
+				["flightMasters"] = {
+					4551, -- [1]
+				},
 				["reputation"] = {
 					{
 						576, -- [1]
@@ -179,6 +182,7 @@ WoWGuideMakerDB = {
         let pelts = &snapshot.log[0].objectives[0];
         assert_eq!((pelts.fulfilled, pelts.required), (Some(4), Some(10)));
         assert!(snapshot.flights.contains(&TaxiNodeId(23)));
+        assert_eq!(snapshot.flight_masters, [model::NpcId(4551)].into());
         // Timbermaw Hold, Hostile 2500/3000: below 0 in the file.
         assert_eq!(snapshot.reputation, [(FactionId(576), -3500)].into());
         assert_eq!(snapshot.events.len(), 2);

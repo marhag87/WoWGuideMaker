@@ -359,7 +359,9 @@ planned.
   way past 10 or more such spawns is too dangerous (`DANGER_SPAWNS`): a few strays can be steered
   around, a road lined with them can't. The planner takes the quickest safe meeting, or the
   least dangerous when none is safe. Spawns have no height, so mobs in a cave under the way
-  count: Wailing Caverns' outer cave lies under the Lushwater Oasis.
+  count: Wailing Caverns' outer cave lies under the Lushwater Oasis. The simulator doesn't
+  fight such mobs on the way (`sim::simulator::DANGER_LEVELS`, the same levels), so a runner
+  gains no XP from them.
 - **Guides:** the Markdown guide has a "Where to meet" table (every meeting tried, its times and
   the mobs that make it dangerous), then each character alone ("Druid alone, from Mulgore
   44.5, 77.6", its last step "Run to meet the **Rogue**"), then the group ("Together, from

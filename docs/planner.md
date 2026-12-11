@@ -434,6 +434,31 @@ move" operator from the design below):
   quest's objectives above the level window at a lower level than the planner accepted it at
   are rejected. Accepting early is allowed: the quest is only carried (the quest log's 40
   slots on Forever still apply).
+- **Returns to a camp** (`improve/revisits.rs`, since 2026-12-11): judging a move or a
+  rebuild, each time the route comes back to work at a camp it worked at and left counts
+  `revisit_seconds` (120 s) more. The times in the guide don't change. A step's work
+  within 150 yards of a camp worked before is a return when a step since ended more than
+  300 yards from it; the steps after it there are the same visit. A route coming back
+  fewer times is kept up to 120 s slower for each return fewer, and one coming back more
+  must be that much faster. The count comes before the replay, from where each step
+  ended and which camps it worked on the current route (a hearth ends at the bind, a step
+  alone leaves the group where it was). The player, of the five Orc Warlocks' guide: "I
+  was asked to kill Halicore and Frizzle, going in and out of this place kills a lot of
+  lizards. A couple of steps later I get the quest to kill lizards again for thunder
+  organs. This is higly inefficient". There the visit merged was 7 minutes slower in the
+  simulator, which didn't count the lizards fought on the way
+  ([simulation.md](simulation.md#fights-on-the-way)); with them counted it is faster by
+  itself: the guide does the organs with Fizzle on the way, once, and reaches 20 in
+  14:30:31, not 14:42:38. `planner::camp_returns` counts a route's returns from its
+  reports; `wgm plan` prints it. On the Night Elf Hunter 1-60 (2026-12-11): 122 returns
+  with neither fights nor the weight, 114 with fights, 95 with both, 39 minutes slower
+  than fights alone (0.6%). The weight is a preference the size of one more fight or
+  two; the fights are what make a single visit faster. Its candidates may also stay
+  that much behind the current route before the replay's cut-offs drop them. A move is
+  kept only when the route's score (its time, and 120 s for each return) goes down
+  counted again on the route as replayed: a moved step can end somewhere else, so the
+  count before the replay can be off, and moves kept on such counts undid each other
+  for ever (the Night Elf Priest 1-10 never finished planning until that check).
 - **Hand in and pick up when passing, last** (`hand_in_early`, then `pick_up_early`), as the
   player does: "If I will be doing the quest in the future and can pick it up, I should", as
   long as the log has room, and "You should not go far out of your way to do this". Each
@@ -474,9 +499,10 @@ move" operator from the design below):
 - Repeat for up to `improve_passes` (3) passes.
 
 It fixes things like walking to the next village and back for turn-ins that could have been
-done before leaving. It saves about 18 to 26 minutes on the 1–10 routes (the baseline's
-`improved_by`), and 10¾ hours on the Night Elf Hunter 1-60. Kept moves replay only from the
-moved step on.
+done before leaving. It saves about 8 to 14 minutes on the 1–10 routes (the baseline's
+`improved_by`), and 15¼ hours on the Night Elf Hunter 1-60. Kept moves replay only from the
+moved step on. (Before fights on the way counted, 2026-12-11, it saved 18 to 26 minutes on
+the 1-10s: their first routes needed more quests.)
 
 **Late pickups, measured (Night Elf Hunter 1-60):** of the accepts the route could have taken
 at an earlier visit to the giver, 54 cost a trip of over a minute. Only 4 of those (10
@@ -508,7 +534,10 @@ the route out (destroy), put it back another way (repair), keep it if the replay
   the step before the gap ends to where this one's work begins, and on from where it ends to
   where the next one's begins, less the way between those two (a hearth after the gap goes
   from anywhere; a step after another of its quest's in the same gap goes on from where that
-  one ends). A small dynamic programme over the gaps finds it. It is an estimate: the work's
+  one ends). A small dynamic programme over the gaps finds it. A step may always go back
+  where it was, near anything or not: Halikor's Hoof, handed in at Orgrimmar with the two
+  quests taken out with it, had nothing left near it there and went back at the start
+  (until 2026-12-11), with its kill. It is an estimate: the work's
   own walking, and where it begins, are what the current route had there
   (`StepReport::began`). Measured from where steps ended, as before 2026-12-08, a quest's
   work looked free wherever the route stood where it ends: Fizzwick's escort, from the abbey
@@ -725,6 +754,12 @@ about as fast as predicted there. It plans in 3 to 5 minutes, with 2,490 steps a
 quests. (Before event quests were left out it reached 60 in 112:45: the Lunar Festival
 elders and Midsummer's fires were cheap XP the real game only has during the events.)
 
+On 2026-12-11, with QuestieDB 1.1.12 and the mobs fought on the way counted
+([simulation.md](simulation.md#fights-on-the-way)), it reaches 60 in 117:52, 1.38 times the
+speedrun (125:45 the same day without the fights): 1.5 to 1.7 times through the 10s and 20s,
+1.45 at 40, 1.34 at 50. Level 4 comes at 21 minutes. It plans in under 4 minutes, with 2,166
+steps and 782 quests.
+
 ### The hearthstone
 
 Leveling guides set the hearth at the hub they'll come back to, quest out, and hearth back to
@@ -788,7 +823,12 @@ the way at a level appropriate time".
   Wailing Caverns. It should ignore all other quests", and later "Lets add the ability to plan
   multiple dungeons in one go in the dungeon planner" (see [Several at once](#several-at-once)).
   The page and the guides don't call it "now" (the player: "Remove now from the texts, it's a
-  vibe not a descriptor").
+  vibe not a descriptor"). Quests already in the log that are neither the dungeons' nor on
+  their chains are set aside (`planner::plan_start`, `State::aside`): nothing is killed on the
+  way for them. A tester's Wailing Caverns guide once killed plainstriders and centaurs on the
+  way for Plainstrider Menace and Centaur Bracers, which it never hands in (the player: "Why is
+  the Wailing Caverns guide telling me to do unrelated quests?"). A shared guide replays from
+  the same start.
 - **Along the way**: inside a leveling guide, the dungeon's quests and the chains leading to
   them are picked up when the route passes them ("pick up quests while we do other stuff"),
   within the usual level window, and carried. The run comes at the level of the dungeon's

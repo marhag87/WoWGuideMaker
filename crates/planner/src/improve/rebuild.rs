@@ -265,8 +265,7 @@ impl Search<'_, '_> {
         let Some(time) = self.judge(&moved, changed, usize::MAX, None) else {
             return false;
         };
-        self.keep(moved, changed, time);
-        true
+        self.keep(moved, changed, time, None)
     }
 
     /// The route's steps but those of the `taken` quests, each with where it ends.
@@ -641,6 +640,11 @@ impl Search<'_, '_> {
                 .iter()
                 .position(|node| node.at > index)
                 .unwrap_or(count);
+            // Where the step was: in front of the first step kept from after it. It may
+            // always go back there, with nothing left near it: Halikor's Hoof, handed in
+            // at Orgrimmar with two quests taken out with it, had no step left there and
+            // went back at the start, its kill with it.
+            let was = kept_from(index + 1);
             let mut needed_between = false;
             let near = |position: &Position, there: Option<UiMapId>| {
                 (zone.is_some() && there == zone)
@@ -688,6 +692,7 @@ impl Search<'_, '_> {
                     continue;
                 }
                 if gap != junction
+                    && gap != was
                     && !near(&previous, previous_zone)
                     && !next.is_some_and(|node| near(&node.end, node.zone))
                 {
@@ -985,7 +990,13 @@ mod tests {
             ..PlanOptions::default()
         };
         let start = simulator.start();
-        let (before, began) = super::super::replay(&simulator, &start, &steps);
+        let super::super::Replayed {
+            states: before,
+            began,
+            areas,
+        } = super::super::replay(&simulator, &start, &steps);
+        let places = super::super::Places::new(&steps, &before, &areas);
+        let revisits = places.revisits(&steps);
         assert!(before.len() > steps.len(), "the route replays");
         let levels: Vec<u8> = before.iter().map(|state| state.members[0].level).collect();
         assert_eq!(
@@ -1007,6 +1018,9 @@ mod tests {
             steps,
             before,
             began,
+            areas,
+            places,
+            revisits,
         };
         let places = vec![11, 12, 13];
         let quests = vec![(grain, places.clone())];
@@ -1068,7 +1082,13 @@ mod tests {
             ..PlanOptions::default()
         };
         let start = simulator.start();
-        let (before, began) = super::super::replay(&simulator, &start, &steps);
+        let super::super::Replayed {
+            states: before,
+            began,
+            areas,
+        } = super::super::replay(&simulator, &start, &steps);
+        let places = super::super::Places::new(&steps, &before, &areas);
+        let revisits = places.revisits(&steps);
         assert!(before.len() > steps.len(), "the route replays");
         assert_eq!(before[4].position, farm, "the escort ends at the farm");
         let worked_at = BTreeMap::new();
@@ -1085,6 +1105,9 @@ mod tests {
             steps,
             before,
             began,
+            areas,
+            places,
+            revisits,
         };
         let places = vec![2, 3];
         let quests = vec![(escort, places.clone())];

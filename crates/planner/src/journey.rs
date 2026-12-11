@@ -51,8 +51,9 @@ fn default_meet_levels() -> Vec<u8> {
 }
 
 /// Mobs this many levels above a runner, near its way to the meeting, make the way dangerous
-/// **(verify)**: they see it coming and hit hard.
-pub const DANGER_LEVELS: u8 = 5;
+/// **(verify)**: they see it coming and hit hard. The simulator doesn't fight them on the way
+/// either ([`sim::simulator::DANGER_LEVELS`], the same).
+pub const DANGER_LEVELS: u8 = sim::simulator::DANGER_LEVELS;
 /// Near the way: at most this many yards off it.
 const DANGER_YARDS: f32 = 20.0;
 /// A way past this many such spawns is too dangerous to plan **(verify)**: a few strays near a

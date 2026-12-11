@@ -108,6 +108,14 @@ Built once from the dataset:
 - **Drop tables:** for each NPC and object, the items it gives and the expected chance per kill
   or use. With a known sample size, the chance is the mean of a Beta posterior under a uniform
   prior, so small samples count for less. No chance counts as less than 1%.
+- **Who drops an item:** a mob counts as dropping it only at no less than a tenth of the
+  item's best dropper's chance (`FAIR_DROP_SHARE`, `World::fair_drop`). Elder Mottled Boars
+  drop Fizzle's Claw once in 40,000 kills, 1% after the floor; Fizzle Darkstorm 88 times in
+  100. Until 2026-12-11 every boar killed on the way counted a hundredth of a claw, boars
+  were killed on the way for it, and after Fizzle died a boar, scorpid and crocolisk camp
+  was farmed for the rest. The others aren't killed for it, on the way or at their camps,
+  no camp is built round them, and their kills don't count towards it; the planner doesn't
+  count them as work nearby either.
 - **Quest XP estimates:** quests imported with no XP (`Heuristic`, value 0) get the median XP of
   quests at the same level, or at the nearest level that has XP data (the higher one on a tie).
 
@@ -153,7 +161,8 @@ see `routes/`.
 | `Complete(q)` | Does each unfinished objective (below) |
 | `TurnIn(q)` | Needs objectives done; travels to the nearest turn-in, gains quest XP with falloff |
 | `SetHearth(npc)` | Travels to an innkeeper and sets the bind point |
-| `Hearth` | Teleports to the bind point; then on cooldown |
+| `Hearth` | Teleports to the bind point; then on cooldown. With a minute or less to go
+(`hearth_wait_seconds`), it waits for the stone; with more, the step fails |
 | `GoTo(position)` | Travels there |
 | `Abandon(q)` | Drops the quest from the log; it can be accepted again |
 | `Train(npc)` | Travels to a class trainer for the character's class and faction, trains (`train_seconds`) |
@@ -308,6 +317,10 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
 - **On the way to a camp:** travel to a camp kills other quests' mobs as usual (quilboars for
   Rite of Strength on the way to Chief Sharptusk), but skips mobs that count for the objective
   being worked there, so those kills aren't counted twice.
+- **Set aside:** quests in `State::aside` get no kills on the way. A guide for dungeons alone
+  sets aside the log's quests that are neither the dungeons' nor on their chains
+  ([planner.md](planner.md#dungeons)). Mobs killed anyway, at a camp or fought on the way,
+  still count for them.
 - **Reports:** `StepReport::en_route` lists the kills per NPC, the objectives they counted
   for and where each was (its spawn, and the run it was on: how many rides came before), for
   a guide's step at them. `StepReport::hunted` lists the mobs the step's own work killed,
@@ -325,6 +338,48 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
   orders its steps by (docs/planner.md, "From the block's level"). `began` is where that
   trip ended, or where the group stood: rebuilding visits measures trips to it, as a quest's
   work can end far from where it began (docs/planner.md, "Rebuilding visits"). Not saved.
+
+### Fights on the way
+
+Mobs that attack on sight are fought when a run on foot passes them, whether a quest needs
+them or not. The player, of Thunder Ridge in Durotar: "You can jump down to Frizzle, but you
+have to fight 10-15 lizards on the way out". Until 2026-12-11 only the mobs quests wanted
+were killed on the way, so going in and out of a camp twice looked free: the five Orc
+Warlocks' guide went in for Fizzle and out, and came back a few steps later for the Thunder
+Lizards' organs ("This is higly inefficient").
+
+- **Which mobs:** spawns at most `aggro_yards` (15) off a running leg, nearest the leg's
+  start first (`World::hostile_near`, a 50-yard grid), of kinds that attack on sight:
+  friendly to no faction (QuestieDB marks the yellow beasts, such as Mottled Boars and
+  Plainstriders, friendly to both), with no services, not elite, not a quest giver or
+  ender or a mob to talk to or use an item on, not a named mob that roams between a few
+  spots, and not inside a dungeon. Not mobs 3 or more levels below the lowest character
+  (`FIGHT_LEVELS_BELOW`), nor 5 or more above (`DANGER_LEVELS`, the same as the
+  [danger rule](groups.md#starting-apart) for a run to a meeting): they hit too hard to
+  fight through, and a level 2 Orc Warrior running alone from Durotar to Mulgore once won
+  its way through the Barrens' level 10s and arrived at level 3. Nor a named mob dropping a quest's starter at every kill: its own
+  step says to kill it, and killed here its starter would be used from the bags with no
+  word of where it came from.
+- **Not when:** everyone rides (`mount_level`), on flights, boats and portals, or for the
+  mobs the step hunts and those whose kills count for the objective being worked: those
+  are its own work. Wanted mobs within 40 yards are killed first, as above.
+- **Cost:** the fight, with no detour; XP and quest credit as for any kill. Each spawn
+  stays dead until it respawns (`State::cleared`), so a way walked twice within its
+  respawn fights it once.
+- **15 yards (verify):** on Thunder Ridge, 10 such spawns lie within 15 yards of the
+  graph's way out to Orgrimmar (7 Thunder Lizards, 2 Burning Blade Fanatics and a
+  scorpid) and 19 of the way out to Skull Rock; within 10 yards, 6 and 13. The player
+  counts 10 to 15.
+- **How many (2026-12-11):** the Human Warrior 1-10 fights 89 mobs on the way (26
+  minutes, 18% of its time, 20% of its XP) and reaches level 10 with 26 quests, not 31;
+  the Night Elf Hunter 1-60, 2,203 (12⅓ hours, 10% of its time, 10% of its XP), and reaches
+  60 in 117:52 with 782 quests, against 125:45 and 896 with no fights counted (the quests
+  the fights replace are the slowest);
+  the Orc Rogue 1-6, 17 (11% of the time, 13% of the XP); the five Orc Warlocks 11-20, 192
+  (13 minutes, 4% of the XP).
+- **Reports:** `StepReport::fought` lists the mobs fought by NPC, `fought_seconds` their
+  time and `fought_xp` the main's XP from them, all part of the step's own (not of
+  `en_route_seconds`); `wgm plan` prints the route's totals.
 
 ## Time model (`sim::TimeModel`)
 
@@ -347,8 +402,9 @@ measured flights.
 | Class kill factor | 1.0 for every class until calibrated |
 | Group | damage adds up: 0.85 × the sum of each character's own kill rate, never slower than the fastest alone (copies: kill time ÷ (size × 0.85)) |
 | Default respawn | 300 s |
-| Hearthstone | 25 s, 3600 s cooldown |
+| Hearthstone | 25 s, 3600 s cooldown; waits for it with a minute or less to go |
 | Kill on the way | mobs within 40 yd of a running leg |
+| Fights on the way | mobs that attack on sight within 15 yd of a run on foot (`aggro_yards`), not 3 or more levels below nor 5 or more above (`DANGER_LEVELS`); none riding |
 | Training | 10 s at the trainer |
 | Untrained ranks | kill time +5% per class spell rank reached but not trained (at most 4); ranks at 4, 6, 8, ... |
 | Switching characters | 2 s: in a group, each character after the first that talks, casts, buys, trains or hearths |

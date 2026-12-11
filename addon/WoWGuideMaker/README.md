@@ -86,7 +86,9 @@ It keeps, per character:
   is summoned with (or that is made from), with a note to take it out.
 - **Where your hearthstone is set**, recorded when you set it at an innkeeper. Set it once
   with the addon running so re-plans know where hearthing takes you.
-- **Known flight points**, recorded each time you open a flight map. With the **OpenMap**
+- **Known flight points**, recorded each time you open a flight map, and each flight master
+  that teaches you one ("New flight path discovered!": the first talk teaches it and opens no
+  map, and a flight map shows only its own continent's). With the **OpenMap**
   addon installed, the flight points it saw the character learn (its own record, by name)
   count too, from before this addon was there. Until a flight map has opened with either
   running, none are known, and the guide walks and sends you for flight paths you have: from

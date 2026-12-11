@@ -316,6 +316,28 @@ pub fn print_grinds(dataset: &model::Dataset, reports: &[sim::StepReport]) {
     }
 }
 
+/// The mobs fought on the way ([`sim::StepReport::fought`]): how many, the time they took and
+/// the main character's XP from them, of the route's.
+pub fn print_fights(reports: &[sim::StepReport]) {
+    let kills: u32 = reports
+        .iter()
+        .flat_map(|report| report.fought.iter().map(|(_, kills)| kills))
+        .sum();
+    if kills == 0 {
+        return;
+    }
+    let seconds: f32 = reports.iter().map(|report| report.fought_seconds).sum();
+    let total: f32 = reports.iter().map(|report| report.seconds).sum();
+    let fought_xp: u32 = reports.iter().map(|report| report.fought_xp).sum();
+    let xp: u32 = reports.iter().map(|report| report.xp_gained).sum();
+    println!(
+        "fought on the way: {kills} mobs, {} ({:.0}% of the time), {:.0}% of the XP",
+        simulate::clock(seconds),
+        100.0 * seconds / total.max(1.0),
+        100.0 * fought_xp as f32 / xp.max(1) as f32,
+    );
+}
+
 /// Print a plan and write its Markdown and RestedXP guides; `title` for a guide that isn't
 /// leveling (see [`dungeons_title`]).
 #[allow(clippy::too_many_arguments)]
@@ -353,6 +375,11 @@ pub fn write_outputs(
     }
     print_straight(dataset, &plan.reports);
     print_grinds(dataset, &plan.reports);
+    print_fights(&plan.reports);
+    println!(
+        "back to a camp it left: {} times",
+        planner::camp_returns(&plan.reports)
+    );
     // Number guide versions: one more than the guide already in the addon folder, unless
     // nothing changed.
     let previous = outputs

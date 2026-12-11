@@ -12,6 +12,7 @@ use crate::character::Faction;
 use crate::character::Race;
 use crate::ids::FactionId;
 use crate::ids::ItemId;
+use crate::ids::NpcId;
 use crate::ids::QuestId;
 use crate::ids::TaxiNodeId;
 use crate::position::Position;
@@ -51,6 +52,13 @@ pub struct Snapshot {
     /// Stonetalon Mountains". Planning adds them by id (`sim::restore::resolved`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub flight_names: BTreeSet<String>,
+    /// Flight masters that taught this character their flight point, as far as the addon has
+    /// seen ("New flight path discovered!"). The first talk to a flight master teaches it and
+    /// opens no map, so `flights` misses it until that continent's map is opened (five Orc
+    /// warlocks were sent back for Undercity's and The Sepulcher's). Planning adds their flight
+    /// points by id (`sim::restore::resolved`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub flight_masters: BTreeSet<NpcId>,
     /// Seconds of /played when the snapshot was taken, when the addon knew it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub played: Option<u32>,

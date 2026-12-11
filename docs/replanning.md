@@ -24,7 +24,8 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
 - **Addon** `addon/WoWGuideMaker`: a snapshot per character on `/reload`, every minute while
   you play, and after turn-ins and level-ups (everything in the table below; a reading at
   logout, where the game gives no XP or position, never replaces a good one), the
-  hearthstone's position when you set it, known flight points when you open a flight map, what
+  hearthstone's position when you set it, known flight points when you open a flight map or
+  a flight master teaches one, what
   the bank holds while it is open, and an event log of accepts, turn-ins, level-ups and binds,
   each with its time and /played. See its README.
 - **Other addons, when they are there:** OpenMap's record of the flight points a character
@@ -113,7 +114,7 @@ Questie uses all of them.
 | Level, XP, rested | `UnitLevel("player")`, `UnitXP`, `UnitXPMax`, `GetXPExhaustion()` |
 | Position | `C_Map.GetBestMapForUnit("player")`, `C_Map.GetPlayerMapPosition`, then `C_Map.GetWorldPosFromMapPos` for world yards |
 | Hearthstone | `GetBindLocation()` for the inn's name; the position is recorded when the hearthstone is set (`HEARTHSTONE_BOUND`), and a bind set before the addon gets a note on import; cooldown from `GetItemCooldown(6948)`. The simulator takes the innkeeper within 20 yards of that position as the bind, so a group's characters bound at one inn share it (docs/groups.md) |
-| Known flight points | Only visible at a flight master: record the node states on `TAXIMAP_OPENED`, per character (the dump addon already hooks this event). OpenMap's per-character record (`OpenMapCharDB.worldmap.flightsKnown`, by name) is added when it is there |
+| Known flight points | Only visible at a flight master: record the node states on `TAXIMAP_OPENED`, per character (the dump addon already hooks this event). The map shows only its own continent's, and the first talk to a flight master teaches its flight point without opening it: on "New flight path discovered!" (`UI_INFO_MESSAGE`, `ERR_NEWTAXIPATH`) the flight master talked to or targeted is kept by NPC id (`flightMasters`), and `sim::resolved` adds its flight point. OpenMap's per-character record (`OpenMapCharDB.worldmap.flightsKnown`, by name) is added when it is there |
 | Bags | Every slot of the backpack, the bags and the keyring (`C_Container.GetContainerItemInfo`, else `GetContainerItemInfo`): `{ id, count }` pairs, stacks added up |
 | Bank | Only readable while it is open: recorded on `BANKFRAME_OPENED`, and again as things move (`PLAYERBANKSLOTS_CHANGED`, `BAG_UPDATE`) until it closes. Before that, Syndicator's record (`Syndicator.API.GetByCharacterFullName(Syndicator.API.GetCurrentCharacter()).bank`) |
 | Standing | For the factions in `data/forever/reputations.ron` (Timbermaw Hold; the addon's `FACTIONS`, kept the same by `crates/importer/tests/data_files.rs`): `GetFactionInfoByID(id)`'s sixth value, the raw standing (-3000 is the bottom of Unfriendly, 0 of Neutral), else `C_Reputation.GetFactionDataByID(id).currentStanding`; `{ faction, value }` pairs, since 2026-12-07. The client knows every faction's standing, met or not, so a new character's Timbermaw Hold should read -3500 **(verify in game)** |

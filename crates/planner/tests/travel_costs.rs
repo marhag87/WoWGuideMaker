@@ -176,6 +176,18 @@ fn variants() -> Vec<Variant> {
             about: "two passes rebuilding visits",
             change: |options| options.rebuild_passes = 2,
         },
+        // Nor these: what a return to a camp the route left counts when polishing
+        // (`PlanOptions::revisit_seconds`), 2 minutes by default since 2026-12-11.
+        Variant {
+            name: "no camp weight",
+            about: "a return to a camp counts its time alone, as before 2026-12-11",
+            change: |options| options.revisit_seconds = 0.0,
+        },
+        Variant {
+            name: "camp +4 min",
+            about: "a return to a camp counts 4 minutes more",
+            change: |options| options.revisit_seconds = 240.0,
+        },
     ]
 }
 
@@ -194,6 +206,8 @@ struct Measure {
     zone_changes: usize,
     /// Zone changes back into a zone the route was in before.
     returns: usize,
+    /// Returns to work at a camp the route left ([`planner::camp_returns`]).
+    camp_returns: usize,
     zones: usize,
     long_trips: usize,
     rides: usize,
@@ -292,6 +306,7 @@ fn measure(
             .sum(),
         zone_changes: zones.len().saturating_sub(1),
         returns,
+        camp_returns: planner::camp_returns(&planned.reports),
         zones: seen.len(),
         long_trips: planned
             .reports
@@ -349,6 +364,7 @@ struct Sum {
     travel: f32,
     zone_changes: usize,
     returns: usize,
+    camp_returns: usize,
     long_trips: usize,
     rides: usize,
     hearths: usize,
@@ -359,11 +375,11 @@ struct Sum {
 fn table_head(out: &mut String, first: &str) {
     let _ = writeln!(
         out,
-        "| {first} | Time | vs today | if travel x{SLOWER_TRAVEL} | vs today | Travel | Travel % | Zone changes | Back to a zone | Trips >= 5 min | Rides | Hearths | Quests | Planning |"
+        "| {first} | Time | vs today | if travel x{SLOWER_TRAVEL} | vs today | Travel | Travel % | Zone changes | Back to a zone | Back to a camp | Trips >= 5 min | Rides | Hearths | Quests | Planning |"
     );
     let _ = writeln!(
         out,
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     );
 }
 
@@ -372,7 +388,7 @@ fn table_row(out: &mut String, name: &str, sum: &Sum, today: &Sum, short: &str) 
     let slower = |sum: &Sum| sum.seconds + (SLOWER_TRAVEL - 1.0) * sum.travel;
     let _ = writeln!(
         out,
-        "| {name}{short} | {} | {} | {} | {} | {} | {:.1}% | {} | {} | {} | {} | {} | {} | {:.0} s |",
+        "| {name}{short} | {} | {} | {} | {} | {} | {:.1}% | {} | {} | {} | {} | {} | {} | {} | {:.0} s |",
         clock(sum.seconds),
         change(sum.seconds, today.seconds),
         clock(slower(sum)),
@@ -381,6 +397,7 @@ fn table_row(out: &mut String, name: &str, sum: &Sum, today: &Sum, short: &str) 
         100.0 * sum.travel / sum.seconds.max(1.0),
         sum.zone_changes,
         sum.returns,
+        sum.camp_returns,
         sum.long_trips,
         sum.rides,
         sum.hearths,
@@ -396,6 +413,7 @@ fn sum_of<'a>(measures: impl Iterator<Item = &'a Measure>) -> Sum {
         sum.travel += measure.travel;
         sum.zone_changes += measure.zone_changes;
         sum.returns += measure.returns;
+        sum.camp_returns += measure.camp_returns;
         sum.long_trips += measure.long_trips;
         sum.rides += measure.rides;
         sum.hearths += measure.hearths;

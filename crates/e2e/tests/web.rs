@@ -582,32 +582,37 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         .ok_or("no turn-in")?;
     let name = tauren.steps[turn_in].text["Turn in ".len()..].to_owned();
     let found = page.search_steps(&name.to_uppercase())?;
+    let steps_of = |quest: &serde_json::Value| -> Vec<(usize, String)> {
+        quest["steps"]
+            .as_array()
+            .map(|steps| {
+                steps
+                    .iter()
+                    .map(|step| {
+                        (
+                            step[0].as_u64().unwrap_or(0) as usize,
+                            step[1].as_str().unwrap_or("").to_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // Two quests may share a name (The Ravaged Caravan, twice in Mulgore): the one handed in
+    // at that step.
     let quest = found
         .iter()
-        .find(|found| found["name"] == name.as_str())
-        .ok_or(format!("{name} not found: {found:?}"))?;
+        .filter(|found| found["name"] == name.as_str())
+        .find(|found| steps_of(found).contains(&(turn_in + 1, "Turn in".to_owned())))
+        .ok_or(format!(
+            "{name} handed in at {} not found: {found:?}",
+            turn_in + 1
+        ))?;
     let id = quest["quest"].as_u64().unwrap_or(0);
-    let steps: Vec<(usize, String)> = quest["steps"]
-        .as_array()
-        .map(|steps| {
-            steps
-                .iter()
-                .map(|step| {
-                    (
-                        step[0].as_u64().unwrap_or(0) as usize,
-                        step[1].as_str().unwrap_or("").to_owned(),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let steps = steps_of(quest);
     assert_eq!(
         steps.first().map(|(_, verb)| verb.as_str()),
         Some("Accept"),
-        "{steps:?}"
-    );
-    assert!(
-        steps.contains(&(turn_in + 1, "Turn in".to_owned())),
         "{steps:?}"
     );
     // A quest picked goes to its first step, and the keys are the list's again.
@@ -1819,7 +1824,18 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     );
     let strings = page.guide_strings()?;
     let (together_label, together) = strings.last().ok_or("a guide together")?;
-    assert_eq!(together_label, "Copy the guide together, levels 1–3");
+    // From the level they meet at: none is gained on the run to the meeting from mobs far
+    // above (a level 2 Warrior once won its way through the Barrens and came at level 3).
+    let met: String = place
+        .strip_prefix("Level ")
+        .ok_or("the meeting's level")?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    assert_eq!(
+        together_label,
+        &format!("Copy the guide together, levels {met}–3")
+    );
     let decode = |string: &str| {
         export::decode_game_string(export::GUIDE_PREFIX, string)
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())

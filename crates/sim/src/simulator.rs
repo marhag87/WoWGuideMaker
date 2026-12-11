@@ -71,6 +71,15 @@ pub const REJOIN_YARDS: f32 = 5.0;
 /// Sparkleshell Snappers for Hardened Tortoise Shells that the 30-31 Sparkleshell Tortoises
 /// drop as often: "I'm being told to kill mobs in a camp that has 34-35 when I'm 30".
 pub const FARM_LEVELS_ABOVE: u8 = 2;
+/// Mobs this many levels or less below the group's lowest character are fought on the way
+/// ([`TimeModel::aggro_yards`]); further below, they are let be (the same as the planner
+/// takes for hostile ground).
+pub const FIGHT_LEVELS_BELOW: u8 = 2;
+/// Mobs this many levels or more above the group's lowest character aren't fought on the way:
+/// they hit too hard to fight through, and a way past many of them is too dangerous to plan
+/// (`planner::journey`, the same levels). A level 2 Orc Warrior running alone from Durotar to
+/// Mulgore once won its way through the Barrens' level 10s and arrived at level 3.
+pub const DANGER_LEVELS: u8 = 5;
 /// The flight points of a character that doesn't use flights.
 static NO_FLIGHTS: BTreeSet<TaxiNodeId> = BTreeSet::new();
 
@@ -157,6 +166,11 @@ pub struct State {
     pub members: Vec<MemberState>,
     /// A character gone off alone (`Step::Alone`), until everyone hearths.
     pub away: Option<Away>,
+    /// Quests in the log the route leaves alone: nothing is killed on the way for them. A
+    /// guide for a dungeon alone leaves the log's other quests (a tester's Wailing Caverns
+    /// guide killed plainstriders on the way for Plainstrider Menace, which it never hands
+    /// in). Their objectives still count when their mobs die anyway.
+    pub aside: BTreeSet<QuestId>,
 }
 
 /// A character apart from the group: a druid in Moonglade, say, before everyone hearths.
@@ -411,6 +425,17 @@ pub struct StepReport {
     pub en_route_seconds: f32,
     #[serde(default)]
     pub en_route_xp: u32,
+    /// Mobs that attack on sight fought on the way, by NPC, in id order: those within
+    /// [`TimeModel::aggro_yards`] of a run. Their kills count for quests in the log too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fought: Vec<(NpcId, u32)>,
+    /// The time those fights took, part of `seconds` (not of `en_route_seconds`: the trip
+    /// costs it).
+    #[serde(default)]
+    pub fought_seconds: f32,
+    /// The main character's XP from those fights, part of `xp_gained`.
+    #[serde(default)]
+    pub fought_xp: u32,
     /// Seconds spent travelling (running, flying, boats), part of `seconds`.
     #[serde(default)]
     pub travel_seconds: f32,
@@ -573,6 +598,10 @@ struct Tally {
     en_route_seconds: f32,
     /// XP each character gained from kills on the way.
     en_route_xp: Vec<u32>,
+    /// Mobs that attack on sight fought on the way ([`StepReport::fought`]).
+    fought: BTreeMap<NpcId, u32>,
+    fought_seconds: f32,
+    fought_xp: u32,
     /// The objective being worked. Mobs that count for it are left for its camp, so they
     /// aren't counted twice.
     busy: Option<(QuestId, usize)>,
@@ -731,6 +760,7 @@ impl<'w> Simulator<'w> {
             position: self.settings.start,
             cleared: Vec::new(),
             away: None,
+            aside: BTreeSet::new(),
             members: self
                 .settings
                 .members
@@ -868,6 +898,9 @@ impl<'w> Simulator<'w> {
                 .collect(),
             en_route_seconds: tally.en_route_seconds,
             en_route_xp: tally.en_route_xp[0],
+            fought: tally.fought.into_iter().collect(),
+            fought_seconds: tally.fought_seconds,
+            fought_xp: tally.fought_xp,
             travel_seconds: tally.travel_seconds,
             approach_seconds: tally.approach.unwrap_or(0.0),
             began: tally.began,
@@ -919,6 +952,7 @@ impl<'w> Simulator<'w> {
             cleared: state.cleared.clone(),
             members: vec![character.clone()],
             away: None,
+            aside: state.aside.clone(),
         };
         let report = solo.step(&mut apart, step)?;
         let mut next = state.clone();
@@ -961,6 +995,8 @@ impl<'w> Simulator<'w> {
             step: Step::Alone(member, Box::new(step.clone())),
             xp_gained: members[0].xp_gained,
             en_route_xp: members[0].en_route_xp,
+            // The main character's: none when someone else went.
+            fought_xp: if member == 0 { report.fought_xp } else { 0 },
             level: state.main().level,
             xp: state.main().xp,
             members,
@@ -1070,10 +1106,7 @@ impl<'w> Simulator<'w> {
     /// faction everyone stands high enough with (Timbermaw Hold's furbolgs attack whoever is
     /// below Unfriendly).
     pub(crate) fn network(&self, state: &State) -> Rc<Network> {
-        let mounted = state
-            .members
-            .iter()
-            .all(|character| character.level >= self.model.mount_level);
+        let mounted = self.riding(state);
         let flights = self.shared_flights(state);
         let spells = self.travel_spells(state);
         let passes: Vec<Pass> = self
@@ -1191,7 +1224,16 @@ impl<'w> Simulator<'w> {
         }
     }
 
-    /// Travel there, killing mobs that quests in the log need along the running legs.
+    /// Whether everyone has a mount: the group rides.
+    fn riding(&self, state: &State) -> bool {
+        state
+            .members
+            .iter()
+            .all(|character| character.level >= self.model.mount_level)
+    }
+
+    /// Travel there, killing mobs that quests in the log need along the running legs, and
+    /// fighting the mobs that attack on sight right by them.
     fn go(&self, state: &mut State, to: Position, tally: &mut Tally) -> Result<(), StepError> {
         let route = self
             .network(state)
@@ -1247,6 +1289,7 @@ impl<'w> Simulator<'w> {
                         tally.straight.push((from, *end));
                     }
                     self.kill_along(state, from, *end, &along, tally);
+                    self.fight_through(state, from, *end, tally);
                     from = *end;
                     flying = false;
                 }
@@ -1427,6 +1470,82 @@ impl<'w> Simulator<'w> {
         }
     }
 
+    /// Fights on a running leg: mobs that attack on sight ([`World::hostile_near`]) within
+    /// `aggro_yards` of it, not killed lately, nearest its start first; none when the group
+    /// rides. Not those more than [`FIGHT_LEVELS_BELOW`] below the group's lowest
+    /// character or [`DANGER_LEVELS`] or more above, nor those the step's own work is for or
+    /// hunts (its camp kills them). Each costs its
+    /// fight, no detour: they come to you. The kills give XP and count for quests in the
+    /// log. Thunder Ridge, in Durotar: dropped down to Fizzle Darkstorm, the way out runs
+    /// past seven Thunder Lizards.
+    fn fight_through(&self, state: &mut State, from: Position, to: Position, tally: &mut Tally) {
+        let reach = self.model.aggro_yards;
+        if reach <= 0.0 || from.map != to.map || self.riding(state) {
+            return;
+        }
+        let lowest = state
+            .members
+            .iter()
+            .map(|character| character.level)
+            .min()
+            .unwrap_or(1);
+        let now = state.time;
+        state
+            .cleared
+            .retain(|cleared| cleared.at + self.respawn(cleared.npc) > now);
+        let mut met: Vec<(f32, &'w Npc, usize)> = Vec::new();
+        for (id, index) in self.world.hostile_near(&from, &to, reach) {
+            let Some(npc) = self.world.data.npc(id) else {
+                continue;
+            };
+            if npc.level.max.saturating_add(FIGHT_LEVELS_BELOW) < lowest
+                || npc.level.min >= lowest.saturating_add(DANGER_LEVELS)
+            {
+                continue;
+            }
+            let spawn = &npc.spawns[index];
+            let near = offset_from_segment(&from, &to, spawn).is_some_and(|offset| offset <= reach);
+            let cleared = state
+                .cleared
+                .iter()
+                .any(|cleared| cleared.npc == id && cleared.spawn == index);
+            if near && !cleared {
+                met.push((from.distance(spawn).unwrap_or(0.0), npc, index));
+            }
+        }
+        met.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then(a.1.id.cmp(&b.1.id))
+                .then(a.2.cmp(&b.2))
+        });
+        for (_, npc, spawn) in met {
+            let hunted = tally.hunted.iter().any(|(hunted, _)| *hunted == npc.id);
+            // A named mob dropping a quest's starter at every kill is left for that quest's
+            // step, which says to kill it: killed here, its starter would be used from the
+            // bags with no word of where it came from. (Those with a spawn or two roam, and
+            // aren't in `hostile_near` at all.)
+            if hunted
+                || !self.world.sure_starters(npc.id).is_empty()
+                || tally
+                    .busy
+                    .is_some_and(|busy| self.advanced_by(state, npc.id).contains(&busy))
+            {
+                continue;
+            }
+            let xp_before = tally.xp.first().copied().unwrap_or(0);
+            let fighting = self.fight(state, npc, 1.0, tally);
+            state.time += fighting;
+            state.cleared.push(Cleared {
+                npc: npc.id,
+                spawn,
+                at: state.time,
+            });
+            tally.fought_seconds += fighting;
+            tally.fought_xp += tally.xp.first().copied().unwrap_or(0) - xp_before;
+            *tally.fought.entry(npc.id).or_default() += 1;
+        }
+    }
+
     fn respawn(&self, npc: NpcId) -> f32 {
         self.world
             .data
@@ -1571,12 +1690,14 @@ impl<'w> Simulator<'w> {
 
     /// NPCs that could advance an unfinished objective of a quest in the log. Not one waiting
     /// for its steps: Mokk the Savage isn't there before Witch Doctor Unbagwa has the fangs.
+    /// Nor one set aside ([`State::aside`]).
     fn wanted_npcs(&self, state: &State) -> BTreeSet<NpcId> {
         let mut wanted = BTreeSet::new();
         for (character, active) in state
             .members
             .iter()
             .flat_map(|character| character.log.iter().map(move |active| (character, active)))
+            .filter(|(_, active)| !state.aside.contains(&active.id))
         {
             let Some(quest) = self.world.data.quest(active.id) else {
                 continue;
@@ -1596,7 +1717,14 @@ impl<'w> Simulator<'w> {
                     Objective::Collect { item, .. } => {
                         if let Some(item) = self.world.data.item(*item) {
                             wanted.extend(item.sources.iter().filter_map(|source| match source {
-                                ItemSource::Drop { npc, .. } => Some(*npc),
+                                ItemSource::Drop { npc, chance }
+                                    if self.world.fair_drop(
+                                        item.id,
+                                        crate::world::expected_chance(&chance.value),
+                                    ) =>
+                                {
+                                    Some(*npc)
+                                }
                                 _ => None,
                             }));
                         }
@@ -1609,7 +1737,8 @@ impl<'w> Simulator<'w> {
     }
 
     /// Unfinished objectives, anyone's, that killing this NPC advances. Items a vendor sells
-    /// don't count: buying them is quicker than hoping for drops.
+    /// don't count: buying them is quicker than hoping for drops. Nor items it drops far
+    /// more seldom than another kind ([`World::fair_drop`]).
     fn advanced_by(&self, state: &State, npc: NpcId) -> Vec<(QuestId, usize)> {
         let drops = self.world.npc_drops(npc);
         let mut advanced = Vec::new();
@@ -1818,6 +1947,7 @@ impl<'w> Simulator<'w> {
             position: self.settings.start,
             cleared: Vec::new(),
             away: None,
+            aside: BTreeSet::new(),
             // Anyone without a route of their own starts fresh.
             members: members
                 .into_iter()
@@ -2361,6 +2491,13 @@ impl<'w> Simulator<'w> {
             for source in &item.sources {
                 let cost = match source {
                     ItemSource::Drop { npc, .. } if !within(*npc, limit) => f32::INFINITY,
+                    ItemSource::Drop { chance, .. }
+                        if !self
+                            .world
+                            .fair_drop(item.id, crate::world::expected_chance(&chance.value)) =>
+                    {
+                        f32::INFINITY
+                    }
                     ItemSource::Drop { npc, chance } => match camps_for(*npc, limit) {
                         Some(camps) => self.farm_estimate(state, &camps, amount),
                         None => {
@@ -3621,6 +3758,7 @@ impl<'w> Simulator<'w> {
     }
 
     /// Everyone hearths home: only to one shared place, once every hearthstone is ready.
+    /// When the last is ready within [`TimeModel::hearth_wait_seconds`], they wait for it.
     fn hearth(&self, state: &mut State, tally: &mut Tally) -> Result<(), StepError> {
         let bind = state.main().bind.ok_or(StepError::NoBindPoint)?;
         if state
@@ -3636,7 +3774,10 @@ impl<'w> Simulator<'w> {
             .map(|character| character.hearth_ready_at)
             .fold(f32::NEG_INFINITY, f32::max);
         if state.time < ready_at {
-            return Err(StepError::HearthOnCooldown(ready_at - state.time));
+            if ready_at - state.time > self.model.hearth_wait_seconds {
+                return Err(StepError::HearthOnCooldown(ready_at - state.time));
+            }
+            state.time = ready_at;
         }
         let network = self.network(state);
         let group_run = network.time(&state.position, &bind);
@@ -3742,7 +3883,7 @@ fn add_progress(character: &mut MemberState, id: QuestId, index: usize, amount: 
 }
 
 /// Distance from a point to the segment `from`–`to`, or `None` on another map.
-fn offset_from_segment(from: &Position, to: &Position, point: &Position) -> Option<f32> {
+pub(crate) fn offset_from_segment(from: &Position, to: &Position, point: &Position) -> Option<f32> {
     if point.map != from.map {
         return None;
     }

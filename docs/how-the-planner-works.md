@@ -18,7 +18,8 @@ gives a time and an XP gain, and compares the XP per second with what killing sa
 would give. A quest has to give at least 60% of that.
 
 Once a first route exists, a polishing pass tries moving steps to other places and keeps every
-move that gets you to the target level sooner. Long routes are planned ten levels at a time.
+move that gets you to the target level sooner, counting each trip back to a camp you already
+worked as 2 minutes longer. Long routes are planned ten levels at a time.
 The result is a good route built from sensible rules, not a proven best one.
 
 ```mermaid
@@ -79,6 +80,17 @@ It never rolls dice. Everything uncertain is replaced by its average (its **expe
   times as long; each spell rank you haven't trained, 5% more. Every class is the same for now,
   gear doesn't count, and two characters together kill about 1.7 times as fast.
 - **Camps:** the walk between mobs, and waits for respawns when a camp runs out.
+- **Fights on the way:** mobs that attack on sight within 15 yards of your path are fought,
+  whether a quest wants them or not, until you ride. Not mobs 3 or more levels below you,
+  nor 5 or more above (you couldn't fight through those), elites, or named mobs (their own step says to kill them). Each stays dead until it
+  respawns. The player, of Thunder Ridge: "You can jump down to Frizzle, but you have to
+  fight 10-15 lizards on the way out". The Human Warrior 1-10 fights about 90 mobs on the
+  way, about a fifth of its time and of its XP, and needs 26 quests to reach 10, not 31.
+  The Night Elf Hunter 1-60 fights about 2,200 (a tenth of its time and XP), and reaches
+  60 with 782 quests in under 118 hours, not 896 in 125¾.
+- **Drops:** a mob counts as dropping a quest item only if it drops it at least a tenth as
+  often as the best dropper. Boars that drop Fizzle's Claw once in 40,000 kills don't
+  count; Fizzle, 88 times in 100, does.
 - **XP:** Classic's tables. Quest XP is Forever's: full until you are 6 levels above the quest,
   half from 8 on. Rested XP doubles kill XP until it runs out.
 
@@ -485,6 +497,17 @@ sooner** (by at least a second).
   (20 hours), with 8% fewer trips back into a zone. Five plans are faster; the Tauren
   Hunter is ahead until 59, then 1% slower in all, as the quests left for its last level are
   slow ones ([rebuilding visits](planner.md#rebuilding-visits)).
+- **Going back to a camp counts 2 minutes more** (`revisit_seconds`). Comparing two routes,
+  each time one comes back to work at a camp it worked at and left (more than 300 yards
+  away) counts 2 minutes more. A route doing a camp's quests in one visit is kept even when
+  the simulator finds it up to 2 minutes slower for each trip back it saves; the guide's
+  times stay as the simulator has them. The player, of a group's guide: "I was asked to
+  kill Halicore and Frizzle, going in and out of this place kills a lot of lizards. A
+  couple of steps later I get the quest to kill lizards again for thunder organs. This is
+  higly inefficient". The lizards fought on the way out weren't counted then; with them,
+  one visit is the faster route on its own. Counting the fights did most of the work
+  elsewhere too: the Night Elf Hunter 1-60 came back to a camp 122 times without them,
+  114 with them, and 95 with the 2 minutes as well (39 minutes slower in all).
 - **Then hand in and pick up when passing**: each hand-in and accept moves to the first earlier
   time the route stood within 60 yards of the NPC and could do it. The one move kept even when
   it costs a little, up to 10 s, because the player asked: "If I will be doing the quest in the
@@ -499,16 +522,19 @@ A move is refused when:
 - training or flight paths end up past the target (they give no XP, so time alone would push
   them there).
 
-The pass **only reorders**: it never adds, drops or swaps a quest. It saves 10 to 18% of the
+The pass **only reorders**: it never adds, drops or swaps a quest. It saves 5 to 12% of the
 first route's time on the short plans, and the web page always runs it:
 
 | Plan | Saved |
 |---|---|
-| Human Warrior 1-10 | 17 min 44 s (10%) |
-| Night Elf Priest 1-10 | 24 min 56 s (14%) |
-| Tauren Hunter 1-10 | 25 min 49 s (13%) |
-| Orc Rogue 1-6 | 9 min 45 s (18%) |
-| Tauren Druid 1-6 | 9 min 58 s (17%) |
+| Human Warrior 1-10 | 7 min 40 s (5%) |
+| Night Elf Priest 1-10 | 13 min 29 s (9%) |
+| Tauren Hunter 1-10 | 11 min 28 s (7%) |
+| Orc Rogue 1-6 | 5 min 40 s (11%) |
+| Tauren Druid 1-6 | 6 min 39 s (12%) |
+
+(Less than before 2026-12-11, when it saved 10 to 18%: with fights on the way counted, the
+first route reaches the level with fewer quests, so there is less to reorder.)
 
 ## Long routes in 10-level pieces
 
@@ -536,7 +562,10 @@ built.
 ## Dungeons and groups, briefly
 
 **Dungeons** ([planner.md](planner.md#dungeons)). The Dungeons goal is a guide for the dungeons
-you tick, from where you are: their chains, quests, runs and hand-ins, nothing else. With several, you
+you tick, from where you are: their chains, quests, runs and hand-ins, nothing else. Other
+quests already in your log are left alone: nothing is killed on the way for them. A chain can
+look unrelated: Leaders of the Fang needs Altered Beings and the trip to Thunder Bluff before
+it. With several, you
 gather everything for all of them first, then run them one after another, lowest first, then
 hand it all in: one trip out and one back (a dungeon whose quests start in another's run
 goes after that one). Along the way, a dungeon's quests are
@@ -622,6 +651,8 @@ navigation graphs, so it was left out.
 | A quest you'd do is never taken | From where the route stood it never beat the threshold (most often deliveries and far-off quests), or it is above your level, or 10 or more below | "Highest quest level" for quests above you; a lower `min_efficiency` in a plan file |
 | A quest done later than you'd expect | It failed from across the zone and passed once the route came close ([where you stand](#the-yardstick-xp-per-second-against-grinding)) | Nothing: that is meant |
 | No quests above your level | The window is at your level until nothing else is left | "Highest quest level" |
+| The guide leaves a camp and comes back for another quest there | Polishing counts each trip back 2 minutes more, so one stays only when the simulator finds a single visit more than that slower, or the second quest can't be taken yet | Report it with the steps |
+| Fewer quests than an older guide to the same level | Mobs fought on the way count for XP: within 15 yards of your path, until you ride | Nothing, unless you fight far fewer in game: report that |
 | The route leaves a zone and comes back | Polishing orders steps for time alone and can undo zone finishing; work more than a level above waits; a trip back stays when doing its quests on another visit isn't faster, or would leave a step short of the level it needs | Expected, unless it is a long trip back for little: report that |
 | It crosses to another continent | Moving on looks at your level everywhere before a level up next door ([Teldrassil](#why-the-human-warrior-sails-to-teldrassil)) | Skip the quest that takes it there and plan again; report it |
 | A long trip for one quest | The plan's own quests are seen through; class quests always count | Skip it and plan again |
@@ -629,7 +660,9 @@ navigation graphs, so it was left out.
 | "The plan stops at level N" | No quest left and no camp to grind at: quests are probably missing from the data | Send a report |
 | A quest that needs reputation you don't have | The data doesn't say it needs it | Skip it and plan again; send a report |
 | Hundreds of kills for a few quest items | The drop chance in the data is too low. Wowhead's counts every kill, also by players not on the quest: the warlocks' Vile Familiar Head was 4.8%, now set to 50% by hand | Send a report with how many kills it took |
+| The Dungeons goal: a quest that isn't the dungeon's | It is on a dungeon quest's chain: Altered Beings, Hamuul Runetotem and Nara Wildmane come before Leaders of the Fang | Nothing: that is meant |
 | The Dungeons goal: a run comes before another dungeon's quests are taken | Those quests start in that run, or their chain goes through it, so they wait for it; the other runs keep their order, lowest first | Nothing: that is meant |
+| A step for a flight path you have | The addon hadn't seen it: a flight master's map shows only its own continent's, and older addons missed one taught without its map opening | Open a flight master's map on that continent, then copy your character again |
 | Moonglade or Winterspring never visited, or late | The tunnels open only once everyone is Unfriendly with Timbermaw Hold, from the two Felwood quests ([Timbermaw](#travel-how-a-trip-is-timed)) | Paste your character from an up-to-date addon, which reads your standing; report it if the guide still expects another |
 
 The guide doesn't say which rule picked a step. To test a hunch, skip a quest or change a
@@ -672,6 +705,7 @@ The rest only in plan files:
 | `segment_levels` | 10 | Levels per segment (0: all at once) |
 | `improve_passes`, `improve_window` | 3, 12 | Polishing passes (0: off), how far a short move goes |
 | `rebuild_passes` | 1 | Passes rebuilding visits after polishing (0: off) |
+| `revisit_seconds` | 120 s | What each trip back to a camp the route left counts when polishing (0: off) |
 | `collect_factor` | 1.0 | Below 1, quests with items still to collect count less |
 | `max_steps` | 20,000 | Safety limit on route length |
 
