@@ -387,6 +387,7 @@ fn assemble(
         shape_start,
         shape_points,
         links,
+        blocking: Vec::new(),
         cache: NavCache::default(),
     }
 }
@@ -878,7 +879,10 @@ pub fn rebuild_area<F: FnMut(TileId) -> Option<TileGrid>>(
             cell_at(node.x, node.y).is_some_and(|(gx, gy)| rebuilt.contains(&cluster_of(gx, gy)))
         })
         .count();
+    // The spawns with no way round stay as `terrain docks` found them.
+    let blocking = std::mem::take(&mut graph.blocking);
     *graph = assemble(graph.map, kept, edges, clusters, links);
+    graph.blocking = blocking;
     graph.fill_open();
     let moved = respot(grids, graph, &cells, rules, threads, Some(&rebuilt));
     tracing::info!("{moved} spots moved onto the walkable network");

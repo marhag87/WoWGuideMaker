@@ -24,7 +24,12 @@ new and changed zones.
 
 ## QuestieDB (Forever)
 
-The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the TOC file**
+We read it from Questie's release bundle, the zip a release at
+<https://github.com/Questie/Questie/releases> carries (Questie, QuestieDB and QuestieTrace),
+unpacked in the ignored `cache/questie/` (since 2026-12-16: the player doesn't run Questie,
+only QuestieDB, and the import needs Questie's blacklist; release `bundle/v12.21.0+v1.1.15`,
+whose QuestieDB matches the installed one file for file). An installed addon folder,
+`Interface/AddOns/QuestieDB`, works too (`--questie`). Its data is **baked into the TOC file**
 (`QuestieDB_Forever.toc`, about 19 MB) as `## X-<key>: <value>` metadata lines, read by
 `questie::toc`:
 
@@ -135,14 +140,26 @@ The addon folder is `Interface/AddOns/QuestieDB`. Its data is **baked into the T
   phases Forever hasn't reached: a branch `elseif Questie.IsForever then` calls
   `ContentPhases.BlacklistForeverQuestsByPhase` with Forever's active phase, which hides every
   quest listed for a later phase. Both come from Questie's phase files next to the list,
-  `Database/Corrections/ContentPhases/ContentPhases.lua` (`activePhases.Forever`, 1 in
-  December 2026) and `Forever.lua` (`questsToBlacklistByPhase`: Molten Core's in phase 2,
-  then Blackwing Lair, Zul'Gurub, Ahn'Qiraj, Naxxramas and the Scourge Invasion), read the
-  same way; a branch doing anything else, or without those files (older Questie versions),
-  is named in the report and its quests kept. 472 quests of later phases, nearly all at
-  level 60: the leveling ones are Duke Hydraxis's Poisoned Water and Stormers and Rumblers in
-  Azshara (55-57). 753 quests in QuestieDB 1.1.12, counting repeatable ones. Without the
-  file the import warns, and keeps them all.
+  `Database/Corrections/ContentPhases/ContentPhases.lua` (`activePhases.Forever`) and
+  `Forever.lua` (`questsToBlacklistByPhase`), read the same way; a branch doing anything
+  else, or without those files (older Questie versions), is named in the report and its
+  quests kept. Without a Questie folder that has `Forever.lua`, the import stops (since
+  2026-12-16, when the addon was no longer installed and an import took in about 460 quests
+  more: 5170 against 4710, nearly all at level 60, which left the short plans as they were;
+  the other game versions' copies are older and have no Forever phases);
+  `--without-questie-addon` goes on without it. The release bundle in `cache/questie/` has
+  it. Since the Questie of 2026-12-12, Forever is in phase 2, Forever's first
+  content phase (The Barrow Deeps, Hyjal Summit, Onyxia's Lair; phase 1 was launch), and
+  phase 3, "Phase unknown", holds Molten Core's quests, then Blackwing Lair's, Zul'Gurub's,
+  Ahn'Qiraj's and Naxxramas's (1 until then, Molten Core's in phase 2). 483 quests of later
+  phases in Questie 12.21.0 (451 in that of 2026-12-12), nearly all at level 60: the leveling ones are Duke Hydraxis's Poisoned Water and
+  Stormers and Rumblers in Azshara (55-57). Then a branch `if (not
+  ContentPhases.IsInvasionActiveForCurrentFlavor()) then` hides the Scourge Invasion's
+  quests, the two lists it loops over (`QuestieQuestBlacklist.InvasionQuests` and
+  `WotlkInvasionQuests`), while the event is off for the client: `IsInvasionActive.Forever`
+  in `ContentPhases.lua`, `false` in December 2026. Its 40 quests are left out as event
+  quests anyway. 793 quests in QuestieDB 1.1.15 (761 in 1.1.13), counting repeatable ones.
+  Without the files the import stops, as above.
   Quests Forever has but that can't be done as QuestieDB describes them are kept out by hand
   the same way, from `data/forever/hidden_quests.ron` (`--hidden-quests`), each with why:
   Friend of the Library and the two Greater Friend of the Library quests (the level-58 one
@@ -342,7 +359,7 @@ replace the dump's partial flight network.
 | File | Gives |
 |---|---|
 | `Data/Forever/FlightData.lua` | Every flight node and every direct path, with its length along the actual flight curve (`Source::OpenMap`) |
-| `Data/Forever/Places.lua` | Boats, zeppelins and airships, dock to dock (a `faction` field OpenMap leaves unset: factions come from `data/forever/transport_factions.ron`, see below). Docks have no height: where a zeppelin or airship is boarded comes from the client's geometry (`wgm terrain docks`, see pathfinding.md). Also dungeon entrances with their wings and level ranges (see [Dungeons](#dungeons)) |
+| `Data/Forever/Places.lua` | Boats, zeppelins and airships, dock to dock (a `faction` field OpenMap leaves unset: factions come from `data/forever/transport_factions.ron`, see below), and each ride's way as drawn on the maps (`sailings`), in pieces where the ship goes out of sight: a ride drawn in more than one is through a loading screen (`Transport::loading_screen`), every one between maps and Grom'gol's zeppelin to Undercity, whose ends are both on the Eastern Kingdoms. Docks have no height: where a zeppelin or airship is boarded comes from the client's geometry (`wgm terrain docks`, see pathfinding.md). Also dungeon entrances with their wings and level ranges (see [Dungeons](#dungeons)) |
 | `SavedVariables/OpenMap.lua` (`--openmap-saved`) | Flight times OpenMap measured for direct legs you flew, keyed by node names |
 
 - **Cross-check:** the dump's recorded hops must all appear in OpenMap's network. The report
@@ -479,7 +496,8 @@ trainer) **(verify in game)**.
 ## In-world portals
 
 `data/forever/portals.ron` (ours, committed) lists portals in the world anyone can step into:
-Rut'theran Village's up to Darnassus, and Darnassus' back down; and NPCs who teleport (below).
+Rut'theran Village's up to Darnassus, and Darnassus' back down; Dalaran's to Stormwind; and NPCs
+who teleport (below).
 The client's map data doesn't have them (where a portal leads is the server's), and neither does
 OpenMap, so without them the only way from Rut'theran's flight master up the tree was a straight
 line over the trunk (9 straight runs in the Night Elf Hunter 1-60). `wgm import` reads it
@@ -511,6 +529,12 @@ portals name even when no quest needs them (Nyrill), for guides to name. Guides 
 Sanath Lim-yo to be teleported to the top of Archmage Xylem's tower"; RestedXP points at the
 NPC, then completes the step on arriving (a `.goto` of the arrival with a radius, as its own
 guides write a teleport ahead), with `.target` for the NPC.
+
+The Skyborne Portal to Stormwind (QuestieDB object 631299) is in Dalaran, beside the dock of
+the Alliance's airship from Zephras Isle, and clicking it puts you in Stormwind's wizard tower.
+The player gave the spots on 2026-12-12: Dalaran 12.0, 56.2, which is the Alterac Mountains
+map's (1 yard from QuestieDB's object), to Stormwind City 49.8, 86.7. Despite its name, any
+Alliance race may use it (the player), so it is the Alliance's. No way back is known.
 
 ## Professions
 
@@ -550,8 +574,8 @@ has the same XP there, so the pages and QuestieDB agree where both have it.
 ## Loot chances set by hand
 
 `data/forever/drop_rates.ron` (ours, committed) replaces an item's imported loot chance from
-one NPC where it is known to be wrong, each with why. `Manual` is a guess, `Log` a count in
-game with the kills it was counted over (`samples`). `wgm import` (`--drop-rates` for another
+one NPC where it is known to be wrong, each with why. `Manual` is a guess or the player's
+word, `Log` a count in game with the kills it was counted over (`samples`). `wgm import` (`--drop-rates` for another
 file) applies each over the imported chance; the import report lists any naming no drop of
 that item from that NPC.
 
@@ -560,8 +584,10 @@ everyone kills the NPC, that rate is diluted. The Vile Familiar Head drops only 
 on their Vile Familiars (1485), but every Orc and Troll in the Valley of Trials kills the
 familiars for the other Vile Familiars (792). At Wowhead's 4.8%, five Orc Warlocks were
 planned 619 kills and 1 h 25 min for six heads each, and levels 3 to 6 went on it
-(2026-12-08). It is set to 50%, the player's guess until counted in game (60 kills and
-10 minutes for the five).
+(2026-12-08). It was set to 50%, the player's guess until checked in game, then to 100% on
+the player's word (2026-12-12: "Set 100%", "Only one warlock can loot one head per kill"):
+a head every kill, to one warlock who still needs one, as other quest drops in a group. The
+same five's kill XP in RestedXP's level tracker agrees: about 31 familiars for their 30 heads.
 
 ## World drops set by hand
 
@@ -580,6 +606,24 @@ and a Scarlet Monastery Graveyard run told the player to use one (2026-12-09). T
 should not be used in any guide since there it can't be grinded". It is the only one listed:
 other quest starters QuestieDB lists on many mobs (the OOX distress beacons, An Old History
 Book) are left as they are until someone knows them to be the same.
+
+## Trainers that stop at a level
+
+`data/forever/trainers.ron` (ours, committed) lists the class trainers that teach spells only
+up to a level: those of the starting areas (Northshire, Coldridge Valley, Shadowglen, the
+Valley of Trials, Red Cloud Mesa, Deathknell and Thendal Village on Zephras Isle), which stop at
+6. A character learns its later ranks from a trainer in a town or a capital. QuestieDB knows a
+trainer only by its subtitle, not what it teaches. The list is from Warcraft Tavern's guide to
+Forever's class trainers (<https://www.warcrafttavern.com/forever/guides/class-trainers/>,
+read 2026-12-16), whose tables mark these 42 with an asterisk, "will only teach abilities up to
+level 6". The player saw it at Jen'shan, where a guide sent a level 16 hunter from the Barrens:
+"The intro class trainers can't train high level skills". Deathknell's rogue trainer, David
+Trias, isn't marked there, so he isn't listed **(verify in game)**.
+
+`wgm import` (`--trainers` for another file) sets each one's `Npc::trains_up_to` (`Manual`);
+an entry whose NPC isn't a class trainer of that name is reported unused. Training there
+teaches the spells up to that level, and the planner goes there only for those (see
+[planner.md](planner.md#class-training)).
 
 ## Wowhead
 
@@ -761,7 +805,7 @@ Zephras has a single zone and nothing to stitch.
 #### Composed by program (`wgm compose-maps`)
 
 Our own continent maps, with none of OpenMap's assets: `wgm compose-maps --dataset
-out/dataset.ron --client <install> --questie <QuestieDB dir>` composes the `zones/` art over
+out/dataset.ron --client <install>` (QuestieDB from `cache/questie/`) composes the `zones/` art over
 the client's terrain into one image per continent, with the `.ron` that places it
 (`out/composed/kalimdor.png` and `eastern-kingdoms.png`), for `wgm web-data --continent`.
 About 15 seconds for both. At 0.3 pixels a yard (`--scale`) with 1200 yards of sea round the

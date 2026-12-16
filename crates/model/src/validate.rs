@@ -533,6 +533,7 @@ mod tests {
             spawns: vec![Position::new(MapId(0), 0.0, 0.0); spawns],
             respawn: None,
             services: Vec::new(),
+            trains_up_to: None,
         }
     }
 

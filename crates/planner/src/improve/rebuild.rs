@@ -1021,6 +1021,7 @@ mod tests {
             areas,
             places,
             revisits,
+            zone_returns: 0,
         };
         let places = vec![11, 12, 13];
         let quests = vec![(grain, places.clone())];
@@ -1108,6 +1109,7 @@ mod tests {
             areas,
             places,
             revisits,
+            zone_returns: 0,
         };
         let places = vec![2, 3];
         let quests = vec![(escort, places.clone())];

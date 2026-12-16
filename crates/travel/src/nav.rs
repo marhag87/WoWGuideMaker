@@ -1039,6 +1039,7 @@ pub(crate) mod tests {
             shape_start: Vec::new(),
             shape_points: Vec::new(),
             links: Vec::new(),
+            blocking: Vec::new(),
             cache: Default::default(),
         }
     }

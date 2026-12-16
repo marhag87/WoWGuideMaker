@@ -37,6 +37,11 @@ pub struct Npc {
     /// (trainers, innkeepers) are only filtered when it is known.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub friendly_to: Vec<Faction>,
+    /// For a class trainer that stops short, the highest level whose spells it teaches: the
+    /// starting areas' trainers teach up to level 6 (Jen'shan in the Valley of Trials), and
+    /// later ranks are learned elsewhere. `None`: it teaches every level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trains_up_to: Option<Sourced<u8>>,
 }
 
 impl Npc {
@@ -44,6 +49,25 @@ impl Npc {
     pub fn serves(&self, faction: Faction) -> bool {
         self.friendly_to.is_empty() || self.friendly_to.contains(&faction)
     }
+
+    /// The highest level whose class spells this NPC teaches: [`Npc::trains_up_to`], or
+    /// every level.
+    pub fn teaches_up_to(&self) -> u8 {
+        self.trains_up_to.map_or(u8::MAX, |level| level.value)
+    }
+}
+
+/// A class trainer that teaches spells only up to a level, marked by hand
+/// (`data/forever/trainers.ron`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrainerLimit {
+    pub npc: NpcId,
+    /// The trainer's name, checked against the dataset's on import.
+    pub name: String,
+    /// The highest level whose spells it teaches.
+    pub level: u8,
+    /// Why, for the next person to read the list.
+    pub why: String,
 }
 
 #[derive(

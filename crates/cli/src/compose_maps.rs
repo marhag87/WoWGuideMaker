@@ -153,9 +153,9 @@ pub struct ComposeMapsArgs {
     /// The product in that install.
     #[arg(long, default_value = "wowf")]
     product: String,
-    /// The QuestieDB addon folder: its `areaIdToUiMapId` and `subZoneToParentZone` give each
-    /// terrain area's zone map.
-    #[arg(long)]
+    /// The QuestieDB folder (by default Questie's release bundle in `cache/questie`): its
+    /// `areaIdToUiMapId` and `subZoneToParentZone` give each terrain area's zone map.
+    #[arg(long, default_value = "cache/questie/QuestieDB")]
     questie: PathBuf,
     /// Folder for `<continent>.png` and `<continent>.ron` (where it lies), for `wgm web-data
     /// --continent`. Keep it out of git: the art is Blizzard's.

@@ -55,7 +55,9 @@ use model::ZoneHints;
 use crate::dump::ClientDump;
 use crate::dump::DumpTaxiNode;
 use crate::openmap::OpenMapData;
+use crate::openmap::OpenMapSailing;
 use crate::openmap::OpenMapSpot;
+use crate::openmap::OpenMapTransport;
 use crate::questie::QuestieDb;
 use crate::questie::counts;
 use crate::questie::records::ICON_EVENT;
@@ -192,6 +194,9 @@ pub struct ImportReport {
     pub blacklist_not_understood: Vec<String>,
     /// Forever's content phase, and how many quests of later phases the blacklist hides.
     pub blacklist_later_phases: Option<(i64, usize)>,
+    /// Whether the Scourge Invasion is on for Forever, and how many of its quests the
+    /// blacklist hides while it is off.
+    pub blacklist_invasion: Option<(bool, usize)>,
     /// Ids of imported quests with no XP data.
     pub quests_without_xp: Vec<u32>,
     pub levels_raised_to_min: usize,
@@ -258,6 +263,10 @@ pub struct ImportReport {
     /// naming no item in the dataset.
     pub world_drops_applied: usize,
     pub world_drops_unused: Vec<String>,
+    /// Trainers' limits set by hand (`data/forever/trainers.ron`) applied, and entries naming
+    /// no class trainer of that name in the dataset.
+    pub trainer_limits_applied: usize,
+    pub trainer_limits_unused: Vec<String>,
     /// Questie zones whose spawns couldn't be placed, with spawn counts.
     pub unplaced_zones: BTreeMap<u16, usize>,
     /// Droppers without a rate, given the item's lowest known rate.
@@ -357,6 +366,17 @@ impl fmt::Display for ImportReport {
                 "Questie's content phases: Forever in phase {phase}, {quests} quests of later \
                  phases hidden (Molten Core's and on)"
             )?;
+        }
+        match self.blacklist_invasion {
+            Some((false, quests)) => writeln!(
+                f,
+                "Questie's Scourge Invasion: off on Forever, {quests} of its quests hidden"
+            )?,
+            Some((true, _)) => writeln!(
+                f,
+                "Questie's Scourge Invasion: running on Forever, its quests kept"
+            )?,
+            None => {}
         }
         if !self.blacklist_not_understood.is_empty() {
             writeln!(
@@ -497,6 +517,17 @@ impl fmt::Display for ImportReport {
                 String::new()
             } else {
                 format!(" ({})", self.world_drops_unused.join(", "))
+            }
+        )?;
+        writeln!(
+            f,
+            "trainers' limits set by hand: {} applied, {} unused{}",
+            self.trainer_limits_applied,
+            self.trainer_limits_unused.len(),
+            if self.trainer_limits_unused.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", self.trainer_limits_unused.join(", "))
             }
         )?;
         if !self.escorts.is_empty() {
@@ -2024,6 +2055,7 @@ impl<'a> Converter<'a> {
             respawn: None,
             services,
             friendly_to: friendly_factions(npc.friendly_to.as_deref()),
+            trains_up_to: None,
         }
     }
 
@@ -2144,6 +2176,7 @@ impl<'a> Converter<'a> {
                     .and_then(faction)
                     .map(|_| model::Source::OpenMap),
                 npc: None,
+                loading_screen: loading_screen(transport, &openmap.sailings),
             });
         }
         self.report.transports = dataset.transports.len();
@@ -2640,6 +2673,31 @@ where
         n if n == all.len() => Some(Vec::new()),
         _ => Some(matching),
     }
+}
+
+/// Whether OpenMap draws this ride in pieces, the ship out of sight between them: a loading
+/// screen on the way. Its drawing is the one for the same route that starts at one of the
+/// ride's ends and stops at the other (a few yards off: OpenMap rounds them). Grom'gol's
+/// zeppelin to Undercity has one, though both its ends are on the Eastern Kingdoms (the player
+/// was sent by Orgrimmar: "Instead I should take the zep from grom'gol directly to uc").
+fn loading_screen(transport: &OpenMapTransport, sailings: &[OpenMapSailing]) -> bool {
+    const NEAR: f64 = 10.0;
+    let near = |(map, x, y): (u16, f64, f64), (on, point): (u16, (f64, f64))| {
+        map == on && ((x - point.0).powi(2) + (y - point.1).powi(2)).sqrt() <= NEAR
+    };
+    sailings
+        .iter()
+        .filter(|sailing| sailing.route == transport.route)
+        .find_map(|sailing| {
+            let (first_map, first) = sailing.pieces.first()?;
+            let (last_map, last) = sailing.pieces.last()?;
+            let start = (*first_map, *first.first()?);
+            let end = (*last_map, *last.last()?);
+            let ends = (near(transport.from, start) && near(transport.to, end))
+                || (near(transport.from, end) && near(transport.to, start));
+            ends.then_some(sailing.pieces.len() > 1)
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -3699,6 +3757,15 @@ mod tests {
                 to: (1, 3.0, 4.0),
                 faction: Some(2),
             }],
+            // Drawn in two pieces, a loading screen between.
+            sailings: vec![OpenMapSailing {
+                kind: "zeppelin".to_owned(),
+                route: "Grom'gol - Orgrimmar".to_owned(),
+                pieces: vec![
+                    (0, vec![(1.0, 2.0), (50.0, 60.0)]),
+                    (1, vec![(-40.0, -30.0), (3.0, 4.0)]),
+                ],
+            }],
             flight_times: BTreeMap::from([(("Thorium".to_owned(), "Kargath".to_owned()), 70.0)]),
         };
         let (dataset, report) = convert(&Inputs {
@@ -3741,6 +3808,39 @@ mod tests {
         assert_eq!(dataset.transports[0].kind, TransportKind::Zeppelin);
         assert_eq!(dataset.transports[0].faction, Some(Faction::Horde));
         assert_eq!(dataset.transports[0].to, Position::new(MapId(1), 3.0, 4.0));
+        assert!(dataset.transports[0].loading_screen);
+    }
+
+    #[test]
+    fn a_ride_drawn_in_pieces_has_a_loading_screen() {
+        let ride = |from, to| OpenMapTransport {
+            kind: "zeppelin".to_owned(),
+            route: "Orgrimmar Zepplins".to_owned(),
+            from,
+            to,
+            faction: Some(2),
+        };
+        // Grom'gol to Undercity, both on the Eastern Kingdoms: out of sight between.
+        let undercity = vec![OpenMapSailing {
+            kind: "zeppelin".to_owned(),
+            route: "Orgrimmar Zepplins".to_owned(),
+            pieces: vec![
+                (0, vec![(-12407.0, 212.0), (-11373.0, -402.0)]),
+                (0, vec![(2299.0, -1002.0), (2063.0, 235.0)]),
+            ],
+        }];
+        let there = ride((0, -12406.9, 211.8), (0, 2062.6, 235.3));
+        let back = ride((0, 2062.6, 235.3), (0, -12406.9, 211.8));
+        assert!(loading_screen(&there, &undercity));
+        assert!(loading_screen(&back, &undercity));
+        // Another of the route's rides, or one in sight all the way, has none.
+        let elsewhere = ride((1, 1318.1, -4658.0), (0, 2062.4, 293.0));
+        assert!(!loading_screen(&elsewhere, &undercity));
+        let in_sight = vec![OpenMapSailing {
+            pieces: vec![(0, vec![(-12407.0, 212.0), (2063.0, 235.0)])],
+            ..undercity[0].clone()
+        }];
+        assert!(!loading_screen(&there, &in_sight));
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Checks against a real QuestieDB (Forever) build. Ignored by default; run them with
-//! `QUESTIEDB_TOC` pointing at `QuestieDB_Forever.toc`:
+//! `QUESTIEDB_TOC` pointing at `QuestieDB_Forever.toc`, a full path (tests run from this crate's
+//! folder):
 //!
 //! ```text
-//! QUESTIEDB_TOC=".../Interface/AddOns/QuestieDB/QuestieDB_Forever.toc" cargo test -p importer -- --ignored
+//! QUESTIEDB_TOC="$PWD/cache/questie/QuestieDB/QuestieDB_Forever.toc" cargo test -p importer -- --ignored
 //! ```
 
 use std::fs::read_to_string;

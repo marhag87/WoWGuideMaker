@@ -30,15 +30,21 @@ const CONTINENTS: [(u16, &str); 3] = [(0, "Azeroth"), (1, "Kalimdor"), (2991, "Z
 
 #[derive(Debug, Args)]
 pub struct ImportArgs {
-    /// The QuestieDB addon folder (`Interface/AddOns/QuestieDB`).
-    #[arg(long)]
+    /// The QuestieDB folder: Questie's release bundle, unpacked in the ignored `cache/questie`
+    /// (see docs/data-sources.md), or an installed addon's `Interface/AddOns/QuestieDB`.
+    #[arg(long, default_value = "cache/questie/QuestieDB")]
     questie: PathBuf,
-    /// The Questie addon folder (`Interface/AddOns/Questie`), for its quest blacklist: quests
-    /// QuestieDB has that aren't in Forever (Season of Discovery's, and those of content phases
-    /// not out yet, from its `ContentPhases` files). By default the `Questie`
-    /// folder next to QuestieDB's, if there is one.
+    /// The Questie folder, for its quest blacklist: quests QuestieDB has that aren't in Forever
+    /// (Season of Discovery's, and those of content phases not out yet, from its
+    /// `ContentPhases` files). By default the `Questie` folder next to QuestieDB's (the same
+    /// release bundle's). Without one that has Forever's phases, the import stops (unless
+    /// `--without-questie-addon`).
     #[arg(long)]
     questie_addon: Option<PathBuf>,
+    /// Import without Questie's blacklist and Forever's content phases, keeping quests that
+    /// aren't in Forever (about 460 more on 2026-12-16): only for looking at QuestieDB itself.
+    #[arg(long)]
+    without_questie_addon: bool,
     /// The dump addon's SavedVariables file
     /// (`WTF/Account/<account>/SavedVariables/WoWGuideMakerDump.lua`).
     #[arg(long)]
@@ -92,6 +98,9 @@ pub struct ImportArgs {
     /// Items any mob in a level range drops at a very low chance, never farmed.
     #[arg(long, default_value = "data/forever/world_drops.ron")]
     world_drops: PathBuf,
+    /// Class trainers that teach only up to a level (the starting areas').
+    #[arg(long, default_value = "data/forever/trainers.ron")]
+    trainers: PathBuf,
     /// The Battle.net install (the folder with `.build.info` and `Data/`, e.g.
     /// `D:\Games\World of Warcraft`): the continents' terrain names each spot's area, the
     /// game's own zone borders. Without it, zones come from QuestieDB's spawns and the zone
@@ -113,13 +122,29 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         }),
         None => None,
     };
-    let questie_addon = args.questie_addon.clone().or_else(|| {
-        let beside = args.questie.parent()?.join("Questie");
-        beside
-            .join(files::QUESTIE_BLACKLIST)
-            .is_file()
-            .then_some(beside)
-    });
+    let questie_addon = if args.without_questie_addon {
+        None
+    } else {
+        let folder = match (&args.questie_addon, args.questie.parent()) {
+            (Some(folder), _) => folder.clone(),
+            (None, Some(parent)) => parent.join("Questie"),
+            (None, None) => PathBuf::from("Questie"),
+        };
+        // Older Questie versions, and the other game versions' copies, have no phases for
+        // Forever: their blacklist alone lets in quests of phases not out yet.
+        if !folder.join(files::QUESTIE_BLACKLIST).is_file()
+            || !folder.join(files::QUESTIE_FOREVER_PHASES).is_file()
+        {
+            return Err(format!(
+                "no Questie addon with Forever's content phases at {}: its quest blacklist keeps \
+                 out quests that aren't in Forever. Name one with --questie-addon, or import \
+                 without it with --without-questie-addon",
+                folder.display()
+            )
+            .into());
+        }
+        Some(folder)
+    };
     let quest_blacklist = match &questie_addon {
         Some(folder) => {
             let path = folder.join(files::QUESTIE_BLACKLIST);
@@ -168,6 +193,7 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         quest_xp: ron::from_str(&read_file(&args.quest_xp)?)?,
         drop_rates: ron::from_str(&read_file(&args.drop_rates)?)?,
         world_drops: ron::from_str(&read_file(&args.world_drops)?)?,
+        trainers: ron::from_str(&read_file(&args.trainers)?)?,
         terrain: match &args.client {
             Some(client) => terrain_areas(client, &args.product)?,
             None => Vec::new(),

@@ -6,8 +6,9 @@ use crate::Race;
 
 /// The races the web app offers, with their starting position. Human and Tauren are checked
 /// against the game data; the others are the Classic starting points **(verify)**. Forever's
-/// Skyborne races are left out until their start is known.
-pub const STARTS: [(Race, &str, Position); 8] = [
+/// Skyborne, of either faction, start on Zephras Isle at 42.8, 23.1 (the player, 2026-12-12),
+/// beside Ailee Farheart, who gives the first quest.
+pub const STARTS: [(Race, &str, Position); 10] = [
     (
         Race::Human,
         "Northshire",
@@ -47,6 +48,16 @@ pub const STARTS: [(Race, &str, Position); 8] = [
         Race::Undead,
         "Deathknell",
         Position::new(MapId(0), 1676.71, 1677.45),
+    ),
+    (
+        Race::SkyborneAlliance,
+        "Zephras Isle",
+        Position::new(MapId(2991), 4099.63, 1850.5),
+    ),
+    (
+        Race::SkyborneHorde,
+        "Zephras Isle",
+        Position::new(MapId(2991), 4099.63, 1850.5),
     ),
 ];
 

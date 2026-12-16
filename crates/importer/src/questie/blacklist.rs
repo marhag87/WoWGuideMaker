@@ -11,7 +11,8 @@
 //!
 //! On Forever, Questie also hides the quests of content phases not out yet
 //! (`ContentPhases.BlacklistForeverQuestsByPhase`): Molten Core's, Zul'Gurub's, Ahn'Qiraj's
-//! and on, read from its phase files ([`Phases`]).
+//! and on, read from its phase files ([`Phases`]). And while the Scourge Invasion is off
+//! there (`ContentPhases.IsInvasionActive`), the event's quests ([`Invasion`]).
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -43,11 +44,17 @@ const LOAD: &str = "QuestieQuestBlacklist:Load";
 const FOREVER_BY_PHASE: &str = "ContentPhases.BlacklistForeverQuestsByPhase";
 const FOREVER_PHASE: &str = "ContentPhases.activePhases.Forever";
 
+/// The check whether the Scourge Invasion is on for the client being played, and where
+/// `ContentPhases.lua` switches it on or off for each.
+const INVASION_CHECK: &str = "ContentPhases.IsInvasionActiveForCurrentFlavor";
+const INVASION_SWITCHES: &str = "ContentPhases.IsInvasionActive";
+
 /// Questie's content phase files (`Database/Corrections/ContentPhases/`), for the quests
 /// Forever doesn't have yet.
 #[derive(Debug, Clone, Copy)]
 pub struct Phases<'a> {
-    /// `ContentPhases.lua`: each game's active phase (`ContentPhases.activePhases`).
+    /// `ContentPhases.lua`: each game's active phase (`ContentPhases.activePhases`), and
+    /// whether the Scourge Invasion is on (`ContentPhases.IsInvasionActive`).
     pub active: &'a str,
     /// `Forever.lua`: Forever's quests by the phase they come out in
     /// (`questsToBlacklistByPhase`).
@@ -73,6 +80,18 @@ pub struct Blacklist {
     /// Forever's active content phase and the quests hidden as their phase isn't out yet
     /// (also in `hidden`), when the list hides those.
     pub later_phases: Option<(i64, BTreeSet<u32>)>,
+    /// The Scourge Invasion on Forever, when the list follows it.
+    pub invasion: Option<Invasion>,
+}
+
+/// The Scourge Invasion on Forever: `ContentPhases.IsInvasionActive.Forever` in Questie's
+/// `ContentPhases.lua`. While it is off, the blacklist hides the event's quests, the lists it
+/// loops over (`QuestieQuestBlacklist.InvasionQuests` and `WotlkInvasionQuests`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invasion {
+    pub active: bool,
+    /// The quests hidden (also in [`Blacklist::hidden`]): none while the event is on.
+    pub hidden: BTreeSet<u32>,
 }
 
 /// Reads the blacklist's source for the Forever client, with Questie's phase files for the
@@ -89,7 +108,7 @@ pub fn forever(source: &str, phases: Option<Phases<'_>>) -> Result<Blacklist, Bl
             _ => None,
         })
         .ok_or(BlacklistError::NoList)?;
-    read_load(load, phases)
+    read_load(load, ast.nodes(), phases)
 }
 
 /// What an entry means on Forever. A later entry for the same quest replaces an earlier one,
@@ -100,10 +119,18 @@ enum Verdict {
     NotUnderstood(String),
 }
 
-fn read_load(load: &Block, phases: Option<Phases<'_>>) -> Result<Blacklist, BlacklistError> {
+/// The quests `load` (the function building the list) hides; `top` is the whole file, where
+/// the lists it loops over are.
+fn read_load(
+    load: &Block,
+    top: &Block,
+    phases: Option<Phases<'_>>,
+) -> Result<Blacklist, BlacklistError> {
     let mut verdicts = BTreeMap::new();
     let mut not_understood = Vec::new();
     let mut later = None;
+    let mut invasion = None;
+    let invasion_on = phases.and_then(|phases| invasion_active(phases.active));
     let mut found = false;
     for stmt in load.stmts() {
         match stmt {
@@ -117,8 +144,10 @@ fn read_load(load: &Block, phases: Option<Phases<'_>>) -> Result<Blacklist, Blac
             }
             // Branches by client (`if Questie.IsSoD then`, phase by phase). Lua takes the first
             // whose condition holds: on Forever, the one hiding its quests of later phases.
-            // Any other that runs there, or one whose condition this can't tell, would change
-            // the list in a way this doesn't follow.
+            // Then the Scourge Invasion's (`if (not
+            // ContentPhases.IsInvasionActiveForCurrentFlavor()) then`), hiding the event's
+            // lists while it is off. Any other that runs there, or one whose condition this
+            // can't tell, would change the list in a way this doesn't follow.
             Stmt::If(branch) => {
                 let branches = std::iter::once((branch.condition(), branch.block())).chain(
                     branch
@@ -128,9 +157,37 @@ fn read_load(load: &Block, phases: Option<Phases<'_>>) -> Result<Blacklist, Blac
                         .map(|e| (e.condition(), e.block())),
                 );
                 for (condition, block) in branches {
-                    let value = forever_value(condition);
+                    let invasion_holds =
+                        invasion_on.and_then(|on| invasion_condition(condition, on));
+                    let value = match invasion_holds {
+                        Some(holds) => Some(Value::Bool(holds)),
+                        None => forever_value(condition),
+                    };
                     if value.as_ref().is_some_and(|value| !value.truthy()) {
+                        if let (Some(active), Some(_)) = (invasion_on, invasion_holds) {
+                            invasion = Some(Invasion {
+                                active,
+                                hidden: BTreeSet::new(),
+                            });
+                        }
                         continue;
+                    }
+                    if let (Some(active), Some(_)) = (invasion_on, invasion_holds) {
+                        match listed_in_loops(block, top) {
+                            Some(quests) => {
+                                for &id in &quests {
+                                    verdicts.insert(id, Verdict::Hidden);
+                                }
+                                invasion = Some(Invasion {
+                                    active,
+                                    hidden: quests,
+                                });
+                            }
+                            None => {
+                                not_understood.push(format!("if {}", condition.to_string().trim()));
+                            }
+                        }
+                        break;
                     }
                     let hidden = value
                         .and(phases)
@@ -159,6 +216,7 @@ fn read_load(load: &Block, phases: Option<Phases<'_>>) -> Result<Blacklist, Blac
         hidden: BTreeSet::new(),
         not_understood,
         later_phases: later,
+        invasion,
     };
     for (id, verdict) in verdicts {
         match verdict {
@@ -319,13 +377,30 @@ fn later_phases(block: &Block, phases: Phases<'_>) -> Option<(i64, BTreeSet<u32>
 /// Forever's active phase in `ContentPhases.lua`: `ContentPhases.activePhases = { ...,
 /// Forever = 1 }`.
 fn active_phase(source: &str) -> Option<i64> {
+    match forever_setting(source, "ContentPhases.activePhases")? {
+        Value::Number(phase) => Some(phase),
+        _ => None,
+    }
+}
+
+/// Whether the Scourge Invasion is on for Forever in `ContentPhases.lua`:
+/// `ContentPhases.IsInvasionActive = { ..., Forever = false, ... }`.
+fn invasion_active(source: &str) -> Option<bool> {
+    match forever_setting(source, INVASION_SWITCHES)? {
+        Value::Bool(on) => Some(on),
+        _ => None,
+    }
+}
+
+/// Forever's entry in a table `ContentPhases.lua` sets at its top level (`table`).
+fn forever_setting(source: &str, table: &str) -> Option<Value> {
     let ast = lua_literal::parse(source).ok()?;
     ast.nodes().stmts().find_map(|stmt| {
         let Stmt::Assignment(assignment) = stmt else {
             return None;
         };
         let var = assignment.variables().iter().next()?;
-        if name(var)? != "ContentPhases.activePhases" {
+        if name(var)? != table {
             return None;
         }
         let Some(Expression::TableConstructor(table)) = assignment.expressions().iter().next()
@@ -334,10 +409,7 @@ fn active_phase(source: &str) -> Option<i64> {
         };
         table.fields().iter().find_map(|field| match field {
             Field::NameKey { key, value, .. } if key.token().to_string() == "Forever" => {
-                match forever_value(value)? {
-                    Value::Number(phase) => Some(phase),
-                    _ => None,
-                }
+                forever_value(value)
             }
             _ => None,
         })
@@ -371,21 +443,134 @@ fn quests_by_phase(source: &str) -> Option<BTreeMap<i64, BTreeSet<u32>>> {
         else {
             return None;
         };
-        let mut ids = BTreeSet::new();
-        for quest in quests.fields() {
-            let Field::ExpressionKey { key, value, .. } = quest else {
-                return None;
-            };
-            let (Value::Number(id), Value::Bool(true)) =
-                (forever_value(key)?, forever_value(value)?)
-            else {
-                return None;
-            };
-            ids.insert(u32::try_from(id).ok()?);
-        }
-        phases.insert(phase, ids);
+        phases.insert(phase, quest_set(quests)?);
     }
     Some(phases)
+}
+
+/// The quests of a set: `{ [6642] = true, ... }`. `None` if anything in it is of another
+/// shape.
+fn quest_set(table: &TableConstructor) -> Option<BTreeSet<u32>> {
+    let mut ids = BTreeSet::new();
+    for quest in table.fields() {
+        let Field::ExpressionKey { key, value, .. } = quest else {
+            return None;
+        };
+        let (Value::Number(id), Value::Bool(true)) = (forever_value(key)?, forever_value(value)?)
+        else {
+            return None;
+        };
+        ids.insert(u32::try_from(id).ok()?);
+    }
+    Some(ids)
+}
+
+/// Whether `condition` holds, when it is the Scourge Invasion's check, `not`s and
+/// parentheses around it, and the event is `on` or not.
+fn invasion_condition(condition: &Expression, on: bool) -> Option<bool> {
+    match condition {
+        Expression::Parentheses { expression, .. } => invasion_condition(expression, on),
+        Expression::UnaryOperator {
+            unop: UnOp::Not(_),
+            expression,
+        } => invasion_condition(expression, on).map(|holds| !holds),
+        Expression::FunctionCall(call)
+            if call_name(call).as_deref() == Some(INVASION_CHECK)
+                && call_arguments(call).is_some_and(|arguments| arguments.is_empty()) =>
+        {
+            Some(on)
+        }
+        _ => None,
+    }
+}
+
+/// What a branch hides when all it does is loop over lists of quests the file sets at its top
+/// level (`top`), hiding each: `for questId in pairs(QuestieQuestBlacklist.InvasionQuests) do
+/// questsToBlacklist[questId] = true end`. The lists' quests.
+fn listed_in_loops(block: &Block, top: &Block) -> Option<BTreeSet<u32>> {
+    if block.last_stmt().is_some() {
+        return None;
+    }
+    let mut quests = BTreeSet::new();
+    let mut loops = 0;
+    for stmt in block.stmts() {
+        let Stmt::GenericFor(each) = stmt else {
+            return None;
+        };
+        let mut names = each.names().iter();
+        let (Some(key), None) = (names.next(), names.next()) else {
+            return None;
+        };
+        let mut expressions = each.expressions().iter();
+        let (Some(Expression::FunctionCall(call)), None) = (expressions.next(), expressions.next())
+        else {
+            return None;
+        };
+        if call_name(call)? != "pairs" {
+            return None;
+        }
+        let [Expression::Var(list)] = call_arguments(call)?[..] else {
+            return None;
+        };
+        // The loop's body: `questsToBlacklist[questId] = true`, and nothing else.
+        let body = each.block();
+        let mut stmts = body.stmts();
+        let (Some(Stmt::Assignment(assignment)), None, None) =
+            (stmts.next(), stmts.next(), body.last_stmt())
+        else {
+            return None;
+        };
+        let mut variables = assignment.variables().iter();
+        let mut values = assignment.expressions().iter();
+        let (Some(Var::Expression(target)), None, Some(value), None) = (
+            variables.next(),
+            variables.next(),
+            values.next(),
+            values.next(),
+        ) else {
+            return None;
+        };
+        let Prefix::Name(table) = target.prefix() else {
+            return None;
+        };
+        let mut suffixes = target.suffixes();
+        let (Some(Suffix::Index(Index::Brackets { expression, .. })), None) =
+            (suffixes.next(), suffixes.next())
+        else {
+            return None;
+        };
+        let Expression::Var(Var::Name(index)) = &**expression else {
+            return None;
+        };
+        if table.token().to_string() != "questsToBlacklist"
+            || index.token().to_string() != key.token().to_string()
+            || forever_value(value)? != Value::Bool(true)
+        {
+            return None;
+        }
+        quests.extend(top_list(top, &name(list)?)?);
+        loops += 1;
+    }
+    (loops > 0).then_some(quests)
+}
+
+/// A set of quests the file sets at its top level (`top`):
+/// `QuestieQuestBlacklist.InvasionQuests = { [9085] = true, ... }`.
+fn top_list(top: &Block, list: &str) -> Option<BTreeSet<u32>> {
+    let table = top.stmts().find_map(|stmt| {
+        let Stmt::Assignment(assignment) = stmt else {
+            return None;
+        };
+        let var = assignment.variables().iter().next()?;
+        if name(var)? != list {
+            return None;
+        }
+        match assignment.expressions().iter().next() {
+            Some(Expression::TableConstructor(table)) => Some(table),
+            _ => None,
+        }
+    })?;
+    quest_set(table)
 }
 
 /// A called function's dotted name (`Questie.Debug`), when it is called once, directly.
@@ -538,6 +723,11 @@ ContentPhases.activePhases = {
     SoD = 7,
     Forever = 1,
 }
+ContentPhases.IsInvasionActive = {
+    Era = false,
+    SoD = true,
+    Forever = false,
+}
 "#;
     const BY_PHASE: &str = r#"
 local ContentPhases = QuestieLoader:ImportModule("ContentPhases")
@@ -620,6 +810,87 @@ end
         let blacklist = forever(&more, Some(phases))?;
         assert_eq!(blacklist.not_understood[0], "if Questie.IsForever");
         assert!(!blacklist.hidden.contains(&6642));
+        Ok(())
+    }
+
+    /// Questie's Scourge Invasion branch after the client's, and the lists it loops over.
+    fn with_invasion_branch() -> String {
+        with_forever_branch().replace(
+            "\n    return questsToBlacklist\nend\n",
+            "\n    if (not ContentPhases.IsInvasionActiveForCurrentFlavor()) then\n        \
+             for questId in pairs(QuestieQuestBlacklist.InvasionQuests) do\n            \
+             questsToBlacklist[questId] = true\n        end\n        \
+             for questId in pairs(QuestieQuestBlacklist.WotlkInvasionQuests) do\n            \
+             questsToBlacklist[questId] = true\n        end\n    end\n\n    \
+             return questsToBlacklist\nend\n\n\
+             QuestieQuestBlacklist.InvasionQuests = {\n    \
+             [9085] = true, -- Shadows of Doom\n    [9094] = true, -- Argent Dawn Gloves\n}\n\n\
+             QuestieQuestBlacklist.WotlkInvasionQuests = {\n    [12616] = true,\n}\n",
+        )
+    }
+
+    #[test]
+    fn invasion_quests_are_hidden_while_the_event_is_off() -> TestResult {
+        let source = with_invasion_branch();
+        let invasion = BTreeSet::from([9085, 9094, 12616]);
+        let phases = Phases {
+            active: ACTIVE,
+            forever: BY_PHASE,
+        };
+        let blacklist = forever(&source, Some(phases))?;
+        assert_eq!(
+            blacklist.invasion,
+            Some(Invasion {
+                active: false,
+                hidden: invasion.clone(),
+            })
+        );
+        assert!(blacklist.hidden.is_superset(&invasion));
+        assert_eq!(blacklist.not_understood, ["[102] = SomethingNew()"]);
+
+        // While the event runs, its quests are kept.
+        let on = ACTIVE.replace("Forever = false", "Forever = true");
+        let phases = Phases {
+            active: &on,
+            forever: BY_PHASE,
+        };
+        let blacklist = forever(&source, Some(phases))?;
+        assert_eq!(
+            blacklist.invasion,
+            Some(Invasion {
+                active: true,
+                hidden: BTreeSet::new(),
+            })
+        );
+        assert!(blacklist.hidden.is_disjoint(&invasion));
+        Ok(())
+    }
+
+    #[test]
+    fn the_invasion_branch_is_not_understood_without_the_switch_or_doing_more() -> TestResult {
+        let source = with_invasion_branch();
+        let check = "if (not ContentPhases.IsInvasionActiveForCurrentFlavor())".to_owned();
+        let invasion = BTreeSet::from([9085, 9094, 12616]);
+        // Without the phase files, whether the event is on can't be told.
+        let blacklist = forever(&source, None)?;
+        assert_eq!(blacklist.invasion, None);
+        assert!(blacklist.not_understood.contains(&check));
+        assert!(blacklist.hidden.is_disjoint(&invasion));
+
+        // A loop doing anything else.
+        let other = source.replacen(
+            "questsToBlacklist[questId] = true",
+            "questsToBlacklist[questId] = HIDE_ON_MAP",
+            1,
+        );
+        let phases = Phases {
+            active: ACTIVE,
+            forever: BY_PHASE,
+        };
+        let blacklist = forever(&other, Some(phases))?;
+        assert_eq!(blacklist.invasion, None);
+        assert!(blacklist.not_understood.contains(&check));
+        assert!(blacklist.hidden.is_disjoint(&invasion));
         Ok(())
     }
 

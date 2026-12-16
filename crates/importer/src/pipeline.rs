@@ -116,6 +116,9 @@ pub struct Sources {
     /// `data/forever/world_drops.ron`: their droppers are replaced by
     /// [`model::ItemSource::WorldDrop`].
     pub world_drops: Vec<model::WorldDrop>,
+    /// Class trainers that teach only up to a level (the starting areas'), from
+    /// `data/forever/trainers.ron`.
+    pub trainers: Vec<model::TrainerLimit>,
     /// Optional: the client's terrain areas by continent, for the game's own zone borders.
     /// Without it, zones come from QuestieDB's spawns and the zone maps alone.
     pub terrain: Vec<convert::TerrainAreas>,
@@ -272,6 +275,7 @@ pub fn add_portals(dataset: &mut model::Dataset, portals: &[model::WorldPortal])
             faction: portal.faction,
             faction_source: Some(portal.source),
             npc: portal.npc,
+            loading_screen: false,
         });
     }
     unknown
@@ -369,6 +373,9 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
         report.blacklist_later_phases = blacklist
             .later_phases
             .map(|(phase, quests)| (phase, quests.len()));
+        report.blacklist_invasion = blacklist
+            .invasion
+            .map(|invasion| (invasion.active, invasion.hidden.len()));
     }
     dataset.enclosures.clone_from(&sources.enclosures);
     dataset.travel_spells.clone_from(&sources.travel_spells);
@@ -436,6 +443,23 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
                 report.world_drops_applied += 1;
             }
             None => report.world_drops_unused.push(world.item.to_string()),
+        }
+    }
+    for limit in &sources.trainers {
+        match dataset.npcs.get_mut(&limit.npc).filter(|npc| {
+            npc.name == limit.name
+                && npc
+                    .services
+                    .iter()
+                    .any(|service| matches!(service, model::Service::ClassTrainer(_)))
+        }) {
+            Some(npc) => {
+                npc.trains_up_to = Some(model::Sourced::new(limit.level, model::Source::Manual));
+                report.trainer_limits_applied += 1;
+            }
+            None => report
+                .trainer_limits_unused
+                .push(format!("{} {}", limit.npc, limit.name)),
         }
     }
     let issues = dataset.validate();

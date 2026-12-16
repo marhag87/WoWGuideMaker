@@ -69,18 +69,23 @@ impl Race {
         }
     }
 
-    /// The flight point a new character of this race knows from the start: its home city's
-    /// (the client's TaxiNodes ids). Night elves know Rut'theran Village, below Darnassus
-    /// **(verify)**. `None` for Skyborne, whose home isn't known yet.
-    pub const fn home_flight_point(self) -> Option<TaxiNodeId> {
+    /// The flight points a new character of this race knows from the start: its home city's
+    /// (the client's TaxiNodes ids). Night elves know Rut'theran Village, below Darnassus, and
+    /// Auberdine across the sea (the player: "Night Elf starts with Rut'theran Village and
+    /// Auberdine unlocked"). Skyborne start on Zephras Isle, which has none, knowing Stormwind
+    /// or, for the Horde, Thunder Bluff and Orgrimmar (the player, 2026-12-12: "When they go to
+    /// Mulgore they start with Thunder Bluff and Orgrimmar unlocked"; the Alliance's "start
+    /// with stormwind unlocked, no other fps").
+    pub const fn home_flight_points(self) -> &'static [TaxiNodeId] {
         match self {
-            Race::Human => Some(TaxiNodeId(2)),
-            Race::Dwarf | Race::Gnome => Some(TaxiNodeId(6)),
-            Race::NightElf => Some(TaxiNodeId(27)),
-            Race::Undead => Some(TaxiNodeId(11)),
-            Race::Tauren => Some(TaxiNodeId(22)),
-            Race::Orc | Race::Troll => Some(TaxiNodeId(23)),
-            Race::SkyborneAlliance | Race::SkyborneHorde => None,
+            Race::Human => &[TaxiNodeId(2)],
+            Race::Dwarf | Race::Gnome => &[TaxiNodeId(6)],
+            Race::NightElf => &[TaxiNodeId(27), TaxiNodeId(26)],
+            Race::Undead => &[TaxiNodeId(11)],
+            Race::Tauren => &[TaxiNodeId(22)],
+            Race::Orc | Race::Troll => &[TaxiNodeId(23)],
+            Race::SkyborneAlliance => &[TaxiNodeId(2)],
+            Race::SkyborneHorde => &[TaxiNodeId(22), TaxiNodeId(23)],
         }
     }
 }
@@ -136,5 +141,28 @@ mod tests {
         assert_eq!(Race::Troll.faction(), Faction::Horde);
         assert_eq!(Race::SkyborneAlliance.faction(), Faction::Alliance);
         assert_eq!(Race::SkyborneHorde.faction(), Faction::Horde);
+    }
+
+    #[test]
+    fn night_elves_start_knowing_rutheran_village_and_auberdine() {
+        assert_eq!(
+            Race::NightElf.home_flight_points(),
+            [TaxiNodeId(27), TaxiNodeId(26)]
+        );
+        assert_eq!(Race::Orc.home_flight_points(), [TaxiNodeId(23)]);
+    }
+
+    #[test]
+    fn skyborne_start_knowing_their_factions_capitals() {
+        assert_eq!(
+            Race::SkyborneAlliance.home_flight_points(),
+            [TaxiNodeId(2)],
+            "Stormwind"
+        );
+        assert_eq!(
+            Race::SkyborneHorde.home_flight_points(),
+            [TaxiNodeId(22), TaxiNodeId(23)],
+            "Thunder Bluff and Orgrimmar"
+        );
     }
 }

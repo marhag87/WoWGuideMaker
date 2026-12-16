@@ -62,6 +62,21 @@ fn hand_made_data_files_read() -> TestResult {
     );
     let items: std::collections::BTreeSet<_> = world.iter().map(|drop| drop.item).collect();
     assert_eq!(items.len(), world.len(), "an item once");
+    let trainers: Vec<model::TrainerLimit> = ron::from_str(&read_to_string(data("trainers.ron"))?)?;
+    assert!(
+        trainers.iter().any(|limit| limit.npc == model::NpcId(3154)
+            && limit.name == "Jen'shan"
+            && limit.level == 6),
+        "Jen'shan, the Valley of Trials' hunter trainer, teaches up to level 6"
+    );
+    assert!(
+        trainers
+            .iter()
+            .all(|limit| (1..60).contains(&limit.level) && !limit.why.is_empty()),
+        "levels below 60, each with a why"
+    );
+    let npcs: std::collections::BTreeSet<_> = trainers.iter().map(|limit| limit.npc).collect();
+    assert_eq!(npcs.len(), trainers.len(), "a trainer once");
     let hidden: Vec<model::HiddenQuest> =
         ron::from_str(&read_to_string(data("hidden_quests.ron"))?)?;
     assert!(
@@ -250,6 +265,7 @@ fn transport_factions_apply_to_both_directions() {
         faction: None,
         faction_source: None,
         npc: None,
+        loading_screen: false,
     };
     let mut dataset = model::Dataset {
         transports: vec![

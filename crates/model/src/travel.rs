@@ -70,6 +70,16 @@ pub struct Transport {
     /// whoever asks up Archmage Xylem's tower in Azshara. Guides say to talk to them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub npc: Option<NpcId>,
+    /// The ride passes a loading screen, the ship out of sight between its ends (OpenMap
+    /// draws it in pieces): every ride between maps, and Grom'gol's zeppelin to Undercity,
+    /// though both its ends are on the Eastern Kingdoms. Timed like a ride between maps, not
+    /// by the straight line between its ends.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub loading_screen: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Which faction may take a transport route: OpenMap's tables don't say. Hand-made, from

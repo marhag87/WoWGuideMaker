@@ -10,6 +10,8 @@
 //!     a dungeon's entrance, in world yards, with its wings; or `{ nil, x, y, { ... }, map =
 //!     uiMapID }`, a spot on that zone's map (0..1).
 //!   - `transports[i] = { kind, route, continent, x, y, toContinent, toX, toY, faction = ? }`.
+//!   - `sailings[i] = { kind, route, { { continent, { x1, y1, x2, y2, ... } }, ... } }`: a
+//!     ride's way as drawn on the maps, in pieces, the ship out of sight between them.
 //! - `SavedVariables/OpenMap.lua`: `flightTimes["<from name>|<to name>"] = seconds`, for direct
 //!   legs flown with OpenMap loaded.
 
@@ -52,6 +54,18 @@ pub struct OpenMapTransport {
     pub faction: Option<u8>,
 }
 
+/// A ride's way as OpenMap draws it: a piece for each stretch the ship is seen on a map, out of
+/// sight between them (a loading screen). Grom'gol's zeppelin to Undercity is two pieces on the
+/// Eastern Kingdoms, a ride between maps one on each.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenMapSailing {
+    /// `"boat"`, `"zeppelin"` or `"airship"`.
+    pub kind: String,
+    pub route: String,
+    /// Each piece's continent and points, in world yards.
+    pub pieces: Vec<(u16, Vec<(f64, f64)>)>,
+}
+
 /// A dungeon's entrance and the instances entered there (a dungeon's wings, or raids next
 /// to it).
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +99,7 @@ pub struct OpenMapData {
     pub paths: Vec<OpenMapPath>,
     pub instances: Vec<OpenMapInstance>,
     pub transports: Vec<OpenMapTransport>,
+    pub sailings: Vec<OpenMapSailing>,
     /// Measured direct flight times in seconds, by `(from name, to name)`.
     pub flight_times: BTreeMap<(String, String), f64>,
 }
@@ -125,6 +140,13 @@ pub fn read(
             .into_iter()
             .flatten()
             .filter_map(read_transport)
+            .collect();
+    }
+    if let Some(sailings) = field(&places, "sailings") {
+        data.sailings = lua::array(sailings)
+            .into_iter()
+            .flatten()
+            .filter_map(read_sailing)
             .collect();
     }
     if let Some(saved) = saved_variables {
@@ -233,6 +255,32 @@ fn read_transport(transport: &Value) -> Option<OpenMapTransport> {
     })
 }
 
+fn read_sailing(sailing: &Value) -> Option<OpenMapSailing> {
+    let pieces = lua::array(lua::get(sailing, 3)?)
+        .into_iter()
+        .flatten()
+        .filter_map(|piece| {
+            let numbers: Vec<f64> = lua::array(lua::get(piece, 2)?)
+                .into_iter()
+                .flatten()
+                .filter_map(lua::number)
+                .collect();
+            let points = numbers
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[x, y]| (*x, *y))
+                .collect();
+            Some((small(lua::get(piece, 1))?, points))
+        })
+        .collect();
+    Some(OpenMapSailing {
+        kind: lua::text(lua::get(sailing, 1)?)?.into_owned(),
+        route: lua::text(lua::get(sailing, 2)?)?.into_owned(),
+        pieces,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use testresult::TestResult;
@@ -263,6 +311,9 @@ mod tests {
             transports = {
                 { "zeppelin", "Grom'gol - Orgrimmar", 0, -12464.0, 231.6, 1, 1360.9, -4631.3 },
                 { "boat", "Theramore", 1, 1.0, 2.0, 1, 3.0, 4.0, faction = 1 },
+            },
+            sailings = {
+                { "zeppelin", "Orgrimmar Zepplins", { { 0, { -12407, 212, -12366, 34 } }, { 0, { 2299, -1002, 2063, 235 } } } },
             },
         }
     "#;
@@ -309,6 +360,17 @@ OpenMapDB = {
         assert_eq!(data.transports[0].to, (1, 1360.9, -4631.3));
         assert_eq!(data.transports[0].faction, None);
         assert_eq!(data.transports[1].faction, Some(1));
+        assert_eq!(
+            data.sailings,
+            vec![OpenMapSailing {
+                kind: "zeppelin".to_owned(),
+                route: "Orgrimmar Zepplins".to_owned(),
+                pieces: vec![
+                    (0, vec![(-12407.0, 212.0), (-12366.0, 34.0)]),
+                    (0, vec![(2299.0, -1002.0), (2063.0, 235.0)]),
+                ],
+            }]
+        );
         let key = (
             "Thorium Point, Searing Gorge".to_owned(),
             "Kargath, Badlands".to_owned(),

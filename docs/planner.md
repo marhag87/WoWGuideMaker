@@ -169,6 +169,128 @@ reached:
   is the same; finishing zones alone it was 15 minutes sooner, and by zones it ends on
   Mazzranache's long hunt instead of Wildmane Totem.
 
+### Zone by zone: the zone sweep
+
+The player: "Assume you have to do every single quest available to a character until the
+target level. Optimize for zone efficiency. My goal is that you do a zone at most once or
+twice", "If you go above the exp target, you can start cutting inefficient quests", and "get
+to a hub, pick up most if not all quests, do an efficient route through the zone, hand in all
+the quests, pick up and do followups until there are no more, then move to the next zone. A
+lot of zones have a big level range, so doing a zone twice, early and late in the range is
+normal."
+
+`strategy: ZoneSweep` (`sweep.rs`) builds the route that way, the default since 2026-12-16
+(the player: "make it the default without options": the web page has no setting).
+`strategy: Greedy` in a plan file builds it as the planner above did before, for comparing.
+It runs the same rounds, with five changes:
+
+- **Every quest counts.** A quest the route can take and do is worth doing: picking up,
+  finishing a zone and choosing the next one don't hold it to the threshold. Only its own work
+  is judged (`sweep_takes`): its XP per second from taking it to handing it in, the trip to
+  the giver left out, has to be at least `sweep.least` (a quarter) of grinding's.
+- **One zone at a time.** The rounds keep to the working zone (`keeps_to_zone`): work nearby,
+  hand-ins nearby and pickups a short walk away count only when they end in it. Quests right
+  here (`here_seconds`) are taken wherever the route stands. Work or a hand-in over the border
+  waits for a stay there. Before leaving, the zone is finished as with `finish_zone`, every
+  quest up to `sweep.above` (2) levels above the window.
+- **The next zone** (`next_zone`, `choose_zone`): every quest on offer up to the same level
+  and every trip for a quest in the log, by the zone each begins in. The zone with the most XP
+  per second over all of it wins, one trip in counted, from the nearest. A zone the route has
+  worked in before counts `sweep.return_seconds` (10 minutes) more for each time it left, and
+  `sweep.third_seconds` (an hour) more for each stay past the second. The route goes to the
+  zone's hub: the giver with the most others on offer within `HUB_YARDS` (150), then the
+  nearest. A zone has to be worth the trip: when even the best one gives less than the
+  threshold (`min_efficiency` of grinding), none is chosen, and the window widens a level as
+  when nothing is left in it (up to `MAX_STRETCH`), then `travel_on` and grinding as in the
+  greedy planner.
+- **Cutting** (`cut`). A route with every quest has more XP than it needs, so it is planned
+  again without the quests that give the least for their time on it. What a quest costs:
+  its steps' time but their trips, the walking each step adds (its trip and the next step's,
+  less the way from the step before to where the next one begins), and a share of each stay's
+  way in and out, by its work there. Its **share** is its XP over what the route's own work
+  gives in that time, at the route's XP per second at its level (±1). A quest below the bar
+  is cut, unless its follow-ups on the route bring its chain above it. The bars are tried in
+  turn (`sweep.cut_bars`: 0.5, 0.75), each cutting from the route kept; a round is kept
+  when it reaches the target sooner (`sooner`), each return to a zone (a stay past the zone's
+  first) counted `sweep.polish_seconds` more. Quests in the log at the start, class quests and
+  dungeon quests (and with dungeons planned, their chains) are never cut. A third bar, 0.9,
+  was dropped on 2026-12-16: on the six 1-60s no round of it was kept, and it took about a
+  fifth of the planning time.
+- **Polishing** (`improve_passes`). The rounds plan without it; the route kept is planned once
+  more with it, each return to a zone within the segment polished counted
+  `sweep.polish_seconds` (10 minutes) more, as `revisit_seconds` does for camps
+  (`Places::zone_returns`). Polishing works a segment at a time and the next segment is
+  planned from where the polished one ends, so the result can be slower than the round's
+  route, which then stays the route (weighed as above). Trials of whole quests are kept per
+  state (`Planner::whole`): finishing a zone and choosing the next judge every quest on offer
+  again for each level the window widens.
+
+A **stay** (`work_stays`) is a run of quest work in one zone: objectives, hand-ins and
+grinding. Taking a quest, training, learning a flight point or passing through don't make one,
+so a training trip to Stormwind and back doesn't leave Elwynn Forest. The going-back weights
+count stays, across segments too, and `travel_costs` counts them and lists each route's.
+
+How it got there, on the Human Warrior (with the navigation dataset):
+
+- **Every quest, rounds as before.** The first version kept the greedy rounds as they are.
+  With every quest worth taking, work, hand-ins and pickups over every border were "nearby",
+  and the 1-60 route went into a zone 302 times, more than today's. Its first round took 151
+  hours to 60, 127 after cutting at 40% of the grind rate.
+- **The rounds keep to the zone.** Human Warrior 1-30: 25:51, against today's 27:20, and 17
+  work stays against 31.
+- **Cut against the route's own rate, every bar tried.** Against grinding (the first version's
+  yardstick) nearly every Teldrassil quest is below 1 (0.6-0.9): the Night Elf Priest's cut
+  took out the zone's own work. But once a route has the XP, the time a cut quest leaves goes
+  to its next quest, not to grinding. And stopping at the first bar that didn't help left the
+  better ones untried. 1-30: 25:33, but 22 stays: thinner zones leave sooner and come back
+  (Duskwood > Stonetalon Mountains for a level > Duskwood, Duskwood's next quests opening at
+  23).
+- **A third stay weighs an hour.** 1-30: 25:16 (−7.5%) and 12 stays, none a third: Elwynn
+  Forest 1-12 > Stormwind City > Loch Modan 12-15 > Westfall 15-18 > Stormwind City > Loch
+  Modan > Darkshore 18-21 > Ashenvale > Stonetalon Mountains > Redridge Mountains 23-24 >
+  Duskwood 25-27 > Wetlands 27-30.
+- **A zone has to be worth the trip.** Over the six 1-60s that version took 697:36 against
+  703:26 (−0.8%), 1062 stays against 1281, but most stays past 45 were a quest or two: Swamp
+  of Sorrows 50 > Blasted Lands 50 > Swamp of Sorrows 50 > Blasted Lands 50 > Swamp of
+  Sorrows 50 on the Human Warrior, a quest or two each the best "zone" left in the window. With the floor, the Human Warrior's route before polishing went from
+  127:24 to 116:59 and from 172 stays to 143.
+- **Polishing keeps the stays.** Polishing that route gave 118:58 and 139 stays: slower than
+  where it started. With each return to a zone counted 10 minutes, 119:04 and 127 stays,
+  which, weighed the same way, beats the 116:59 and 143 stays before it.
+- **A quest has to be a quest.** Over the six, that version took 669:44 (−4.8%) with 728
+  stays, five plans 3-12% faster, but the Undead Mage 21% slower (127:12 against 104:52):
+  quests taking hours at 57-59, a few kills of mobs far above (Maerion's Misery 3:56,
+  Notation, Notation, Notation 3:55, Eyes of the Watchers 2:36, four more over an hour and a
+  half), each about a tenth of grinding. No cut round was kept: each bar cut 77 to 146 quests
+  and came out slower. Since then a quest's own work has to give a quarter of grinding
+  (`sweep.least`).
+
+**Measured** on 2026-12-16 over the six 1-60s with the navigation dataset (the
+[report](zone-sweep-report.md) has the rest):
+
+| Plan | Greedy | Zone sweep | | Travel | Work stays |
+|---|---:|---:|---:|---:|---:|
+| Dwarf Paladin | 122:27 | 111:24 | −9.0% | 54:22 → 43:39 | 210 → 120 |
+| Human Warrior | 122:45 | 109:21 | −10.9% | 54:59 → 45:52 | 226 → 136 |
+| Night Elf Hunter | 119:20 | 115:39 | −3.1% | 52:08 → 42:17 | 189 → 111 |
+| Orc Rogue | 117:07 | 120:14 | +2.7% | 48:28 → 42:10 | 216 → 120 |
+| Tauren Hunter | 116:56 | 104:48 | −10.4% | 44:04 → 38:37 | 211 → 118 |
+| Undead Mage | 104:52 | 98:28 | −6.1% | 41:14 → 32:30 | 229 → 122 |
+| All six | 703:26 | 659:55 | −6.2% | 295:15 → 245:06 | 1281 → 727 |
+
+Zones worked three times or more fall from 201 to 136, the most stays in one zone from 16 to
+9. What is left: the capitals, where quests are handed in between zones (Orgrimmar 9 stays on
+the Orc Rogue, Stormwind City 8 on the Dwarf Paladin); zones next to each other, worked in
+turn (Swamp of Sorrows and Blasted Lands, Felwood and Winterspring); and tours at the ends of
+the 40-50 and 50-60 segments, a short stay in each zone (the Human Warrior at 49: Riverglades
+> Stormwind City > Elwynn Forest > Redridge Mountains > Riverglades > The Hinterlands > Loch
+Modan > Westfall): the hand-ins, chains and work over borders the stays left behind, collected
+at half the route's XP per second; what they are and three fixes tried are in the
+[report](zone-sweep-report.md#the-tours-at-the-segment-ends). Planning took 1.7 times as long: 6566 s against 3859 s
+for the six, three at a time, with the third cut since dropped. One plan's time moves by up to ten percent with small changes
+to the rules (before the quarter-of-grinding bar the Orc Rogue took 105:08, the Night Elf
+Hunter 105:18 and the Human Warrior 119:04), so the six are judged together.
+
 ### Filters
 
 - A quest's **difficulty** is its level, or the top level of the mobs its objectives are
@@ -230,7 +352,10 @@ then orders those for the real time.
 The player: "My intuition says that we are travelling too much." Compared on 2026-12-03 with
 `crates/planner/tests/travel_costs.rs`. It plans the six 1-60 plans in `plans/long/` (a solo
 character from each starting area) under each setting, with the navigation dataset, and writes
-`out/travel-costs.md`. Findings:
+`out/travel-costs.md` (`WGM_REPORT` for another name; `WGM_PLAN_DIR=plans` for the short plans,
+leaving out groups that start apart or after others). Besides time and travel it counts zone
+changes, returns to a zone and to a camp, and work stays ([the zone
+sweep](#zone-by-zone-the-zone-sweep)), with each variant's stays listed per plan. Findings:
 
 - **The intuition is right about the predictions.** Travel is about half of every route's
   predicted time (47-58%). A route changes zone 320 to 410 times, and nearly 9 in 10 of those
@@ -360,9 +485,17 @@ instead, and the planner trains by rule:
   is right here too. Until 2026-11-28 only the nearest trainer counted: an Undead Mage trained
   with Cain Firesong in Brill while the Paladin, due too, left Shari Stilwell 40 yards away
   and trained 12 minutes later at the Bulwark.
+- **Starting areas' trainers stop at 6** (`Npc::trains_up_to`, from
+  `data/forever/trainers.ron`; see [data-sources.md](data-sources.md#trainers-that-stop-at-a-level)):
+  training there teaches the spells up to 6, and the planner stops at one, here or on the way,
+  only for ranks it teaches. Until 2026-12-16 every trainer taught every level: an Orc Hunter
+  1-20 flew from the Crossroads to Ratchet at 16 and ran to Jen'shan in the Valley of
+  Trials; it now flies to Orgrimmar and trains with Xor'juul, and gets to 20 in 10:39:49
+  instead of 10:56:41 (QuestieDB 1.1.13 both; on 1.1.15 it trains with Thotar in Razor
+  Hill). The short plans in `plans/` train in towns already: unchanged.
 - **A trip when overdue** (`train_trip_ranks`, 2): once someone has two ranks due, the route
   hasn't passed a trainer of their class for a whole rank. Once local work is done, it goes
-  to the nearest one, hearthing first when that saves at least 3 minutes
+  to the nearest one that teaches them those ranks, hearthing first when that saves at least 3 minutes
   (`hearth_min_saving_seconds`). 0 turns trips off. Until
   2026-11-28 training was never a trip; a Tauren Druid levelling in Durotar with an Orc Rogue
   never trained.
@@ -497,6 +630,27 @@ move" operator from the design below):
   back ([groups.md](groups.md#errands-alone)). `Plan::improved_by` says how much the pass saved; `None` means it was off, or (a bug)
   its route didn't replay and the greedy route was kept. `wgm plan` prints it.
 - Repeat for up to `improve_passes` (3) passes.
+- **Errands alone where the group goes next are done together**, once the whole route is
+  done (`fold_errands_alone`, before the pickups below): a character's hand-ins, pick-ups,
+  training and flight paths on a run of steps alone, within `DETOUR_YARDS` of where the
+  group's next work begins, move to right before that work, and the way back goes when
+  nothing else was done away. Kept when the route replays, ends no later and reaches the
+  target if it did. See [groups.md](groups.md#errands-alone).
+- **Pickups never handed in are dropped**, once the whole route is done
+  (`drop_unused_accepts`, with `drop_unused_binds`): the accept of a quest the route doesn't
+  hand in before it ends, with that quest's work and abandoning after it. Pickups moved early
+  and quests carried for later leave such accepts when the route reaches the target before
+  their work. The player, of five Orc Warlocks' guide to 20 that took Southsea Freebooters at
+  Ratchet: "This guide picks up quests you never do" (1:02:15 without it, not 1:02:43).
+  All of them go at once when the route still replays and reaches the target; else one
+  quest at a time, each kept when it doesn't. An accept a later step needs stays (a quest
+  whose steps are offered only while it is in the log), and so does work whose kills the
+  route needs for the target: the guide then works a quest it doesn't hand in. On the
+  baseline (2026-12-12) six plans lost one to six such steps: a few seconds each, 2:17 on
+  the Druid/Rogue 1-12, and the Orc Rogue 1-6 5 s slower without its one. The Tauren
+  Druid 1-6 no longer takes Attack on Camp Narache (46:11, not 46:48), and the Druid/Rogue
+  6-12, starting from that 1-6 without it in the log, plans another way from its first
+  steps: 4:24:24, not 5:05:27, with 148 mobs fought on the way instead of 263.
 
 It fixes things like walking to the next village and back for turn-ins that could have been
 done before leaving. It saves about 8 to 14 minutes on the 1–10 routes (the baseline's
@@ -828,7 +982,9 @@ the way at a level appropriate time".
   way for them. A tester's Wailing Caverns guide once killed plainstriders and centaurs on the
   way for Plainstrider Menace and Centaur Bracers, which it never hands in (the player: "Why is
   the Wailing Caverns guide telling me to do unrelated quests?"). A shared guide replays from
-  the same start.
+  the same start. Skipped ones among them stay in the log too: such a guide abandons only
+  skipped quests of the dungeons or their chains (`Planner::drop_unwanted`; the player:
+  "Should not abandon unrelated skipped quests").
 - **Along the way**: inside a leveling guide, the dungeon's quests and the chains leading to
   them are picked up when the route passes them ("pick up quests while we do other stuff"),
   within the usual level window, and carried. The run comes at the level of the dungeon's
@@ -856,7 +1012,13 @@ With dungeons alone, only those are planned: from the start, whatever the level,
 segment with no target level, without class training ("Skip training spells in these as
 well"), and the plan stops when they are done (`StopReason::DungeonsDone`). Its guide is named
 for them (`export::dungeons_name`): "Paladin & Mage: Wailing Caverns", "Wailing Caverns and
-Razorfen Kraul", or for wings of one "Scarlet Monastery: Graveyard, Library and Armory". The
+Razorfen Kraul", or for wings of one "Scarlet Monastery: Graveyard, Library and Armory". In
+RestedXP's header the plan's name has one line, about 32 characters (`HEADER_LINE`), so when the
+list makes it longer, several dungeons are counted there instead: "Paladin & Mage: 6 dungeons"
+(`#subgroup`; the player, of six listed over five lines: "Name is too long"). A solo
+dungeon guide's header, like a group's, is whose it is and its dungeons, without the "(from
+level 19)" of a re-planned one: the part's levels are on the line above. The parts' `#name`s
+keep the list: RestedXP keeps its progress by name. The
 web page's goal is Level up or Dungeons (no target level); both show the same list of dungeons in level
 bands, a box each, "Dungeons along the way" or "Dungeons", and each goal keeps its own
 ticks (the player: "Reuse the leveling view"). The Dungeons goal starts with the one at the
@@ -895,11 +1057,18 @@ over once the level is reached:
    quests". Once: each character's state records the dungeons run (`MemberState::ran`), so a
    plan in segments doesn't run it again. A snapshot doesn't say, so a route re-planned from
    one reads it off the quests (`run_shown`): one of the dungeon's quests is in the log, and it
-   was started by a drop inside or has an objective only the run does finished, or one like
+   was started inside or has an objective only the run does finished, or one like
    that has been handed in (In Nightmares in the log, The Glowing Shard handed in). With its
    quests all handed in nothing shows it, and a dungeon ticked again is run again. A second run
-   only while something in the log still has objectives inside. The quests the run's drops start
-   are taken on it (The Glowing Shard). A dungeon with no quest for the group runs at the
+   only while something in the log still has objectives inside. The quests started inside are
+   taken on it, before its work, so theirs is done too: by its drops (The Glowing Shard), or by
+   an NPC or object found only there (`sim::World::dungeon_starts`: Willix the Importer, after
+   Razorfen Kraul's last boss, whose escort ends at the door; the player, given it to take
+   before the run: "It is from inside the dungeon after the last boss"). The guide's run step
+   says "accept **Willix the Importer** (Help Willix the Importer escape from Razorfen
+   Kraul)", and it is handed in after the run. A spot or an escort's end within its radius of
+   the entrance is reached by the run (`model::Dungeon::reaches`), where spots inside are
+   placed: Jail Break!'s, Willix's. A dungeon with no quest for the group runs at the
    lowest level of the group finder's.
 4. **After it:** everything of the dungeon's in the log is finished and handed in, and the
    quests that follow straight on from its quests are taken and done too (In Nightmares, after
@@ -1233,7 +1402,8 @@ guide without the game.
   gets one guide when RestedXP can tell its characters apart, else a guide and strings each
   (`guide-string-rogue.txt`); see [groups.md](groups.md#guides);
 - headers `#classic`, `#forever`, `<< Alliance` or `<< Horde`, `#group WoWGuideMaker`,
-  `#subgroup` (the plan: "Paladin & Mage 27-37", so RestedXP lists its parts in a submenu of
+  `#subgroup` (the plan: "Paladin & Mage 27-37", or "Paladin & Mage: 6 dungeons" when listing
+  them doesn't fit the header's line, so RestedXP lists its parts in a submenu of
   their own and shows the plan as the guide window's title; the parts' `#name`s keep the
   version tag, as RestedXP tells guides apart by group and name only), `#name`,
   `#displayname` (what RestedXP shows: the part's levels, tag and number, "27-31 5ce1b3a
@@ -1244,6 +1414,23 @@ guide without the game.
   (one per objective), `.turnin id`, `.home`, `.hs`, `.trainer`, `.fp Crossroads` (a flight
   path, named without its zone) or `.abandon id`; a dungeon run says how to run it (`>>Find a
   group of five and run …`) with the `.complete` lines the run does;
+- work steps one after another on the same ground are one step (`Guide::worked_with`): a
+  quest's work joins the step before when one of its camps or spots and one of that step's
+  have either's middle within the other (a camp's radius reaches its farthest spawn), and
+  nothing is said on the way between (no ride, elevator, door, zone border or kills on the
+  way). Each of the short plans' guides (`plans/*.ron`) has up to three such steps, Human
+  Warrior 1-10's none: Cactus Apples with Abandoned Training Weapons, Minshina's Skull with
+  the Hexed Trolls, Venture Co. Workers with Stalker and Cougar Claws (the cats' camps begin
+  at the Venture Co. camp, then a `#loop` goes on to theirs). The step
+  has every quest's `.complete` lines, one arrow (or a `#loop` round their spots, those
+  within 50 yards of one before left out) and the prediction once all are done; in a group,
+  its `#wgmstep` runs to the last one's end. The player, of A Message in Blood's 12
+  Meadowsbrook Farmhands and Food for the Taking's 6 Feed Satchels, each satchel within 17
+  yards of a farmhand, as two steps: "Feed Satchels and kills should be the same step. They
+  are in the exact same area". The route keeps both steps (the Markdown guide and the web
+  app's list too, a row each), and the simulator times them one after the other, so the
+  walking they share counts twice (there, the satchels' 2½ minutes come after the farmhands,
+  not while killing them);
 - a point is given as RestedXP's own Forever guides give one: the zone's map number and the
   continent, then world coordinates, y before x (`.goto 1439/1,533.43,6399.55` is Laird in
   Auberdine), and `.zone` takes the map number. Not the zone's name: RestedXP looks names up in

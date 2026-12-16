@@ -57,6 +57,15 @@ impl Dungeon {
         self.entrances.contains(spawn)
     }
 
+    /// Whether a run reaches a quest's spot: one within `radius` of an entrance, where spots
+    /// inside are placed (Willix the Importer's escort ends at Razorfen Kraul's door, inside;
+    /// Jail Break!'s spot is in Blackrock Depths' prison).
+    pub fn reaches(&self, spot: &Position, radius: f32) -> bool {
+        self.entrances
+            .iter()
+            .any(|entrance| entrance.distance(spot).is_some_and(|yards| yards <= radius))
+    }
+
     /// The summoning of this boss of its, if it is summoned with an item.
     pub fn summon(&self, npc: NpcId) -> Option<&Summon> {
         self.summons.iter().find(|summon| summon.npc == npc)

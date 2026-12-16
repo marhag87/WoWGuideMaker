@@ -1520,6 +1520,29 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         "{}",
         both.title
     );
+    // RestedXP's header has one line for the plan's name: the dungeons counted there, listed
+    // in the part's name (the player, of six listed: "Name is too long").
+    let strings = page.guide_strings()?;
+    let text = strings
+        .first()
+        .and_then(|(_, game)| export::decode_game_string(export::GUIDE_PREFIX, game))
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .ok_or("the guide string decodes")?;
+    let header = |key: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let subgroup = header("#subgroup ");
+    assert!(
+        subgroup.ends_with(": 2 dungeons") && subgroup.chars().count() <= 32,
+        "{subgroup}"
+    );
+    assert!(
+        header("#name ").contains(": Wailing Caverns and Razorfen Kraul "),
+        "{text:.300}"
+    );
     let run_of = |name: &str| {
         both.steps
             .iter()
@@ -1638,6 +1661,11 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     assert!(
         races.contains(&"Orc") && !races.contains(&"Human"),
         "the main's faction only: {races:?}"
+    );
+    // Skyborne too, who start on Zephras Isle: the Horde's, not the Alliance's.
+    assert!(
+        races.contains(&"SkyborneHorde") && !races.contains(&"SkyborneAlliance"),
+        "Skyborne of the main's faction: {races:?}"
     );
     page.plan()?;
     let copy_labels = || -> Result<Vec<String>, Error> {

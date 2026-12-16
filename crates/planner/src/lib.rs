@@ -28,8 +28,10 @@ mod group;
 mod improve;
 pub mod journey;
 pub mod reference;
+mod sweep;
 mod travel_cost;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -48,6 +50,10 @@ use sim::Simulator;
 use sim::State;
 use sim::Step;
 use sim::StepReport;
+pub use sweep::Strategy;
+pub use sweep::Sweep;
+pub use sweep::WorkStay;
+pub use sweep::work_stays;
 pub use travel_cost::TravelCost;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,6 +168,11 @@ pub struct PlanOptions {
     /// to the best step in the best, rather than take the best single step anywhere: one
     /// delivery across the world no longer beats a zone full of quests.
     pub batch_zones: bool,
+    /// How the route is built: zone by zone (`ZoneSweep`, the default since 2026-12-16), or the
+    /// best work from where it stands (`Greedy`), see [`Strategy`].
+    pub strategy: Strategy,
+    /// The zone sweep's own settings ([`Strategy::ZoneSweep`]).
+    pub sweep: Sweep,
 }
 
 impl Default for PlanOptions {
@@ -198,6 +209,8 @@ impl Default for PlanOptions {
             finish_zone: true,
             zone_stretch: 1,
             batch_zones: true,
+            strategy: Strategy::ZoneSweep,
+            sweep: Sweep::default(),
         }
     }
 }
@@ -383,7 +396,10 @@ pub fn plan_with_progress(
         options
     };
     let start = plan_start(simulator, options, start);
-    let mut plan = plan_route(simulator, start.clone(), options, progress);
+    let mut plan = match options.strategy {
+        Strategy::Greedy => plan_route(simulator, start.clone(), options, progress),
+        Strategy::ZoneSweep => sweep::plan_route(simulator, &start, options, progress),
+    };
     // A dungeon block carries on past the target, but improving cuts the steps after it: its
     // hand-ins, when the run reached the target. Finish it from where the route ends.
     if plan.stop == StopReason::TargetLevel && !options.dungeons.is_empty() {
@@ -392,12 +408,11 @@ pub fn plan_with_progress(
             improve_passes: 0,
             ..options.clone()
         };
-        let working = work_zone(simulator, &plan.reports);
         let tail = plan_segment(
             simulator,
             plan.state.clone(),
             &rest,
-            working,
+            &plan.reports,
             false,
             &mut |_| {},
         );
@@ -405,6 +420,8 @@ pub fn plan_with_progress(
         plan.reports.extend(tail.reports);
         plan.state = tail.state;
     }
+    fold_errands_alone(simulator, &start, &mut plan, options.target_level);
+    drop_unused_accepts(simulator, &start, &mut plan, options.target_level);
     let mut steps = plan.steps.clone();
     if drop_unused_binds(&mut steps)
         && let Ok((state, reports)) = simulator.run_from(start, &steps)
@@ -414,6 +431,184 @@ pub fn plan_with_progress(
         plan.state = state;
     }
     plan
+}
+
+/// Drop the accepts of quests the route never hands in, with their work and abandoning after
+/// the accept. The player, of five Orc Warlocks' guide to 20 that took Southsea Freebooters at
+/// Ratchet and reached 20 before its work: "This guide picks up quests you never do". A quest
+/// is picked up early for later ([`improve`]'s pick-ups when passing, or carried), and the
+/// route can reach the target before that later comes. Each quest's steps go only when the
+/// route still replays from `start` and, if it reached `target`, still does: an accept a later
+/// step needs (a quest whose steps are offered only while it is in the log) stays, and so does
+/// work whose kills the route needs for the level. Returns whether any went.
+fn drop_unused_accepts(
+    simulator: &Simulator<'_>,
+    start: &State,
+    plan: &mut Plan,
+    target: u8,
+) -> bool {
+    let unused = unused_accepts(&plan.steps);
+    if unused.is_empty() {
+        return false;
+    }
+    let reached = group::lowest_level(&plan.state) >= target;
+    let replayed = |steps: &[Step]| {
+        simulator
+            .run_from(start.clone(), steps)
+            .ok()
+            .filter(|(state, _)| !reached || group::lowest_level(state) >= target)
+    };
+    let without = |steps: &[Step], dropped: &BTreeSet<usize>| -> Vec<Step> {
+        steps
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !dropped.contains(index))
+            .map(|(_, step)| step.clone())
+            .collect()
+    };
+    // All at once, as nearly always none is needed; else one quest at a time. The indices
+    // are the route's as planned.
+    let planned = plan.steps.clone();
+    let all: BTreeSet<usize> = unused.iter().flatten().copied().collect();
+    let tries = std::iter::once(all).chain(
+        unused
+            .iter()
+            .map(|indices| indices.iter().copied().collect::<BTreeSet<usize>>()),
+    );
+    let mut dropped: BTreeSet<usize> = BTreeSet::new();
+    for (round, indices) in tries.enumerate() {
+        let mut trying = dropped.clone();
+        trying.extend(indices);
+        if trying.len() == dropped.len() {
+            continue;
+        }
+        let steps = without(&planned, &trying);
+        if let Some((state, reports)) = replayed(&steps) {
+            plan.steps = steps;
+            plan.reports = reports;
+            plan.state = state;
+            dropped = trying;
+            if round == 0 {
+                break;
+            }
+        }
+    }
+    !dropped.is_empty()
+}
+
+/// Errands done alone where the group's next work is, done with the group there instead. The
+/// player, of a mage sent by teleport to Undercity to hand in Test of Lore and then home by
+/// hearth with the paladin, before both rode to Undercity: "The mage is told to hearth to
+/// Grom'gol, to get back to UC, after handing in a quest that is in UC". An errand alone is
+/// judged against going together and back ([`Planner::errand_alone`]), and errands a teleport
+/// reaches are done before a hearth ([`Planner::detour_before_hearth`]), neither knowing
+/// where the group goes next. For each run of one character's steps alone: its hand-ins,
+/// pick-ups, training and flight paths within `DETOUR_YARDS` of where the group's next work
+/// begins (past its trips and hearths) move there, done together right before that work, and
+/// its way back goes when nothing else was done away. Kept when the route still replays from
+/// `start`, ends no later, and reaches `target` if it did. Returns whether any moved.
+fn fold_errands_alone(
+    simulator: &Simulator<'_>,
+    start: &State,
+    plan: &mut Plan,
+    target: u8,
+) -> bool {
+    let reached = group::lowest_level(&plan.state) >= target;
+    let mut folded = false;
+    let mut from = 0;
+    while let Some(begin) =
+        (from..plan.steps.len()).find(|index| matches!(plan.steps[*index], Step::Alone(..)))
+    {
+        let steps = &plan.steps;
+        let Step::Alone(member, _) = steps[begin] else {
+            break;
+        };
+        let end = (begin..steps.len())
+            .find(|index| !matches!(&steps[*index], Step::Alone(other, _) if *other == member))
+            .unwrap_or(steps.len());
+        from = end;
+        let Some(visit) = (end..steps.len())
+            .find(|index| !matches!(steps[*index], Step::Hearth | Step::GoTo(_)))
+            .filter(|index| !matches!(steps[*index], Step::Alone(..)))
+        else {
+            continue;
+        };
+        let began = |index: usize| {
+            let report = &plan.reports[index];
+            report.began.unwrap_or(report.position)
+        };
+        let there = began(visit);
+        let moved: Vec<usize> = (begin..end)
+            .filter(|index| {
+                matches!(
+                    steps[*index].inner(),
+                    Step::Accept(_) | Step::TurnIn(_) | Step::Train(_) | Step::FlightPath(_)
+                ) && began(*index)
+                    .distance(&there)
+                    .is_some_and(|distance| distance <= DETOUR_YARDS)
+            })
+            .collect();
+        if moved.is_empty() {
+            continue;
+        }
+        // With nothing else done away, the way back is a step from where the character is.
+        let stays = (begin..end)
+            .any(|index| !moved.contains(&index) && !matches!(steps[index].inner(), Step::GoTo(_)));
+        let mut trying = Vec::with_capacity(steps.len());
+        for (index, step) in steps.iter().enumerate() {
+            if index == visit {
+                trying.extend(moved.iter().map(|moved| steps[*moved].inner().clone()));
+            }
+            let away = (begin..end).contains(&index);
+            if !moved.contains(&index) && (stays || !away) {
+                trying.push(step.clone());
+            }
+        }
+        let Ok((state, reports)) = simulator.run_from(start.clone(), &trying) else {
+            continue;
+        };
+        if state.time > plan.state.time || (reached && group::lowest_level(&state) < target) {
+            continue;
+        }
+        from = trying.len() - (steps.len() - visit);
+        plan.steps = trying;
+        plan.reports = reports;
+        plan.state = state;
+        folded = true;
+    }
+    folded
+}
+
+/// For each accept of a quest not handed in before the route ends or takes it again: the
+/// accept's index, and those of the quest's steps after it to then (its work, abandoning it).
+/// In route order.
+fn unused_accepts(steps: &[Step]) -> Vec<Vec<usize>> {
+    let mut unused = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let Step::Accept(id) = step.inner() else {
+            continue;
+        };
+        let rest = &steps[index + 1..];
+        let until = rest
+            .iter()
+            .position(|later| later.inner() == &Step::Accept(*id))
+            .unwrap_or(rest.len());
+        let mut indices = vec![index];
+        let mut handed_in = false;
+        for (offset, later) in rest[..until].iter().enumerate() {
+            match later.inner() {
+                Step::TurnIn(other) if other == id => handed_in = true,
+                Step::Complete(other) | Step::Abandon(other) if other == id => {
+                    indices.push(index + 1 + offset);
+                }
+                _ => {}
+            }
+        }
+        if !handed_in {
+            unused.push(indices);
+        }
+    }
+    unused
 }
 
 /// The state a plan starts from: `start`, but in a guide for dungeons alone, the quests in
@@ -487,7 +682,7 @@ fn plan_route(
             simulator,
             start,
             options,
-            None,
+            &[],
             false,
             &mut |inner: Progress| {
                 progress(Progress {
@@ -519,7 +714,7 @@ fn plan_route(
             simulator,
             whole.state.clone(),
             &segment,
-            work_zone(simulator, &whole.reports),
+            &whole.reports,
             end < options.target_level,
             &mut |inner: Progress| {
                 progress(Progress {
@@ -596,16 +791,22 @@ fn work_zone(simulator: &Simulator<'_>, reports: &[StepReport]) -> Option<UiMapI
 }
 
 /// Plan one segment: the greedy route to the target, then the improvement pass over it.
-/// `progress.done` runs from 0 to 1 over the segment. `working`: the zone the route before
-/// it was working in. `followed`: another segment comes after this one.
+/// `progress.done` runs from 0 to 1 over the segment. `earlier`: the route before it, whose
+/// working zone it goes on with ([`work_zone`]) and whose zones the zone sweep counts as left
+/// ([`sweep::zones_left`]). `followed`: another segment comes after this one.
 fn plan_segment(
     simulator: &Simulator<'_>,
     start: State,
     options: &PlanOptions,
-    working: Option<UiMapId>,
+    earlier: &[StepReport],
     followed: bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Plan {
+    let working = work_zone(simulator, earlier);
+    let (left, last_zone) = match options.strategy {
+        Strategy::ZoneSweep => sweep::zones_left(simulator.world().data, earlier),
+        Strategy::Greedy => (BTreeMap::new(), None),
+    };
     let from_level = group::lowest_level(&start);
     let to_level = options.target_level;
     let passes = improve::passes(options);
@@ -632,6 +833,9 @@ fn plan_segment(
         on_level: Some(&mut on_level),
         dungeons: Dungeons::new(simulator, options, &start),
         working,
+        left,
+        last_zone,
+        wholes: RefCell::default(),
     };
     planner.drop_unwanted();
     planner.settle_timed();
@@ -712,6 +916,14 @@ struct Planner<'a, 'w> {
     /// quests picked up next to them don't change it: a training trip to Mulgore, with quests
     /// left in Tirisfal Glades, goes back to them.
     working: Option<UiMapId>,
+    /// In the zone sweep, how many times the route has left each zone it worked in, earlier
+    /// segments included ([`sweep::zones_left`]): going back weighs ([`Sweep::return_seconds`]).
+    left: BTreeMap<UiMapId, u16>,
+    /// In the zone sweep, the zone the route last worked in.
+    last_zone: Option<UiMapId>,
+    /// Trials of whole quests from the current state ([`Planner::whole`]), emptied whenever a
+    /// step changes it.
+    wholes: RefCell<BTreeMap<QuestId, Option<Trial>>>,
 }
 
 /// The dungeons planned, and where the planner is with them.
@@ -1177,6 +1389,7 @@ impl<'w> Planner<'_, 'w> {
             self.errands_on_the_way(&step);
             self.pick_up_on_the_way(&step);
         }
+        self.wholes.get_mut().clear();
         match self.simulator.step(&mut self.state, &step) {
             Ok(report) => {
                 let training = matches!(
@@ -1188,6 +1401,7 @@ impl<'w> Planner<'_, 'w> {
                     _ => None,
                 };
                 let earning = matches!(step, Step::Earn(..));
+                self.note_zone(&step, &report.position);
                 self.steps.push(step);
                 self.reports.push(report);
                 if let Some(id) = accepted {
@@ -1216,6 +1430,18 @@ impl<'w> Planner<'_, 'w> {
 
     /// Time and XP of some steps from the current state. Kills on the way are left out: they
     /// are work for other quests, done a little earlier.
+    /// The trial of quest `id` whole, accepted, worked and handed in, from the current state:
+    /// picking up, finishing a zone and moving on judge the same quests again from where the
+    /// route stands (in the zone sweep, again for each level the window widens).
+    fn whole(&self, id: QuestId) -> Option<Trial> {
+        if let Some(trial) = self.wholes.borrow().get(&id) {
+            return *trial;
+        }
+        let trial = self.trial(&[Step::Accept(id), Step::Complete(id), Step::TurnIn(id)]);
+        self.wholes.borrow_mut().insert(id, trial);
+        trial
+    }
+
     fn trial(&self, steps: &[Step]) -> Option<Trial> {
         let weights = self.xp_weights();
         let data = self.simulator.world().data;
@@ -1585,8 +1811,9 @@ impl<'w> Planner<'_, 'w> {
     }
 
     /// A trip of its own to a class trainer, once someone's training is overdue
-    /// (`train_trip_ranks` ranks due): the nearest trainer that trains them, hearthing first
-    /// when that gets there sooner. Returns whether it went.
+    /// (`train_trip_ranks` ranks due): the nearest trainer that teaches them that many, not a
+    /// starting area's that stops short, hearthing first when that gets there sooner.
+    /// Returns whether it went.
     fn train_trip(&mut self) -> bool {
         let wanted = self.options.train_trip_ranks;
         if wanted == 0 || self.simulator.timed_active(&self.state) {
@@ -1606,10 +1833,9 @@ impl<'w> Planner<'_, 'w> {
             .trainers()
             .into_iter()
             .filter(|npc| {
-                overdue
-                    .iter()
-                    .enumerate()
-                    .any(|(index, due)| *due && self.simulator.trains(*npc, index))
+                overdue.iter().enumerate().any(|(index, due)| {
+                    *due && self.simulator.ranks_taught(&self.state, *npc, index) >= wanted
+                })
             })
             .filter_map(|npc| Some((npc, self.trial(&[Step::Train(npc)])?.seconds)))
             .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
@@ -1844,7 +2070,7 @@ impl<'w> Planner<'_, 'w> {
                     .trainers()
                     .into_iter()
                     .filter(|npc| {
-                        self.simulator.trains(*npc, member)
+                        self.simulator.ranks_taught(state, *npc, member) > 0
                             && !others().any(|other| self.simulator.trains(*npc, other))
                             && data.npc(*npc).is_some_and(|npc| near(&npc.spawns))
                     })
@@ -2154,9 +2380,22 @@ impl<'w> Planner<'_, 'w> {
 
     /// Quests in the log the player skipped, or that ask for a standing nothing in the data
     /// gives (Magram Alliance's Friendly with the Magram, taken from an older guide): abandon
-    /// them, so the route doesn't work on them.
+    /// them, so the route doesn't work on them. A guide for dungeons alone leaves the quests it
+    /// set aside ([`plan_start`]), skipped or not, and abandons only skipped quests of the
+    /// dungeons or their chains (the player: "Should not abandon unrelated skipped quests").
     fn drop_unwanted(&mut self) {
         let data = self.simulator.world().data;
+        let tied = if dungeon::alone(&self.options.dungeons) {
+            dungeon::related(
+                self.simulator,
+                &self.options.dungeons,
+                &BTreeSet::new(),
+                &self.state,
+            )
+        } else {
+            BTreeSet::new()
+        };
+        let left_alone = |id: &QuestId| self.state.aside.contains(id) && !tied.contains(id);
         let out_of_reach = |id: &QuestId| {
             data.quest(*id)
                 .and_then(|quest| quest.requirements.reach_standing)
@@ -2175,6 +2414,7 @@ impl<'w> Planner<'_, 'w> {
         };
         let unwanted: Vec<QuestId> = group::logged(&self.state)
             .into_iter()
+            .filter(|id| !left_alone(id))
             .filter(|id| self.options.skip.contains(id) || out_of_reach(id))
             .collect();
         for id in unwanted {
@@ -2320,10 +2560,15 @@ impl<'w> Planner<'_, 'w> {
             .collect()
     }
 
-    /// The step among `ids` whose trial takes the least time, if within `limit` seconds.
+    /// The step among `ids` whose trial takes the least time, if within `limit` seconds (in the
+    /// zone sweep, keeping to its zone).
     fn nearest(&self, ids: &[QuestId], step: fn(QuestId) -> Step, limit: f32) -> Option<QuestId> {
         ids.iter()
-            .filter_map(|&id| Some((id, self.trial(&[step(id)])?.seconds)))
+            .filter_map(|&id| {
+                let trial = self.trial(&[step(id)])?;
+                self.keeps_to_zone(&trial.end)
+                    .then_some((id, trial.seconds))
+            })
             .filter(|(_, seconds)| *seconds <= limit)
             .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
             .map(|(id, _)| id)
@@ -2346,22 +2591,27 @@ impl<'w> Planner<'_, 'w> {
                 .available()
                 .into_iter()
                 .filter(|id| !declined.contains(id))
-                .filter_map(|id| Some((id, self.trial(&[Step::Accept(id)])?.seconds)))
+                .filter_map(|id| {
+                    let trial = self.trial(&[Step::Accept(id)])?;
+                    // Right here, anything; further, the zone sweep keeps to its zone.
+                    (reach <= self.options.here_seconds || self.keeps_to_zone(&trial.end))
+                        .then_some((id, trial.seconds))
+                })
                 .filter(|(_, seconds)| *seconds <= reach)
                 .collect();
             near.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
             let chosen = near.into_iter().find(|&(id, seconds)| {
                 // A dungeon block's quests are taken whatever they are worth on their own, and
-                // along the way, a dungeon's quests and chains when this near.
+                // along the way, a dungeon's quests and chains when this near. The zone sweep
+                // takes every quest it can do.
                 let worth = self.in_focus(id)
                     || self.dungeons.along.contains(&id)
-                    || self
-                        .trial(&[Step::Accept(id), Step::Complete(id), Step::TurnIn(id)])
-                        .map(|trial| self.judged(id, trial.efficiency()))
-                        .is_some_and(|efficiency| {
-                            efficiency >= threshold
-                                || (seconds <= self.options.here_seconds && efficiency >= carry)
-                        })
+                    || self.whole(id).is_some_and(|trial| {
+                        let efficiency = self.judged(id, trial.efficiency());
+                        (self.sweeping() && self.sweep_takes(id, &trial))
+                            || efficiency >= threshold
+                            || (seconds <= self.options.here_seconds && efficiency >= carry)
+                    })
                     || self
                         .marginal_efficiency(id)
                         .is_some_and(|marginal| self.judged(id, marginal) >= threshold);
@@ -2387,7 +2637,10 @@ impl<'w> Planner<'_, 'w> {
             && let Some(id) = self
                 .unfinished()
                 .into_iter()
-                .filter_map(|id| Some((id, self.trial(&[Step::Complete(id)])?.travel)))
+                .filter_map(|id| {
+                    let trial = self.trial(&[Step::Complete(id)])?;
+                    self.keeps_to_zone(&trial.end).then_some((id, trial.travel))
+                })
                 .filter(|(_, travel)| *travel <= self.options.work_travel_seconds)
                 .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
                 .map(|(id, _)| id)
@@ -2636,6 +2889,15 @@ impl<'w> Planner<'_, 'w> {
     /// the route passes them, or until nothing anywhere is worth a trip
     /// ([`Planner::travel_on`]).
     fn move_on(&mut self) -> bool {
+        // Zone by zone: everything left in this zone first, nearest first, then the next zone.
+        if self.sweeping() {
+            if let Some(first) = self.left_in_zone()
+                && self.go_do(first)
+            {
+                return true;
+            }
+            return self.next_zone().is_some_and(|step| self.move_to(step));
+        }
         let next = if self.options.batch_zones {
             self.best_zone()
         } else {
@@ -2681,6 +2943,7 @@ impl<'w> Planner<'_, 'w> {
             approach: trial.approach,
             zone: travel_cost::zone(data, &trial.first_end),
             own,
+            at: trial.first_end,
         };
         let mut options: Vec<Choice> = self
             .worth_trials(0.0)
@@ -2735,13 +2998,28 @@ impl<'w> Planner<'_, 'w> {
         let here = self
             .working
             .or_else(|| travel_cost::zone(data, &self.state.position))?;
+        let ends_here = self
+            .trial(std::slice::from_ref(next))
+            .is_some_and(|trial| travel_cost::zone(data, &trial.end) == Some(here));
+        if ends_here {
+            return None;
+        }
+        self.left_in_zone()
+    }
+
+    /// What is left to do in the zone the route works in ([`Planner::before_leaving`]), the
+    /// nearest first: the plan's quests to hand in or work here, and the quests here worth
+    /// doing (in the zone sweep, every one it can do), up to `zone_stretch` levels above the
+    /// window.
+    fn left_in_zone(&self) -> Option<Step> {
+        let data = self.simulator.world().data;
+        let here = self
+            .working
+            .or_else(|| travel_cost::zone(data, &self.state.position))?;
         let in_zone = |step: &Step| {
             self.trial(std::slice::from_ref(step))
                 .filter(|trial| travel_cost::zone(data, &trial.end) == Some(here))
         };
-        if in_zone(next).is_some() {
-            return None;
-        }
         // A quick look first: a giver or ender with no spot in this zone isn't met here (one
         // with no spot at all, an item, might be).
         let may_be_here = |ends: &[model::Endpoint]| {
@@ -2753,9 +3031,7 @@ impl<'w> Planner<'_, 'w> {
         };
         let quest = |id: QuestId| data.quest(id);
         let threshold = self.threshold();
-        let above = self
-            .levels_above()
-            .saturating_add(self.options.zone_stretch);
+        let above = self.zone_above();
         let level = group::lowest_level(&self.state);
         let mut options: Vec<(f32, Step)> = Vec::new();
         for id in self.finished() {
@@ -2782,9 +3058,13 @@ impl<'w> Planner<'_, 'w> {
                 let Some(trial) = in_zone(&Step::Accept(id)) else {
                     continue;
                 };
-                let worth = self
-                    .trial(&[Step::Accept(id), Step::Complete(id), Step::TurnIn(id)])
-                    .is_some_and(|whole| self.judged(id, whole.efficiency()) >= threshold);
+                let worth = self.whole(id).is_some_and(|whole| {
+                    if self.sweeping() {
+                        self.sweep_takes(id, &whole)
+                    } else {
+                        self.judged(id, whole.efficiency()) >= threshold
+                    }
+                });
                 if worth {
                     options.push((trial.approach, Step::Accept(id)));
                 }
@@ -2946,6 +3226,8 @@ struct Choice {
     zone: Option<UiMapId>,
     /// One of the plan's own quests, seen through whatever it is worth.
     own: bool,
+    /// Where it begins: the giver, the last place of its work, the ender.
+    at: Position,
 }
 
 impl Choice {
@@ -3102,6 +3384,11 @@ mod tests {
 
     use super::*;
 
+    /// The Hollow Barrow's quests, its pre-quest and the locket's follow-up.
+    fn barrow_quest(id: QuestId) -> bool {
+        (90029..=90033).contains(&id.0) || id.0 == 90047
+    }
+
     /// A Human of this class at level 1, who knows every flight point.
     fn member(class: Class) -> Member {
         Member {
@@ -3185,6 +3472,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         let at_ten = planner(state.clone());
         assert!(!at_ten.pinned(summons));
@@ -3233,6 +3523,9 @@ mod tests {
                 on_level: None,
                 dungeons: Dungeons::default(),
                 working: None,
+                left: BTreeMap::new(),
+                last_zone: None,
+                wholes: RefCell::default(),
             };
             planner.on_hostile_ground()
         };
@@ -3267,6 +3560,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         assert!(planner.grind());
         assert!(
@@ -3316,6 +3612,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         planner.dungeons.focus = Some(Focus {
             quests: [QuestId(90002), QuestId(90003)].into(),
@@ -3358,6 +3657,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         }
     }
 
@@ -3388,6 +3690,7 @@ mod tests {
             shape_start: Vec::new(),
             shape_points: Vec::new(),
             links,
+            blocking: Vec::new(),
             cache: model::navigation::NavCache::default(),
         }
     }
@@ -3482,9 +3785,12 @@ mod tests {
         let data = model::fixture::thornvale();
         let world = World::new(&data);
         let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        // The greedy planner's stretch (`zone_stretch`); the zone sweep has its own
+        // (`Sweep::above`).
         let mut options = PlanOptions {
             skip: all_but(&data, &[90014, 90022]),
             zone_stretch: 0,
+            strategy: Strategy::Greedy,
             ..options()
         };
         let mut state = simulator.start();
@@ -3514,6 +3820,7 @@ mod tests {
             approach,
             zone: Some(UiMapId(zone)),
             own: false,
+            at: Position::new(MapId(0), 0.0, 0.0),
         };
         let delivery = choice(Step::TurnIn(QuestId(90014)), 1.0, 320.0, 300.0, 9002);
         let quests = [90003, 90011, 90020]
@@ -3614,6 +3921,86 @@ mod tests {
     }
 
     #[test]
+    fn accepts_never_handed_in_are_found_with_their_work() {
+        let (a, b) = (QuestId(1), QuestId(2));
+        // `a` taken, given up and taken again, then handed in; `b` taken and worked, never
+        // handed in.
+        let steps = [
+            Step::Accept(a),
+            Step::Abandon(a),
+            Step::Alone(0, Box::new(Step::Accept(b))),
+            Step::Accept(a),
+            Step::Complete(b),
+            Step::TurnIn(a),
+        ];
+        assert_eq!(unused_accepts(&steps), [vec![0, 1], vec![2, 4]]);
+    }
+
+    #[test]
+    fn quests_never_handed_in_are_not_picked_up() -> TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(1), TimeModel::default());
+        let (welcome, wolves, grain) = (QuestId(90001), QuestId(90002), QuestId(90003));
+        let handed_in = vec![
+            Step::Accept(welcome),
+            Step::TurnIn(welcome),
+            Step::Accept(wolves),
+            Step::Complete(wolves),
+            Step::TurnIn(wolves),
+        ];
+        let planned = |steps: &[Step]| -> Result<Plan, String> {
+            let (state, reports) = simulator
+                .run_from(simulator.start(), steps)
+                .map_err(|(at, error)| format!("step {at}: {error}"))?;
+            Ok(Plan {
+                steps: steps.to_vec(),
+                reports,
+                state,
+                stop: StopReason::TargetLevel,
+                improved_by: None,
+            })
+        };
+        // Pilfered Grain picked up with the wolves, its grain collected, never handed in.
+        let mut steps = handed_in.clone();
+        steps.insert(3, Step::Accept(grain));
+        steps.push(Step::Complete(grain));
+        let mut plan = planned(&steps)?;
+        assert!(drop_unused_accepts(
+            &simulator,
+            &simulator.start(),
+            &mut plan,
+            60
+        ));
+        assert_eq!(plan.steps, handed_in);
+        assert_eq!(plan.state, planned(&handed_in)?.state);
+        // Kobold Camp's and Kobold Candles' kills, never handed in, take the route to 3:
+        // without the camp's it still gets there, without both it doesn't.
+        let (camp, candles) = (QuestId(90005), QuestId(90004));
+        let mut steps = handed_in.clone();
+        steps.extend([
+            Step::Accept(camp),
+            Step::Accept(candles),
+            Step::Complete(camp),
+            Step::Complete(candles),
+        ]);
+        let mut plan = planned(&steps)?;
+        assert_eq!(group::lowest_level(&plan.state), 3);
+        assert_eq!(group::lowest_level(&planned(&handed_in)?.state), 2);
+        assert!(drop_unused_accepts(
+            &simulator,
+            &simulator.start(),
+            &mut plan,
+            3
+        ));
+        let mut kept = handed_in;
+        kept.extend([Step::Accept(candles), Step::Complete(candles)]);
+        assert_eq!(plan.steps, kept);
+        assert_eq!(group::lowest_level(&plan.state), 3);
+        Ok(())
+    }
+
+    #[test]
     fn a_pair_trains_at_both_trainers_right_here() {
         let data = model::fixture::thornvale();
         let world = World::new(&data);
@@ -3636,6 +4023,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         planner.train();
         // Brother Tomas and Lyra Ashwick stand 20 yards apart at the abbey: each trains its own,
@@ -3717,6 +4107,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         // While a dungeon block is on, nothing but its quests: no errand (the mage off to
         // Orgrimmar for Meal Appeal in the middle of Blackfathom Deeps now).
@@ -3743,6 +4136,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         assert_eq!(both.pending_detour(), None);
         planner.detour_before_hearth();
@@ -3766,6 +4162,67 @@ mod tests {
         warrior.steps.clear();
         warrior.detour_before_hearth();
         assert!(warrior.steps.is_empty());
+    }
+
+    #[test]
+    fn an_errand_alone_where_the_group_goes_next_is_done_together() -> TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        // A Warrior and a Mage at the abbey; the mage hands in Shipment to Highport by
+        // teleport and comes back, then both go to Highport to set their hearthstones there.
+        let simulator = Simulator::new(&world, pair(5, 5), TimeModel::default());
+        let mut start = simulator.start();
+        start.members[1].log.push(sim::ActiveQuest {
+            id: QuestId(90014),
+            progress: Vec::new(),
+            accepted_at: 0.0,
+            finished: false,
+            found: false,
+        });
+        let abbey = start.position;
+        let alone = vec![
+            Step::Alone(1, Box::new(Step::TurnIn(QuestId(90014)))),
+            Step::Alone(1, Box::new(Step::GoTo(abbey))),
+            Step::SetHearth(NpcId(90112)),
+        ];
+        let (state, reports) = simulator
+            .run_from(start.clone(), &alone)
+            .map_err(|(index, error)| format!("step {index}: {error}"))?;
+        let mut plan = Plan {
+            steps: alone,
+            reports,
+            state,
+            stop: StopReason::TargetLevel,
+            improved_by: None,
+        };
+        let before = plan.state.time;
+        assert!(fold_errands_alone(&simulator, &start, &mut plan, 5));
+        // Handed in when everyone is there, with no trip back and forth.
+        assert_eq!(
+            plan.steps,
+            [Step::TurnIn(QuestId(90014)), Step::SetHearth(NpcId(90112))]
+        );
+        assert!(plan.state.time < before, "{} {before}", plan.state.time);
+        assert!(plan.state.members[1].completed.contains(&QuestId(90014)));
+        // Where the group goes on nearby, the errand stays alone.
+        let (state, reports) = simulator
+            .run_from(
+                start.clone(),
+                &[
+                    Step::Alone(1, Box::new(Step::TurnIn(QuestId(90014)))),
+                    Step::Alone(1, Box::new(Step::GoTo(abbey))),
+                ],
+            )
+            .map_err(|(index, error)| format!("step {index}: {error}"))?;
+        let mut stays = Plan {
+            steps: reports.iter().map(|report| report.step.clone()).collect(),
+            reports,
+            state,
+            stop: StopReason::TargetLevel,
+            improved_by: None,
+        };
+        assert!(!fold_errands_alone(&simulator, &start, &mut stays, 5));
+        Ok(())
     }
 
     #[test]
@@ -3797,6 +4254,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         assert!(planner.apply(Step::TurnIn(QuestId(90014))));
         // The mage teleports there and comes back by its own way while the warrior waits,
@@ -4076,10 +4536,13 @@ mod tests {
             // ...nothing done outside that the run does...
             assert!(!steps.contains(&Step::Complete(QuestId(90030))));
             assert!(!steps.contains(&Step::Complete(QuestId(90031))));
-            // ...then every hand-in, the locket's quest from the boss and what follows it.
+            // ...then every hand-in, the locket's quest from the boss and what follows it, and
+            // the captive's, given and done inside (never taken before the run).
+            assert!(!steps.contains(&Step::Accept(QuestId(90047))));
             for after in [
                 Step::TurnIn(QuestId(90030)),
                 Step::TurnIn(QuestId(90031)),
+                Step::TurnIn(QuestId(90047)),
                 Step::TurnIn(QuestId(90032)),
                 Step::Accept(QuestId(90033)),
                 Step::TurnIn(QuestId(90033)),
@@ -4092,9 +4555,7 @@ mod tests {
                 let last = index_of(steps, &Step::TurnIn(QuestId(90033)));
                 let others: Vec<&Step> = steps[first..=last]
                     .iter()
-                    .filter(|step| {
-                        quest_of(step).is_some_and(|id| !(90029..=90033).contains(&id.0))
-                    })
+                    .filter(|step| quest_of(step).is_some_and(|id| !barrow_quest(id)))
                     .collect();
                 assert!(others.is_empty(), "{others:?}");
             }
@@ -4118,8 +4579,10 @@ mod tests {
                 alone: false,
             }],
             // Moving on by single steps, which pass the Hollow Barrow's givers before level 8:
-            // by zones, the valley is one zone, done in another order.
+            // by zones, the valley is one zone, done in another order. Single steps are the
+            // greedy planner's.
             batch_zones: false,
+            strategy: Strategy::Greedy,
             ..PlanOptions::default()
         };
         let plan = plan(&simulator, simulator.start(), &options);
@@ -4206,17 +4669,18 @@ mod tests {
         assert_eq!(choices.level, 0, "now");
         assert_eq!(choices.xp_level, 5);
         let ids: Vec<u32> = choices.quests.iter().map(|choice| choice.quest.0).collect();
-        assert_eq!(ids, [90030, 90031, 90032]);
-        let [into, dust, locket] = &choices.quests[..] else {
+        assert_eq!(ids, [90030, 90031, 90032, 90047]);
+        let [into, dust, locket, pell] = &choices.quests[..] else {
             panic!("{choices:?}");
         };
         // Into the Barrow after the Warden's Word; the locket's quest started on the run, with
-        // its follow-up.
+        // its follow-up; the captive's escort out given and done on it.
         assert_eq!(into.chain, [QuestId(90029)]);
         assert!(into.inside && !into.started_inside);
         assert!(dust.chain.is_empty() && dust.inside);
         assert!(locket.started_inside);
         assert_eq!(locket.follow_ups, [QuestId(90033)]);
+        assert!(pell.started_inside && pell.inside && pell.chain.is_empty());
         let xp = |id| sim::xp::quest_xp(world.quest_xp(QuestId(id)).0, 5, 7);
         assert_eq!(
             into.xp,
@@ -4227,7 +4691,7 @@ mod tests {
         // Skipped: still listed, and not planned.
         let skip = BTreeSet::from([QuestId(90031)]);
         let listed = dungeon::choices(&simulator, &start, &plans, &skip);
-        assert_eq!(listed[0].quests.len(), 3);
+        assert_eq!(listed[0].quests.len(), 4);
         let options = PlanOptions {
             skip: skip.clone(),
             dungeons: plans.to_vec(),
@@ -4235,13 +4699,22 @@ mod tests {
         };
         let plan = plan(&simulator, start.clone(), &options);
         assert!(!plan.steps.contains(&Step::Accept(QuestId(90031))));
+        // The captive is met inside: not taken before the run (the player, of Willix the
+        // Importer: "It is from inside the dungeon after the last boss"), handed in after it.
+        let at = |step: &Step| plan.steps.iter().position(|planned| planned == step);
+        assert_eq!(at(&Step::Accept(QuestId(90047))), None, "{:#?}", plan.steps);
+        assert!(
+            at(&Step::Dungeon(barrow)) < at(&Step::TurnIn(QuestId(90047))),
+            "{:#?}",
+            plan.steps
+        );
 
         // What each chain took in the plan, and the run.
         let times = dungeon::times(&plan.reports, &choices);
         let run = times.run.expect("a run");
         assert!(run.seconds >= 3600.0, "{run:?}");
         let quests: Vec<u32> = times.quests.iter().map(|(id, _)| id.0).collect();
-        assert_eq!(quests, [90030, 90032], "Ghoul Dust skipped");
+        assert_eq!(quests, [90030, 90032, 90047], "Ghoul Dust skipped");
         for (id, spent) in &times.quests {
             assert!(spent.seconds > 0.0 && spent.xp > 0, "{id}: {spent:?}");
         }
@@ -4543,7 +5016,7 @@ mod tests {
         // the locket's follow-up handed in.
         let others: Vec<&Step> = steps
             .iter()
-            .filter(|step| quest_of(step).is_some_and(|id| !(90029..=90033).contains(&id.0)))
+            .filter(|step| quest_of(step).is_some_and(|id| !barrow_quest(id)))
             .collect();
         assert!(others.is_empty(), "{others:?}");
         let last = steps
@@ -4617,6 +5090,60 @@ mod tests {
             .run_from(start, &plan.steps)
             .map_err(|(_, error)| error)?;
         assert!(for_wolves(&reports) > 0);
+        Ok(())
+    }
+
+    /// A guide for dungeons alone leaves a skipped quest unrelated to them in the log, and
+    /// abandons a skipped quest of theirs (the player: "Should not abandon unrelated skipped
+    /// quests").
+    #[test]
+    fn a_dungeon_guide_abandons_only_its_own_skipped_quests() -> TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        // Wolves at the Fence, nothing to do with the barrow, and Ghoul Dust, one of its quests.
+        let (start, _) = simulator
+            .run(&[
+                Step::Accept(QuestId(90001)),
+                Step::TurnIn(QuestId(90001)),
+                Step::Accept(QuestId(90002)),
+                Step::Accept(QuestId(90031)),
+            ])
+            .map_err(|(_, error)| error)?;
+        let options = PlanOptions {
+            dungeons: vec![DungeonPlan {
+                dungeon: DungeonId(9101),
+                level: None,
+                alone: true,
+            }],
+            skip: BTreeSet::from([QuestId(90002), QuestId(90031)]),
+            ..PlanOptions::default()
+        };
+        let dungeons = plan(&simulator, start.clone(), &options);
+        assert!(!dungeons.steps.contains(&Step::Abandon(QuestId(90002))));
+        assert!(dungeons.state.main().active(QuestId(90002)).is_some());
+        assert!(dungeons.steps.contains(&Step::Abandon(QuestId(90031))));
+        let (replayed, _) = simulator
+            .run_from(plan_start(&simulator, &options, start), &dungeons.steps)
+            .map_err(|(_, error)| error)?;
+        assert_eq!(replayed, dungeons.state);
+        // In a leveling guide, both go.
+        let leveling = PlanOptions {
+            dungeons: Vec::new(),
+            target_level: 6,
+            ..options.clone()
+        };
+        let (start, _) = simulator
+            .run(&[
+                Step::Accept(QuestId(90001)),
+                Step::TurnIn(QuestId(90001)),
+                Step::Accept(QuestId(90002)),
+                Step::Accept(QuestId(90031)),
+            ])
+            .map_err(|(_, error)| error)?;
+        let leveled = plan(&simulator, start, &leveling);
+        assert!(leveled.steps.contains(&Step::Abandon(QuestId(90002))));
+        assert!(leveled.steps.contains(&Step::Abandon(QuestId(90031))));
         Ok(())
     }
 
@@ -4821,6 +5348,9 @@ mod tests {
                 on_level: None,
                 dungeons: Dungeons::default(),
                 working: None,
+                left: BTreeMap::new(),
+                last_zone: None,
+                wholes: RefCell::default(),
             }
         };
         // Highport to the abbey: thousands of yards. Hearthing there saves far more than 3
@@ -4971,8 +5501,11 @@ mod tests {
             ),
             TimeModel::default(),
         );
+        // The greedy planner's moving on: the zone sweep goes to no zone below the quest bar,
+        // and Thornvale is gray at 18.
         let options = PlanOptions {
             target_level: 20,
+            strategy: Strategy::Greedy,
             ..PlanOptions::default()
         };
         let worked = |found: bool, fallback: bool| {
@@ -4996,6 +5529,9 @@ mod tests {
                 on_level: None,
                 dungeons: Dungeons::default(),
                 working: None,
+                left: BTreeMap::new(),
+                last_zone: None,
+                wholes: RefCell::default(),
             };
             if fallback {
                 planner.travel_on();
@@ -5049,6 +5585,9 @@ mod tests {
                 on_level: None,
                 dungeons: Dungeons::default(),
                 working: None,
+                left: BTreeMap::new(),
+                last_zone: None,
+                wholes: RefCell::default(),
             };
             planner.available().contains(&QuestId(90012))
         };
@@ -5203,6 +5742,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::new(&simulator, &options, &start),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         // Pilfered Grain: six sacks to collect. Wolves at the Fence: kills only.
         let grain = QuestId(90003);
@@ -5250,6 +5792,9 @@ mod tests {
                 on_level: None,
                 dungeons: Dungeons::default(),
                 working: None,
+                left: BTreeMap::new(),
+                last_zone: None,
+                wholes: RefCell::default(),
             }
         };
         // Far from a trainer: no training right here.
@@ -5283,6 +5828,62 @@ mod tests {
                 .iter()
                 .any(|step| matches!(step, Step::Train(_)))
         );
+    }
+
+    #[test]
+    fn a_starting_areas_trainer_is_not_visited_for_ranks_past_its_level() {
+        // Brother Tomas teaches up to 6, like Jen'shan in the Valley of Trials.
+        let mut data = model::fixture::thornvale();
+        if let Some(tomas) = data.npcs.get_mut(&model::NpcId(90105)) {
+            tomas.trains_up_to = Some(model::Sourced::new(6, model::Source::Fixture));
+        }
+        let world = World::new(&data);
+        // Level 10 at his door.
+        let simulator = Simulator::new(
+            &world,
+            Settings {
+                start: Position::new(MapId(0), 410.0, 445.0),
+                ..at_level(10)
+            },
+            TimeModel::default(),
+        );
+        let options = options();
+        let planner_trained_to = |level: u8| {
+            let mut state = simulator.start();
+            state.main_mut().trained_level = level;
+            Planner {
+                simulator: &simulator,
+                options: &options,
+                state,
+                steps: Vec::new(),
+                reports: Vec::new(),
+                unusable: BTreeSet::new(),
+                on_the_way: false,
+                stretch: (0, 0),
+                on_level: None,
+                dungeons: Dungeons::default(),
+                working: None,
+                left: BTreeMap::new(),
+                last_zone: None,
+                wholes: RefCell::default(),
+            }
+        };
+        // Untrained: he teaches what he can, right here.
+        let mut untrained = planner_trained_to(1);
+        untrained.train();
+        assert_eq!(
+            untrained.steps,
+            vec![Step::Train(model::NpcId(90105))],
+            "{:?}",
+            untrained.steps
+        );
+        assert_eq!(untrained.state.main().trained_level, 6);
+        // Trained to 6: ranks are due, but none he teaches, so neither here nor a trip.
+        let mut trained = planner_trained_to(6);
+        assert!(group::ranks_due(&simulator, &options, trained.state.main()) >= 2);
+        trained.train();
+        assert!(!trained.train_trip());
+        assert!(trained.steps.is_empty(), "{:?}", trained.steps);
     }
 
     #[test]
@@ -5320,6 +5921,9 @@ mod tests {
                 on_level: None,
                 dungeons: Dungeons::default(),
                 working: None,
+                left: BTreeMap::new(),
+                last_zone: None,
+                wholes: RefCell::default(),
             }
         };
         // Wend the Gryphon Master, Brookmere's flight master, is at (1380, 280).
@@ -5396,6 +6000,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         let (horror, morwen) = (QuestId(90038), QuestId(90039));
         // The magistrate's quest is judged with Hedge Witch Morwen's step, done first.
@@ -5454,6 +6061,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         let word = QuestId(90015);
         let alone = planner
@@ -5486,6 +6096,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         assert!(planner.apply(Step::GoTo(Position::new(MapId(0), 1400.0, 300.0))));
         let edda = [QuestId(90003), QuestId(90011), QuestId(90020)];
@@ -5520,6 +6133,9 @@ mod tests {
             on_level: None,
             dungeons: Dungeons::default(),
             working: None,
+            left: BTreeMap::new(),
+            last_zone: None,
+            wholes: RefCell::default(),
         };
         let murlocs = Step::GoTo(Position::new(MapId(0), 1600.0, 500.0));
         let segments = planner.run_segments(&murlocs).expect("a trip");

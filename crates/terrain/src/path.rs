@@ -187,7 +187,7 @@ fn unpack(node: u64) -> (u32, u32, usize) {
     )
 }
 
-const NEIGHBOURS: [(i32, i32); 8] = [
+pub(crate) const NEIGHBOURS: [(i32, i32); 8] = [
     (1, 0),
     (-1, 0),
     (0, 1),
@@ -227,7 +227,7 @@ impl States {
 /// The surface a point is on: the highest one under it, given its height. Without one, the
 /// lowest surface that can be stood on and isn't under deep water: the ground beside a tent
 /// rather than its roof, the dock rather than the seabed under it.
-fn locate<F: FnMut(TileId) -> Option<TileGrid>>(
+pub(crate) fn locate<F: FnMut(TileId) -> Option<TileGrid>>(
     grids: &mut Grids<F>,
     x: f32,
     y: f32,

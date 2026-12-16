@@ -1527,9 +1527,9 @@ fn together_output(
             if unrun.len() == 1 { "its" } else { "their" }
         ));
     }
-    let title = (!now.is_empty()).then(|| export::dungeons_name(&now));
+    let title = (!now.is_empty()).then(|| export::Title::of_dungeons(&now));
     let mut name = match &title {
-        Some(title) => format!("{}: {title}", who.join(" and ")),
+        Some(title) => format!("{}: {}", who.join(" and "), title.name),
         None => format!("{} 1-{}", who.join(" and "), form.target_level),
     };
     if pasted.iter().any(Option::is_some) {
@@ -1547,7 +1547,7 @@ fn together_output(
         // The page's version, rather than v1 each time.
         label: Some(BUILD),
         member: 0,
-        title: title.as_deref(),
+        title: title.as_ref(),
     };
     let rows = guide.rows();
     let figures = Figures {

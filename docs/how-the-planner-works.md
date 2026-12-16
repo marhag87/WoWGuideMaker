@@ -22,6 +22,9 @@ move that gets you to the target level sooner, counting each trip back to a camp
 worked as 2 minutes longer. Long routes are planned ten levels at a time.
 The result is a good route built from sensible rules, not a proven best one.
 
+A second way, in plan files for now, goes [zone by zone](#zone-by-zone-the-zone-sweep): every
+quest in a zone, at most two visits to a zone where possible, then the quests worth least cut.
+
 ```mermaid
 flowchart LR
     you(["Your character<br/>and settings"]) --> build["Build 10 levels:<br/>rounds of pick up, work,<br/>hand in, move on"]
@@ -61,6 +64,12 @@ minutes, in two parts:
 2. **Polish it** with the improvement pass: try moving steps around, and taking a visit's
    quests out and putting them back elsewhere; keep what helps.
 
+Since 2026-12-16 the route is built [zone by zone](#zone-by-zone-the-zone-sweep): the same
+steps and rounds, but every quest is worth doing, the route finishes one zone before it goes
+to the next, and the least efficient quests are cut afterwards. The sections up to that one
+describe the rounds and how the route was built before (still there in plan files, as
+`strategy: Greedy`, for comparing).
+
 ## The two tools behind every decision
 
 ### The simulator: a stopwatch and an XP counter
@@ -80,14 +89,25 @@ It never rolls dice. Everything uncertain is replaced by its average (its **expe
   times as long; each spell rank you haven't trained, 5% more. Every class is the same for now,
   gear doesn't count, and two characters together kill about 1.7 times as fast.
 - **Camps:** the walk between mobs, and waits for respawns when a camp runs out.
-- **Fights on the way:** mobs that attack on sight within 15 yards of your path are fought,
-  whether a quest wants them or not, until you ride. Not mobs 3 or more levels below you,
-  nor 5 or more above (you couldn't fight through those), elites, or named mobs (their own step says to kill them). Each stays dead until it
-  respawns. The player, of Thunder Ridge: "You can jump down to Frizzle, but you have to
-  fight 10-15 lizards on the way out". The Human Warrior 1-10 fights about 90 mobs on the
-  way, about a fifth of its time and of its XP, and needs 26 quests to reach 10, not 31.
-  The Night Elf Hunter 1-60 fights about 2,200 (a tenth of its time and XP), and reaches
-  60 with 782 quests in under 118 hours, not 896 in 125¾.
+- **Fights on the way:** you go round mobs that attack on sight (the player: "I avoid most
+  mobs, unless they are part of a quest"), except where you can't. That is where the ground
+  leaves no room to pass them (a canyon, a bridge, a mine's tunnels, a doorway), and right
+  by where a run starts or ends (the NPC, object or camp you go to). There, those within 15
+  yards of your path are fought, whether a quest wants them or not, until you ride. Not
+  mobs 3 or more levels below you, nor 5 or more above (you couldn't fight through those),
+  elites, or named mobs (their own step says to kill them). Each stays dead until it
+  respawns. Where there's no room comes from the game's terrain: a mob's 15 yards, with
+  those of the mobs next to it, cut the ground round it in two. The player, of Thunder
+  Ridge: "You can jump down to Frizzle, but you have to fight 10-15 lizards on the way
+  out": 7 of its 11 Thunder Lizards stand where there's no way round. In Elwynn Forest it is
+  mostly the kobolds in the mines.
+  Until 2026-12-15 every such mob near your path was fought. A Paladin and Mage's guide
+  from 39 to 40 then counted 328 of them, 44% of its XP; the pair made only 61% of the
+  kill XP it predicted and were still 39 at its end. Planned again with this rule it
+  fights 75 (10% of its XP), and they made 89% of its kill XP. Over the real terrain the
+  Human Warrior 1-10 fights 126 mobs (a fifth of its time, 28% of its XP) and reaches 10
+  with 30 quests. Without the terrain (a dataset with no navigation graphs) only the mobs
+  at a run's ends are fought.
 - **Drops:** a mob counts as dropping a quest item only if it drops it at least a tenth as
   often as the best dropper. Boars that drop Fizzle's Claw once in 40,000 kills don't
   count; Fizzle, 88 times in 100, does.
@@ -199,7 +219,9 @@ Mounted, the same seconds reach farther.
   route walks off for another.
 - **Errands**, only when 1 to 4 did nothing: a flight master you haven't discovered within 60 s
   (`flight_detour_seconds`), or the nearest trainer, however far, once anyone has 2 new spell
-  ranks waiting (`train_trip_ranks`).
+  ranks waiting (`train_trip_ranks`). The trainers in the starting areas teach only up to level
+  6, so past that it's one in a town or a capital (an Orc Hunter at 16 trains in Razor Hill
+  or Orgrimmar, not back with Jen'shan in the Valley of Trials).
 
 **Around every step.** Before each trip, the planner stops at what is within 40 yards of the
 path: a class trainer (when anyone has new ranks waiting), a flight master you haven't
@@ -408,6 +430,63 @@ Rogue 1-60 used to stop at 31; it now grinds once, about 10 minutes, and reaches
 usually means quests are missing from the data. With nowhere to grind, the plan stops short, and
 the web page says "The plan stops at level N, short of T".
 
+## Zone by zone: the zone sweep
+
+How the route is built since 2026-12-16 (`strategy: ZoneSweep`, the default; the web page has
+no setting for it). A plan file with `strategy: Greedy` builds it the way above, as before. The
+player: "My target is that you get to a hub, pick up most if not all quests, do an efficient
+route through the zone, hand in all the quests, pick up and do followups until there are no
+more, then move to the next zone", and "doing a zone twice, early and late in the range is
+normal".
+
+It runs the same rounds, with five differences:
+
+1. **Every quest is worth doing.** If the route can take a quest and do it, it does, the walk
+   to the giver left out. Only a quest that gives less than a quarter of what grinding would
+   for its time (`sweep.least`) is left: hours of kills of mobs far above you.
+2. **It stays in its zone.** Work, hand-ins and pick-ups nearby count only on this side of the
+   border; quests right next to you are taken wherever you stand. A quest that sends you over
+   the border waits until the route goes there anyway. Before leaving, it does everything left
+   in the zone, up to 2 levels above the window (`sweep.above`).
+3. **Where next.** The zone with the most XP per second for everything there, one trip in
+   counted, as [above](#then-pick-the-best-zone) but with every quest. Going back to a zone
+   counts 10 minutes more for each time you left it (`sweep.return_seconds`), and a third visit
+   an hour more on top (`sweep.third_seconds`). So a zone gets a second visit for its higher
+   quests, and a third only for a lot of work. The route goes to the zone's hub: the quest
+   giver with the most others around. If even the best zone gives less XP per second than the
+   bar for quests (60% of grinding), the route doesn't go: it looks a level higher first, as
+   when nothing is left. Without that, late in the game it toured the world for the one quest
+   left in each zone.
+4. **Cutting.** Every quest is more XP than you need, so the planner looks at what each quest
+   gave on the route for the time it took, its walking included, against the route's own XP
+   per second around that level. The ones worth least are left out and the route is planned
+   again. The new route is kept if it reaches the target sooner, each return to a zone counted
+   10 minutes more (`sweep.polish_seconds`). It tries two bars in turn: half and three quarters
+   of the route's own rate (`sweep.cut_bars`). A third, nine tenths, never gave a faster route
+   on the six 1-60 plans and took a fifth of the planning time, so it was dropped. Class
+   quests, dungeon quests and quests already in your log are never cut.
+5. **Polishing keeps the stays.** [Polishing](#polishing-the-improvement-pass) counts each
+   return to a zone 10 minutes more too (`sweep.polish_seconds`), as it counts going back to a
+   camp. It works ten levels at a time and plans the next ten from where it left off, so the
+   polished route can come out slower than the one it started from. Then that one is kept.
+
+A **stay** is a stretch of quest work in one zone: objectives, hand-ins, grinding. Taking a
+quest, training or flying through don't count, so a trip to Stormwind to train and back
+doesn't leave Elwynn Forest.
+
+Why against the route's own rate, not grinding's: most Teldrassil quests give 60-90% of what
+grinding would. Measured against grinding, the cut threw out the zone's own work. But once the
+route has more XP than it needs, the time a cut quest frees goes to the route's next quest, not
+to grinding.
+
+How it compares with the way before, measured on 2026-12-16 over the six 1-60 plans (one
+character from each starting area): **6% less time** in all (660 hours against 703), and **43%
+fewer stays** (727 against 1281). Five of the six are 3-11% faster; the Orc Rogue is 3%
+slower. Travel falls by 12-21% on every plan. The most stays in one zone fall from 16 to 9,
+mostly the capitals, where you hand in between zones. Planning took about 1.7 times as long
+with the third cut, a fifth less without it. The full numbers are in
+[the report](zone-sweep-report.md).
+
 ## Travel: how a trip is timed
 
 Every "how long from here to there?" is answered by the travel network. It compares running all
@@ -426,11 +505,13 @@ mesa's ramp, 2 min 33 s; the real run took 2 min 40 s.
 | Running | 7 yards a second; 60% faster mounted, once *everyone* in the group is 40 |
 | Plainsrunning (Forever's Tauren racial, on foot, when every character is a Tauren) | +2% every 5 s, up to +60% |
 | Flight | 29.7 yards a second (measured), plus 15 s a flight; only flight points everyone knows |
-| Boat, zeppelin, airship | 150 s wait, then the crossing |
+| Boat, zeppelin, airship | 150 s wait, then the crossing: 90 s through a loading screen (between continents or to Zephras Isle, and Grom'gol to Undercity), else the straight line between the docks at 20 yards a second |
 | Teleport, portal spell | 25 s, 30 s; a teleport if everyone has it, a portal if anyone does |
 | In-world portal | 1 s |
 
-New characters know their home city's flight point and learn others as the route passes them.
+New characters know their home city's flight point (night elves Auberdine's too; Skyborne,
+who start on Zephras Isle, Stormwind or, for the Horde, Thunder Bluff and Orgrimmar) and learn
+others as the route passes them.
 
 **Timbermaw Hold's tunnels**, between Felwood, Moonglade and Winterspring, are the only way in
 on foot, and their furbolgs attack anyone below Unfriendly with Timbermaw Hold. So the route
@@ -536,6 +617,14 @@ first route's time on the short plans, and the web page always runs it:
 (Less than before 2026-12-11, when it saved 10 to 18%: with fights on the way counted, the
 first route reaches the level with fewer quests, so there is less to reorder.)
 
+**Last, pickups never handed in go.** A quest picked up early for later, when the route
+passes its giver or carries it, can be left in the log when the route reaches your target
+level before its work. Once the whole route is done, the pickup of each quest it never hands
+in is dropped, with any work on it, as long as the route still reaches the target without
+it. The player, of a guide to 20 that took Southsea Freebooters at Ratchet: "This guide
+picks up quests you never do". If a quest's kills are what get you to the target, its work
+stays, and the guide ends before its hand-in.
+
 ## Long routes in 10-level pieces
 
 A long route is planned in **segments** of 10 levels (`segment_levels`): 1-10, 10-20 and so on,
@@ -563,7 +652,8 @@ built.
 
 **Dungeons** ([planner.md](planner.md#dungeons)). The Dungeons goal is a guide for the dungeons
 you tick, from where you are: their chains, quests, runs and hand-ins, nothing else. Other
-quests already in your log are left alone: nothing is killed on the way for them. A chain can
+quests already in your log are left alone: nothing is killed on the way for them, and none is
+abandoned, even one you skipped (only a skipped quest of the dungeons or their chains is). A chain can
 look unrelated: Leaders of the Fang needs Altered Beings and the trip to Thunder Bluff before
 it. With several, you
 gather everything for all of them first, then run them one after another, lowest first, then
@@ -571,7 +661,10 @@ hand it all in: one trip out and one back (a dungeon whose quests start in anoth
 goes after that one). Along the way, a dungeon's quests are
 picked up as the route passes, and at its level (18 for Wailing Caverns on the Horde side) the
 route does a **block**: the dungeon's quests not yet taken and their work outside, then the
-run, then the hand-ins. In a group, each character gets the quests before them it hasn't
+run, then the hand-ins. Quests given inside, by someone you meet there or an item that drops
+there, are taken on the run and their work inside done on it: Willix the Importer, at the end
+of Razorfen Kraul (the player: "It is from inside the dungeon after the last boss"). In a
+group, each character gets the quests before them it hasn't
 done: when one of you has done The Stone Circle and the other hasn't, the other is sent to do
 it, and The Sunken Temple before it, before Into the Depths. The planner never asks whether a
 dungeon is worth it. The player: "If a
@@ -588,7 +681,9 @@ the bar; the chain beats grinding.
 character's; the target and segments go by it. XP only a character who is ahead would get counts
 for less, so a Tauren Druid and Orc Rogue from 6 reach 12 together, rather than the druid racing
 ahead. One character can go alone on an errand of its own, like a mage teleporting to Orgrimmar
-for its class quest. Characters that **start apart** level alone first, and the planner picks
+for its class quest. If the group's next stop is that same place anyway, the errand waits and
+is done when everyone gets there, rather than the mage going there, coming back and going
+there again with the others. Characters that **start apart** level alone first, and the planner picks
 when and where they meet ([starting apart](groups.md#starting-apart)).
 
 ## Why the route is good but not the best possible
@@ -652,17 +747,24 @@ navigation graphs, so it was left out.
 | A quest done later than you'd expect | It failed from across the zone and passed once the route came close ([where you stand](#the-yardstick-xp-per-second-against-grinding)) | Nothing: that is meant |
 | No quests above your level | The window is at your level until nothing else is left | "Highest quest level" |
 | The guide leaves a camp and comes back for another quest there | Polishing counts each trip back 2 minutes more, so one stays only when the simulator finds a single visit more than that slower, or the second quest can't be taken yet | Report it with the steps |
-| Fewer quests than an older guide to the same level | Mobs fought on the way count for XP: within 15 yards of your path, until you ride | Nothing, unless you fight far fewer in game: report that |
+| Fewer quests than an older guide to the same level | Mobs you can't go round count for XP: where the ground leaves no room past them, and by the NPC or camp a run goes to; until you ride | Nothing, unless you fight far fewer or far more in game: report that |
 | The route leaves a zone and comes back | Polishing orders steps for time alone and can undo zone finishing; work more than a level above waits; a trip back stays when doing its quests on another visit isn't faster, or would leave a step short of the level it needs | Expected, unless it is a long trip back for little: report that |
 | It crosses to another continent | Moving on looks at your level everywhere before a level up next door ([Teldrassil](#why-the-human-warrior-sails-to-teldrassil)) | Skip the quest that takes it there and plan again; report it |
 | A long trip for one quest | The plan's own quests are seen through; class quests always count | Skip it and plan again |
 | The hearthstone set somewhere odd | It binds where 2 or more of your unfinished quests end | |
+| One character goes somewhere alone, then everyone goes there | The errand alone is judged against everyone going there and coming back, and folded into the group's visit only when that visit is the group's next work | Report it with the steps |
 | "The plan stops at level N" | No quest left and no camp to grind at: quests are probably missing from the data | Send a report |
 | A quest that needs reputation you don't have | The data doesn't say it needs it | Skip it and plan again; send a report |
-| Hundreds of kills for a few quest items | The drop chance in the data is too low. Wowhead's counts every kill, also by players not on the quest: the warlocks' Vile Familiar Head was 4.8%, now set to 50% by hand | Send a report with how many kills it took |
+| Hundreds of kills for a few quest items | The drop chance in the data is too low. Wowhead's counts every kill, also by players not on the quest: the warlocks' Vile Familiar Head was 4.8%, now set to 100% by hand | Send a report with how many kills it took |
 | The Dungeons goal: a quest that isn't the dungeon's | It is on a dungeon quest's chain: Altered Beings, Hamuul Runetotem and Nara Wildmane come before Leaders of the Fang | Nothing: that is meant |
 | The Dungeons goal: a run comes before another dungeon's quests are taken | Those quests start in that run, or their chain goes through it, so they wait for it; the other runs keep their order, lowest first | Nothing: that is meant |
+| A quest worked at the end but never handed in | Its kills are what take you to your target level, and its hand-in comes after | Hand it in on your way, or plan to a higher level |
+| A dungeon guide abandons a quest you skipped | It's one of the ticked dungeons' quests, or on a chain to one; other skipped quests stay in your log | Take it off the skipped list to keep it |
 | A step for a flight path you have | The addon hadn't seen it: a flight master's map shows only its own continent's, and older addons missed one taught without its map opening | Open a flight master's map on that continent, then copy your character again |
+| The zone sweep tours the world near 49 or 59, a stop or two in each zone | Hand-ins and work over a border wait for a stay in that zone, and zones below your level get none; when the next levels' zones aren't open yet, those leftovers are the best work left ([what they are](zone-sweep-report.md#the-tours-at-the-segment-ends)) | Skip the quests you'd carry out of their zone, or hand them in when you pass |
+| The zone sweep goes back to a zone a third time | A lot of work opened there since (its quests' levels), worth more than the hour a third visit counts | A higher `sweep.third_seconds` |
+| The zone sweep goes to higher quests while a few are left in other zones | Those zones' quests together, the trip in counted, are worth less than the bar for quests | A lower `min_efficiency` |
+| The zone sweep does a quest that walks far | Every quest counts, the walk to its giver left out; the cut leaves out only those the route reaches the target sooner without | Skip it and plan again |
 | Moonglade or Winterspring never visited, or late | The tunnels open only once everyone is Unfriendly with Timbermaw Hold, from the two Felwood quests ([Timbermaw](#travel-how-a-trip-is-timed)) | Paste your character from an up-to-date addon, which reads your standing; report it if the guide still expects another |
 
 The guide doesn't say which rule picked a step. To test a hunch, skip a quest or change a
@@ -708,6 +810,12 @@ The rest only in plan files:
 | `revisit_seconds` | 120 s | What each trip back to a camp the route left counts when polishing (0: off) |
 | `collect_factor` | 1.0 | Below 1, quests with items still to collect count less |
 | `max_steps` | 20,000 | Safety limit on route length |
+| `strategy` | `ZoneSweep` | Builds the route [zone by zone](#zone-by-zone-the-zone-sweep); `Greedy` the way before 2026-12-16 |
+| `sweep.above` | 2 | The zone sweep: levels above the window a zone's quests are done before leaving |
+| `sweep.return_seconds`, `sweep.third_seconds` | 600 s, 3,600 s | The zone sweep: what going back to a zone counts for each time you left it, and more for each visit past the second |
+| `sweep.least` | 0.25 | The zone sweep: the least a quest's work may give, as a share of grinding, the walk to its giver left out |
+| `sweep.polish_seconds` | 600 s | The zone sweep: what each return to a zone counts when polishing and when choosing between routes (0: off) |
+| `sweep.cut_bars` | 0.5, 0.75 | The zone sweep: the bars for cutting, as shares of the route's own XP per second (none: no cutting) |
 
 For example, a copy of `plans/human-warrior-1-10.ron` with these options:
 
@@ -740,11 +848,13 @@ planned with `cargo run --release -p cli -- plan --dataset out/dataset.ron --pla
 - **On the way:** within 40 yards of the path about to be run.
 - **The plan's own quests:** those the plan took; always seen through.
 - **Round:** one pass of pick up right here, work nearby, hand in nearby and a short walk.
+- **Stay:** a stretch of quest work in one zone; training trips and taking quests don't count.
 - **Step:** one line of the route: accept, do, hand in, travel, train, hearth.
 - **Threshold:** 60% of the grind rate; a quest must beat it to be worth doing.
 - **Time model:** the simulator's numbers for how long things take.
 - **Trial:** a dry run of some steps in the simulator; nothing in the route changes.
 - **Working zone:** the zone the route last moved to on purpose, finished before leaving.
+- **Zone sweep:** how the route is built: every quest, zone by zone, then the least worth cut.
 
 ## For developers
 
@@ -755,7 +865,8 @@ planned with `cargo run --release -p cli -- plan --dataset out/dataset.ron --pla
   `plans_never_run_straight` fails on a straight run where a graph is. Real runs in
   `data/reference/` show whether times are plausible.
 - **The code:** `crates/planner/src/lib.rs` (options, segments, the round, worth, moving on, the
-  level window), `improve.rs` (polishing), `improve/rebuild.rs` (rebuilding visits),
+  level window), `sweep.rs` (the zone sweep), `improve.rs` (polishing), `improve/rebuild.rs`
+  (rebuilding visits),
   `travel_cost.rs`, `group.rs`, `dungeon.rs`,
   `journey.rs` (starting apart); `crates/sim/src/simulator.rs`, `time_model.rs`, `xp.rs`;
   `crates/travel/src/lib.rs`.

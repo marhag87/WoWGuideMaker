@@ -408,10 +408,24 @@ pub struct NavGraph {
     pub shape_points: Vec<[f32; 2]>,
     /// Rides, by `from` then `to`; each also an edge.
     pub links: Vec<NavLink>,
+    /// Where mobs that attack on sight stand with no way round them (x, y): the ground leaves
+    /// no room to pass outside their reach, as in a canyon, on a bridge or at a doorway. From
+    /// the dataset's spawns (`wgm terrain docks`), in order; see [`NavGraph::blocks`].
+    pub blocking: Vec<[f32; 2]>,
     pub cache: NavCache,
 }
 
 impl NavGraph {
+    /// Whether a mob standing at (x, y) has no way round it ([`NavGraph::blocking`]): one of
+    /// the spots within a yard.
+    pub fn blocks(&self, x: f32, y: f32) -> bool {
+        let start = self.blocking.partition_point(|spot| spot[0] < x - 1.0);
+        self.blocking[start..]
+            .iter()
+            .take_while(|spot| spot[0] <= x + 1.0)
+            .any(|spot| (spot[0] - x).hypot(spot[1] - y) <= 1.0)
+    }
+
     /// The links (rides) from a node.
     pub fn links_from(&self, node: u32) -> &[NavLink] {
         let start = self.links.partition_point(|link| link.from < node);
@@ -1007,6 +1021,12 @@ impl NavGraph {
                 }
             }
         }
+        // Spawns with no way round: how many, then each one's x and y as they are.
+        out.var(self.blocking.len() as u64);
+        for spot in &self.blocking {
+            out.f32(spot[0]);
+            out.f32(spot[1]);
+        }
         out.0
     }
 
@@ -1180,6 +1200,7 @@ impl NavGraph {
         let links = version >= 7;
         let keys = version >= 8;
         let passes = version >= 9;
+        let blocking = version >= 10;
         let bad = |what: &str| NavGraphError(what.into());
         let map = MapId(u16::try_from(reader.u32()?).map_err(|_| bad("map id too large"))?);
         let cluster_size = reader.f32()?;
@@ -1207,6 +1228,7 @@ impl NavGraph {
             shape_start: Vec::new(),
             shape_points: Vec::new(),
             links: Vec::new(),
+            blocking: Vec::new(),
             cache: NavCache::default(),
         };
         let cluster_count = reader.u32()?;
@@ -1400,6 +1422,12 @@ impl NavGraph {
                 });
             }
         }
+        if blocking {
+            let count = reader.var()? as usize;
+            for _ in 0..count {
+                graph.blocking.push([reader.f32()?, reader.f32()?]);
+            }
+        }
         Ok(graph)
     }
 
@@ -1408,6 +1436,9 @@ impl NavGraph {
         let mut reader = Reader { data, at: 0 };
         let magic = reader.take(MAGIC.len())?;
         if magic == MAGIC {
+            return Self::decode_compact(reader, 10);
+        }
+        if magic == MAGIC_V9 {
             return Self::decode_compact(reader, 9);
         }
         if magic == MAGIC_V8 {
@@ -1551,15 +1582,18 @@ impl NavGraph {
             shape_start,
             shape_points,
             links: Vec::new(),
+            blocking: Vec::new(),
             cache: NavCache::default(),
         })
     }
 }
 
-const MAGIC: &[u8] = b"WGMNAV9\0";
-/// Graphs without doors' keys, before them without links, before them without open clusters,
+const MAGIC: &[u8] = b"WGMNAV10";
+/// Graphs without spawns with no way round, before them without standings' passes, before
+/// them without doors' keys, before them without links, before them without open clusters,
 /// before them without cut-off spots, before them without anchors, and before them with
 /// full-size numbers (and, before them, without shapes): still read.
+const MAGIC_V9: &[u8] = b"WGMNAV9\0";
 const MAGIC_V8: &[u8] = b"WGMNAV8\0";
 const MAGIC_V7: &[u8] = b"WGMNAV7\0";
 const MAGIC_V6: &[u8] = b"WGMNAV6\0";
@@ -1846,6 +1880,7 @@ pub(crate) mod tests {
             shape_start: vec![0, 1, 1],
             shape_points: vec![[HALF_MAP - 50.0, HALF_MAP - 60.0]],
             links: Vec::new(),
+            blocking: Vec::new(),
             cache: Default::default(),
         }
     }
@@ -1929,20 +1964,44 @@ pub(crate) mod tests {
         assert_eq!(back.edges[0].length, 0.0);
         assert_eq!(back.edges[0].cost, 20.0 * LINK_PACE);
         assert_eq!(back.encode(), bytes);
-        // Older graphs have none.
+        // Older graphs have none (nor, before version 10, spawns with no way round: the
+        // last byte, a count of none).
         let mut old = two_clusters().encode();
         old[..8].copy_from_slice(b"WGMNAV6\0");
-        old.truncate(old.len() - 1);
+        old.truncate(old.len() - 2);
         assert!(NavGraph::decode(&old)?.links.is_empty());
         // Version 7's links have no keys.
         let mut seven = bytes.clone();
         seven[..8].copy_from_slice(b"WGMNAV7\0");
-        seven.truncate(seven.len() - 1);
+        seven.truncate(seven.len() - 2);
         assert_eq!(NavGraph::decode(&seven)?.links, graph.links);
-        // Nor version 8's here: a 0 for none, as now.
-        let mut eight = bytes.clone();
-        eight[..8].copy_from_slice(b"WGMNAV8\0");
-        assert_eq!(NavGraph::decode(&eight)?.links, graph.links);
+        // Nor version 8's or 9's here: a 0 for none, as now.
+        for magic in [b"WGMNAV8\0", b"WGMNAV9\0"] {
+            let mut older = bytes.clone();
+            older[..8].copy_from_slice(magic);
+            older.truncate(older.len() - 1);
+            assert_eq!(NavGraph::decode(&older)?.links, graph.links);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spawns_with_no_way_round_round_trip() -> TestResult {
+        let mut graph = two_clusters();
+        graph.blocking = vec![[-1200.25, 310.5], [40.0, -7.125]];
+        let bytes = graph.encode();
+        let back = NavGraph::decode(&bytes)?;
+        assert_eq!(back.blocking, graph.blocking);
+        assert!(back.blocks(-1200.25, 310.5));
+        // Within a yard of one: a spawn a re-import moved a little.
+        assert!(back.blocks(40.5, -6.5));
+        assert!(!back.blocks(41.5, -7.125));
+        assert!(!back.blocks(0.0, 0.0));
+        // A version 9 graph has none.
+        let mut nine = two_clusters().encode();
+        nine[..8].copy_from_slice(b"WGMNAV9\0");
+        nine.truncate(nine.len() - 1);
+        assert!(NavGraph::decode(&nine)?.blocking.is_empty());
         Ok(())
     }
 
@@ -1973,9 +2032,9 @@ pub(crate) mod tests {
         let ride = NavLink { pass: None, ..door };
         assert!(back.passes(&ride, 0));
         // Version 8 wrote the key's id plus one (5397: 0x95 0x2a), where now a 1 and the id
-        // (5396: 0x94 0x2a) follow.
-        assert_eq!(bytes[bytes.len() - 3..], [1, 0x94, 0x2a]);
-        let mut eight = bytes[..bytes.len() - 3].to_vec();
+        // (5396: 0x94 0x2a) follow, before the count of spawns with no way round (none).
+        assert_eq!(bytes[bytes.len() - 4..], [1, 0x94, 0x2a, 0]);
+        let mut eight = bytes[..bytes.len() - 4].to_vec();
         eight.extend([0x95, 0x2a]);
         eight[..8].copy_from_slice(b"WGMNAV8\0");
         assert_eq!(NavGraph::decode(&eight)?.links, graph.links);

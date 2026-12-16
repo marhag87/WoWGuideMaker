@@ -42,6 +42,7 @@ pub use entity::NAMED_SPAWNS;
 pub use entity::Npc;
 pub use entity::Rank;
 pub use entity::Service;
+pub use entity::TrainerLimit;
 pub use entity::WorldDrop;
 pub use ids::DungeonId;
 pub use ids::FactionId;

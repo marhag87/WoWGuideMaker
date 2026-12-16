@@ -1,0 +1,263 @@
+// Class trainers that teach spells only up to a level: the starting areas' trainers stop at
+// 6, and a character learns its later ranks from a trainer in a town or a capital. From
+// Warcraft Tavern's guide to Forever's class trainers
+// (https://www.warcrafttavern.com/forever/guides/class-trainers/, read 2026-12-16), whose
+// tables mark these with an asterisk: "will only teach abilities up to level 6". The player
+// saw it at Jen'shan: "The intro class trainers can't train high level skills". Not marked
+// there, so left out: David Trias, Deathknell's rogue trainer. Read by `wgm import`
+// (`--trainers` for another file); an entry whose NPC isn't a class trainer of that name
+// is reported unused.
+[
+    (
+        npc: 3597,
+        name: "Mardant Strongoak",
+        level: 6,
+        why: "Druid trainer in Shadowglen, Teldrassil: marked in the guide's table.",
+    ),
+    (
+        npc: 251373,
+        name: "Xyton Silverwind",
+        level: 6,
+        why: "Druid trainer in Thendal Village, Zephras Isle: marked in the guide's table.",
+    ),
+    (
+        npc: 3060,
+        name: "Gart Mistrunner",
+        level: 6,
+        why: "Druid trainer in Red Cloud Mesa, Mulgore: marked in the guide's table.",
+    ),
+    (
+        npc: 3596,
+        name: "Ayanna Everstride",
+        level: 6,
+        why: "Hunter trainer in Shadowglen, Teldrassil: marked in the guide's table.",
+    ),
+    (
+        npc: 895,
+        name: "Thorgas Grimson",
+        level: 6,
+        why: "Hunter trainer in Coldridge Valley, Dun Morogh: marked in the guide's table.",
+    ),
+    (
+        npc: 248415,
+        name: "Tordrin Sternblade",
+        level: 6,
+        why: "Hunter trainer in Northshire, Elwynn Forest: marked in the guide's table.",
+    ),
+    (
+        npc: 251376,
+        name: "Tai'ree Farsight",
+        level: 6,
+        why: "Hunter trainer in Thendal Village, Zephras Isle: marked in the guide's table.",
+    ),
+    (
+        npc: 3154,
+        name: "Jen'shan",
+        level: 6,
+        why: "Hunter trainer in Valley of Trials, Durotar: marked in the guide's table.",
+    ),
+    (
+        npc: 3061,
+        name: "Lanka Farshot",
+        level: 6,
+        why: "Hunter trainer in Red Cloud Mesa, Mulgore: marked in the guide's table.",
+    ),
+    (
+        npc: 944,
+        name: "Marryk Nurribit",
+        level: 6,
+        why: "Mage trainer in Coldridge Valley, Dun Morogh: marked in the guide's table.",
+    ),
+    (
+        npc: 198,
+        name: "Khelden Bremen",
+        level: 6,
+        why: "Mage trainer in Northshire, Elwynn Forest: marked in the guide's table.",
+    ),
+    (
+        npc: 251379,
+        name: "Dorii Brightwhisper",
+        level: 6,
+        why: "Mage trainer in Thendal Village, Zephras Isle: marked in the guide's table.",
+    ),
+    (
+        npc: 5884,
+        name: "Mai'ah",
+        level: 6,
+        why: "Mage trainer in Valley of Trials, Durotar: marked in the guide's table.",
+    ),
+    (
+        npc: 2124,
+        name: "Isabella",
+        level: 6,
+        why: "Mage trainer in Deathknell, Tirisfal Glades: marked in the guide's table.",
+    ),
+    (
+        npc: 926,
+        name: "Bromos Grummner",
+        level: 6,
+        why: "Paladin trainer in Coldridge Valley, Dun Morogh: marked in the guide's table.",
+    ),
+    (
+        npc: 925,
+        name: "Brother Sammuel",
+        level: 6,
+        why: "Paladin trainer in Northshire, Elwynn Forest: marked in the guide's table.",
+    ),
+    (
+        npc: 244808,
+        name: "Aramis Hammerhand",
+        level: 6,
+        why: "Paladin trainer in Deathknell, Tirisfal Glades: marked in the guide's table.",
+    ),
+    (
+        npc: 3595,
+        name: "Shanda",
+        level: 6,
+        why: "Priest trainer in Shadowglen, Teldrassil: marked in the guide's table.",
+    ),
+    (
+        npc: 837,
+        name: "Branstock Khalder",
+        level: 6,
+        why: "Priest trainer in Coldridge Valley, Dun Morogh: marked in the guide's table.",
+    ),
+    (
+        npc: 375,
+        name: "Priestess Anetta",
+        level: 6,
+        why: "Priest trainer in Northshire, Elwynn Forest: marked in the guide's table.",
+    ),
+    (
+        npc: 3707,
+        name: "Ken'jai",
+        level: 6,
+        why: "Priest trainer in Valley of Trials, Durotar: marked in the guide's table.",
+    ),
+    (
+        npc: 2123,
+        name: "Dark Cleric Duesten",
+        level: 6,
+        why: "Priest trainer in Deathknell, Tirisfal Glades: marked in the guide's table.",
+    ),
+    (
+        npc: 3594,
+        name: "Frahun Shadewhisper",
+        level: 6,
+        why: "Rogue trainer in Shadowglen, Teldrassil: marked in the guide's table.",
+    ),
+    (
+        npc: 916,
+        name: "Solm Hargrin",
+        level: 6,
+        why: "Rogue trainer in Coldridge Valley, Dun Morogh: marked in the guide's table.",
+    ),
+    (
+        npc: 915,
+        name: "Jorik Kerridan",
+        level: 6,
+        why: "Rogue trainer in Northshire, Elwynn Forest: marked in the guide's table.",
+    ),
+    (
+        npc: 251389,
+        name: "Akeri Duskblade",
+        level: 6,
+        why: "Rogue trainer in Thendal Village, Zephras Isle: marked in the guide's table.",
+    ),
+    (
+        npc: 3155,
+        name: "Rwag",
+        level: 6,
+        why: "Rogue trainer in Valley of Trials, Durotar: marked in the guide's table.",
+    ),
+    (
+        npc: 257446,
+        name: "Teo Hammerstorm",
+        level: 6,
+        why: "Shaman trainer in Coldridge Valley, Dun Morogh: marked in the guide's table.",
+    ),
+    (
+        npc: 3157,
+        name: "Shikrik",
+        level: 6,
+        why: "Shaman trainer in Valley of Trials, Durotar: marked in the guide's table.",
+    ),
+    (
+        npc: 3062,
+        name: "Meela Dawnstrider",
+        level: 6,
+        why: "Shaman trainer in Red Cloud Mesa, Mulgore: marked in the guide's table.",
+    ),
+    (
+        npc: 251374,
+        name: "Windshaper Boro",
+        level: 6,
+        why: "Shaman trainer in Thendal Village, Zephras Isle: marked in the guide's table.",
+    ),
+    (
+        npc: 460,
+        name: "Alamar Grimm",
+        level: 6,
+        why: "Warlock trainer in Coldridge Valley, Dun Morogh: marked in the guide's table.",
+    ),
+    (
+        npc: 459,
+        name: "Drusilla La Salle",
+        level: 6,
+        why: "Warlock trainer in Northshire, Elwynn Forest: marked in the guide's table.",
+    ),
+    (
+        npc: 3156,
+        name: "Nartok",
+        level: 6,
+        why: "Warlock trainer in Valley of Trials, Durotar: marked in the guide's table.",
+    ),
+    (
+        npc: 2126,
+        name: "Maximillion",
+        level: 6,
+        why: "Warlock trainer in Deathknell, Tirisfal Glades: marked in the guide's table.",
+    ),
+    (
+        npc: 3593,
+        name: "Alyissia",
+        level: 6,
+        why: "Warrior trainer in Shadowglen, Teldrassil: marked in the guide's table.",
+    ),
+    (
+        npc: 912,
+        name: "Thran Khorman",
+        level: 6,
+        why: "Warrior trainer in Coldridge Valley, Dun Morogh: marked in the guide's table.",
+    ),
+    (
+        npc: 911,
+        name: "Llane Beshere",
+        level: 6,
+        why: "Warrior trainer in Northshire, Elwynn Forest: marked in the guide's table.",
+    ),
+    (
+        npc: 251964,
+        name: "Blademaster Ren",
+        level: 6,
+        why: "Warrior trainer in Thendal Village, Zephras Isle: marked in the guide's table.",
+    ),
+    (
+        npc: 3153,
+        name: "Frang",
+        level: 6,
+        why: "Warrior trainer in Valley of Trials, Durotar: marked in the guide's table.",
+    ),
+    (
+        npc: 3059,
+        name: "Harutt Thunderhorn",
+        level: 6,
+        why: "Warrior trainer in Red Cloud Mesa, Mulgore: marked in the guide's table.",
+    ),
+    (
+        npc: 2119,
+        name: "Dannal Stern",
+        level: 6,
+        why: "Warrior trainer in Deathknell, Tirisfal Glades: marked in the guide's table.",
+    ),
+]

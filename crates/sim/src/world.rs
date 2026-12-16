@@ -124,8 +124,7 @@ pub struct World<'a> {
     /// Where each NPC found inside a dungeon has its spawns placed (the dungeon's entrances):
     /// those spawns stand for ones inside, which only a run reaches.
     inside_npcs: BTreeMap<NpcId, Vec<Position>>,
-    /// Quests started by an item that drops inside each dungeon (The Glowing Shard, from
-    /// Mutanus): taken during the run.
+    /// Quests started inside each dungeon ([`World::dungeon_starts`]): taken during the run.
     dungeon_starts: BTreeMap<DungeonId, Vec<QuestId>>,
     /// Named mobs roaming between a few spawn points, one alive at a time: where to look for
     /// each (see [`World::roaming`]).
@@ -144,6 +143,8 @@ pub struct World<'a> {
     kill_reputation: BTreeMap<NpcId, Vec<(FactionId, f32)>>,
     /// See [`World::hostile_near`]: spawns by `HOSTILE_CELL` cell.
     hostile: BTreeMap<(MapId, i32, i32), Vec<(NpcId, usize)>>,
+    /// See [`World::no_way_round`].
+    no_way_round: BTreeSet<(NpcId, usize)>,
 }
 
 impl<'a> World<'a> {
@@ -326,6 +327,20 @@ impl<'a> World<'a> {
             }
         }
         let hostile = hostile_spawns(data, &inside_npcs, &roaming);
+        let no_way_round = hostile
+            .values()
+            .flatten()
+            .filter(|(npc, index)| {
+                data.npc(*npc)
+                    .and_then(|npc| npc.spawns.get(*index))
+                    .is_some_and(|spawn| {
+                        data.navigation
+                            .iter()
+                            .any(|graph| graph.map == spawn.map && graph.blocks(spawn.x, spawn.y))
+                    })
+            })
+            .copied()
+            .collect();
         let mut dungeon_starts: BTreeMap<DungeonId, Vec<QuestId>> = BTreeMap::new();
         for dungeon in data.dungeons.values() {
             let drops_inside = |item: &ItemId| {
@@ -337,13 +352,27 @@ impl<'a> World<'a> {
                     })
                 })
             };
+            // Found here, and every spawn of it stands for one inside.
+            let only_here =
+                |spawns: &[Position]| spawns.iter().all(|spawn| dungeon.is_inside(spawn));
+            let given_inside = |npc: &NpcId| {
+                dungeon.npcs.contains(npc)
+                    && data.npc(*npc).is_some_and(|npc| only_here(&npc.spawns))
+            };
+            let found_inside = |object: &ObjectId| {
+                dungeon.objects.contains(object)
+                    && data
+                        .object(*object)
+                        .is_some_and(|object| only_here(&object.spawns))
+            };
             let starts: Vec<QuestId> = data
                 .quests
                 .values()
                 .filter(|quest| {
                     quest.starts.iter().any(|start| match start {
                         Endpoint::Item(item) => drops_inside(item),
-                        _ => false,
+                        Endpoint::Npc(npc) => given_inside(npc),
+                        Endpoint::Object(object) => found_inside(object),
                     })
                 })
                 .map(|quest| quest.id)
@@ -370,6 +399,7 @@ impl<'a> World<'a> {
             dungeon_starts,
             roaming,
             hostile,
+            no_way_round,
             children,
             follow_ups,
             sure_starters,
@@ -508,6 +538,27 @@ impl<'a> World<'a> {
         found
     }
 
+    /// Whether a mob that attacks on sight stands where the ground leaves no way round it
+    /// (its graph's [`NavGraph::blocks`](model::navigation::NavGraph::blocks), from `wgm
+    /// terrain docks`): a run past it fights it, where one past any other goes round.
+    pub fn no_way_round(&self, npc: NpcId, spawn: usize) -> bool {
+        self.no_way_round.contains(&(npc, spawn))
+    }
+
+    /// Where the mobs [`World::hostile_near`] finds stand on `map`, each place once, in
+    /// order: for `wgm terrain docks` to find those with no way round.
+    pub fn hostile_places(&self, map: MapId) -> Vec<Position> {
+        let mut places: Vec<Position> = self
+            .hostile
+            .range((map, i32::MIN, i32::MIN)..=(map, i32::MAX, i32::MAX))
+            .flat_map(|(_, spawns)| spawns)
+            .filter_map(|(npc, index)| self.data.npc(*npc)?.spawns.get(*index).copied())
+            .collect();
+        places.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+        places.dedup();
+        places
+    }
+
     /// Whether this spawn of an NPC stands for one inside a dungeon (placed at its entrance).
     pub fn inside_spawn(&self, npc: NpcId, spawn: &Position) -> bool {
         self.inside_npcs
@@ -526,13 +577,16 @@ impl<'a> World<'a> {
             })
     }
 
-    /// Quests started by an item that drops inside this dungeon, in id order.
+    /// Quests started inside this dungeon, in id order: by an item that drops there, or by an
+    /// NPC or object found only there (Willix the Importer, at the end of Razorfen Kraul; the
+    /// player: "It is from inside the dungeon after the last boss").
     pub fn dungeon_starts(&self, dungeon: DungeonId) -> &[QuestId] {
         self.dungeon_starts.get(&dungeon).map_or(&[], Vec::as_slice)
     }
 
     /// Whether a run of this dungeon does the objective: its kill, drop, object, word or use
-    /// is found inside.
+    /// is found inside, or its spot or escort's end is one the run reaches
+    /// ([`model::Dungeon::reaches`]).
     pub fn done_inside(&self, dungeon: &model::Dungeon, objective: &Objective) -> bool {
         let npc = |npc: &NpcId| dungeon.npcs.binary_search(npc).is_ok();
         let object = |object: &ObjectId| dungeon.objects.binary_search(object).is_ok();
@@ -549,7 +603,15 @@ impl<'a> World<'a> {
                     ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => false,
                 })
             }),
-            Objective::Explore { .. } | Objective::Escort { .. } | Objective::Cast { .. } => false,
+            Objective::Explore {
+                position: spot,
+                radius,
+                ..
+            }
+            | Objective::Escort {
+                to: spot, radius, ..
+            } => dungeon.reaches(spot, *radius),
+            Objective::Cast { .. } => false,
         }
     }
 

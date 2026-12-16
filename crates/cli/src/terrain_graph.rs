@@ -625,14 +625,31 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
             ),
         }
     }
+    // The mobs that attack on sight with no way round them: a run past one fights it.
+    let world = sim::World::new(&dataset);
+    let places: Vec<(f32, f32)> = world
+        .hostile_places(graph.map)
+        .iter()
+        .map(|place| (place.x, place.y))
+        .collect();
+    let reach = sim::TimeModel::default().aggro_yards;
+    let found = terrain::blocking::no_way_round(&mut grids, &rules, &places, reach);
+    graph.blocking = places
+        .iter()
+        .zip(&found)
+        .filter(|(_, blocks)| **blocks)
+        .map(|((x, y), _)| [*x, *y])
+        .collect();
     let out = args.out.unwrap_or(args.navigation);
     write(&out, graph.encode())?;
     println!(
         "{floored} of {} floors, {anchored} of {} docks and {standing} of {} teleport spots \
-         anchored; wrote {}",
+         anchored; {} of {} spawns of mobs that attack on sight have no way round; wrote {}",
         floors.len(),
         docks.len(),
         spots.len(),
+        graph.blocking.len(),
+        places.len(),
         out.display()
     );
     Ok(())

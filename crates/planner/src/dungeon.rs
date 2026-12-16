@@ -666,7 +666,7 @@ fn run_shown(
 }
 
 /// Only a run of the dungeon does the objective: everything it's done on is inside (an NPC
-/// whose every spawn is inside, an item dropped or given only there).
+/// whose every spawn is inside, an item dropped or given only there, a spot inside).
 fn only_inside(world: &World<'_>, dungeon: &model::Dungeon, objective: &Objective) -> bool {
     let npc = |npc: &model::NpcId| dungeon.npcs.binary_search(npc).is_ok();
     let object = |object: &model::ObjectId| dungeon.objects.binary_search(object).is_ok();
@@ -684,7 +684,15 @@ fn only_inside(world: &World<'_>, dungeon: &model::Dungeon, objective: &Objectiv
                     ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => false,
                 })
         }),
-        Objective::Explore { .. } | Objective::Escort { .. } | Objective::Cast { .. } => false,
+        Objective::Explore {
+            position: spot,
+            radius,
+            ..
+        }
+        | Objective::Escort {
+            to: spot, radius, ..
+        } => dungeon.reaches(spot, *radius),
+        Objective::Cast { .. } => false,
     }
 }
 

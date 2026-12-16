@@ -173,9 +173,6 @@
 
 ## Open questions
 
-- **Skyborne's starting flight point:** to look up, in game or on the wiki. Every
-  other race starts knowing its home city's (`Race::home_flight_point`); Skyborne starts with
-  none until we know which it is. Check the night elves' Rut'theran Village at the same time.
 - **QuestieDB dynamic corrections.** Corrections that depend on faction, race or class stay in
   QuestieDB's Lua and aren't applied yet. Check how many there are and whether they matter for
   leveling routes.

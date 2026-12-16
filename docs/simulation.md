@@ -25,7 +25,7 @@ time between every pair with Floyd–Warshall (60 to 90 hubs with the full fligh
 |---|---|
 | Running (same map) | over the dataset's navigation graph where it covers both ends (see [pathfinding.md](pathfinding.md)), else distance × `winding` through the enclosures' exits; ÷ speed. Speed is `run_speed`, plus `mount_bonus` when mounted |
 | Flight | the fastest chain of flight paths, connections included: measured times, or length ÷ `flight_speed`, plus `flight_overhead` once per flight (not per hop) |
-| Boat / zeppelin / airship | `transport_wait` + distance ÷ `transport_speed`, or `transport_crossing` between maps |
+| Boat / zeppelin / airship | `transport_wait` + distance ÷ `transport_speed`, or `transport_crossing` through a loading screen: between maps, or on one map out of sight between its ends (`Transport::loading_screen`, Grom'gol's zeppelin to Undercity; the player, sent by Orgrimmar: "Instead I should take the zep from grom'gol directly to uc") |
 | In-world portal, NPC teleport | `world_portal_seconds` (1 s: no cast, no wait, only the loading screen); Rut'theran Village's portal, Sanath Lim-yo's teleport up Xylem's tower |
 
 A query from A to B takes the best of two options:
@@ -63,9 +63,11 @@ The simulator keeps networks for walking and riding, and switches when the chara
 (`MemberState::flights`),
 and flights only connect those. With `FlightAccess::All` that is every flight point of the
 faction from the start; with `None`, none; with `Known(set)` the set plus the race's home
-city's (`Race::home_flight_point`: Stormwind, Ironforge for dwarves and gnomes, Rut'theran
-Village **(verify)**, Undercity, Thunder Bluff, Orgrimmar for orcs and trolls; none yet for
-Skyborne), and
+city's (`Race::home_flight_points`: Stormwind, Ironforge for dwarves and gnomes, Rut'theran
+Village and Auberdine for night elves (the player, 2026-12-12: "Night Elf starts with
+Rut'theran Village and Auberdine unlocked"), Undercity, Thunder Bluff, Orgrimmar for orcs and
+trolls; for Skyborne, who start on Zephras Isle with no flight point there, Stormwind or, for
+the Horde, Thunder Bluff and Orgrimmar, the player, 2026-12-12), and
 `Step::FlightPath(npc)` goes to a flight master and learns its flight point (the accept time,
 4 s). Networks are built when first needed, one per set of known flight points, usable
 travel spells and door keys held, walking and riding, and kept for the simulator's lifetime.
@@ -165,10 +167,10 @@ see `routes/`.
 (`hearth_wait_seconds`), it waits for the stone; with more, the step fails |
 | `GoTo(position)` | Travels there |
 | `Abandon(q)` | Drops the quest from the log; it can be accepted again |
-| `Train(npc)` | Travels to a class trainer for the character's class and faction, trains (`train_seconds`) |
+| `Train(npc)` | Travels to a class trainer for the character's class and faction, trains (`train_seconds`): the spells up to the character's level, or up to the trainer's `trains_up_to` (a starting area's, 6) |
 | `FlightPath(npc)` | Travels to a flight master and learns its flight point (`accept_seconds`) |
 | `Alone(character, step)` | That character does the step by itself, the others waiting; it stays away (`State::away`) until a step of its own ends within 5 yards of where they wait (`REJOIN_YARDS`; the report's `rejoined`) or everyone hearths, and nothing else goes on meanwhile |
-| `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless a plan file sets it, the same for every dungeon), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level. Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. Quests started by an item dropped inside (The Glowing Shard, from Mutanus) are taken, by everyone who can. A boss summoned with an item (`model::Summon`, Gahz'rilla) comes only when someone has the item: its objectives are left otherwise. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
+| `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless a plan file sets it, the same for every dungeon), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level. Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. Quests started inside are taken first, by everyone who can, so their work there is done on the same run: by an item dropped inside (The Glowing Shard, from Mutanus), or by an NPC or object found only there (Willix the Importer, whose escort ends at the door). Spots and escorts' ends within their radius of the entrance count as inside (`model::Dungeon::reaches`). A boss summoned with an item (`model::Summon`, Gahz'rilla) comes only when someone has the item: its objectives are left otherwise. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
 | `Fetch(item)` | Gets the item a dungeon's boss is summoned with: kills for what it is made from (the Sacred Mallet, from Qiaga the Keeper), goes where it is made (the Altar of Zul) and makes it (`interact_seconds`). The main keeps it; the whole group takes part. Whoever has what it is made from already (the snapshot's bags) makes it with no kill and keeps it; the report's `from_bags` names it, and the guide says "from your bags". Fails with `Held` when someone has one already, and `SummonsNothing` for an item no boss is summoned with |
 | `Earn(npc, faction)` | Kills the mob at its camps until everyone stands high enough with the faction to go through its walls (Unfriendly with Timbermaw Hold), in rounds worked out from the reputation still to go. Nothing to do when everyone does; `NoReputation` when its kills give the faction none |
 | `Grind(npc, level)` | Kills the mob at its camps until everyone is at the level, as a kill objective does (camp by camp, waiting for respawns, rested XP, XP shared by level, credit for quests in the log), in rounds worked out from the XP still to go. Nothing to do when everyone is there already; `NoXp` when the mob gives someone no XP. `Simulator::grind_candidates` lists the mobs to grind at from here, quickest first: hostile normal mobs from one above gray to one above the lowest character, in camps of 3 or more on this map |
@@ -341,12 +343,16 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
 
 ### Fights on the way
 
-Mobs that attack on sight are fought when a run on foot passes them, whether a quest needs
-them or not. The player, of Thunder Ridge in Durotar: "You can jump down to Frizzle, but you
-have to fight 10-15 lizards on the way out". Until 2026-12-11 only the mobs quests wanted
-were killed on the way, so going in and out of a camp twice looked free: the five Orc
-Warlocks' guide went in for Fizzle and out, and came back a few steps later for the Thunder
-Lizards' organs ("This is higly inefficient").
+Mobs that attack on sight are fought when a run on foot can't get past them: where the
+ground leaves no way round, and where the run starts or ends. The player, of Thunder Ridge in
+Durotar: "You can jump down to Frizzle, but you have to fight 10-15 lizards on the way out".
+Until 2026-12-11 only the mobs quests wanted were killed on the way, so going in and out of a
+camp twice looked free: the five Orc Warlocks' guide went in for Fizzle and out, and came
+back a few steps later for the Thunder Lizards' organs ("This is higly inefficient"). From
+then until 2026-12-15 every such mob within 15 yards of a run was fought, wherever it stood.
+A Paladin and Mage's guide from 39 to 40 then counted 328 fights on the way, 44% of its XP,
+and left them at 39 with less than half the kill XP it predicted: the player, "I avoid most
+mobs, unless they are part of a quest".
 
 - **Which mobs:** spawns at most `aggro_yards` (15) off a running leg, nearest the leg's
   start first (`World::hostile_near`, a 50-yard grid), of kinds that attack on sight:
@@ -360,6 +366,12 @@ Lizards' organs ("This is higly inefficient").
   its way through the Barrens' level 10s and arrived at level 3. Nor a named mob dropping a quest's starter at every kill: its own
   step says to kill it, and killed here its starter would be used from the bags with no
   word of where it came from.
+- **Where:** a spawn whose ground leaves no way round it, as `wgm terrain docks` marks it
+  on its continent's navigation graph (`NavGraph::blocking`, `World::no_way_round`; see
+  [pathfinding.md](pathfinding.md#mobs-with-no-way-round-2026-12-15)): in a canyon, on a
+  bridge, at a doorway. Or one within `aggro_yards` of where the run starts or ends (the
+  NPC, object or camp it goes to): you stand by it. Elsewhere the run goes round. A
+  dataset with no graphs has no marks, so only mobs at a run's ends are fought.
 - **Not when:** everyone rides (`mount_level`), on flights, boats and portals, or for the
   mobs the step hunts and those whose kills count for the objective being worked: those
   are its own work. Wanted mobs within 40 yards are killed first, as above.
@@ -369,7 +381,8 @@ Lizards' organs ("This is higly inefficient").
 - **15 yards (verify):** on Thunder Ridge, 10 such spawns lie within 15 yards of the
   graph's way out to Orgrimmar (7 Thunder Lizards, 2 Burning Blade Fanatics and a
   scorpid) and 19 of the way out to Skull Rock; within 10 yards, 6 and 13. The player
-  counts 10 to 15.
+  counts 10 to 15. Since 2026-12-15, 7 of the ridge's 11 Thunder Lizards and 17 of the 23
+  Burning Blade Fanatics (Skull Rock is a cave) stand where there's no way round.
 - **How many (2026-12-11):** the Human Warrior 1-10 fights 89 mobs on the way (26
   minutes, 18% of its time, 20% of its XP) and reaches level 10 with 26 quests, not 31;
   the Night Elf Hunter 1-60, 2,203 (12⅓ hours, 10% of its time, 10% of its XP), and reaches
@@ -377,6 +390,13 @@ Lizards' organs ("This is higly inefficient").
   the fights replace are the slowest);
   the Orc Rogue 1-6, 17 (11% of the time, 13% of the XP); the five Orc Warlocks 11-20, 192
   (13 minutes, 4% of the XP).
+- **How many (2026-12-15, only where there's no way round or at a run's ends):** the
+  Paladin and Mage's 39 to 40 fights 75 mobs (13:38, 10% of the XP) instead of 328 (57:04,
+  44%); against the pair's logged session they made 89% of the plan's kill XP, 61% before.
+  Over the real terrain the Human Warrior 1-10 fights 126 (34:34, 22% of the time, 28% of
+  the XP) and reaches 10 with 30 quests in 2:34:31. Over `dataset.ron`, which has no
+  graphs, only the ends count: the baseline's seven plans took 12% longer (20:20 to 22:48)
+  with more quests, the Human Warrior 1-10's 31 as before 2026-12-11.
 - **Reports:** `StepReport::fought` lists the mobs fought by NPC, `fought_seconds` their
   time and `fought_xp` the main's XP from them, all part of the step's own (not of
   `en_route_seconds`); `wgm plan` prints the route's totals.
@@ -404,7 +424,7 @@ measured flights.
 | Default respawn | 300 s |
 | Hearthstone | 25 s, 3600 s cooldown; waits for it with a minute or less to go |
 | Kill on the way | mobs within 40 yd of a running leg |
-| Fights on the way | mobs that attack on sight within 15 yd of a run on foot (`aggro_yards`), not 3 or more levels below nor 5 or more above (`DANGER_LEVELS`); none riding |
+| Fights on the way | mobs that attack on sight within 15 yd of a run on foot (`aggro_yards`) with no way round them (marked on the graph) or within 15 yd of the run's start or end, not 3 or more levels below nor 5 or more above (`DANGER_LEVELS`); none riding |
 | Training | 10 s at the trainer |
 | Untrained ranks | kill time +5% per class spell rank reached but not trained (at most 4); ranks at 4, 6, 8, ... |
 | Switching characters | 2 s: in a group, each character after the first that talks, casts, buys, trains or hearths |

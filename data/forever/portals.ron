@@ -4,8 +4,9 @@
 // from zone percentages into world positions (docs/data-sources.md, "In-world portals").
 //
 // `from` is where the portal is stepped into, `to` where it leaves you; zones by UiMapId
-// (Teldrassil 1438, which shows Rut'theran Village; Darnassus 1457; Azshara 1447). With `npc`,
-// there is no portal: that NPC, talked to at `from`, teleports whoever asks to `to`.
+// (Teldrassil 1438, which shows Rut'theran Village; Darnassus 1457; Azshara 1447; Alterac
+// Mountains 1416, which shows Dalaran; Stormwind City 1453). With `npc`, there is no portal:
+// that NPC, talked to at `from`, teleports whoever asks to `to`.
 [
     (
         route: "Rut'theran Village - Darnassus",
@@ -45,5 +46,16 @@
         faction: None,
         source: Manual,
         note: "The player, 2026-12-03: Nyrill stands at Azshara 26.5, 46.3 (QuestieDB: 26.47, 46.27); talk to Nyrill to be teleported down to 28.1, 50.3. Both pinned in game.",
+    ),
+    (
+        route: "Dalaran - Stormwind",
+        // The Skyborne Portal to Stormwind (QuestieDB object 631299), in Dalaran beside where
+        // the Alliance's airship from Zephras Isle docks, clicked to arrive in Stormwind's
+        // wizard tower. Any Alliance race may use it. One way: no way back is known.
+        from: (zone: 1416, at: (12.0, 56.2)),
+        to: (zone: 1453, at: (49.8, 86.7)),
+        faction: Some(Alliance),
+        source: Manual,
+        note: "The player, 2026-12-12: \"There is a teleport to Stormwind at 12.0, 56.2 in Dalaran City, clicking it puts you in the wizard tower in stormwind, 49.8, 86.7.\" The spot is the Alterac Mountains map's, 1 yard from QuestieDB's object. Asked whether other Alliance races can use it, the player: \"Any Alliance race\".",
     ),
 ]

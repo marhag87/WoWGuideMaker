@@ -1228,7 +1228,7 @@ pub fn skipped_panel(props: &SkippedProps) -> Html {
     };
     html! {
         <section class="panel skipped" aria-labelledby="skipped">
-            <h2 id="skipped" title="Never planned; kept in this browser. Quests already in your log are abandoned.">
+            <h2 id="skipped" title="Never planned; kept in this browser. Quests already in your log are abandoned; a dungeon guide abandons only its dungeons' quests and their chains.">
                 { "Skipped quests" }
             </h2>
             <div class="skip-search">

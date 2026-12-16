@@ -9,7 +9,9 @@
 //! and the count is needed before the candidate is replayed, to know how much slower it may be.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
+use model::Dataset;
 use model::DungeonId;
 use model::FactionId;
 use model::ItemId;
@@ -17,6 +19,7 @@ use model::MapId;
 use model::NpcId;
 use model::Position;
 use model::QuestId;
+use model::UiMapId;
 use sim::State;
 use sim::Step;
 use sim::StepReport;
@@ -77,6 +80,9 @@ pub(crate) struct Places {
     by_step: BTreeMap<Key, Place>,
     /// Where the hearthstone was set when the route began.
     bind: Option<Position>,
+    /// The zone each work step (objectives, hand-in, grinding) ended in, when returns to zones
+    /// are weighed ([`Places::with_zones`]).
+    zones: BTreeMap<Key, UiMapId>,
 }
 
 impl Places {
@@ -101,7 +107,41 @@ impl Places {
         Self {
             by_step,
             bind: states.first().and_then(|state| state.main().bind),
+            zones: BTreeMap::new(),
         }
+    }
+
+    /// With the zone each work step ended in, for [`Places::zone_returns`].
+    pub(crate) fn with_zones(mut self, data: &Dataset) -> Self {
+        self.zones = self
+            .by_step
+            .iter()
+            .filter(|(key, _)| matches!(key, Key::Complete(_) | Key::TurnIn(_) | Key::Grind(..)))
+            .filter_map(|(key, place)| Some((*key, crate::travel_cost::zone(data, &place.end)?)))
+            .collect();
+        self
+    }
+
+    /// How many times `steps` come back to work in a zone they worked in and left: their
+    /// stays in a zone past the first ([`crate::work_stays`]). None without
+    /// [`Places::with_zones`].
+    pub(crate) fn zone_returns(&self, steps: &[Step]) -> usize {
+        if self.zones.is_empty() {
+            return 0;
+        }
+        let mut seen = BTreeSet::new();
+        let mut last = None;
+        let mut returns = 0;
+        for step in steps {
+            let Some(zone) = key(step.inner()).and_then(|key| self.zones.get(&key)) else {
+                continue;
+            };
+            if last != Some(*zone) {
+                returns += usize::from(!seen.insert(*zone));
+                last = Some(*zone);
+            }
+        }
+        returns
     }
 
     /// How many steps of `steps` work at a camp (within [`CAMP_YARDS`]) the route worked at

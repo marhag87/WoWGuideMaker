@@ -58,9 +58,10 @@ pub struct TravelParams {
     pub flight_overhead: f32,
     /// Average wait at a dock for a boat or zeppelin.
     pub transport_wait: f32,
-    /// Crossing time for a transport between different maps (no distance to measure).
+    /// Crossing time for a transport through a loading screen (`Transport::loading_screen`):
+    /// between different maps, or Grom'gol's zeppelin to Undercity. No distance to measure.
     pub transport_crossing: f32,
-    /// Transport speed for crossings on one map, yards per second.
+    /// Transport speed for crossings on one map in sight all the way, yards per second.
     pub transport_speed: f32,
     /// Forever's Tauren racial Plainsrunning, for travellers with `speed_ramp`.
     #[serde(default)]
@@ -472,12 +473,12 @@ impl Network {
             let seconds = if transport.kind == model::TransportKind::Portal {
                 params.world_portal_seconds
             } else {
-                let crossing = transport
-                    .from
-                    .distance(&transport.to)
-                    .map_or(params.transport_crossing, |distance| {
+                let crossing = match transport.from.distance(&transport.to) {
+                    Some(distance) if !transport.loading_screen => {
                         distance / params.transport_speed
-                    });
+                    }
+                    _ => params.transport_crossing,
+                };
                 params.transport_wait + crossing
             };
             transport_edges.push((from, to, seconds, transport.route.clone()));
@@ -1355,6 +1356,7 @@ mod tests {
             faction: None,
             faction_source: None,
             npc: None,
+            loading_screen: false,
         });
         let params = TravelParams::default();
         let network = Network::new(&data, params, &traveller(FlightAccess::None));
@@ -1371,6 +1373,43 @@ mod tests {
             (route.seconds - params.world_portal_seconds).abs() < 1.0,
             "{} s",
             route.seconds
+        );
+    }
+
+    #[test]
+    fn a_ride_through_a_loading_screen_is_timed_like_one_between_maps() {
+        let data = model::fixture::thornvale();
+        // A zeppelin from Brookmere's square to Highport's docks, both on one map but out of
+        // sight between (Grom'gol's to Undercity), and one in sight all the way beside it.
+        let (square, docks) = (at(1400.0, 300.0), at(6000.0, 2000.0));
+        let zeppelin = |route: &str, loading_screen| model::Transport {
+            kind: model::TransportKind::Zeppelin,
+            route: route.to_owned(),
+            from: square,
+            to: docks,
+            faction: None,
+            faction_source: None,
+            npc: None,
+            loading_screen,
+        };
+        let params = TravelParams::default();
+        let ride = |transport| {
+            let mut data = data.clone();
+            data.transports.push(transport);
+            let network = Network::new(&data, params, &traveller(FlightAccess::None));
+            network.route(&square, &docks).expect("route").seconds
+        };
+        let in_sight = ride(zeppelin("In sight", false));
+        let through = ride(zeppelin("Through", true));
+        // The wait and the crossing between maps; not the 4,900 yards at the ship's speed.
+        assert!(
+            (through - params.transport_wait - params.transport_crossing).abs() < 1.0,
+            "{through} s"
+        );
+        let distance = square.distance(&docks).unwrap_or_default();
+        assert!(
+            (in_sight - params.transport_wait - distance / params.transport_speed).abs() < 1.0,
+            "{in_sight} s"
         );
     }
 
@@ -1668,6 +1707,7 @@ mod tests {
             faction: None,
             faction_source: None,
             npc: None,
+            loading_screen: false,
         });
         let network = Network::new(&data, TravelParams::default(), &walking);
         let route = network.route(&from, &to).expect("through the portal");

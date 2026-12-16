@@ -148,8 +148,8 @@ pub(crate) fn training_due(
         .any(|character| ranks_due(simulator, options, character) > 0)
 }
 
-/// Whether the class trainer `npc` trains someone with new ranks due, leaving out the
-/// characters in `skip`.
+/// Whether the class trainer `npc` teaches someone new ranks, leaving out the characters in
+/// `skip`: not a starting area's trainer once its levels are learned.
 pub(crate) fn trains_someone_due(
     simulator: &Simulator<'_>,
     options: &PlanOptions,
@@ -160,7 +160,7 @@ pub(crate) fn trains_someone_due(
     state.members.iter().enumerate().any(|(index, character)| {
         !skip.get(index).copied().unwrap_or(false)
             && ranks_due(simulator, options, character) > 0
-            && simulator.trains(npc, index)
+            && simulator.ranks_taught(state, npc, index) > 0
     })
 }
 

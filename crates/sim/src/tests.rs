@@ -11,6 +11,8 @@ use model::Position;
 use model::QuestId;
 use model::Race;
 use model::Snapshot;
+use model::Source;
+use model::Sourced;
 use model::Standing;
 use model::StandingNeed;
 use model::navigation::NavGraph;
@@ -651,6 +653,29 @@ fn training_needs_a_trainer_for_the_class() -> TestResult {
     assert!(report.seconds >= 10.0, "{}", report.seconds);
     assert_eq!(state.main().trained_level, 4);
     assert_eq!(sim.trainers(), vec![NpcId(90105)]);
+    Ok(())
+}
+
+#[test]
+fn a_starting_areas_trainer_teaches_up_to_its_level() -> TestResult {
+    let mut data = thornvale();
+    if let Some(tomas) = data.npcs.get_mut(&NpcId(90105)) {
+        tomas.trains_up_to = Some(Sourced::new(6, Source::Fixture));
+    }
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 10));
+    let mut state = sim.start();
+    state.main_mut().trained_level = 1;
+    assert!(sim.ranks_taught(&state, NpcId(90105), 0) > 0);
+    sim.step(&mut state, &Step::Train(NpcId(90105)))?;
+    // Its spells up to 6 learned, the rest still due, and nothing more to learn there.
+    assert_eq!(state.main().trained_level, 6);
+    assert!(sim.ranks_due(state.main()) > 0);
+    assert_eq!(sim.ranks_taught(&state, NpcId(90105), 0), 0);
+    // Trained past it elsewhere: training there again unlearns nothing.
+    state.main_mut().trained_level = 8;
+    sim.step(&mut state, &Step::Train(NpcId(90105)))?;
+    assert_eq!(state.main().trained_level, 8);
     Ok(())
 }
 
@@ -2111,7 +2136,7 @@ fn one_goes_off_alone_until_everyone_hearths() -> TestResult {
 const BARROW: Position = Position::new(MapId(0), 200.0, 800.0);
 
 #[test]
-fn a_dungeon_run_does_whats_inside_and_takes_the_quests_its_drops_start() -> TestResult {
+fn a_dungeon_run_does_whats_inside_and_takes_the_quests_started_inside() -> TestResult {
     let data = thornvale();
     let world = World::new(&data);
     let sim = simulator(&world, pair(ABBEY, 6));
@@ -2141,16 +2166,23 @@ fn a_dungeon_run_does_whats_inside_and_takes_the_quests_its_drops_start() -> Tes
     }
     for character in &state.members {
         assert!(character.xp > before.main().xp);
-        // The boss's locket starts its quest, taken inside.
+        // The boss's locket starts its quest, taken inside, and so does the captive at the
+        // end, whose escort out is done on the same run (Willix the Importer's).
         assert!(character.has(q(90032)));
+        assert!(character.has(q(90047)));
     }
     assert!(sim.is_complete(&state, q(90030)));
     assert!(sim.is_complete(&state, q(90031)));
-    assert_eq!(report.done_inside, [(q(90030), 0), (q(90031), 0)]);
-    assert_eq!(report.started, [q(90032)]);
+    assert!(sim.is_complete(&state, q(90047)));
+    assert_eq!(
+        report.done_inside,
+        [(q(90030), 0), (q(90031), 0), (q(90047), 0)]
+    );
+    assert_eq!(report.started, [q(90032), q(90047)]);
     for step in [
         Step::TurnIn(q(90030)),
         Step::TurnIn(q(90031)),
+        Step::TurnIn(q(90047)),
         Step::TurnIn(q(90032)),
         Step::Accept(q(90033)),
         Step::TurnIn(q(90033)),
@@ -2420,6 +2452,7 @@ fn door(pass: Pass) -> NavGraph {
         shape_start: Vec::new(),
         shape_points: Vec::new(),
         links,
+        blocking: Vec::new(),
         cache: model::navigation::NavCache::default(),
     }
 }
@@ -2560,12 +2593,70 @@ fn a_snapshots_standing_is_the_games_or_follows_from_its_quests() {
     assert!(sim.opens(&restored, tunnel()));
 }
 
+/// Every spawn of `npc` where the ground leaves no way round it, as `wgm terrain docks` marks
+/// them on the graph of their map (one with no ground of its own here).
+fn no_way_round(data: &mut model::Dataset, npc: NpcId) -> TestResult {
+    let mut blocking: Vec<[f32; 2]> = data
+        .npc(npc)
+        .ok_or("the mob")?
+        .spawns
+        .iter()
+        .map(|spawn| [spawn.x, spawn.y])
+        .collect();
+    blocking.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    data.navigation.push(std::rc::Rc::new(NavGraph {
+        map: MapId(0),
+        cluster_size: 100.0,
+        clusters_per_side: 4,
+        samples_per_side: 2,
+        nodes: Vec::new(),
+        edge_start: vec![0],
+        edges: Vec::new(),
+        clusters: std::collections::BTreeMap::new(),
+        shape_start: Vec::new(),
+        shape_points: Vec::new(),
+        links: Vec::new(),
+        blocking,
+        cache: model::navigation::NavCache::default(),
+    }));
+    Ok(())
+}
+
+#[test]
+fn mobs_with_room_to_pass_are_gone_round() -> TestResult {
+    // A run straight through the Ashgrove Bandits' camp: three of its five spawns stand within
+    // 15 yards of it, but nothing says the ground leaves no room to pass them. The player: "I
+    // avoid most mobs, unless they are part of a quest".
+    let data = thornvale();
+    let world = World::new(&data);
+    let above = Position::new(MapId(0), 1200.0, 650.0);
+    let below = Position::new(MapId(0), 1200.0, 800.0);
+    let sim = Simulator::new(&world, settings(above, 5), TimeModel::default());
+    let mut state = sim.start();
+    let there = sim.step(&mut state, &Step::GoTo(below))?;
+    assert!(there.fought.is_empty());
+    assert_eq!(there.kills, 0);
+    // A run that ends in the camp, 10 yards from one: that one comes for you.
+    let mut state = sim.start();
+    let into = Position::new(MapId(0), 1200.0, 720.0);
+    let report = sim.step(&mut state, &Step::GoTo(into))?;
+    assert_eq!(report.fought, vec![(NpcId(90124), 1)]);
+    // Starting there, the same: you stand by it.
+    let back = Position::new(MapId(0), 1200.0, 600.0);
+    let sim = Simulator::new(&world, settings(into, 5), TimeModel::default());
+    let mut state = sim.start();
+    let report = sim.step(&mut state, &Step::GoTo(back))?;
+    assert_eq!(report.fought, vec![(NpcId(90124), 1)]);
+    Ok(())
+}
+
 #[test]
 fn mobs_that_attack_on_sight_are_fought_on_the_way() -> TestResult {
-    // A run straight through the Ashgrove Bandits' camp: three of its five spawns stand within
-    // 15 yards of it (the other two 20 yards off). The player, of Thunder Ridge: "you have to
-    // fight 10-15 lizards on the way out".
-    let data = thornvale();
+    // A run straight through the Ashgrove Bandits' camp, where the ground leaves no way round
+    // them: three of its five spawns stand within 15 yards of it (the other two 20 yards
+    // off). The player, of Thunder Ridge: "you have to fight 10-15 lizards on the way out".
+    let mut data = thornvale();
+    no_way_round(&mut data, NpcId(90124))?;
     let world = World::new(&data);
     let above = Position::new(MapId(0), 1200.0, 650.0);
     let below = Position::new(MapId(0), 1200.0, 800.0);
@@ -2611,6 +2702,7 @@ fn mobs_far_above_are_not_fought_on_the_way() -> TestResult {
     // fight through them (a level 2 Warrior once won its way through the Barrens' level 10s).
     let mut data = thornvale();
     data.npcs.get_mut(&NpcId(90124)).ok_or("bandits")?.level = model::LevelRange { min: 7, max: 8 };
+    no_way_round(&mut data, NpcId(90124))?;
     let world = World::new(&data);
     let above = Position::new(MapId(0), 1200.0, 650.0);
     let below = Position::new(MapId(0), 1200.0, 800.0);
@@ -2645,6 +2737,7 @@ fn a_mob_that_hardly_drops_an_item_gives_none() -> TestResult {
                 model::Source::Fixture,
             ),
         });
+    no_way_round(&mut data, bandit)?;
     let world = World::new(&data);
     assert!(
         world
@@ -2653,7 +2746,8 @@ fn a_mob_that_hardly_drops_an_item_gives_none() -> TestResult {
             .all(|(item, _)| *item != pelt)
     );
     assert!(world.npc_drops(wolf).iter().any(|(item, _)| *item == pelt));
-    // With Wolf Pelts in the log, through the bandits' camp: three fought, no pelt.
+    // With Wolf Pelts in the log, through the bandits' camp, with no way round: three fought,
+    // no pelt.
     let above = Position::new(MapId(0), 1200.0, 650.0);
     let below = Position::new(MapId(0), 1200.0, 800.0);
     let sim = simulator(&world, settings(above, 5));

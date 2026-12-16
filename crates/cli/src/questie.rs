@@ -16,8 +16,8 @@ use importer::questie::lua;
 pub enum QuestieCommand {
     /// Decode the TOC and print raw rows, for inspecting the data format.
     Inspect {
-        /// Path to `QuestieDB_Forever.toc`.
-        #[arg(long)]
+        /// Path to `QuestieDB_Forever.toc` (by default the release bundle's in `cache/questie`).
+        #[arg(long, default_value = "cache/questie/QuestieDB/QuestieDB_Forever.toc")]
         toc: PathBuf,
         /// Entity table to print from.
         #[arg(long, value_enum, default_value = "quest")]
@@ -27,12 +27,12 @@ pub enum QuestieCommand {
     },
     /// Decode the TOC into typed records and print coverage statistics.
     Stats {
-        #[arg(long)]
+        #[arg(long, default_value = "cache/questie/QuestieDB/QuestieDB_Forever.toc")]
         toc: PathBuf,
     },
     /// Decode single metadata keys (without the `X-` prefix) as CBOR and print them.
     Key {
-        #[arg(long)]
+        #[arg(long, default_value = "cache/questie/QuestieDB/QuestieDB_Forever.toc")]
         toc: PathBuf,
         /// The values are zlib-compressed (like `Quest-IDS`).
         #[arg(long)]

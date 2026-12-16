@@ -45,6 +45,7 @@ use serde::Serialize;
 use sim::Settings;
 use sim::Step;
 use sim::StepReport;
+use sim::WorkArea;
 
 /// One step of a guide as people read it. `text` and `on_the_way` mark names with `**bold**`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,7 +127,7 @@ pub struct Guide<'a> {
     pub member: usize,
     /// What the guide is for when it isn't leveling: "Wailing Caverns". A group's RestedXP
     /// guide is named for it in place of its levels.
-    pub title: Option<&'a str>,
+    pub title: Option<&'a Title>,
 }
 
 /// A guide longer than this many steps goes to RestedXP in parts, each a guide of its own
@@ -292,6 +293,31 @@ pub fn member_label(settings: &Settings, index: usize) -> String {
     let number = members[..=index].iter().filter(same).count();
     format!("{class} {number}")
 }
+
+/// What a guide that isn't leveling is for ([`Guide::title`]): its dungeons, by name and how
+/// many.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Title {
+    /// "Wailing Caverns and Razorfen Kraul" ([`dungeons_name`]).
+    pub name: String,
+    pub dungeons: usize,
+}
+
+impl Title {
+    /// A guide for these dungeons alone, lowest first.
+    pub fn of_dungeons(dungeons: &[&model::Dungeon]) -> Self {
+        Title {
+            name: dungeons_name(dungeons),
+            dungeons: dungeons.len(),
+        }
+    }
+}
+
+/// About how many characters a line of RestedXP's header holds. Its box is 35 pixels high in
+/// an 11-point font: two lines, the part's display name over the plan's. At the player's
+/// window width a line broke after 32 to 35 characters (2026-12-12: "Paladin & Mage: City of
+/// Dalaran," on the first).
+const HEADER_LINE: usize = 32;
 
 /// What a guide for dungeons alone is for (`Guide::title`): "Wailing Caverns", "Wailing
 /// Caverns and Razorfen Kraul", or wings of one, "Scarlet Monastery: Graveyard and Library".
@@ -1199,26 +1225,36 @@ impl Guide<'_> {
                         None => quests.push((quest, vec![line])),
                     }
                 }
+                let accept = |quest: QuestId| match self.start_item(quest) {
+                    Some(item) => format!(
+                        "use **{}**{} to accept **{}**",
+                        item.name,
+                        self.item_source(item, None)
+                            .map(|source| format!(" ({source})"))
+                            .unwrap_or_default(),
+                        self.quest_name(quest)
+                    ),
+                    None => format!("accept **{}**", self.quest_name(quest)),
+                };
+                // Taken on the run and done on it too, it's accepted first: "accept **Willix
+                // the Importer** (Help Willix the Importer escape from Razorfen Kraul)".
                 if !quests.is_empty() {
                     let done: Vec<String> = quests
                         .iter()
                         .map(|(quest, lines)| {
-                            format!("**{}** ({})", self.quest_name(*quest), lines.join("; "))
+                            let named = if report.started.contains(quest) {
+                                accept(*quest)
+                            } else {
+                                format!("**{}**", self.quest_name(*quest))
+                            };
+                            format!("{named} ({})", lines.join("; "))
                         })
                         .collect();
                     text.push_str(&format!(": {}", done.join(", ")));
                 }
-                for quest in &report.started {
-                    match self.start_item(*quest) {
-                        Some(item) => text.push_str(&format!(
-                            "; use **{}**{} to accept **{}**",
-                            item.name,
-                            self.item_source(item, None)
-                                .map(|source| format!(" ({source})"))
-                                .unwrap_or_default(),
-                            self.quest_name(*quest)
-                        )),
-                        None => text.push_str(&format!("; accept **{}**", self.quest_name(*quest))),
+                for &quest in &report.started {
+                    if !quests.iter().any(|(id, _)| *id == quest) {
+                        text.push_str(&format!("; {}", accept(quest)));
                     }
                 }
                 text
@@ -1504,7 +1540,7 @@ impl Guide<'_> {
         let naming = Naming::Group {
             who: main.group_who(),
             tag: clean(&main.tag()),
-            title: main.title.map(clean),
+            title: main.title.map(cleaned),
         };
         let faction = main.faction();
         let mut shown: Vec<String> = Vec::new();
@@ -1753,7 +1789,7 @@ impl Guide<'_> {
             self.name,
             self.tag(),
             self.version,
-            self.title,
+            self.title.map(|title| title.name.as_str()),
             self.dataset.meta.version
         );
         for report in self.reports {
@@ -1814,12 +1850,13 @@ impl Guide<'_> {
             Naming::Group {
                 who: self.group_who(),
                 tag,
-                title: self.title.map(clean),
+                title: self.title.map(cleaned),
             }
         } else {
             Naming::Solo {
                 name: clean(self.name),
                 tag,
+                title: self.title.map(cleaned),
             }
         }
     }
@@ -1895,6 +1932,10 @@ impl Guide<'_> {
         let last = self.reports.len().checked_sub(1);
         let first = range.start;
         let mut out = String::new();
+        // Steps whose work an earlier step does along with its own, by that step: the last
+        // of them.
+        let mut joined: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut done_through: Option<usize> = None;
         for (index, report) in self
             .reports
             .iter()
@@ -1903,6 +1944,9 @@ impl Guide<'_> {
             .skip(range.start)
         {
             let _ = writeln!(out, "{REPORT_MARK}");
+            if done_through.is_some_and(|through| index <= through) {
+                continue;
+            }
             let label = format!("wgm{}", index + 1);
             let mine = self.is_mine(report);
             // Someone else's step alone: this character waits where the group is. Until it is
@@ -2096,11 +2140,20 @@ impl Guide<'_> {
                 );
                 continue;
             }
+            // The work of the steps right after it done on the same ground, in this step too.
+            let through = self.worked_with(index, range.end);
             let _ = writeln!(out, "step");
             if labelled {
                 let _ = writeln!(out, "    #label {label}");
             }
-            if !report.waypoints.is_empty() {
+            if through > index {
+                match self.work_spots(index..=through).as_slice() {
+                    [spot] => {
+                        let _ = writeln!(out, "    {}", self.goto(spot));
+                    }
+                    spots => self.write_loop(&mut out, spots),
+                }
+            } else if !report.waypoints.is_empty() {
                 // Kills roam between camps.
                 self.write_loop(&mut out, &report.waypoints);
             } else if !matches!(report.step.inner(), Step::Hearth | Step::Abandon(_)) {
@@ -2109,27 +2162,113 @@ impl Guide<'_> {
             if let Some(needed) = self.level_gate(report) {
                 let _ = writeln!(out, "    .xp {needed} >>Reach level {needed} first");
             }
-            for line in self.rxp_lines(index) {
-                let _ = writeln!(out, "    {line}");
+            for step in index..=through {
+                for line in self.rxp_lines(step) {
+                    let _ = writeln!(out, "    {line}");
+                }
             }
-            if let Some(meet) = header.meet.filter(|_| Some(index) == last) {
+            if let Some(meet) = header.meet.filter(|_| Some(through) == last) {
                 let _ = writeln!(out, "    >>{}", clean(meet));
             }
             let _ = writeln!(
                 out,
                 "    -- predicted: level {}, {}",
-                self.level_after(report),
-                clock(report.time)
+                self.level_after(&self.reports[through]),
+                clock(self.reports[through].time)
             );
+            if through > index {
+                joined.insert(index, through);
+                done_through = Some(through);
+            }
         }
-        self.placed(&out, first, marked)
+        self.placed(&out, first, marked, &joined)
+    }
+
+    /// The last of the route steps from `index` on, before `end`, that this character's guide
+    /// does in one step: `index` itself, or the work steps right after it done on the same
+    /// ground as one before (see [`same_ground`]), with nothing to say on the way between (no
+    /// ride, elevator, door, zone border or kills on the way). The player, of A Message in
+    /// Blood's farmhands and Food for the Taking's Feed Satchels, the satchels lying among
+    /// the farmhands, as a step each: "Feed Satchels and kills should be the same step. They
+    /// are in the exact same area".
+    fn worked_with(&self, index: usize, end: usize) -> usize {
+        // This character's work for a quest at camps or spots, not people to talk to in turn.
+        let works = |step: usize| {
+            let report = &self.reports[step];
+            matches!(report.step, Step::Complete(_))
+                && self.is_mine(report)
+                && !report.areas.is_empty()
+                && self.visits(step).is_none()
+        };
+        if !works(index) {
+            return index;
+        }
+        let mut areas: Vec<WorkArea> = self.reports[index].areas.clone();
+        let mut last = index;
+        while last + 1 < end && works(last + 1) {
+            let next = &self.reports[last + 1];
+            let there = next
+                .areas
+                .iter()
+                .any(|area| areas.iter().any(|seen| same_ground(area, seen)));
+            if !there
+                || !next.rides.is_empty()
+                || !next.en_route.is_empty()
+                || !self.passages(last + 1, 0).is_empty()
+            {
+                break;
+            }
+            areas.extend(next.areas.iter().copied());
+            last += 1;
+        }
+        last
+    }
+
+    /// Where steps `steps` worked, for the one step doing them all: each one's camps when its
+    /// kills roamed, else where it ended; but those within `LOOP_YARDS` of one before.
+    fn work_spots(&self, steps: std::ops::RangeInclusive<usize>) -> Vec<Position> {
+        let mut spots: Vec<Position> = Vec::new();
+        for report in &self.reports[steps] {
+            let own = if report.waypoints.is_empty() {
+                std::slice::from_ref(&report.position)
+            } else {
+                report.waypoints.as_slice()
+            };
+            for spot in own {
+                let near = spots.iter().any(|kept| {
+                    kept.distance(spot)
+                        .is_some_and(|yards| yards <= f32::from(LOOP_YARDS))
+                });
+                if !near {
+                    spots.push(*spot);
+                }
+            }
+        }
+        spots
     }
 
     /// `text`, with a `REPORT_MARK` line before each route step's from `first` on, with each
     /// step's place in a group's plan ([`STEP_TAG`]) after its `step` line, and the marks kept
-    /// only when `marked`.
-    fn placed(&self, text: &str, first: usize, marked: bool) -> String {
-        let together = (self.group_size() > 1).then(|| self.together_spans());
+    /// only when `marked`. A route step that does the work of those after it up to the one
+    /// `joined` gives (see [`Guide::worked_with`]) takes their place in the plan too.
+    fn placed(
+        &self,
+        text: &str,
+        first: usize,
+        marked: bool,
+        joined: &BTreeMap<usize, usize>,
+    ) -> String {
+        let together = (self.group_size() > 1).then(|| {
+            let mut spans = self.together_spans();
+            for (&index, &through) in joined {
+                if let Some(&(_, end)) = spans.get(through)
+                    && let Some(span) = spans.get_mut(index)
+                {
+                    span.1 = end;
+                }
+            }
+            spans
+        });
         let mut out = String::with_capacity(text.len() + text.len() / 8);
         let mut index: Option<usize> = None;
         for line in text.lines() {
@@ -2177,7 +2316,7 @@ impl Guide<'_> {
         let _ = writeln!(out, "    #loop");
         let _ = writeln!(out, "    {},0", self.goto(first));
         for spot in spots {
-            let _ = writeln!(out, "    {},50,0", self.goto(spot));
+            let _ = writeln!(out, "    {},{LOOP_YARDS},0", self.goto(spot));
         }
     }
 
@@ -2822,25 +2961,16 @@ impl Guide<'_> {
                 }
                 lines
             }
-            // Done once every objective inside is, and the quests its drops start are taken.
+            // Done once every objective inside is, and the quests started inside are taken: each
+            // accepted before its own work on the run (Willix the Importer's escort).
             Step::Dungeon(id) => {
                 let report = &self.reports[index];
                 let mut lines = vec![format!(
                     ">>{}",
                     self.dungeon_run_text(&clean(&self.dungeon_name(*id)))
                 )];
-                for &(quest, index) in &report.done_inside {
-                    if let Some(objective) = self
-                        .dataset
-                        .quest(quest)
-                        .and_then(|found| found.objectives.get(index))
-                    {
-                        lines.push(self.objective_line(quest, index, objective));
-                        lines.extend(self.mob_lines(objective, &[]));
-                    }
-                }
-                for quest in &report.started {
-                    if let Some(item) = self.start_item(*quest) {
+                let accept = |quest: QuestId, lines: &mut Vec<String>| {
+                    if let Some(item) = self.start_item(quest) {
                         lines.push(format!(
                             ".use {} >>Use {} to start the quest",
                             item.id.0,
@@ -2850,8 +2980,28 @@ impl Guide<'_> {
                     lines.push(format!(
                         ".accept {} >>Accept {}",
                         quest.0,
-                        clean(&self.quest_name(*quest))
+                        clean(&self.quest_name(quest))
                     ));
+                };
+                let mut accepted: Vec<QuestId> = Vec::new();
+                for &(quest, index) in &report.done_inside {
+                    if let Some(objective) = self
+                        .dataset
+                        .quest(quest)
+                        .and_then(|found| found.objectives.get(index))
+                    {
+                        if report.started.contains(&quest) && !accepted.contains(&quest) {
+                            accept(quest, &mut lines);
+                            accepted.push(quest);
+                        }
+                        lines.push(self.objective_line(quest, index, objective));
+                        lines.extend(self.mob_lines(objective, &[]));
+                    }
+                }
+                for &quest in &report.started {
+                    if !accepted.contains(&quest) {
+                        accept(quest, &mut lines);
+                    }
                 }
                 lines
             }
@@ -2902,16 +3052,43 @@ struct Header<'h> {
 /// How a guide's RestedXP parts are named (`#name`). Names tell the parts apart: RestedXP
 /// keeps its progress by name, and `#next` points to one.
 enum Naming {
-    /// Alone: the guide's name and tag, and ", part 2/3 (4-7)" for a part.
-    Solo { name: String, tag: String },
+    /// Alone: the guide's name and tag, and ", part 2/3 (4-7)" for a part. The title is in
+    /// the name, for [`Naming::plan`].
+    Solo {
+        name: String,
+        tag: String,
+        title: Option<Title>,
+    },
     /// In a group, short enough for RestedXP's header: "Paladin & Mage 14-19 7c4fc4b+", the
     /// levels this character's own, and " (1/2)" for a part. With a title, it instead of the
     /// levels: "Paladin & Mage: Wailing Caverns 7c4fc4b+".
     Group {
         who: String,
         tag: String,
-        title: Option<String>,
+        title: Option<Title>,
     },
+}
+
+/// A title safe in the guide syntax ([`clean`]).
+fn cleaned(title: &Title) -> Title {
+    Title {
+        name: clean(&title.name),
+        dungeons: title.dungeons,
+    }
+}
+
+/// The plan's name on its line of RestedXP's header ([`Naming::plan`]): `whole`, or, when it is
+/// longer than [`HEADER_LINE`] and its title names several dungeons, with them counted instead:
+/// "Paladin & Mage: 6 dungeons". Listed, six wrapped over five lines and covered the first
+/// steps (the player: "Name is too long"). The parts' `#name`s keep the list: RestedXP keeps
+/// its progress by name, and two plans for as many dungeons would share one.
+fn header_line(whole: String, title: Option<&Title>) -> String {
+    match title {
+        Some(title) if title.dungeons > 1 && whole.chars().count() > HEADER_LINE => {
+            whole.replacen(&title.name, &format!("{} dungeons", title.dungeons), 1)
+        }
+        _ => whole,
+    }
 }
 
 impl Naming {
@@ -2919,8 +3096,8 @@ impl Naming {
     /// many there are, when there are several.
     fn name(&self, levels: (u8, u8), part: Option<(usize, usize)>) -> String {
         match (self, part) {
-            (Naming::Solo { name, tag }, None) => format!("{name} {tag}"),
-            (Naming::Solo { name, tag }, Some((number, of))) => {
+            (Naming::Solo { name, tag, .. }, None) => format!("{name} {tag}"),
+            (Naming::Solo { name, tag, .. }, Some((number, of))) => {
                 format!(
                     "{name} {tag}, part {number}/{of} ({}-{})",
                     levels.0, levels.1
@@ -2934,8 +3111,8 @@ impl Naming {
                 },
                 part,
             ) => match part {
-                None => format!("{who}: {title} {tag}"),
-                Some((number, of)) => format!("{who}: {title} {tag} ({number}/{of})"),
+                None => format!("{who}: {} {tag}", title.name),
+                Some((number, of)) => format!("{who}: {} {tag} ({number}/{of})", title.name),
             },
             (Naming::Group { who, tag, .. }, None) => {
                 format!("{who} {}-{} {tag}", levels.0, levels.1)
@@ -2950,17 +3127,29 @@ impl Naming {
 impl Naming {
     /// The plan its parts belong to, for RestedXP's submenu (`#subgroup`), from level
     /// `levels.0` to `levels.1`: "Paladin & Mage 27-37", "Paladin & Mage: Wailing Caverns",
-    /// the guide's name alone. Without the version tag: the parts' names keep it, and a new
+    /// the guide's name alone; several dungeons counted when listing them is too long for the
+    /// header ([`header_line`]). A dungeon guide's is whose it is and its dungeons, a solo
+    /// one's too: not "(from level 19)" after them, which the part's levels above it give. Without the version tag: the parts' names keep it, and a new
     /// plan for the same characters joins the same submenu until the old one goes (the player:
     /// "A way to clean up guides, this gets very confusing").
     fn plan(&self, levels: (u8, u8)) -> String {
         match self {
+            Naming::Solo {
+                name,
+                title: Some(title),
+                ..
+            } => {
+                let whose = name
+                    .find(&title.name)
+                    .map_or(name.as_str(), |at| &name[..at + title.name.len()]);
+                header_line(whose.to_owned(), Some(title))
+            }
             Naming::Solo { name, .. } => name.clone(),
             Naming::Group {
                 who,
                 title: Some(title),
                 ..
-            } => format!("{who}: {title}"),
+            } => header_line(format!("{who}: {}", title.name), Some(title)),
             Naming::Group { who, .. } => format!("{who} {}-{}", levels.0, levels.1),
         }
     }
@@ -3033,9 +3222,22 @@ const NAMED_SPAWNS: usize = 2;
 const NAMED_DROP: f32 = 0.5;
 /// Kills on the way this close to a spot already in their step share its arrow.
 const KILL_SPOT_YARDS: f32 = 30.0;
+/// How close (yards) counts as there for a waypoint of a `#loop`. A step doing the work of
+/// several (see `Guide::worked_with`) goes round their spots but those this close to one
+/// before.
+const LOOP_YARDS: u16 = 50;
 
 /// Quest objectives: quest and objective index.
 type Objectives = BTreeSet<(QuestId, usize)>;
+
+/// Whether two areas worked are on the same ground: either's middle within the other (a camp's
+/// radius reaches its farthest spawn). Food for the Taking's Feed Satchels lie among A Message
+/// in Blood's farmhands, each within 17 yards of one.
+fn same_ground(a: &WorkArea, b: &WorkArea) -> bool {
+    a.center
+        .distance(&b.center)
+        .is_some_and(|yards| yards <= a.radius.max(b.radius))
+}
 
 /// A step of its own for kills on the way that nothing later comes back for, on run `group`
 /// of the walk (a ride's number, as `StepReport::trail` counts them), at `spots`.
@@ -3217,6 +3419,7 @@ mod tests {
             faction: None,
             faction_source: None,
             npc: None,
+            loading_screen: false,
         });
         let settings = Settings::solo(
             Member {
@@ -3282,6 +3485,7 @@ mod tests {
             faction: None,
             faction_source: None,
             npc: Some(model::NpcId(90127)),
+            loading_screen: false,
         });
         let settings = Settings::solo(
             Member {
@@ -3704,6 +3908,10 @@ mod tests {
     #[test]
     fn a_dungeon_now_guide_is_named_for_it() {
         let (data, settings, reports) = pair_route();
+        let title = Title {
+            name: "The Hollow Barrow".to_owned(),
+            dungeons: 1,
+        };
         let guide = Guide {
             dataset: &data,
             name: "Thornvale pair: The Hollow Barrow",
@@ -3712,7 +3920,7 @@ mod tests {
             version: 1,
             label: None,
             member: 0,
-            title: Some("The Hollow Barrow"),
+            title: Some(&title),
         };
         let lua = guide.restedxp();
         assert!(
@@ -3925,6 +4133,7 @@ step
         let solo = Naming::Solo {
             name: "Tauren Hunter 1-60".to_owned(),
             tag: "v3".to_owned(),
+            title: None,
         };
         assert_eq!(
             solo.name((12, 20), Some((2, 5))),
@@ -3938,6 +4147,66 @@ step
         assert_eq!(group.display((14, 24), None), "14-24 7c4fc4b+");
         assert_eq!(solo.display((12, 20), Some((2, 5))), "12-20 v3 (2/5)");
         Ok(())
+    }
+
+    #[test]
+    fn a_header_too_short_for_the_dungeons_counts_them() {
+        let six = Title {
+            name: "City of Dalaran, Razorfen Kraul, Scarlet Monastery - Graveyard, Scarlet \
+                   Monastery - Library, Scarlet Monastery - Armory and Scarlet Monastery - \
+                   Cathedral"
+                .to_owned(),
+            dungeons: 6,
+        };
+        let group = Naming::Group {
+            who: "Paladin & Mage".to_owned(),
+            tag: "ad3875a".to_owned(),
+            title: Some(six.clone()),
+        };
+        assert_eq!(group.plan((35, 37)), "Paladin & Mage: 6 dungeons");
+        // The part's name keeps the list: RestedXP keeps its progress by it.
+        assert_eq!(
+            group.name((35, 37), None),
+            format!("Paladin & Mage: {} ad3875a", six.name)
+        );
+        let solo = Naming::Solo {
+            name: format!("Human Paladin: {} (from level 35)", six.name),
+            tag: "ad3875a".to_owned(),
+            title: Some(six),
+        };
+        assert_eq!(solo.plan((35, 37)), "Human Paladin: 6 dungeons");
+        // Nor the level a re-planned solo guide starts from, as a group's: the part's own
+        // levels are above it.
+        let wailing = Naming::Solo {
+            name: "Tauren Hunter: Wailing Caverns (from level 19)".to_owned(),
+            tag: "ad3875a".to_owned(),
+            title: Some(Title {
+                name: "Wailing Caverns".to_owned(),
+                dungeons: 1,
+            }),
+        };
+        assert_eq!(wailing.plan((19, 21)), "Tauren Hunter: Wailing Caverns");
+        // Names that fit stay, and so does one dungeon, whatever its length: nothing to count.
+        let fits = |name: &str, dungeons| Naming::Group {
+            who: "Paladin & Mage".to_owned(),
+            tag: "ad3875a".to_owned(),
+            title: Some(Title {
+                name: name.to_owned(),
+                dungeons,
+            }),
+        };
+        assert_eq!(
+            fits("Wailing Caverns", 1).plan((17, 20)),
+            "Paladin & Mage: Wailing Caverns"
+        );
+        assert_eq!(
+            fits("Scarlet Monastery - Graveyard", 1).plan((30, 32)),
+            "Paladin & Mage: Scarlet Monastery - Graveyard"
+        );
+        assert_eq!(
+            fits("Scarlet Monastery: Graveyard and Library", 2).plan((30, 32)),
+            "Paladin & Mage: 2 dungeons"
+        );
     }
 
     #[test]
@@ -4106,6 +4375,15 @@ step
             markdown.contains("to accept **The Tarnished Locket**"),
             "{markdown}"
         );
+        // Given inside and done on the run, accepted before its own work (Willix the
+        // Importer's escort).
+        assert!(
+            markdown.contains(", accept **Out of the Barrow** (Lead Digger Pell out of the"),
+            "{markdown}"
+        );
+        let accept = run.find(".accept 90047 >>Accept Out of the Barrow");
+        let escort = run.find(".complete 90047,1");
+        assert!(accept.is_some() && accept < escort, "{run}");
         // With the time a plan file sets.
         let quick = Settings {
             dungeon_runs: sim::DungeonRuns { minutes: 40.0 },
@@ -4770,6 +5048,105 @@ step
             line(".complete 90002,1").as_deref(),
             Some(".mob +Young Wolf"),
             "{lua}"
+        );
+        Ok(())
+    }
+
+    /// The wolf den's two quests for `settings`: Wolves at the Fence, then the pelts Wolf
+    /// Pelts still wants (its kills drop some).
+    fn den_route(data: &Dataset, settings: &Settings) -> Vec<StepReport> {
+        let world = World::new(data);
+        let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+        simulator
+            .run(&[
+                Step::Accept(QuestId(90001)),
+                Step::TurnIn(QuestId(90001)),
+                Step::Accept(QuestId(90002)),
+                Step::Accept(QuestId(90020)),
+                Step::Complete(QuestId(90002)),
+                Step::Complete(QuestId(90020)),
+            ])
+            .expect("route runs")
+            .1
+    }
+
+    /// RestedXP's step (its lines after `step`) with `line` in it.
+    fn step_with<'a>(lua: &'a str, line: &str) -> Option<&'a str> {
+        lua.split("\nstep").find(|step| step.contains(line))
+    }
+
+    #[test]
+    fn work_on_the_same_ground_is_one_step() -> TestResult {
+        let (data, settings, _) = route();
+        let reports = den_route(&data, &settings);
+        assert!(!reports[5].areas.is_empty(), "pelts left: {:?}", reports[5]);
+        let guide = Guide {
+            dataset: &data,
+            name: "Den",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        // In game, one step for both quests' work, as the player does it (of Food for the
+        // Taking's Feed Satchels among A Message in Blood's farmhands: "Feed Satchels and
+        // kills should be the same step"), with the prediction once both are done.
+        let lua = guide.restedxp();
+        let step = step_with(&lua, ".complete 90002,1").ok_or("the wolves' step")?;
+        assert!(step.contains(".complete 90020,1"), "{lua}");
+        assert_eq!(lua.matches(".complete 90020,1").count(), 1, "{lua}");
+        assert_eq!(step.matches("-- predicted:").count(), 1, "{lua}");
+        assert!(
+            step.contains(&format!(
+                "-- predicted: level {}, {}",
+                reports[5].level,
+                clock(reports[5].time)
+            )),
+            "{lua}"
+        );
+        // The Markdown guide and the web app's list keep a row for each route step.
+        assert_eq!(guide.rows().len(), reports.len());
+        // Work elsewhere is a step of its own.
+        let mut apart = reports.clone();
+        for area in &mut apart[5].areas {
+            area.center.x += 1000.0;
+        }
+        let lua = Guide {
+            reports: &apart,
+            ..guide
+        }
+        .restedxp();
+        let step = step_with(&lua, ".complete 90002,1").ok_or("the wolves' step")?;
+        assert!(!step.contains(".complete 90020,1"), "{lua}");
+        assert_eq!(lua.matches(".complete 90020,1").count(), 1, "{lua}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_step_doing_the_next_ones_work_takes_its_place_in_the_plan() -> TestResult {
+        let (data, settings, _) = pair_route();
+        let reports = den_route(&data, &settings);
+        let guide = Guide {
+            dataset: &data,
+            name: "Den pair",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        let parts = guide.group_parts().ok_or("one guide for both")?;
+        let group = &parts[0].text;
+        let step = step_with(group, ".complete 90002,1").ok_or("the wolves' step")?;
+        assert!(step.contains(".complete 90020,1"), "{group}");
+        // From before the wolves to once the pelts are done, for the addon to tell the party.
+        let spans = guide.together_spans();
+        assert!(
+            step.contains(&format!("{STEP_TAG} {} {}\n", spans[4].0, spans[5].1)),
+            "{group}"
         );
         Ok(())
     }

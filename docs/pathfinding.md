@@ -380,8 +380,9 @@ play.
    - **In the dataset:** `Dataset::navigation`, one graph per map behind an `Rc` (the
      networks share it and its cache), serialized as one binary block (base64 in RON).
      `wgm terrain attach --dataset ... --navigation out/kalimdor.nav` adds it.
-   - **The binary format** (now `WGMNAV9`, whose links carry what lets one through a wall: a
-     locked door's key or a faction's standing; `WGMNAV1` to `WGMNAV8` still read, a
+   - **The binary format** (now `WGMNAV10`, which ends with the spawns that have no way
+     round them, see "Mobs with no way round"; `WGMNAV9`'s links carry what lets one through
+     a wall: a locked door's key or a faction's standing; `WGMNAV1` to `WGMNAV9` still read, a
      `WGMNAV8` link's key as a key, and `wgm terrain recode` rewrites an old file without building
      it again). Clusters come first, so an
      edge names its target by its place in the cluster's portals (one byte, mostly); edge
@@ -896,6 +897,40 @@ The plans with the key to be had (`dataset-keyed`) came out as the shut ones, as
 takes the chain. Every one of them also crosses straight between Dun Morogh and Searing
 Gorge north of Thorium Point (about -6160, -830 to -6100, -1075), over the mountains, gate
 or not: **verify in game** whether that walk is there.
+
+## Mobs with no way round (2026-12-15)
+
+The player: "I avoid most mobs, unless they are part of a quest". A run passes mobs that
+attack on sight without fighting them where there is room to go round, and fights them where
+there is none (docs/simulation.md, "Fights on the way"). Which spawns leave no room is the
+terrain's to say, so `wgm terrain docks` marks them on each continent's graph
+(`NavGraph::blocking`, the spawns' x and y in order, format `WGMNAV10`; `NavGraph::blocks`
+matches a place within a yard). A rebuilt area keeps the base graph's marks; run `docks`
+again after.
+
+- **The test** (`terrain::blocking::no_way_round`): for each spawn, the walk grid's ground
+  that can be walked to from its floor within 45 yards (`ROOM_YARDS`, 30, past its 15-yard
+  reach), by the search's own steps. Take away the ground within reach of it and of every
+  spawn within 30 yards of it (two mobs across a valley shut it together), and what is left
+  falls into parts. A part touching the square's edge leads away; one that doesn't is a
+  pocket shut in by the mobs. Walking out from the spawn through the ground within reach
+  and the pockets, it has no way round when that touches two or more parts leading away: a
+  way from one to the other crosses its reach.
+- **What it finds:** a canyon or a bridge narrower than twice the reach, a doorway, a mob
+  standing in a pass. Not open ground, nor a mob at a dead end or in a house: a run there
+  ends by it, and the run's ends are fought anyway. The tests (`blocking.rs`) check a
+  canyon 21 yards wide (no way round) and 104 (room), two mobs 29 yards apart across a
+  valley 58 wide (no way round together, room for each alone), and a dead end.
+- **Which spawns:** `sim::World::hostile_places`, the spawns of the mobs the simulator
+  would fight on the way, whatever their level (the level is the run's to judge). Spawns
+  have no height, so each stands on the floor `locate` finds there.
+- **Results (2026-12-15):** Kalimdor 1,619 of its 21,596 such spawns, the Eastern Kingdoms
+  2,735 of 23,935, Zephras 95 of 688. On Thunder Ridge 7 of the 11 Thunder Lizards (the
+  canyon's), in Skull Rock 17 of the 23 Burning Blade Fanatics, in Durotar's open ground 1
+  of 36 Bloodtalon Scythemaws. In Elwynn Forest the kobold mines: 32 of 51 Kobold Miners,
+  24 of 36 Tunnelers and 18 of 25 Laborers, against 1 of 72 Defias Thugs in the open. A
+  continent takes 9 minutes where its walk grids aren't stored (after a client patch), and
+  seconds to a few minutes where they are (Zephras: 18 s).
 
 ## Open questions
 

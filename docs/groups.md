@@ -179,7 +179,8 @@ were, byte for byte.
   RestedXP leaves out when loading the guide for anyone else): the rogue's training for the
   rogue, its `+Rogue:` wait for the druid. The guide shows for all of them (`<< Horde
   Druid/Horde Rogue`), named with the main first: "Druid & Rogue 14-19 v1", or for a dungeon
-  alone "Paladin & Mage: Wailing Caverns v1" (`Guide::title`). One string to import in
+  alone "Paladin & Mage: Wailing Caverns v1" (`Guide::title`; the plan above it counts several
+  dungeons when listing them is too long: "Paladin & Mage: 6 dungeons"). One string to import in
   every character's game: `wgm plan --restedxp` writes `guide-string.txt` (`-1`, `-2`, ... for
   parts) and the web page one row, "Everyone", in its Guide tab **(verify in game)**.
 - **RestedXP, one guide for copies doing everything together** (`Guide::alike_tags`): when
@@ -312,6 +313,18 @@ group's: flights all of them know, no teleport only one has.
 - **Moves:** the improvement pass may move the group's hearth in before the way back; then the
   one away hearths back with the others, and the way back, left with nothing to do, is dropped
   (`improve::drop_idle_steps`).
+- **Where the group goes next** (`fold_errands_alone`, once the route is done): coming back is
+  assumed, so an errand alone can be where the group's next work is. The player, of an Undead
+  Paladin and Mage: the mage teleported to Undercity to hand in Test of Lore, then hearthed to
+  Grom'gol with the paladin, and both rode the zeppelin back to Undercity for Into The Scarlet
+  Monastery: "The mage is told to hearth to Grom'gol, to get back to UC, after handing in a
+  quest that is in UC". (Before the improvement pass, the mage rode back to Grom'gol by
+  itself.) For each run of one character's steps alone, its hand-ins, pick-ups, training and
+  flight paths within `DETOUR_YARDS` (500) of where the group's next work begins, past its
+  trips and hearths, are done with the group right before that work. The way back goes when
+  nothing else was done away. Kept when the route still replays, ends no later, and reaches
+  the target if it did. That pair's guide: the mage takes Test of Lore at Sun Rock Retreat
+  alone, everyone hearths, and it hands it in at Undercity with the paladin.
 - **At the target:** a route never ends with someone away. The improvement pass judges a
   move by when the target is reached, and that now counts once everyone is together again: a
   candidate that reaches it on an errand alone waits for the way back, and one that ends with

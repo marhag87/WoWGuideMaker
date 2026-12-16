@@ -131,7 +131,7 @@ pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
     write_outputs(
         &dataset,
         &request.name,
-        dungeons_title(&dataset, &request.options).as_deref(),
+        dungeons_title(&dataset, &request.options).as_ref(),
         &settings,
         &plan,
         elapsed,
@@ -255,7 +255,10 @@ pub struct Outputs {
 
 /// What a guide for dungeons alone is for: "Wailing Caverns", "Scarlet Monastery: Graveyard
 /// and Library" (`Guide::title`), lowest first.
-pub fn dungeons_title(dataset: &model::Dataset, options: &planner::PlanOptions) -> Option<String> {
+pub fn dungeons_title(
+    dataset: &model::Dataset,
+    options: &planner::PlanOptions,
+) -> Option<export::Title> {
     let mut dungeons: Vec<&model::Dungeon> = options
         .dungeons
         .iter()
@@ -266,7 +269,7 @@ pub fn dungeons_title(dataset: &model::Dataset, options: &planner::PlanOptions) 
         return None;
     }
     dungeons.sort_by_key(|dungeon| (dungeon.levels.map(|levels| levels.min), dungeon.id));
-    Some(export::dungeons_name(&dungeons))
+    Some(export::Title::of_dungeons(&dungeons))
 }
 
 /// Runs in a straight line where the map has a navigation graph (`StepReport::straight`), a
@@ -344,7 +347,7 @@ pub fn print_fights(reports: &[sim::StepReport]) {
 pub fn write_outputs(
     dataset: &model::Dataset,
     name: &str,
-    title: Option<&str>,
+    title: Option<&export::Title>,
     settings: &Settings,
     plan: &planner::Plan,
     elapsed: std::time::Duration,

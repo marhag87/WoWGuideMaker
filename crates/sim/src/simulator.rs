@@ -491,7 +491,8 @@ pub struct StepReport {
     /// simulator chose to loot it from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hunted: Vec<(NpcId, Vec<(QuestId, usize)>)>,
-    /// A dungeon run: the quests its drops started, taken inside.
+    /// A dungeon run: the quests started inside (by its drops, or NPCs and objects found
+    /// only there), taken on it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub started: Vec<QuestId>,
     /// An accept: its starting item, when everyone taking it had it in the bags already
@@ -721,7 +722,7 @@ impl<'w> Simulator<'w> {
     }
 
     /// The flight points a fresh character knows: all usable ones, none, or the given ones
-    /// and its race's home city's ([`model::Race::home_flight_point`]).
+    /// and its race's ([`model::Race::home_flight_points`]).
     fn starting_flights(&self, member: &Member) -> BTreeSet<TaxiNodeId> {
         match &member.flights {
             FlightAccess::All => self
@@ -735,11 +736,12 @@ impl<'w> Simulator<'w> {
             FlightAccess::None => BTreeSet::new(),
             FlightAccess::Known(known) => {
                 let mut known = known.clone();
-                if let Some(home) = member.race.home_flight_point()
-                    && let Some(node) = self.world.data.taxi_node(home)
-                    && node.faction.is_none_or(|faction| faction == self.faction())
-                {
-                    known.insert(node.id);
+                for home in member.race.home_flight_points() {
+                    if let Some(node) = self.world.data.taxi_node(*home)
+                        && node.faction.is_none_or(|faction| faction == self.faction())
+                    {
+                        known.insert(node.id);
+                    }
                 }
                 known
             }
@@ -1233,13 +1235,15 @@ impl<'w> Simulator<'w> {
     }
 
     /// Travel there, killing mobs that quests in the log need along the running legs, and
-    /// fighting the mobs that attack on sight right by them.
+    /// fighting the mobs that attack on sight right by them where there's no way round
+    /// ([`Simulator::fight_through`]).
     fn go(&self, state: &mut State, to: Position, tally: &mut Tally) -> Result<(), StepError> {
         let route = self
             .network(state)
             .route(&state.position, &to)
             .ok_or_else(|| StepError::Unreachable(format!("{to:?}")))?;
         let along = self.spawns_along(state, &route);
+        let ends = (state.position, to);
         let mut from = state.position;
         let mut flying = false;
         // Travel time is added as the trip goes, so kills on the way are stamped about when
@@ -1289,7 +1293,7 @@ impl<'w> Simulator<'w> {
                         tally.straight.push((from, *end));
                     }
                     self.kill_along(state, from, *end, &along, tally);
-                    self.fight_through(state, from, *end, tally);
+                    self.fight_through(state, (from, *end), ends, tally);
                     from = *end;
                     flying = false;
                 }
@@ -1471,14 +1475,26 @@ impl<'w> Simulator<'w> {
     }
 
     /// Fights on a running leg: mobs that attack on sight ([`World::hostile_near`]) within
-    /// `aggro_yards` of it, not killed lately, nearest its start first; none when the group
-    /// rides. Not those more than [`FIGHT_LEVELS_BELOW`] below the group's lowest
-    /// character or [`DANGER_LEVELS`] or more above, nor those the step's own work is for or
-    /// hunts (its camp kills them). Each costs its
-    /// fight, no detour: they come to you. The kills give XP and count for quests in the
-    /// log. Thunder Ridge, in Durotar: dropped down to Fizzle Darkstorm, the way out runs
-    /// past seven Thunder Lizards.
-    fn fight_through(&self, state: &mut State, from: Position, to: Position, tally: &mut Tally) {
+    /// `aggro_yards` of it that can't be gone round, not killed lately, nearest its start
+    /// first; none when the group rides. The player: "I avoid most mobs, unless they are part
+    /// of a quest" (those are [`Simulator::kill_along`]'s). A mob can't be gone round where
+    /// the ground leaves no room to pass outside its reach ([`World::no_way_round`]: Thunder
+    /// Ridge in Durotar, dropped down to Fizzle Darkstorm, whose way out runs past seven
+    /// Thunder Lizards), nor within reach of either of the run's `ends`, where you go or
+    /// stand. Not those more than [`FIGHT_LEVELS_BELOW`] below the group's lowest character
+    /// or [`DANGER_LEVELS`] or more above, nor those the step's own work is for or hunts (its
+    /// camp kills them). Each costs its fight, no detour: they come to you. The kills give XP
+    /// and count for quests in the log. Until 2026-12-15 every one within reach was fought:
+    /// a Paladin and Mage's guide from 39 to 40 counted 328 fights on the way, 44% of its
+    /// XP, and they made 61% of the kill XP it predicted; planned again with this rule, 75
+    /// fights and 10%, and they made 89% of its kill XP.
+    fn fight_through(
+        &self,
+        state: &mut State,
+        (from, to): (Position, Position),
+        ends: (Position, Position),
+        tally: &mut Tally,
+    ) {
         let reach = self.model.aggro_yards;
         if reach <= 0.0 || from.map != to.map || self.riding(state) {
             return;
@@ -1505,6 +1521,12 @@ impl<'w> Simulator<'w> {
             }
             let spawn = &npc.spawns[index];
             let near = offset_from_segment(&from, &to, spawn).is_some_and(|offset| offset <= reach);
+            let at_an_end = [ends.0, ends.1]
+                .iter()
+                .any(|end| end.distance(spawn).is_some_and(|yards| yards <= reach));
+            if !at_an_end && !self.world.no_way_round(id, index) {
+                continue;
+            }
             let cleared = state
                 .cleared
                 .iter()
@@ -1655,7 +1677,8 @@ impl<'w> Simulator<'w> {
         Ok(())
     }
 
-    /// Everyone the trainer trains learns the spells for their level.
+    /// Everyone the trainer trains learns the spells for their level, up to the level it
+    /// teaches to: a starting area's trainer teaches a level 16 hunter its spells up to 6.
     fn train(&self, state: &mut State, npc: NpcId, tally: &mut Tally) -> Result<(), StepError> {
         let trainer = self
             .world
@@ -1677,9 +1700,10 @@ impl<'w> Simulator<'w> {
                     .contains(&Service::ClassTrainer(member.class))
             })
             .collect();
+        let up_to = trainer.teaches_up_to();
         for (character, trains) in state.members.iter_mut().zip(&trained) {
             if *trains {
-                character.trained_level = character.level;
+                character.trained_level = character.trained_level.max(character.level.min(up_to));
             }
         }
         let count = trained.iter().filter(|trains| **trains).count();
@@ -2681,6 +2705,19 @@ impl<'w> Simulator<'w> {
             .ranks_due(character.level, character.trained_level)
     }
 
+    /// Class spell ranks the trainer `npc` would teach the character at `index` now: those
+    /// due, up to the level it teaches to (the starting areas' trainers stop at 6). 0 when it
+    /// doesn't train the character's class.
+    pub fn ranks_taught(&self, state: &State, npc: NpcId, index: usize) -> u8 {
+        match (self.world.data.npc(npc), state.members.get(index)) {
+            (Some(trainer), Some(character)) if self.trains(npc, index) => self.model.ranks_due(
+                character.level.min(trainer.teaches_up_to()),
+                character.trained_level,
+            ),
+            _ => 0,
+        }
+    }
+
     /// Expected seconds for `kills` kills of an NPC, travel included; infinite when it can't be
     /// reached.
     fn kill_estimate(&self, state: &State, npc: NpcId, kills: f32) -> f32 {
@@ -3528,9 +3565,10 @@ impl<'w> Simulator<'w> {
 
     /// A dungeon run: to the entrance, then the settings' time there ([`DungeonRuns`]). Its
     /// kills give XP as shared by a group of five, at the group's highest level (the others
-    /// found for it taken to be that level); every objective of quests in
-    /// the log found inside is done (a full run gets them all); and the quests its drops start
-    /// are taken, by everyone who can. The run ends back at the entrance.
+    /// found for it taken to be that level); the quests started inside (by its drops, or by
+    /// NPCs and objects found only there) are taken, by everyone who can; and every objective
+    /// of quests in the log found inside is done (a full run gets them all). The run ends back
+    /// at the entrance.
     fn run_dungeon(
         &self,
         state: &mut State,
@@ -3577,6 +3615,33 @@ impl<'w> Simulator<'w> {
             }
         }
         tally.kills += f32::from(run.kills);
+        // Taken on the way, their work done on the same run: Willix the Importer's escort
+        // starts after the last boss and ends at the door.
+        for &quest in self.world.dungeon_starts(id) {
+            for index in 0..state.members.len() {
+                let member = &self.settings.members[index];
+                if self
+                    .member_can_accept(member, &state.members[index], quest)
+                    .is_ok()
+                {
+                    let objectives = self
+                        .world
+                        .data
+                        .quest(quest)
+                        .map_or(0, |q| q.objectives.len());
+                    state.members[index].log.push(ActiveQuest {
+                        id: quest,
+                        accepted_at: state.time,
+                        finished: false,
+                        found: false,
+                        progress: vec![0.0; objectives],
+                    });
+                    if !tally.started.contains(&quest) {
+                        tally.started.push(quest);
+                    }
+                }
+            }
+        }
         let held: BTreeSet<ItemId> = state
             .members
             .iter()
@@ -3603,31 +3668,6 @@ impl<'w> Simulator<'w> {
                         if !tally.done_inside.contains(&(active.id, index)) {
                             tally.done_inside.push((active.id, index));
                         }
-                    }
-                }
-            }
-        }
-        for &quest in self.world.dungeon_starts(id) {
-            for index in 0..state.members.len() {
-                let member = &self.settings.members[index];
-                if self
-                    .member_can_accept(member, &state.members[index], quest)
-                    .is_ok()
-                {
-                    let objectives = self
-                        .world
-                        .data
-                        .quest(quest)
-                        .map_or(0, |q| q.objectives.len());
-                    state.members[index].log.push(ActiveQuest {
-                        id: quest,
-                        accepted_at: state.time,
-                        finished: false,
-                        found: false,
-                        progress: vec![0.0; objectives],
-                    });
-                    if !tally.started.contains(&quest) {
-                        tally.started.push(quest);
                     }
                 }
             }

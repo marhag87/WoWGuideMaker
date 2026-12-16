@@ -17,7 +17,9 @@
 //!
 //! `WGM_THREADS` plans that many at once (3 by default), each thread with its own copy of the
 //! dataset. `WGM_PLANS` and `WGM_VARIANTS` (comma-separated plan file names and variant names)
-//! pick some.
+//! pick some. `WGM_PLAN_DIR` plans another folder's plans (`plans` for the short ones; group
+//! plans that start after others or apart are left out), and `WGM_REPORT` names the report
+//! (`travel-costs.md` in `out/` by default).
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -39,6 +41,7 @@ use std::time::Instant;
 use model::Dataset;
 use planner::PlanFile;
 use planner::PlanOptions;
+use planner::Strategy;
 use planner::TravelCost;
 use sim::Simulator;
 use sim::Step;
@@ -72,7 +75,7 @@ fn variants() -> Vec<Variant> {
         // minutes more.
         Variant {
             name: "today",
-            about: "the current defaults (zone +2 min)",
+            about: "the current defaults (the zone sweep, zone +2 min)",
             change: |_| {},
         },
         Variant {
@@ -188,6 +191,30 @@ fn variants() -> Vec<Variant> {
             about: "a return to a camp counts 4 minutes more",
             change: |options| options.revisit_seconds = 240.0,
         },
+        // Not a way of weighing travel either: how the route is built (`PlanOptions::strategy`),
+        // zone by zone by default since 2026-12-16. The player: "Assume you have to do every
+        // single quest available to a character until the target level. Optimize for zone
+        // efficiency".
+        Variant {
+            name: "greedy",
+            about: "one step at a time, the work worth the most from where the route stands, as before 2026-12-16 (`Strategy::Greedy`)",
+            change: |options| options.strategy = Strategy::Greedy,
+        },
+        Variant {
+            name: "sweep no cut",
+            about: "the zone sweep, every quest kept",
+            change: |options| options.sweep.cut_bars = Vec::new(),
+        },
+        Variant {
+            name: "sweep cut 0.9",
+            about: "the zone sweep with a third cut, at 0.9 of the route's pace, as before 2026-12-16",
+            change: |options| options.sweep.cut_bars = vec![0.5, 0.75, 0.9],
+        },
+        Variant {
+            name: "sweep returns free",
+            about: "the zone sweep, its polishing and its choice between routes counting a return to a zone as nothing more than its time (`Sweep::polish_seconds` 0)",
+            change: |options| options.sweep.polish_seconds = 0.0,
+        },
     ]
 }
 
@@ -209,6 +236,17 @@ struct Measure {
     /// Returns to work at a camp the route left ([`planner::camp_returns`]).
     camp_returns: usize,
     zones: usize,
+    /// Stays in a zone to work quests there ([`planner::work_stays`]): training trips and the
+    /// like left out.
+    stays: usize,
+    /// Of those, stays in a zone the route worked in before.
+    stay_returns: usize,
+    /// Zones the route stayed in to work three times or more.
+    crowded: usize,
+    /// The most stays in one zone.
+    most: usize,
+    /// The stays, "Elwynn Forest 1-11 > Westfall 11-14".
+    stay_list: String,
     long_trips: usize,
     rides: usize,
     hearths: usize,
@@ -243,10 +281,15 @@ fn picked(name: &str) -> Option<BTreeSet<String>> {
     )
 }
 
-/// The plan files in `plans/long/`, by name.
+/// The folder of the plans compared: `plans/long/`, or `WGM_PLAN_DIR`.
+fn plan_dir() -> PathBuf {
+    root().join(std::env::var("WGM_PLAN_DIR").unwrap_or_else(|_| "plans/long".to_owned()))
+}
+
+/// The plan files compared, by name.
 fn plan_names() -> TestResult<Vec<String>> {
     let only = picked("WGM_PLANS");
-    let mut names: Vec<String> = read_dir(root().join("plans/long"))?
+    let mut names: Vec<String> = read_dir(plan_dir())?
         .filter_map(Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.ends_with(".ron"))
@@ -287,6 +330,29 @@ fn measure(
     }
     let mut seen = BTreeSet::new();
     let returns = zones.iter().filter(|zone| !seen.insert(**zone)).count();
+    let stays = planner::work_stays(world.data, &planned.reports);
+    let mut entries: BTreeMap<model::UiMapId, usize> = BTreeMap::new();
+    for stay in &stays {
+        *entries.entry(stay.zone).or_default() += 1;
+    }
+    let stay_list = stays
+        .iter()
+        .map(|stay| {
+            let name = world
+                .data
+                .zones
+                .get(&stay.zone)
+                .map_or("?", |zone| zone.name.as_str());
+            let from = planned.reports[stay.first].level;
+            let to = planned.reports[stay.last].level;
+            if from == to {
+                format!("{name} {from}")
+            } else {
+                format!("{name} {from}-{to}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" > ");
     Ok(Measure {
         plan,
         variant: index,
@@ -308,6 +374,11 @@ fn measure(
         returns,
         camp_returns: planner::camp_returns(&planned.reports),
         zones: seen.len(),
+        stays: stays.len(),
+        stay_returns: stays.len() - entries.len(),
+        crowded: entries.values().filter(|count| **count >= 3).count(),
+        most: entries.values().copied().max().unwrap_or(0),
+        stay_list,
         long_trips: planned
             .reports
             .iter()
@@ -365,6 +436,10 @@ struct Sum {
     zone_changes: usize,
     returns: usize,
     camp_returns: usize,
+    stays: usize,
+    stay_returns: usize,
+    crowded: usize,
+    most: usize,
     long_trips: usize,
     rides: usize,
     hearths: usize,
@@ -375,11 +450,11 @@ struct Sum {
 fn table_head(out: &mut String, first: &str) {
     let _ = writeln!(
         out,
-        "| {first} | Time | vs today | if travel x{SLOWER_TRAVEL} | vs today | Travel | Travel % | Zone changes | Back to a zone | Back to a camp | Trips >= 5 min | Rides | Hearths | Quests | Planning |"
+        "| {first} | Time | vs today | if travel x{SLOWER_TRAVEL} | vs today | Travel | Travel % | Zone changes | Back to a zone | Back to a camp | Work stays | Back to work a zone | Zones worked 3+ times | Most stays in one | Trips >= 5 min | Rides | Hearths | Quests | Planning |"
     );
     let _ = writeln!(
         out,
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     );
 }
 
@@ -388,7 +463,7 @@ fn table_row(out: &mut String, name: &str, sum: &Sum, today: &Sum, short: &str) 
     let slower = |sum: &Sum| sum.seconds + (SLOWER_TRAVEL - 1.0) * sum.travel;
     let _ = writeln!(
         out,
-        "| {name}{short} | {} | {} | {} | {} | {} | {:.1}% | {} | {} | {} | {} | {} | {} | {} | {:.0} s |",
+        "| {name}{short} | {} | {} | {} | {} | {} | {:.1}% | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:.0} s |",
         clock(sum.seconds),
         change(sum.seconds, today.seconds),
         clock(slower(sum)),
@@ -398,6 +473,10 @@ fn table_row(out: &mut String, name: &str, sum: &Sum, today: &Sum, short: &str) 
         sum.zone_changes,
         sum.returns,
         sum.camp_returns,
+        sum.stays,
+        sum.stay_returns,
+        sum.crowded,
+        sum.most,
         sum.long_trips,
         sum.rides,
         sum.hearths,
@@ -414,6 +493,10 @@ fn sum_of<'a>(measures: impl Iterator<Item = &'a Measure>) -> Sum {
         sum.zone_changes += measure.zone_changes;
         sum.returns += measure.returns;
         sum.camp_returns += measure.camp_returns;
+        sum.stays += measure.stays;
+        sum.stay_returns += measure.stay_returns;
+        sum.crowded += measure.crowded;
+        sum.most = sum.most.max(measure.most);
         sum.long_trips += measure.long_trips;
         sum.rides += measure.rides;
         sum.hearths += measure.hearths;
@@ -427,15 +510,27 @@ fn sum_of<'a>(measures: impl Iterator<Item = &'a Measure>) -> Sum {
 #[ignore = "needs WGM_DATASET (a real dataset, best with navigation graphs) and takes long; run with --ignored"]
 fn compare_travel_costs() -> TestResult {
     let path = dataset_path()?;
-    let names = plan_names()?;
-    let requests: Vec<PlanFile> = names
-        .iter()
-        .map(|name| {
-            Ok::<_, Box<dyn std::error::Error>>(ron::from_str(&read_to_string(
-                root().join("plans/long").join(name),
-            )?)?)
-        })
-        .collect::<Result<_, _>>()?;
+    let mut names = plan_names()?;
+    let mut requests: Vec<PlanFile> = Vec::new();
+    names.retain(|name| {
+        let request: PlanFile = match read_to_string(plan_dir().join(name))
+            .map_err(|error| error.to_string())
+            .and_then(|text| ron::from_str(&text).map_err(|error| error.to_string()))
+        {
+            Ok(request) => request,
+            Err(error) => {
+                eprintln!("{name}: {error}");
+                return false;
+            }
+        };
+        // A group's plan that starts after others or apart plans differently.
+        if !request.after.is_empty() || request.split.is_some() {
+            eprintln!("{name}: left out, it starts after other plans or apart");
+            return false;
+        }
+        requests.push(request);
+        true
+    });
     let only = picked("WGM_VARIANTS");
     let variants: Vec<Variant> = variants()
         .into_iter()
@@ -497,7 +592,7 @@ fn compare_travel_costs() -> TestResult {
         for result in &receiver {
             let measure = result?;
             eprintln!(
-                "[{:>5.0} s] {} / {}: {} to level {}, travel {}, {} zone changes ({:.0} s planning)",
+                "[{:>5.0} s] {} / {}: {} to level {}, travel {}, {} zone changes, {} work stays ({:.0} s planning)",
                 began.elapsed().as_secs_f32(),
                 names[measure.plan],
                 variants[measure.variant].name,
@@ -505,6 +600,7 @@ fn compare_travel_costs() -> TestResult {
                 measure.level,
                 clock(measure.travel),
                 measure.zone_changes,
+                measure.stays,
                 measure.planning,
             );
             measures.push(measure);
@@ -649,10 +745,20 @@ fn compare_travel_costs() -> TestResult {
         }
         let zones = of_plan(0).map_or(0, |measure| measure.zones);
         let _ = writeln!(out, "\nToday's route visits {zones} zones.");
+        for (index, variant) in variants.iter().enumerate() {
+            if let Some(measure) = of_plan(index) {
+                let _ = writeln!(
+                    out,
+                    "\nWork stays, {}: {}.",
+                    variant.name, measure.stay_list
+                );
+            }
+        }
     }
     let target = root().join("out");
     create_dir_all(&target)?;
-    write(target.join("travel-costs.md"), &out)?;
+    let report = std::env::var("WGM_REPORT").unwrap_or_else(|_| "travel-costs.md".to_owned());
+    write(target.join(report), &out)?;
     println!("{out}");
     Ok(())
 }

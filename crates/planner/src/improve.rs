@@ -103,8 +103,9 @@ pub(crate) fn improve_segment(
         began,
         areas,
     } = replay(simulator, start, &steps);
-    let places = Places::new(&steps, &before, &areas);
+    let places = places(simulator, options, &steps, &before, &areas);
     let revisits = places.revisits(&steps);
+    let zone_returns = places.zone_returns(&steps);
     let worked_at: BTreeMap<QuestId, u8> = steps
         .iter()
         .zip(&before)
@@ -150,6 +151,7 @@ pub(crate) fn improve_segment(
         areas,
         places,
         revisits,
+        zone_returns,
     };
     for pass in 1..=options.improve_passes {
         // Short moves take nearly all the time when they run; long moves are reported only
@@ -192,6 +194,23 @@ pub(crate) fn improve_segment(
     search.steps
 }
 
+/// Where the steps of a route ended and worked ([`Places`]), with their zones when returns to
+/// zones are weighed ([`PlanOptions::zone_return_seconds`]).
+fn places(
+    simulator: &Simulator<'_>,
+    options: &PlanOptions,
+    steps: &[Step],
+    before: &[State],
+    areas: &[Vec<WorkArea>],
+) -> Places {
+    let places = Places::new(steps, before, areas);
+    if options.zone_return_seconds() > 0.0 {
+        places.with_zones(simulator.world().data)
+    } else {
+        places
+    }
+}
+
 /// The passes [`improve`] reports with [`Moves::All`]: `improve_passes`, and one more for
 /// rebuilding visits when that is on.
 pub(crate) fn passes(options: &PlanOptions) -> u8 {
@@ -224,6 +243,9 @@ struct Search<'a, 's> {
     places: Places,
     /// The current route's returns to camps it left.
     revisits: usize,
+    /// The current route's returns to zones it worked in and left, when weighed
+    /// ([`PlanOptions::zone_return_seconds`]).
+    zone_returns: usize,
 }
 
 impl Search<'_, '_> {
@@ -262,7 +284,10 @@ impl Search<'_, '_> {
         // coming back fewer times may be that much slower, one coming back more must be
         // that much faster.
         let fewer = self.revisits as f32 - self.places.revisits(moved) as f32;
-        let allowance = self.options.revisit_seconds * fewer;
+        // And in the zone sweep, each return to a zone it left.
+        let fewer_zones = self.zone_returns as f32 - self.places.zone_returns(moved) as f32;
+        let allowance =
+            self.options.revisit_seconds * fewer + self.options.zone_return_seconds() * fewer_zones;
         let limit = allowance
             + match slack {
                 Some(slack) => self.best + slack,
@@ -302,10 +327,12 @@ impl Search<'_, '_> {
         (!late && self.errands.kept(moved, changed, &done)).then_some(done.time)
     }
 
-    /// The current route's score: its time to the target, and `revisit_seconds` for each
-    /// return to a camp it left.
+    /// The current route's score: its time to the target, `revisit_seconds` for each return to
+    /// a camp it left, and in the zone sweep the weight on each return to a zone.
     fn score(&self) -> f32 {
-        self.best + self.options.revisit_seconds * self.revisits as f32
+        self.best
+            + self.options.revisit_seconds * self.revisits as f32
+            + self.options.zone_return_seconds() * self.zone_returns as f32
     }
 
     /// Make `moved` the current route, reaching the target in `time`; nothing before `changed`
@@ -336,9 +363,18 @@ impl Search<'_, '_> {
             self.began.truncate(self.steps.len());
             self.areas.truncate(self.steps.len());
         }
-        let places = Places::new(&self.steps, &self.before, &self.areas);
+        let places = places(
+            self.simulator,
+            self.options,
+            &self.steps,
+            &self.before,
+            &self.areas,
+        );
         let revisits = places.revisits(&self.steps);
-        let kept = time + self.options.revisit_seconds * revisits as f32;
+        let zone_returns = places.zone_returns(&self.steps);
+        let kept = time
+            + self.options.revisit_seconds * revisits as f32
+            + self.options.zone_return_seconds() * zone_returns as f32;
         let better = match slack {
             Some(slack) => kept <= score + slack,
             None => kept < score - MIN_GAIN,
@@ -346,6 +382,7 @@ impl Search<'_, '_> {
         if better {
             self.places = places;
             self.revisits = revisits;
+            self.zone_returns = zone_returns;
         } else {
             self.steps = steps;
             self.best = best;
@@ -1830,6 +1867,7 @@ mod tests {
             areas,
             places,
             revisits,
+            zone_returns: 0,
         };
         // Without the hearth (as a rebuild drops one), every step comes a hearth sooner. Each
         // is compared with the same step of the current route, not the one before it, which

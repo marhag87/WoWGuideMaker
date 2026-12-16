@@ -575,6 +575,25 @@
             starts: [Item(90326)],
             ends: [Npc(90107)],
         ),
+        (
+            // Given inside the barrow, by a captive at its end, and done there: led out to the
+            // door and handed in to them, like Razorfen Kraul's Willix the Importer.
+            id: 90047,
+            name: "Out of the Barrow",
+            level: 8,
+            min_level: 5,
+            xp: (value: 700, source: Fixture),
+            starts: [Npc(90134)],
+            ends: [Npc(90134)],
+            objectives: [
+                Escort(
+                    to: (map: 0, x: 200.0, y: 800.0),
+                    radius: 20.0,
+                    text: Some("Lead Digger Pell out of the Hollow Barrow"),
+                ),
+            ],
+            tags: [Dungeon],
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -777,6 +796,13 @@
             name: "Crypt Lord Vexx",
             level: (min: 9, max: 9),
             rank: Elite,
+            spawns: [(map: 0, x: 200.0, y: 800.0)],
+        ),
+        (
+            // A captive inside the barrow, at its end.
+            id: 90134,
+            name: "Digger Pell",
+            level: (min: 8, max: 8),
             spawns: [(map: 0, x: 200.0, y: 800.0)],
         ),
         (
@@ -1060,8 +1086,8 @@
             name: "The Hollow Barrow",
             entrances: [(map: 0, x: 200.0, y: 800.0)],
             levels: Some((min: 5, max: 9)),
-            quests: [90030, 90031, 90032, 90034],
-            npcs: [90130, 90131],
+            quests: [90030, 90031, 90032, 90034, 90047],
+            npcs: [90130, 90131, 90134],
             run: Some((
                 kills: 40,
                 mob_levels: (min: 6, max: 8),
