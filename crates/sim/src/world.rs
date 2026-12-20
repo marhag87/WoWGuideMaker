@@ -1050,45 +1050,53 @@ fn difficulty(data: &Dataset, quest: &model::Quest) -> u8 {
 
 /// A mob carrying a quest's one item at least this often is the one wanted, a named mob.
 const NAMED_DROP: f32 = 0.5;
-/// Spawn points of a roaming mob closer than this (yards) are one spot to look at.
-const SAME_SPOT: f32 = 30.0;
+/// Spawn points of a roaming mob closer than this (yards) are one spot to look at: twice the
+/// yards it is looked for round each spot (`ROAM_RADIUS`), so the circles looked round meet.
+/// Ghostmaw, seen at 169 places along the Riverglades' river, is looked for at 35 spots.
+const SAME_SPOT: f32 = 80.0;
 
-/// Named mobs that roam between a few spawn points with one alive at a time: the only source
-/// of an item a quest wants one of (its starter, or one to collect), carried at least
-/// [`NAMED_DROP`] of the time, with at most [`NAMED_SPAWNS`] spawn points, as Owatanka is of
-/// Owatanka's Tailspike. A quest's kill of one isn't enough: its count is often a guess, and
-/// kinds of mob (Venture Co. Lookouts) come up.
+/// Named mobs that roam between spawn points with one alive at a time: the only source of an
+/// item a quest wants one of (its starter, or one to collect), carried at least [`NAMED_DROP`]
+/// of the time, with at most [`NAMED_SPAWNS`] spawn points, as Owatanka is of Owatanka's
+/// Tailspike, or with any number when the item or the quest is named after it
+/// ([`model::named_after`]: "WANTED: Ghostmaw", "Ghostmaw's Fang"). A quest's kill of one
+/// isn't enough: its count is often a guess, and kinds of mob (Venture Co. Lookouts) come up.
 fn roaming_npcs(data: &Dataset) -> BTreeSet<NpcId> {
-    let mut items = BTreeSet::new();
+    // Each item wanted once, with the names of the quests wanting it.
+    let mut items: BTreeMap<ItemId, BTreeSet<&str>> = BTreeMap::new();
     for quest in data.quests.values() {
-        items.extend(
-            quest
-                .objectives
-                .iter()
-                .filter_map(|objective| match objective {
-                    Objective::Collect { item, count } if count.value == 1 => Some(*item),
-                    _ => None,
-                }),
-        );
-        items.extend(quest.starts.iter().filter_map(|start| match start {
+        let collected = quest
+            .objectives
+            .iter()
+            .filter_map(|objective| match objective {
+                Objective::Collect { item, count } if count.value == 1 => Some(*item),
+                _ => None,
+            });
+        let starters = quest.starts.iter().filter_map(|start| match start {
             Endpoint::Item(item) => Some(*item),
             _ => None,
-        }));
+        });
+        for item in collected.chain(starters) {
+            items.entry(item).or_default().insert(quest.name.as_str());
+        }
     }
-    let mut wanted: BTreeSet<NpcId> = items
+    items
         .iter()
-        .filter_map(|item| match data.item(*item)?.sources.as_slice() {
-            [ItemSource::Drop { npc, chance }] if expected_chance(&chance.value) >= NAMED_DROP => {
-                Some(*npc)
-            }
-            _ => None,
+        .filter_map(|(item, quests)| {
+            let item = data.item(*item)?;
+            let [ItemSource::Drop { npc, chance }] = item.sources.as_slice() else {
+                return None;
+            };
+            let mob = data.npc(*npc)?;
+            let named = mob.spawns.len() <= NAMED_SPAWNS
+                || model::named_after(&item.name, &mob.name)
+                || quests
+                    .iter()
+                    .any(|quest| model::named_after(quest, &mob.name));
+            (expected_chance(&chance.value) >= NAMED_DROP && mob.spawns.len() >= 2 && named)
+                .then_some(*npc)
         })
-        .collect();
-    wanted.retain(|npc| {
-        data.npc(*npc)
-            .is_some_and(|npc| (2..=NAMED_SPAWNS).contains(&npc.spawns.len()))
-    });
-    wanted
+        .collect()
 }
 
 /// Spawn points at least [`SAME_SPOT`] apart: each the first of those near it.

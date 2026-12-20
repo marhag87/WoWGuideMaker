@@ -142,6 +142,19 @@ come out the same.
 - **Which quests are open:** a quest is open when someone can take it, within the level window
   of that character's level. The planner judges a quest at the highest level of those it is
   for: the others come along and help.
+- **Quests someone has done:** a quest someone in the group has handed in is not planned for
+  the others, together or as an errand alone (`group::done_by_someone`): the one who did it
+  would only tag along or wait. Class quests are each character's own, and a ticked dungeon's
+  block still takes its quests for whoever hasn't done them, as the group runs it either way.
+  Until 2026-12-18 such a quest counted for the XP of those who took it: a Tauren Druid and an
+  Orc Rogue who started apart (to 20, meeting at 10 at Bloodhoof) spent their first half hour
+  together on the Mulgore quests the druid had done alone (the player: "I don't like how that
+  when the rogue and druid meet up, the rogue is told to do a bunch of quests that the druid
+  has already done"). Now they set off on the druid's own quests and to the Barrens, and reach
+  20 five minutes sooner (19:05:51, was 19:11:20). The same pair's 1-12 starting apart is 12
+  minutes quicker (6:15:51, was 6:28:11); their 6-12 from Razor Hill 14 minutes slower
+  (4:35:48, was 4:21:32): the druid no longer does A Solvent Spirit, which the rogue did alone,
+  and the greedy choices go another way from there.
 - **Errands:** training when someone has ranks due, at a trainer of their class, on the way or
   right here, as for solo, and a trip of its own once someone's training is overdue (two ranks
   due; see [planner.md](planner.md#class-training)). A trainer passed trains everyone of its

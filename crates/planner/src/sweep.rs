@@ -9,7 +9,8 @@
 //!
 //! - **Every quest counts.** Any quest the route can take and do is worth doing, the trip to
 //!   its giver left out, unless its work gives less than [`Sweep::least`] of grinding's XP per
-//!   second ([`Planner::sweep_takes`]): hours of kills of mobs far above.
+//!   second ([`Planner::sweep_takes`]): hours of kills of mobs far above. A quest short of that
+//!   counts the follow-ups it opens ([`Planner::sweep_trial`]): a delivery is mostly its walk.
 //! - **One zone at a time.** The rounds keep to the zone the route works in
 //!   ([`Planner::keeps_to_zone`]): work, hand-ins and pickups over the border wait for a stay
 //!   there. What is in the zone is done before leaving it, nearest first, up to
@@ -51,6 +52,7 @@ use crate::PlanOptions;
 use crate::Planner;
 use crate::Progress;
 use crate::StopReason;
+use crate::Trial;
 use crate::dungeon;
 use crate::group;
 use crate::improve;
@@ -114,6 +116,11 @@ impl Default for Sweep {
         }
     }
 }
+
+/// The most follow-ups a chain's trial simulates ([`Planner::opened`]), over all its branches:
+/// from Aid from Moonglade, ten reach the summit's first quests worth thousands of XP (The
+/// Pact, the third, and Stolen Life, the ninth).
+const CHAIN_QUESTS: usize = 10;
 
 /// Share of the progress estimate given to the planning rounds before the last.
 const ROUNDS_SHARE: f32 = 0.3;
@@ -192,12 +199,15 @@ pub(crate) fn plan_route(
     }
 }
 
-/// Whether `plan` gets to the target level sooner than `than`: it reaches it and `than`
-/// doesn't, or both do and it is quicker, each return to a zone counted
-/// [`Sweep::polish_seconds`] more. Short of it, the higher level, then the quicker.
+/// Whether `plan` gets to its goal sooner than `than`: it reaches it and `than` doesn't, or both
+/// do and it is quicker, each return to a zone counted [`Sweep::polish_seconds`] more. The goal
+/// is the target level, or for dungeons alone the dungeons done (their guide has no target
+/// level: `MAX_LEVEL`). Short of it, the higher level, then the quicker.
 fn sooner(data: &Dataset, plan: &Plan, than: &Plan, options: &PlanOptions) -> bool {
     let target = options.target_level;
-    let reached = |plan: &Plan| group::lowest_level(&plan.state) >= target;
+    let reached = |plan: &Plan| {
+        group::lowest_level(&plan.state) >= target || plan.stop == StopReason::DungeonsDone
+    };
     let weighed = |plan: &Plan| {
         let per_return = options.zone_return_seconds();
         if per_return <= 0.0 {
@@ -511,9 +521,12 @@ impl Planner<'_, '_> {
 
     /// In the zone sweep, whether a step ending at `end` keeps to the zone the route works in
     /// (or is in no zone): the rounds nearby don't wander over a border, which would make
-    /// another stay there. In the greedy planner, any does.
+    /// another stay there. In the greedy planner, any does, and so does a dungeon block's,
+    /// which takes its nearest step wherever it is ([`Planner::move_on_focus`]): after Ruins
+    /// of Lordaeron, whose door is on Undercity's map, its hand-ins down in Undercity came
+    /// before The Wrath of Rath'mael's at the door, and the route went back up for it.
     pub(crate) fn keeps_to_zone(&self, end: &Position) -> bool {
-        if !self.sweeping() {
+        if !self.sweeping() || self.dungeons.focus.is_some() {
             return true;
         }
         let data = self.simulator.world().data;
@@ -526,14 +539,143 @@ impl Planner<'_, '_> {
         travel_cost::zone(data, end).is_none_or(|zone| zone == here)
     }
 
-    /// Whether the zone sweep takes quest `id`, `whole` its trial taken, worked and handed in:
-    /// its XP per second, the trip to the giver left out, is at least [`Sweep::least`] of
-    /// grinding's.
-    pub(crate) fn sweep_takes(&self, id: QuestId, whole: &crate::Trial) -> bool {
-        let work = (whole.seconds + whole.penalty - whole.approach).max(1.0);
-        let level = group::lowest_level(&self.state);
-        self.judged(id, whole.xp / work)
-            >= self.options.sweep.least * self.simulator.grind_rate(level)
+    /// The least XP per second of its own work a quest must give for the zone sweep to take it:
+    /// [`Sweep::least`] of grinding's at the group's level.
+    fn sweep_bar(&self) -> f32 {
+        self.options.sweep.least * self.simulator.grind_rate(group::lowest_level(&self.state))
+    }
+
+    /// The XP per second of the work in `trial`, for quest `id`, as the planner judges it: the
+    /// trip to where it begins left out, as the route is there anyway.
+    fn work_rate(&self, id: QuestId, trial: &Trial) -> f32 {
+        let work = (trial.seconds + trial.penalty - trial.approach).max(1.0);
+        self.judged(id, trial.xp / work)
+    }
+
+    /// Whether the zone sweep takes quest `id` ([`Planner::sweep_trial`]).
+    pub(crate) fn sweep_takes(&self, id: QuestId) -> bool {
+        self.sweep_trial(id).is_some()
+    }
+
+    /// What the zone sweep takes quest `id` on: its trial, taken, worked and handed in, when its
+    /// work gives [`Planner::sweep_bar`] by itself; else, when the follow-ups it opens make it
+    /// worth that, its trial with them ([`Planner::chain`]). None: not taken. A delivery is
+    /// mostly the trip, and the trip to the next giver is part of a chain's work: Aid from
+    /// Moonglade (620 XP), a flight from Mount Hyjal to Moonglade, opens the summit's quests,
+    /// over 40,000 XP; RestedXP's guide does them, the sweep took none before 2026-12-20.
+    pub(crate) fn sweep_trial(&self, id: QuestId) -> Option<Trial> {
+        let whole = self.whole(id)?;
+        let bar = self.sweep_bar();
+        if self.work_rate(id, &whole) >= bar {
+            return Some(whole);
+        }
+        self.chain(id)
+            .filter(|chain| self.work_rate(id, chain) >= bar)
+    }
+
+    /// Quest `id` taken, worked and handed in, then the follow-ups that opens worth doing
+    /// ([`Planner::follow_ups_after`]); None when it opens none.
+    fn chain(&self, id: QuestId) -> Option<Trial> {
+        if self.simulator.world().follow_ups(id).is_empty() {
+            return None;
+        }
+        let whole = self.whole(id)?;
+        let steps = [Step::Accept(id), Step::Complete(id), Step::TurnIn(id)];
+        let rest = self.follow_ups_after(id, || {
+            self.trial_from(self.state.clone(), &steps)
+                .map(|(_, after)| after)
+        })?;
+        Some(whole.then(&rest))
+    }
+
+    /// A trip for quest `id` in the log (`trip`, with the state it leaves), as the planner
+    /// weighs it: in the zone sweep, when it isn't worth `threshold` by itself, with the
+    /// follow-ups that handing the quest in opens ([`Planner::follow_ups_after`]), when they
+    /// make it worth more. Once a chain's delivery is in the log, the trip to hand it in is
+    /// worth the chain.
+    pub(crate) fn with_chain(
+        &self,
+        id: QuestId,
+        (trip, after): (Trial, State),
+        threshold: f32,
+    ) -> Trial {
+        if !self.sweeping()
+            || trip.efficiency() >= threshold
+            || self.simulator.world().follow_ups(id).is_empty()
+        {
+            return trip;
+        }
+        self.follow_ups_after(id, || Some(after))
+            .map(|rest| trip.then(&rest))
+            .filter(|chain| chain.efficiency() > trip.efficiency())
+            .unwrap_or(trip)
+    }
+
+    /// What the follow-ups of quest `id` worth doing give once it is handed in
+    /// ([`Planner::opened`], from the state `handed_in` gives), up to [`Planner::zone_above`]
+    /// levels above. Worked out once for each level of the group's: they begin where the quest
+    /// ends, wherever the route stands, so the route moving on changes little. Worked out after
+    /// every step, as first written, the six 1-60s planned a third slower.
+    fn follow_ups_after(
+        &self,
+        id: QuestId,
+        handed_in: impl FnOnce() -> Option<State>,
+    ) -> Option<Trial> {
+        let above = self.zone_above();
+        let key = (id, above, group::lowest_level(&self.state));
+        if let Some(rest) = self.follow_ups.borrow().get(&key) {
+            return *rest;
+        }
+        let rest = handed_in().and_then(|after| {
+            let mut budget = CHAIN_QUESTS;
+            self.opened(after, id, above, &mut budget).0
+        });
+        self.follow_ups.borrow_mut().insert(key, rest);
+        rest
+    }
+
+    /// The follow-ups of quest `id` worth doing once it is handed in, in `state`: each offered
+    /// there ([`Planner::offers`], up to `above` levels above) and not where the route stands,
+    /// taken, worked and handed in, then
+    /// what it opens in turn, kept when all of that gives [`Planner::sweep_bar`] for its time,
+    /// the trips between counted; lowest quest first, at most `budget` of them simulated
+    /// ([`CHAIN_QUESTS`]). With the state they leave.
+    fn opened(
+        &self,
+        mut state: State,
+        id: QuestId,
+        above: u8,
+        budget: &mut usize,
+    ) -> (Option<Trial>, State) {
+        let world = self.simulator.world();
+        let bar = self.sweep_bar();
+        let mut total: Option<Trial> = None;
+        let mut next_ups = world.follow_ups(id).to_vec();
+        next_ups.sort_unstable();
+        for next in next_ups {
+            if *budget == 0 {
+                break;
+            }
+            let Some(quest) = world.data.quest(next) else {
+                continue;
+            };
+            // On offer already (its prerequisites any of several): not this quest's to count.
+            if !self.offers(&state, quest, above) || self.offers(&self.state, quest, above) {
+                continue;
+            }
+            *budget -= 1;
+            let steps = [Step::Accept(next), Step::Complete(next), Step::TurnIn(next)];
+            let Some((whole, after)) = self.trial_from(state.clone(), &steps) else {
+                continue;
+            };
+            let (rest, after) = self.opened(after, next, above, budget);
+            let branch = rest.map_or(whole, |rest| whole.then(&rest));
+            if self.judged(next, branch.efficiency()) >= bar {
+                total = Some(total.map_or(branch, |total| total.then(&branch)));
+                state = after;
+            }
+        }
+        (total, state)
     }
 
     /// The zone sweep's next zone, once nothing is left in this one: of every quest on offer
@@ -546,7 +688,7 @@ impl Planner<'_, '_> {
     /// takes ([`Planner::sweep_takes`]).
     pub(crate) fn next_zone(&self) -> Option<Step> {
         let data = self.simulator.world().data;
-        let choice = |efficiency: f32, step: Step, trial: &crate::Trial| Choice {
+        let choice = |efficiency: f32, step: Step, trial: &Trial| Choice {
             step,
             efficiency,
             cost: (trial.seconds + trial.penalty).max(1.0),
@@ -560,10 +702,9 @@ impl Planner<'_, '_> {
             .available_above(above)
             .into_iter()
             .filter_map(|id| {
-                let trial = self.whole(id)?;
+                let trial = self.sweep_trial(id)?;
                 let efficiency = self.judged(id, trial.efficiency());
-                self.sweep_takes(id, &trial)
-                    .then(|| choice(efficiency, Step::Accept(id), &trial))
+                Some(choice(efficiency, Step::Accept(id), &trial))
             })
             .collect();
         for (efficiency, step, trial) in self.log_trip_trials() {
@@ -678,6 +819,7 @@ mod tests {
     use travel::FlightAccess;
 
     use super::*;
+    use crate::MAX_LEVEL;
 
     /// A Human of this class at level 1, alone at the abbey.
     fn solo(class: Class) -> Settings {
@@ -758,6 +900,56 @@ mod tests {
         // The Mage's quest and the elite one are left out, as by the greedy planner.
         assert!(!first.steps.contains(&Step::Accept(QuestId(90010))));
         assert!(!first.steps.contains(&Step::Accept(QuestId(90012))));
+        Ok(())
+    }
+
+    #[test]
+    fn a_delivery_is_taken_for_the_quest_it_opens() -> TestResult {
+        // Word for the Lighthouse: a walk from Highport to the lighthouse for 120 XP, under the
+        // sweep's bar by itself, opens Lights Out on the Reef there, 2,400 XP of kills (Aid
+        // from Moonglade, and the summit of Mount Hyjal).
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let settings = Settings::solo(
+            Member {
+                race: Race::Human,
+                class: Class::Warrior,
+                flights: FlightAccess::All,
+                start_level: 21,
+                rested: 0,
+            },
+            Position::new(MapId(0), 6000.0, 2000.0),
+        );
+        let simulator = Simulator::new(&world, settings, TimeModel::default());
+        // The rounds' route: polished, or with quests cut, the reef's seven spawns ground from
+        // the start reach 23 sooner.
+        let options = PlanOptions {
+            improve_passes: 0,
+            ..sweep_to(23, Vec::new())
+        };
+        let (word, reef) = (QuestId(90048), QuestId(90049));
+        let planner = crate::tests::planner_at(&simulator, &options, simulator.start());
+        let whole = planner.whole(word).ok_or("the delivery's trial")?;
+        assert!(planner.work_rate(word, &whole) < planner.sweep_bar());
+        let chain = planner
+            .sweep_trial(word)
+            .ok_or("not taken for its follow-up")?;
+        assert!(chain.xp > whole.xp * 10.0, "{chain:?}");
+        let plan = crate::plan(&simulator, simulator.start(), &options);
+        assert_eq!(
+            plan.steps[..5],
+            [
+                Step::Accept(word),
+                Step::TurnIn(word),
+                Step::Accept(reef),
+                Step::Complete(reef),
+                Step::TurnIn(reef),
+            ]
+        );
+        let (replayed, _) = simulator
+            .run(&plan.steps)
+            .map_err(|(index, error)| format!("step {index}: {error:?}"))?;
+        assert_eq!(replayed, plan.state);
         Ok(())
     }
 
@@ -913,6 +1105,28 @@ mod tests {
         assert_eq!(hub, Some(Step::Accept(QuestId(2))));
     }
 
+    /// The zone sweep's rounds keep to their zone; a dungeon block's don't, as it takes its
+    /// nearest step wherever it is. After Ruins of Lordaeron, whose door is on Undercity's map,
+    /// The Wrath of Rath'mael's ender at the door is over the border, in Tirisfal Glades: kept
+    /// out, it came after the hand-ins down in Undercity, and the route went back up for it.
+    #[test]
+    fn a_dungeon_block_goes_over_the_border() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, solo(Class::Warrior), TimeModel::default());
+        let options = sweep_to(7, Vec::new());
+        let mut state = simulator.start();
+        state.position = Position::new(MapId(0), 400.0, 400.0);
+        let mut planner = crate::tests::planner_at(&simulator, &options, state);
+        let highport = Position::new(MapId(0), 6000.0, 2000.0);
+        assert!(!planner.keeps_to_zone(&highport));
+        planner.dungeons.focus = Some(crate::Focus {
+            quests: BTreeSet::new(),
+            for_the_run: BTreeSet::new(),
+        });
+        assert!(planner.keeps_to_zone(&highport));
+    }
+
     #[test]
     fn zones_left_counts_each_time_the_work_leaves() {
         let data = model::fixture::thornvale();
@@ -959,7 +1173,7 @@ mod tests {
         let simulator = Simulator::new(&world, solo(Class::Warrior), TimeModel::default());
         let options = sweep_to(7, Vec::new());
         let sooner = |plan: &Plan, than: &Plan| sooner(&data, plan, than, &options);
-        let at = |level: u8, time: f32| {
+        let ended = |level: u8, time: f32, stop: StopReason| {
             let mut state = simulator.start();
             state.main_mut().level = level;
             state.time = time;
@@ -967,14 +1181,30 @@ mod tests {
                 steps: Vec::new(),
                 reports: Vec::new(),
                 state,
-                stop: StopReason::TargetLevel,
+                stop,
                 improved_by: None,
             }
         };
+        let at = |level: u8, time: f32| ended(level, time, StopReason::TargetLevel);
         assert!(sooner(&at(7, 900.0), &at(7, 1000.0)));
         assert!(!sooner(&at(7, 1000.0), &at(7, 900.0)));
         assert!(sooner(&at(7, 5000.0), &at(6, 900.0)));
         assert!(sooner(&at(6, 5000.0), &at(5, 900.0)));
         assert!(!sooner(&at(5, 900.0), &at(6, 5000.0)));
+        // Dungeons alone: done is the goal, whatever the level; then the quicker. The polished
+        // route of a Ruins of Lordaeron guide, 2:07 quicker, was never kept.
+        let alone = PlanOptions {
+            target_level: MAX_LEVEL,
+            ..options.clone()
+        };
+        let sooner = |plan: &Plan, than: &Plan| super::sooner(&data, plan, than, &alone);
+        let done = |level: u8, time: f32| ended(level, time, StopReason::DungeonsDone);
+        assert!(sooner(&done(18, 900.0), &done(18, 1000.0)));
+        assert!(!sooner(&done(18, 1000.0), &done(18, 900.0)));
+        assert!(sooner(&done(18, 900.0), &done(19, 1000.0)));
+        assert!(sooner(
+            &done(17, 5000.0),
+            &ended(18, 900.0, StopReason::NothingToDo)
+        ));
     }
 }

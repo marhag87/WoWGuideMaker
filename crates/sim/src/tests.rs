@@ -163,6 +163,39 @@ fn kills_count_for_overlapping_objectives() -> TestResult {
 }
 
 #[test]
+fn some_of_a_quests_objectives_leave_the_rest() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(BROOKMERE, 5));
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::Accept(q(90008)))?;
+    // The 6 Murk Fins only: the scales they drop count, the rest wait.
+    let kills = sim.complete_objectives(&mut state, q(90008), &[0])?;
+    assert_eq!(kills.step, Step::Complete(q(90008)));
+    assert!(
+        kills.kills >= 6 && kills.kills < 14,
+        "{} kills",
+        kills.kills
+    );
+    let progress = state.main().log[0].progress.clone();
+    assert!(progress[0] >= 6.0 && progress[1] < 5.0, "{progress:?}");
+    assert!(!sim.is_complete(&state, q(90008)));
+    assert_eq!(
+        sim.step(&mut state.clone(), &Step::TurnIn(q(90008))),
+        Err(StepError::ObjectivesIncomplete(q(90008)))
+    );
+    // Then the scales, and it is done.
+    let scales = sim.complete_objectives(&mut state, q(90008), &[1])?;
+    assert!(scales.kills > 0, "{} kills", scales.kills);
+    assert!(sim.is_complete(&state, q(90008)));
+    // Nothing left of them: done at once.
+    let again = sim.complete_objectives(&mut state, q(90008), &[0, 1])?;
+    assert_eq!(again.seconds, 0.0);
+    sim.step(&mut state, &Step::TurnIn(q(90008)))?;
+    Ok(())
+}
+
+#[test]
 fn a_quests_step_is_offered_while_it_is_taken_and_comes_before_its_work() -> TestResult {
     let data = thornvale();
     let world = World::new(&data);
@@ -1098,6 +1131,52 @@ fn a_named_mob_roaming_between_spots_is_looked_for_round_them() -> TestResult {
     // last.
     let extra = roaming.seconds - alone.seconds;
     assert!((20.0..60.0).contains(&extra), "{extra}");
+    Ok(())
+}
+
+#[test]
+fn a_named_mob_seen_all_along_a_river_is_looked_for_along_it() -> TestResult {
+    // Bandit Captain Vex seen at twelve places 30 yards apart, as QuestieDB has Ghostmaw at 169
+    // along the Riverglades' river (the player: "Ghostmaw spawns anywhere along the river").
+    // Twelve spawn points would make him a kind of mob, unless the item is named after him.
+    let run = |name: &str| -> Result<crate::StepReport, Box<dyn std::error::Error>> {
+        let mut data = thornvale();
+        let vex = data.npcs.get_mut(&NpcId(90125)).ok_or("Vex")?;
+        vex.spawns = (0..12)
+            .map(|spawn| Position::new(MapId(0), 100.0 + 30.0 * spawn as f32, 150.0))
+            .collect();
+        let plans = data
+            .items
+            .get_mut(&model::ItemId(90308))
+            .ok_or("Folded Plans")?;
+        plans.name = name.to_owned();
+        plans.sources = vec![model::ItemSource::Drop {
+            npc: NpcId(90125),
+            chance: model::Sourced::new(
+                model::DropChance {
+                    chance: 1.0,
+                    samples: None,
+                },
+                model::Source::Fixture,
+            ),
+        }];
+        let world = World::new(&data);
+        let sim = simulator(&world, settings(BROOKMERE, 7));
+        let mut state = sim.start();
+        Ok(sim.step(&mut state, &Step::Accept(q(90019)))?)
+    };
+    let named = run("Bandit Captain Vex's Plans")?;
+    // Looked for at spots 80 yards apart, where the 40 yards looked round each meet, from the
+    // end nearer Brookmere.
+    assert_eq!(
+        named.waypoints,
+        [370.0, 280.0, 190.0, 100.0]
+            .map(|x| Position::new(MapId(0), x, 150.0))
+            .to_vec()
+    );
+    assert_eq!(named.kills, 1);
+    let kind = run("Folded Plans")?;
+    assert!(kind.waypoints.is_empty(), "{:?}", kind.waypoints);
     Ok(())
 }
 
@@ -2408,6 +2487,27 @@ fn grinding_reaches_the_level() -> TestResult {
     assert!(!report.areas.is_empty(), "the camp, for guides");
     let again = sim.step(&mut state, &Step::Grind(NpcId(90121), 4))?;
     assert_eq!(again.seconds, 0.0);
+    Ok(())
+}
+
+/// Neutral beasts are ground as hostile mobs are; others friendly to both factions never.
+#[test]
+fn neutral_beasts_are_ground() -> TestResult {
+    let ground = |neutral: bool| -> Result<bool, Box<dyn std::error::Error>> {
+        let mut data = thornvale();
+        let wolf = data.npcs.get_mut(&NpcId(90120)).ok_or("wolf")?;
+        wolf.friendly_to = vec![model::Faction::Alliance, model::Faction::Horde];
+        wolf.neutral = neutral;
+        let world = World::new(&data);
+        let sim = simulator(&world, settings(ABBEY, 3));
+        let state = sim.start();
+        Ok(sim
+            .grind_candidates(&state, 4)
+            .iter()
+            .any(|(npc, _)| *npc == NpcId(90120)))
+    };
+    assert!(ground(true)?, "a neutral beast");
+    assert!(!ground(false)?, "townsfolk");
     Ok(())
 }
 

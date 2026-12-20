@@ -36,9 +36,10 @@ pub struct ImportArgs {
     questie: PathBuf,
     /// The Questie folder, for its quest blacklist: quests QuestieDB has that aren't in Forever
     /// (Season of Discovery's, and those of content phases not out yet, from its
-    /// `ContentPhases` files). By default the `Questie` folder next to QuestieDB's (the same
-    /// release bundle's). Without one that has Forever's phases, the import stops (unless
-    /// `--without-questie-addon`).
+    /// `ContentPhases` files); and its area names, for quests QuestieDB files under an area
+    /// only named like their dungeon (Ruins of Lordaeron's). By default the `Questie` folder
+    /// next to QuestieDB's (the same release bundle's). Without one that has Forever's phases,
+    /// the import stops (unless `--without-questie-addon`).
     #[arg(long)]
     questie_addon: Option<PathBuf>,
     /// Import without Questie's blacklist and Forever's content phases, keeping quests that
@@ -166,10 +167,16 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         }
         _ => None,
     };
+    // Every Questie version has them, at the same place.
+    let area_names = match &questie_addon {
+        Some(folder) => Some(read_file(&folder.join(files::QUESTIE_AREA_NAMES))?),
+        None => None,
+    };
     let sources = Sources {
         openmap,
         quest_blacklist,
         quest_phases,
+        area_names,
         toc: read(files::TOC)?,
         xp_classic: read(files::XP_CLASSIC)?,
         xp_traces: read(files::XP_TRACES)?,

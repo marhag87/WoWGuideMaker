@@ -4,7 +4,9 @@
 //! XP, its quests and its training.
 
 use model::NpcId;
+use model::Quest;
 use model::QuestId;
+use model::QuestTag;
 use sim::MemberState;
 use sim::Simulator;
 use sim::State;
@@ -33,11 +35,60 @@ pub(crate) fn highest_level(state: &State) -> u8 {
         .unwrap_or(1)
 }
 
+/// An elite quest outside a dungeon: a group quest. A dungeon's elite quests are planned only
+/// for a ticked dungeon, at the player's choice.
+pub(crate) fn group_quest(simulator: &Simulator<'_>, id: QuestId) -> bool {
+    simulator
+        .world()
+        .data
+        .quest(id)
+        .is_some_and(|quest| quest.has_tag(QuestTag::Elite) && !quest.has_tag(QuestTag::Dungeon))
+}
+
+/// The lowest level everyone must be at for a group quest ([`group_quest`]): its difficulty
+/// less [`PlanOptions::max_levels_above`], never stretched, nor widened to finish a zone. In
+/// the model a mob above only takes longer; in the game a level 47 elite giant may kill a pair
+/// at 43 (a tester's Gorlash, The Captain's Chest, taken at 43 through the stretched window and
+/// worked first in the next guide: "Why is the guide having me fight a 4 level higher elite?").
+pub(crate) fn elite_level(simulator: &Simulator<'_>, options: &PlanOptions, id: QuestId) -> u8 {
+    simulator
+        .world()
+        .quest_difficulty(id)
+        .saturating_sub(options.max_levels_above)
+}
+
+/// Whether `id` is a group quest ([`group_quest`]) the group's lowest character isn't at the
+/// level for ([`elite_level`]): not taken, and in the log not worked, until it is.
+pub(crate) fn elite_above(
+    simulator: &Simulator<'_>,
+    options: &PlanOptions,
+    state: &State,
+    id: QuestId,
+) -> bool {
+    group_quest(simulator, id) && lowest_level(state) < elite_level(simulator, options, id)
+}
+
 /// The characters a quest is for: those who have it in their log or can accept it now.
 pub(crate) fn takers(simulator: &Simulator<'_>, state: &State, id: QuestId) -> Vec<usize> {
     (0..state.members.len())
         .filter(|&index| state.members[index].has(id) || simulator.can_accept_for(state, index, id))
         .collect()
+}
+
+/// Someone in the group has handed the quest in already, and it isn't a class quest: it isn't
+/// planned for the others, who would do it with the one who has done it tagging along. Once a
+/// split group met at Bloodhoof, the rogue was sent round the Mulgore quests the druid had done
+/// alone (the player: "I don't like how that when the rogue and druid meet up, the rogue is
+/// told to do a bunch of quests that the druid has already done"). A class quest is each
+/// character's own, and a ticked dungeon's block keeps its quests for whoever hasn't done them
+/// (the group runs it either way: the caller leaves those out). Alone, nobody else has done
+/// anything: nothing changes.
+pub(crate) fn done_by_someone(state: &State, quest: &Quest) -> bool {
+    quest.requirements.classes.is_empty()
+        && state
+            .members
+            .iter()
+            .any(|character| character.completed.contains(&quest.id))
 }
 
 /// The level a quest is judged at: the highest of the characters it is for (the others come

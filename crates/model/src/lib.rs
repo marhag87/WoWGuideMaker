@@ -44,6 +44,7 @@ pub use entity::Rank;
 pub use entity::Service;
 pub use entity::TrainerLimit;
 pub use entity::WorldDrop;
+pub use entity::named_after;
 pub use ids::DungeonId;
 pub use ids::FactionId;
 pub use ids::ItemId;

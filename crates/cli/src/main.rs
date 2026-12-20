@@ -8,6 +8,8 @@ mod questie;
 mod release;
 mod replan;
 mod report;
+mod rxp;
+mod rxp_run;
 mod simulate;
 mod stitch_maps;
 mod terrain;
@@ -42,6 +44,9 @@ enum Command {
     Plan(plan::PlanArgs),
     /// Re-plan from the character as it is now (the WoWGuideMaker addon's snapshot).
     Replan(replan::ReplanArgs),
+    /// Follow RestedXP's guides with the simulator, for a plan file's character, and print
+    /// how long they take by our time model (local only: the guides are RestedXP's).
+    Rxp(rxp_run::RxpArgs),
     /// Write the dataset in the compact form the web app loads.
     WebData(web_data::WebDataArgs),
     /// Lay out every zone's map art where the zone lies, one layered Photoshop file per
@@ -85,6 +90,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Command::Simulate(args) => simulate::run(args),
         Command::Plan(args) => plan::run(args),
         Command::Replan(args) => replan::run(args),
+        Command::Rxp(args) => rxp_run::run(args),
         Command::WebData(args) => web_data::run(args),
         Command::StitchMaps(args) => stitch_maps::run(args),
         Command::ComposeMaps(args) => compose_maps::run(args),

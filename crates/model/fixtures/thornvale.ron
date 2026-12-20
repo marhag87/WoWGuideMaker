@@ -5,13 +5,15 @@
 //   kobold mine to the north-west, watchtower to the south-east.
 //   Brookmere town ~(1400, 300), with a flight master. Murloc lake and bandit camp nearby.
 //   Highport city ~(6000, 2000), far away, reached by flight. Used for long-distance turn-ins.
+//   Its lighthouse ~(6800, 2900), with a reef of mobs, for levels 21 and up.
 //
 // What it covers: kill, collect (drop and object), interact, explore and escort objectives; chains;
-// a breadcrumb pair (exclusive_with); an item-started quest; provided items; class quests;
-// an elite group quest; low- and high-sample drop rates; flight paths; a dungeon (the Hollow
-// Barrow, south-west of the abbey) with a pre-quest, a kill and a drop inside, a quest started by
-// the boss's drop and its follow-up outside; a faction whose standing opens a way (the Thornvale
-// Diggers: the Kobold Camp quest and the Kobold Laborers' kills give reputation).
+// a delivery worth little alone that opens a quest worth a lot; a breadcrumb pair (exclusive_with);
+// an item-started quest; provided items; class quests; an elite group quest; low- and high-sample
+// drop rates; flight paths; a dungeon (the Hollow Barrow, south-west of the abbey) with a
+// pre-quest, a kill and a drop inside, a quest started by the boss's drop and its follow-up
+// outside; a faction whose standing opens a way (the Thornvale Diggers: the Kobold Camp quest and
+// the Kobold Laborers' kills give reputation).
 (
     meta: (
         name: "Thornvale fixture",
@@ -594,6 +596,29 @@
             ],
             tags: [Dungeon],
         ),
+        (
+            // A delivery worth little for its long walk, opening a quest worth a lot where it
+            // ends: Aid from Moonglade, a flight to Moonglade for 620 XP, opens the summit of
+            // Mount Hyjal. Levels 21 and up, past every other test's route.
+            id: 90048,
+            name: "Word for the Lighthouse",
+            level: 22,
+            min_level: 21,
+            xp: (value: 120, source: Fixture),
+            starts: [Npc(90110)],
+            ends: [Npc(90135)],
+        ),
+        (
+            id: 90049,
+            name: "Lights Out on the Reef",
+            level: 22,
+            min_level: 21,
+            xp: (value: 2400, source: Fixture),
+            starts: [Npc(90135)],
+            ends: [Npc(90135)],
+            objectives: [Kill(npc: 90136, count: (value: 6, source: Fixture))],
+            prerequisites: (all_of: [90048]),
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -683,6 +708,13 @@
             level: (min: 40, max: 40),
             spawns: [(map: 0, x: 6020.0, y: 1990.0)],
             services: [Innkeeper],
+        ),
+        // The lighthouse at the far end of Highport's coast.
+        (
+            id: 90135,
+            name: "Keeper Wren",
+            level: (min: 30, max: 30),
+            spawns: [(map: 0, x: 6800.0, y: 2900.0)],
         ),
         // Hostile
         (
@@ -810,6 +842,22 @@
             name: "Hedge Witch Morwen",
             level: (min: 12, max: 12),
             spawns: [(map: 0, x: 1500.0, y: 560.0)],
+        ),
+        // On the reef by the lighthouse.
+        (
+            id: 90136,
+            name: "Reef Lurker",
+            level: (min: 21, max: 22),
+            spawns: [
+                (map: 0, x: 6760.0, y: 2860.0),
+                (map: 0, x: 6780.0, y: 2830.0),
+                (map: 0, x: 6820.0, y: 2840.0),
+                (map: 0, x: 6840.0, y: 2870.0),
+                (map: 0, x: 6750.0, y: 2900.0),
+                (map: 0, x: 6830.0, y: 2930.0),
+                (map: 0, x: 6790.0, y: 2950.0),
+            ],
+            respawn: Some((value: 120.0, source: Fixture)),
         ),
         // Summoned by Hedge Witch Morwen: its spawn is where it comes.
         (

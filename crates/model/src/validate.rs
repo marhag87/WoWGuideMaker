@@ -526,6 +526,7 @@ mod tests {
     fn npc(id: u32, spawns: usize) -> Npc {
         Npc {
             friendly_to: Vec::new(),
+            neutral: false,
             id: NpcId(id),
             name: format!("Npc {id}"),
             level: LevelRange::single(5),

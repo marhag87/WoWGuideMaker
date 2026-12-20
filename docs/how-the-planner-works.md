@@ -89,6 +89,14 @@ It never rolls dice. Everything uncertain is replaced by its average (its **expe
   times as long; each spell rank you haven't trained, 5% more. Every class is the same for now,
   gear doesn't count, and two characters together kill about 1.7 times as fast.
 - **Camps:** the walk between mobs, and waits for respawns when a camp runs out.
+- **Named mobs:** one of them is alive at a time, seen at any of the places the data has it
+  at, so it is looked for round them: the nearest first, then the nearest not seen yet, and
+  found at any as likely. The guide walks those places in a loop. Ghostmaw is seen at 169
+  places along the Riverglades' river (the player: "Ghostmaw spawns anywhere along the
+  river"), looked for at 35 spots 80 yards apart, where the 40 yards you look round each
+  meet. A mob is a named one when it has at most four places, or a quest or its item is named
+  after it ("WANTED: Ghostmaw", "Ghostmaw's Fang"). Its quest item drops every time when the
+  data has no drop chance for it.
 - **Fights on the way:** you go round mobs that attack on sight (the player: "I avoid most
   mobs, unless they are part of a quest"), except where you can't. That is where the ground
   leaves no room to pass them (a canyon, a bridge, a mine's tunnels, a doorway), and right
@@ -307,6 +315,11 @@ A quest's **difficulty** is its level, or its mobs' top level if higher: The Zhe
   5 above can be taken; and a ticked dungeon's block takes its own quests at any level.
 - **Left behind:** quests 10 or more levels below you are out: from zones you have left, at
   half XP.
+- **Group quests** (elite ones) stay at your level: never from the stretch or from finishing a
+  zone, only once the group's lowest character is at the quest's level (or above it by your
+  "Highest quest level"). One already in your log, from an older guide, waits there until
+  then. The model can't see danger: without this, a pair at 43 were sent to Gorlash, a level
+  47 elite giant, for The Captain's Chest. A ticked dungeon's elite quests aren't held.
 - **Never offered:** raid quests; dungeon quests unless a ticked dungeon needs them; skipped
   quests; profession quests; elite quests outside a group of 2 or more (`group_quests`); a quest
   that is a step of another, which comes with that one (Witch Doctor Unbagwa's Stranglethorn
@@ -318,7 +331,14 @@ A quest's **difficulty** is its level, or its mobs' top level if higher: The Zhe
   And a quest started by an item any mob may drop at a very low chance (the Pendant of
   Myzrael's Crystal in the Mountains): it can't be farmed, so it is planned only when you
   have one in your bags already.
-- **In a group**, a quest is open when anyone can take it within their own window.
+- **In a group**, a quest is open when anyone can take it within their own window, but not a
+  quest someone in the group has handed in already: the others would do it with that one
+  tagging along. Characters who start apart meet with different quests done, and a Tauren
+  Druid and Orc Rogue meeting at Bloodhoof were sent round the Mulgore quests the druid had
+  done alone (the player: "I don't like how that when the rogue and druid meet up, the rogue
+  is told to do a bunch of quests that the druid has already done"). Class quests are each
+  character's own, and a ticked dungeon's quests are still taken by whoever hasn't done them:
+  the group runs the dungeon either way.
 
 **Above your level counts for less:** ×0.8 per level (`above_level_factor`), ×0.64 at two
 above, so higher quests wait until you have caught up. The web page's "Prefer quests at your
@@ -425,10 +445,14 @@ a Tauren leaves The Barrens for Stonetalon and Ashenvale on the way to 20.
 The player: "Keep the cutoff and lets plan to use grinding as a fallback if we can't find any
 suitable quests". Only when nothing anywhere is left does the route grind, up to the next level,
 which opens quests: at the camp of normal mobs (one level above gray to one above you) with the
-most XP per second, the trip counted ([grinding](planner.md#grinding-as-the-fallback)). The Orc
-Rogue 1-60 used to stop at 31; it now grinds once, about 10 minutes, and reaches 60. Grinding
-usually means quests are missing from the data. With nowhere to grind, the plan stops short, and
-the web page says "The plan stops at level N, short of T".
+most XP per second, the trip counted ([grinding](planner.md#grinding-as-the-fallback)). Those
+are mobs that attack you, and neutral beasts quests send you to kill, like boars and kodos,
+which don't attack first. Critters give no XP and are never ground. Every camp of your level on
+the continent is weighed, not only the nearest few: a camp 2,400 yards off can take hours
+less to level at. The Orc Rogue 1-60 stopped at 31 before grinding came in (2026-12-03); of
+the six 1-60 characters, on 2026-12-20 only the Undead Mage grinds, 8:40 in all. Grinding
+usually means quests are missing from the data. With nowhere to grind, the plan stops short,
+and the web page says "The plan stops at level N, short of T".
 
 ## Zone by zone: the zone sweep
 
@@ -444,10 +468,26 @@ It runs the same rounds, with five differences:
 1. **Every quest is worth doing.** If the route can take a quest and do it, it does, the walk
    to the giver left out. Only a quest that gives less than a quarter of what grinding would
    for its time (`sweep.least`) is left: hours of kills of mobs far above you.
+
+   **A quest counts what it opens.** A delivery is mostly its walk, worth little by itself.
+   But Aid from Moonglade, 620 XP for a flight from Mount Hyjal to Moonglade, opens the
+   summit's quests, over 40,000 XP. So when a quest falls short by itself, the planner tries
+   it again together with its follow-ups, and theirs, up to 10 of them. A follow-up counts when
+   it and what it opens give that same quarter of grinding for their time, the walks between
+   them included. Once such a quest is in your log, the trip to hand it in counts its
+   follow-ups too, so the route goes back for it. A quest that is on offer already, because
+   another quest opened it too, doesn't count for this one. Measured on 2026-12-20 over the
+   six 1-60 plans, this saved 1.7% of the time, about 10½ hours over the six, and five of them
+   got quicker. The Orc Rogue now does Mount Hyjal's summit.
 2. **It stays in its zone.** Work, hand-ins and pick-ups nearby count only on this side of the
    border; quests right next to you are taken wherever you stand. A quest that sends you over
    the border waits until the route goes there anyway. Before leaving, it does everything left
-   in the zone, up to 2 levels above the window (`sweep.above`).
+   in the zone, up to 2 levels above the window (`sweep.above`). A dungeon's own quests aren't
+   held to the zone: once the route is at the dungeon, it takes the nearest of them wherever it
+   is. After Ruins of Lordaeron, whose door is on Undercity's map, you hand in The Wrath of
+   Rath'mael at the door, then go down into Undercity for the rest and the bat to the
+   Sepulcher. Held to the zone, the route went down first, back up for Rath'mael and down
+   again.
 3. **Where next.** The zone with the most XP per second for everything there, one trip in
    counted, as [above](#then-pick-the-best-zone) but with every quest. Going back to a zone
    counts 10 minutes more for each time you left it (`sweep.return_seconds`), and a third visit
@@ -461,7 +501,8 @@ It runs the same rounds, with five differences:
    gave on the route for the time it took, its walking included, against the route's own XP
    per second around that level. The ones worth least are left out and the route is planned
    again. The new route is kept if it reaches the target sooner, each return to a zone counted
-   10 minutes more (`sweep.polish_seconds`). It tries two bars in turn: half and three quarters
+   10 minutes more (`sweep.polish_seconds`). For the Dungeons goal the target is the dungeons
+   done. It tries two bars in turn: half and three quarters
    of the route's own rate (`sweep.cut_bars`). A third, nine tenths, never gave a faster route
    on the six 1-60 plans and took a fifth of the planning time, so it was dropped. Class
    quests, dungeon quests and quests already in your log are never cut.
@@ -499,6 +540,16 @@ graphs. Without a graph, a run is a straight line made 1.3 times longer for wind
 through the exits of hand-made **enclosures** such as Red Cloud Mesa's one ramp. Camp Narache
 to Bloodhoof: a bare straight line would predict about 1 min 5 s; straight lines through the
 mesa's ramp, 2 min 33 s; the real run took 2 min 40 s.
+
+**Where ground lies over ground** (a cave under a hill, a building's floors), the data doesn't
+say which one a quest giver or a quest item is on: it has no height. The route goes to the
+lowest floor there that you can walk to and back from: in a cave, the cave's floor. Before
+2026-12-20 each patch of 33 yards took one floor for everything in it, the one nearest its
+middle. Yarrog Baneshadow, in the Burning Blade Coven in Durotar's Valley of Trials, was looked
+for on the hill over the cave, and the run from Thazz'ril's Pick, 62 yards away in the same
+cave, went round the hill and over the top: 1,706 yards. Now it goes through the cave, about
+220. A few people stand on a higher floor than the lowest, seen in game (Broodmother Valraxx,
+level with her brood over a cave). Those are listed by hand ([floors](data-sources.md#floors)).
 
 | Way | Time |
 |---|---|
@@ -625,6 +676,15 @@ it. The player, of a guide to 20 that took Southsea Freebooters at Ratchet: "Thi
 picks up quests you never do". If a quest's kills are what get you to the target, its work
 stays, and the guide ends before its hand-in.
 
+**Work another quest's kills already did comes right after them.** Some quests' work gets
+done by another's: the pirates killed while looting Smuggler's Paradise's goods from them are
+all of Unfriendly Competition's kills too. Its step then takes no time, and reordering can
+leave it anywhere before its hand-in, even after other hand-ins, where it reads as going back
+to the camp. The player: "it's super strange to do one quest in a camp, go hand something
+in, then go back to the same camp even though you had the other quest in the log already".
+At the very end, such a step moves to right after the step whose kills or loot finished it,
+and the RestedXP guide lists its objectives in that step, so you do both before leaving.
+
 ## Long routes in 10-level pieces
 
 A long route is planned in **segments** of 10 levels (`segment_levels`): 1-10, 10-20 and so on,
@@ -684,7 +744,8 @@ ahead. One character can go alone on an errand of its own, like a mage teleporti
 for its class quest. If the group's next stop is that same place anyway, the errand waits and
 is done when everyone gets there, rather than the mage going there, coming back and going
 there again with the others. Characters that **start apart** level alone first, and the planner picks
-when and where they meet ([starting apart](groups.md#starting-apart)).
+when and where they meet ([starting apart](groups.md#starting-apart)). Once they meet, a quest
+one of them has done isn't planned for the others.
 
 ## Why the route is good but not the best possible
 
@@ -705,6 +766,12 @@ when and where they meet ([starting apart](groups.md#starting-apart)).
   minutes players take, and a real Night Elf Priest run in Shadowglen was about as fast as
   predicted ([calibration](simulation.md#reference-route-and-calibration)). A wrong time model
   changes the route as well as its times: every choice is a simulated time.
+- **Against RestedXP's own guides.** Followed step by step by the same simulator, RestedXP's
+  Forever guides take 7% longer than our routes over six 1-60 characters (3 to 4% for the
+  Alliance, 11 to 12% for the Horde; [planner.md](planner.md#restedxps-guides-timed)). That is
+  by our stopwatch, which is harder on their route than the game would be: it gives little XP
+  for mobs killed on the way, which RestedXP counts on, and some quest drops look rarer in our
+  data than they are, and RestedXP's guides do those quests while ours leave them out.
 - **Deterministic.** No randomness, and ties go to the lowest quest id, so the same input gives
   the same guide in the browser and the command line.
 
@@ -751,11 +818,15 @@ navigation graphs, so it was left out.
 | The route leaves a zone and comes back | Polishing orders steps for time alone and can undo zone finishing; work more than a level above waits; a trip back stays when doing its quests on another visit isn't faster, or would leave a step short of the level it needs | Expected, unless it is a long trip back for little: report that |
 | It crosses to another continent | Moving on looks at your level everywhere before a level up next door ([Teldrassil](#why-the-human-warrior-sails-to-teldrassil)) | Skip the quest that takes it there and plan again; report it |
 | A long trip for one quest | The plan's own quests are seen through; class quests always count | Skip it and plan again |
+| The way to someone goes over or under where they stand (the hill over a cave, another floor of a building) | The data has no heights: the route takes the lowest floor there that it can walk to and back from ([where ground lies over ground](#travel-how-a-trip-is-timed)) | Send a report with the place and the floor they're on |
 | The hearthstone set somewhere odd | It binds where 2 or more of your unfinished quests end | |
+| A group quest in your log is left out, or comes late | Group quests (elites) wait until the group's lowest character is at their level, and the trip back may not be worth it then | Nothing: that is meant; abandon it or raise "Highest quest level" |
+| A group's guide leaves out a quest one character could take | Someone in the group has handed it in already; class quests and a ticked dungeon's are kept | Nothing: that is meant |
 | One character goes somewhere alone, then everyone goes there | The errand alone is judged against everyone going there and coming back, and folded into the group's visit only when that visit is the group's next work | Report it with the steps |
 | "The plan stops at level N" | No quest left and no camp to grind at: quests are probably missing from the data | Send a report |
 | A quest that needs reputation you don't have | The data doesn't say it needs it | Skip it and plan again; send a report |
 | Hundreds of kills for a few quest items | The drop chance in the data is too low. Wowhead's counts every kill, also by players not on the quest: the warlocks' Vile Familiar Head was 4.8%, now set to 100% by hand | Send a report with how many kills it took |
+| A named mob killed several times, or "on the way" | The data has no drop chance for its item and doesn't see it as a named mob: more than four places, and neither the quest nor the item is named after it. Its item is then taken as a 25% drop from any of a kind of mob | Send a report with the mob's name |
 | The Dungeons goal: a quest that isn't the dungeon's | It is on a dungeon quest's chain: Altered Beings, Hamuul Runetotem and Nara Wildmane come before Leaders of the Fang | Nothing: that is meant |
 | The Dungeons goal: a run comes before another dungeon's quests are taken | Those quests start in that run, or their chain goes through it, so they wait for it; the other runs keep their order, lowest first | Nothing: that is meant |
 | A quest worked at the end but never handed in | Its kills are what take you to your target level, and its hand-in comes after | Hand it in on your way, or plan to a higher level |
@@ -765,6 +836,7 @@ navigation graphs, so it was left out.
 | The zone sweep goes back to a zone a third time | A lot of work opened there since (its quests' levels), worth more than the hour a third visit counts | A higher `sweep.third_seconds` |
 | The zone sweep goes to higher quests while a few are left in other zones | Those zones' quests together, the trip in counted, are worth less than the bar for quests | A lower `min_efficiency` |
 | The zone sweep does a quest that walks far | Every quest counts, the walk to its giver left out; the cut leaves out only those the route reaches the target sooner without | Skip it and plan again |
+| A long delivery for little XP | It opens follow-ups worth the trip, done after it (Aid from Moonglade opens Mount Hyjal's summit) | Nothing: that is meant |
 | Moonglade or Winterspring never visited, or late | The tunnels open only once everyone is Unfriendly with Timbermaw Hold, from the two Felwood quests ([Timbermaw](#travel-how-a-trip-is-timed)) | Paste your character from an up-to-date addon, which reads your standing; report it if the guide still expects another |
 
 The guide doesn't say which rule picked a step. To test a hunch, skip a quest or change a
@@ -780,7 +852,7 @@ on the web page:
 | `target_level` | 60 in a plan file | Where the plan stops | "To level": 20, or 10 levels on from your character when higher, at most 60 |
 | `max_levels_above` | 0 | How far above your level quests may be | "Highest quest level", 0-4 |
 | `above_level_factor` | 0.8 | How much less a quest counts per level above | "Prefer quests at your level" |
-| `group_quests` | by group size | Elite quests (on for 2 or more) | "Group quests (elites)" |
+| `group_quests` | by group size | Elite quests (on for 2 or more), each at your level only | "Group quests (elites)" |
 | `skip` | none | Quests never to plan | Skipped quests |
 | `dungeons` | none | Dungeons, alone (one or several) or along the way | Goal "Dungeons" and its boxes, or the boxes along the way |
 

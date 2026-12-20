@@ -659,11 +659,15 @@ impl Guide<'_> {
     }
 
     /// Whether this character's guide completes quest `id` after step `index`, before turning
-    /// it in or dropping it: that step lists all the quest's objectives.
+    /// it in or dropping it: that step lists all the quest's objectives. Not a step with
+    /// nothing left to do ([`nothing_left`]): the guide leaves that out once the objectives
+    /// are listed where they were done ([`Guide::done_before`]).
     fn completed_later(&self, id: QuestId, index: usize) -> bool {
         for report in &self.reports[index + 1..] {
             match *report.step.inner() {
-                Step::Complete(quest) if quest == id && self.is_mine(report) => return true,
+                Step::Complete(quest) if quest == id && self.is_mine(report) => {
+                    return !nothing_left(report);
+                }
                 Step::TurnIn(quest) | Step::Abandon(quest) if quest == id => return false,
                 _ => {}
             }
@@ -1936,6 +1940,10 @@ impl Guide<'_> {
         // of them.
         let mut joined: BTreeMap<usize, usize> = BTreeMap::new();
         let mut done_through: Option<usize> = None;
+        // Objectives of this character's quests a step's work finished along with its own,
+        // listed in it (see `Guide::finished_too`), or kills on the way finished, listed in a
+        // step on the walk.
+        let mut shown: BTreeSet<(QuestId, usize)> = BTreeSet::new();
         for (index, report) in self
             .reports
             .iter()
@@ -1949,6 +1957,9 @@ impl Guide<'_> {
             }
             let label = format!("wgm{}", index + 1);
             let mine = self.is_mine(report);
+            if mine && self.done_before(report, &shown) {
+                continue;
+            }
             // Someone else's step alone: this character waits where the group is. Until it is
             // back, when that ends an errand: a box to tick then, so this guide waits for it.
             if !mine && matches!(report.step, Step::Alone(..)) {
@@ -1986,6 +1997,7 @@ impl Guide<'_> {
             } else {
                 Default::default()
             };
+            shown.extend(kept.iter().copied());
             let kill_step = self.kill_step(index, kept);
             let labelled = !ending.is_empty();
             if labelled {
@@ -2167,6 +2179,13 @@ impl Guide<'_> {
                     let _ = writeln!(out, "    {line}");
                 }
             }
+            let too = self.finished_too(index, through);
+            for (quest, objective) in &too {
+                for line in self.finished_lines(*quest, *objective, index..=through) {
+                    let _ = writeln!(out, "    {line}");
+                }
+            }
+            shown.extend(too);
             if let Some(meet) = header.meet.filter(|_| Some(through) == last) {
                 let _ = writeln!(out, "    >>{}", clean(meet));
             }
@@ -2222,6 +2241,94 @@ impl Guide<'_> {
             last += 1;
         }
         last
+    }
+
+    /// The objectives of this character's other quests that the work of route steps `index`
+    /// to `through` finished too, by the mobs it killed and the loot it took (Unfriendly
+    /// Competition's 10 Eastsea Buccaneers and 10 Musketeers, all killed while looting
+    /// Smuggler's Paradise's 8 Smuggled Goods from them), for the step doing that work to
+    /// list. The player, of the pirates' kills as a step of their own five steps on, after
+    /// the hand-ins: "Why isn't Smuggled Goods and Eastsea kills on the same step?". Not those
+    /// kills on the way finished (they have a reminder or a step of their own on the walk),
+    /// nor those of the quests the steps work on, which they list already.
+    fn finished_too(&self, index: usize, through: usize) -> Vec<(QuestId, usize)> {
+        let steps = &self.reports[index..=through];
+        let working = |report: &StepReport| self.is_mine(report) && !report.areas.is_empty();
+        if !steps.iter().all(working) {
+            return Vec::new();
+        }
+        let own: BTreeSet<QuestId> = steps
+            .iter()
+            .filter_map(|report| match *report.step.inner() {
+                Step::Complete(quest) => Some(quest),
+                _ => None,
+            })
+            .collect();
+        let mut too: Vec<(QuestId, usize)> = Vec::new();
+        for report in steps {
+            let on_the_way = Self::en_route_objectives(report);
+            let Some(member) = report.members.get(self.member) else {
+                continue;
+            };
+            for done in &member.finished {
+                if !own.contains(&done.0) && !on_the_way.contains(done) && !too.contains(done) {
+                    too.push(*done);
+                }
+            }
+        }
+        too
+    }
+
+    /// The lines of objective `objective` of quest `id` that route steps `steps` finished along
+    /// with their own work ([`Guide::finished_too`]): its `.complete` line and the mobs they
+    /// killed for it.
+    fn finished_lines(
+        &self,
+        id: QuestId,
+        objective: usize,
+        steps: std::ops::RangeInclusive<usize>,
+    ) -> Vec<String> {
+        let Some(wanted) = self
+            .dataset
+            .quest(id)
+            .and_then(|quest| quest.objectives.get(objective))
+        else {
+            return Vec::new();
+        };
+        let mut found: Vec<NpcId> = Vec::new();
+        for (npc, _) in self.reports[steps].iter().flat_map(|report| &report.hunted) {
+            let counts = match wanted {
+                Objective::Kill { npc: target, .. } => target == npc,
+                Objective::KillAny { npcs, .. } => npcs.contains(npc),
+                Objective::Collect { item, .. } => self.dataset.item(*item).is_some_and(|item| {
+                    item.sources.iter().any(|source| {
+                        matches!(source, ItemSource::Drop { npc: from, .. } if from == npc)
+                    })
+                }),
+                _ => false,
+            };
+            if counts && !found.contains(npc) {
+                found.push(*npc);
+            }
+        }
+        let mut lines = vec![self.objective_line(id, objective, wanted)];
+        lines.extend(self.mob_lines(wanted, &found));
+        lines
+    }
+
+    /// Whether route step `report` works on a quest whose every objective earlier steps
+    /// finished and listed (`shown`: by their work, see [`Guide::finished_too`], or by kills
+    /// on the way, in a step on the walk), with nothing left for it to do ([`nothing_left`]).
+    /// The guide leaves it out.
+    fn done_before(&self, report: &StepReport, shown: &BTreeSet<(QuestId, usize)>) -> bool {
+        let Step::Complete(id) = *report.step.inner() else {
+            return false;
+        };
+        nothing_left(report)
+            && self.dataset.quest(id).is_some_and(|quest| {
+                !quest.objectives.is_empty()
+                    && (0..quest.objectives.len()).all(|objective| shown.contains(&(id, objective)))
+            })
     }
 
     /// Where steps `steps` worked, for the one step doing them all: each one's camps when its
@@ -3229,6 +3336,15 @@ const LOOP_YARDS: u16 = 50;
 
 /// Quest objectives: quest and objective index.
 type Objectives = BTreeSet<(QuestId, usize)>;
+
+/// Whether a route step did nothing: no time, camp, spot, ride or kills on the way. A quest's
+/// work step is so when earlier steps did all of it.
+fn nothing_left(report: &StepReport) -> bool {
+    report.seconds <= 0.0
+        && report.areas.is_empty()
+        && report.en_route.is_empty()
+        && report.rides.is_empty()
+}
 
 /// Whether two areas worked are on the same ground: either's middle within the other (a camp's
 /// radius reaches its farthest spawn). Food for the Taking's Feed Satchels lie among A Message
@@ -4893,6 +5009,9 @@ step
         // pelts for Wolf Pelts, whose own step comes later.
         for report in &mut reports {
             report.en_route.clear();
+            for member in &mut report.members {
+                member.finished.retain(|(quest, _)| *quest != wolves);
+            }
         }
         reports.truncate(6);
         let den = data
@@ -4905,6 +5024,7 @@ step
             objectives: vec![(wolves, 0), (pelts, 0)],
             spots: vec![(0, den[0])],
         }];
+        reports[4].members[0].finished = vec![(wolves, 0)];
         let guide = Guide {
             dataset: &data,
             name: "Thornvale test",
@@ -5147,6 +5267,104 @@ step
         assert!(
             step.contains(&format!("{STEP_TAG} {} {}\n", spans[4].0, spans[5].1)),
             "{group}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn kills_another_quests_work_does_are_in_its_step() -> TestResult {
+        let (data, settings, _) = route();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+        // Wolf Pelts' 6 pelts take 10 wolves: Wolves at the Fence's 8 are killed for them, as
+        // Unfriendly Competition's Eastsea pirates were while looting Smuggler's Paradise's
+        // goods from them. Its step comes after a hand-in, as theirs did.
+        let reports = simulator
+            .run(&[
+                Step::Accept(QuestId(90001)),
+                Step::TurnIn(QuestId(90001)),
+                Step::Accept(QuestId(90002)),
+                Step::Accept(QuestId(90020)),
+                Step::Complete(QuestId(90020)),
+                Step::TurnIn(QuestId(90020)),
+                Step::Complete(QuestId(90002)),
+                Step::TurnIn(QuestId(90002)),
+            ])
+            .map_err(|(_, error)| format!("{error:?}"))?
+            .1;
+        assert_eq!(
+            reports[4].members[0].finished,
+            vec![(QuestId(90002), 0), (QuestId(90020), 0)]
+        );
+        assert!(reports[6].areas.is_empty(), "{:?}", reports[6]);
+        let guide = Guide {
+            dataset: &data,
+            name: "Pelts",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        // In game, the wolves' kills are in the pelts' step (the player: "Why isn't Smuggled
+        // Goods and Eastsea kills on the same step?"), with the wolves to kill for them, and
+        // the step that had nothing left to do is gone.
+        let lua = guide.restedxp();
+        let step = step_with(&lua, ".complete 90020,1").ok_or("the pelts' step")?;
+        assert!(
+            step.contains(".complete 90002,1 --Kill Young Wolf (x8)\n    .mob +Young Wolf"),
+            "{lua}"
+        );
+        assert_eq!(lua.matches(".complete 90002,1").count(), 1, "{lua}");
+        assert!(
+            lua.find(".complete 90002,1") < lua.find(".turnin 90020"),
+            "{lua}"
+        );
+        // The Markdown guide and the web app's list keep a row for each route step.
+        assert_eq!(guide.rows().len(), reports.len());
+        // Kills left for the wolves' own step: it stays, and lists them.
+        let mut short = reports.clone();
+        short[4].members[0]
+            .finished
+            .retain(|(quest, _)| *quest == QuestId(90020));
+        let lua = Guide {
+            reports: &short,
+            ..guide
+        }
+        .restedxp();
+        let step = step_with(&lua, ".complete 90020,1").ok_or("the pelts' step")?;
+        assert!(!step.contains(".complete 90002,1"), "{lua}");
+        assert_eq!(lua.matches(".complete 90002,1").count(), 1, "{lua}");
+        assert!(
+            lua.find(".turnin 90020") < lua.find(".complete 90002,1"),
+            "{lua}"
+        );
+        // Killed on the way to the pelts instead: a step on the walk for them, and none after
+        // the hand-in, where nothing is left to do.
+        let mut walked = reports.clone();
+        let den = data
+            .npc(model::NpcId(90120))
+            .map(|wolf| wolf.spawns.clone())
+            .unwrap_or_default();
+        walked[4].en_route = vec![sim::EnRouteKills {
+            npc: model::NpcId(90120),
+            kills: 8,
+            objectives: vec![(QuestId(90002), 0)],
+            spots: vec![(0, den[0])],
+        }];
+        let lua = Guide {
+            reports: &walked,
+            ..guide
+        }
+        .restedxp();
+        let own = step_with(&lua, ">>Kill Young Wolf (x8)\n").ok_or("the walk's step")?;
+        assert!(own.contains(".complete 90002,1"), "{lua}");
+        assert!(!own.contains("#sticky"), "{lua}");
+        assert_eq!(lua.matches(".complete 90002,1").count(), 1, "{lua}");
+        assert!(
+            lua.find(".complete 90002,1") < lua.find(".complete 90020,1"),
+            "{lua}"
         );
         Ok(())
     }

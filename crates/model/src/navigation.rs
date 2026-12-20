@@ -255,6 +255,17 @@ impl OpenGround {
 /// dropped onto is a handful.
 pub const MAIN_PART: usize = 64;
 
+/// Which parts of the graph [`NavGraph::part_reach`] counts as main.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Parts {
+    /// Every part of at least [`MAIN_PART`] nodes.
+    Main,
+    /// The largest alone.
+    Largest,
+    /// Each piece's largest, when it has at least [`MAIN_PART`] nodes.
+    Pieces,
+}
+
 /// A point within this many yards of an anchor's place is that place.
 pub const ANCHOR_YARDS: f32 = 1.0;
 
@@ -516,17 +527,26 @@ impl NavGraph {
     /// parts are sets of at least [`MAIN_PART`] nodes that all reach each other (Kosaraju's
     /// strongly connected components); `travel` keeps the answer in [`NavMemo::main`].
     pub fn main_reach(&self) -> (Vec<bool>, Vec<bool>) {
-        self.part_reach(false)
+        self.part_reach(Parts::Main)
     }
 
     /// [`NavGraph::main_reach`] for the largest part alone: the continent's walkable network,
     /// not an island of its own nor a sealed void that happens to be big (the space under
     /// Orgrimmar's streets).
     pub fn largest_reach(&self) -> (Vec<bool>, Vec<bool>) {
-        self.part_reach(true)
+        self.part_reach(Parts::Largest)
     }
 
-    fn part_reach(&self, largest: bool) -> (Vec<bool>, Vec<bool>) {
+    /// [`NavGraph::main_reach`] for the walkable network of each piece of the graph (nodes
+    /// joined by edges either way): its largest part, when that is a main one. A continent's,
+    /// and an island's of its own (Teldrassil); not a sealed void that happens to be big, which
+    /// is in the continent's piece, dropped into (the space under Orgrimmar's streets or
+    /// Stormwind's buildings).
+    pub fn network_reach(&self) -> (Vec<bool>, Vec<bool>) {
+        self.part_reach(Parts::Pieces)
+    }
+
+    fn part_reach(&self, parts: Parts) -> (Vec<bool>, Vec<bool>) {
         let graph = self;
         let count = graph.nodes.len();
         // The edges reversed, as lists by node.
@@ -593,13 +613,51 @@ impl NavGraph {
         }
         // The largest part is always a main one, however small the graph.
         let most = sizes.iter().copied().max().unwrap_or(0);
-        let main = if largest { most } else { MAIN_PART.min(most) };
+        let is_main: Vec<bool> = match parts {
+            Parts::Main => sizes
+                .iter()
+                .map(|size| *size >= MAIN_PART.min(most))
+                .collect(),
+            Parts::Largest => sizes.iter().map(|size| *size >= most).collect(),
+            Parts::Pieces => {
+                // Pieces: nodes joined by edges either way (union-find), each piece's largest
+                // part the first of the largest.
+                let mut piece: Vec<usize> = (0..count).collect();
+                fn root(piece: &mut [usize], mut node: usize) -> usize {
+                    while piece[node] != node {
+                        piece[node] = piece[piece[node]];
+                        node = piece[node];
+                    }
+                    node
+                }
+                for from in 0..count {
+                    for edge in graph.edges_of(from as u32) {
+                        let (a, b) = (root(&mut piece, from), root(&mut piece, edge.to as usize));
+                        if a != b {
+                            piece[a.max(b)] = a.min(b);
+                        }
+                    }
+                }
+                let mut best: BTreeMap<usize, u32> = BTreeMap::new();
+                for (node, id) in component.iter().copied().enumerate() {
+                    let at = root(&mut piece, node);
+                    let known = best.entry(at).or_insert(id);
+                    let size = |id: u32| sizes[id as usize];
+                    if (size(id), std::cmp::Reverse(id)) > (size(*known), std::cmp::Reverse(*known))
+                    {
+                        *known = id;
+                    }
+                }
+                let mut is_main = vec![false; sizes.len()];
+                for id in best.values() {
+                    is_main[*id as usize] = sizes[*id as usize] >= MAIN_PART.min(most);
+                }
+                is_main
+            }
+        };
         // Reached from a main part, over the edges; reaching one, over them reversed.
         let spread = |forward: bool| {
-            let mut marked: Vec<bool> = component
-                .iter()
-                .map(|id| sizes[*id as usize] >= main)
-                .collect();
+            let mut marked: Vec<bool> = component.iter().map(|id| is_main[*id as usize]).collect();
             let mut stack: Vec<usize> = (0..count).filter(|node| marked[*node]).collect();
             while let Some(node) = stack.pop() {
                 let next: Vec<usize> = if forward {
@@ -1942,6 +2000,56 @@ pub(crate) mod tests {
         let (reached, leads) = graph.largest_reach();
         assert_eq!(reached, vec![true, true, false, false, false, true]);
         assert_eq!(leads, vec![true, true, false, false, false, true]);
+    }
+
+    #[test]
+    fn each_island_has_its_network_but_a_space_dropped_into_has_none() {
+        // Three rings, each walked round both ways: a continent of 100 nodes, a space under
+        // its streets of 80 it drops into (one way, from node 0), and an island of 70 apart.
+        let mut graph = two_clusters();
+        let rings = [(0u32, 100u32), (100, 80), (180, 70)];
+        let count = 250;
+        graph.nodes = (0..count)
+            .map(|node| NavNode {
+                x: HALF_MAP - 50.0,
+                y: HALF_MAP - 10.0 - node as f32,
+                z: 0.0,
+            })
+            .collect();
+        let edge = |to: u32| NavEdge {
+            to,
+            cost: 1.0,
+            length: 1.0,
+        };
+        let (mut edges, mut edge_start) = (Vec::new(), vec![0]);
+        for node in 0..count {
+            let (first, size) = rings
+                .into_iter()
+                .find(|(first, size)| (*first..first + size).contains(&node))
+                .unwrap_or_default();
+            let at = node - first;
+            edges.push(edge(first + (at + 1) % size));
+            edges.push(edge(first + (at + size - 1) % size));
+            if node == 0 {
+                edges.push(edge(100));
+            }
+            edge_start.push(edges.len() as u32);
+        }
+        graph.edges = edges;
+        graph.edge_start = edge_start;
+        graph.shape_start = Vec::new();
+        graph.shape_points = Vec::new();
+        let ring = |first: u32| first as usize;
+        let (reached, leads) = graph.network_reach();
+        // Everything is reached from a network; the space leads into none.
+        assert!(reached.iter().all(|flag| *flag));
+        assert!(leads[ring(0)] && leads[ring(180)] && leads[249]);
+        assert!(!leads[ring(100)] && !leads[179]);
+        // Counted by size, the space is a main part; only the largest leaves out the island.
+        let (_, main_leads) = graph.main_reach();
+        assert!(main_leads[ring(100)]);
+        let (largest_reached, _) = graph.largest_reach();
+        assert!(!largest_reached[ring(180)]);
     }
 
     #[test]

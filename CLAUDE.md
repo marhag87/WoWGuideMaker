@@ -109,8 +109,9 @@ cache/questie-download`, then unzip into a new `cache/questie/` (in place of the
   reads the terrain's areas for zone borders (a few seconds); without it, zones come from
   QuestieDB's spawns and the zone maps alone. Questie's
   quest blacklist (quests QuestieDB has that aren't in Forever, such as Season of Discovery's
-  and those of content phases not out yet, from its `ContentPhases` files)
-  is read from the `Questie` folder next to QuestieDB, both from `cache/questie` (`--questie`
+  and those of content phases not out yet, from its `ContentPhases` files), and its area names
+  (for quests filed under an area only named like their dungeon: Ruins of Lordaeron's),
+  are read from the `Questie` folder next to QuestieDB, both from `cache/questie` (`--questie`
   and `--questie-addon` for others); the import stops without one that has Forever's phase
   files (`--without-questie-addon` to go on: about 460 quests not in Forever come in). Hand-made
   enclosures (mesas), travel spells (teleports, portals), in-world portals (Rut'theran's up to
@@ -178,9 +179,10 @@ cache/questie-download`, then unzip into a new `cache/questie/` (in place of the
   `--dataset`),
   then `terrain docks --client ... --navigation out/kalimdor.nav --dataset
   out/dataset.ron` (same `--map`/`--wdt`; a few minutes, longer where the walk grids aren't
-  stored yet) to put the zeppelins' and airships' boarding floors, NPC teleports' spots and
-  the spawns in `data/forever/floors.ron` (on the floor seen in game, where floors are
-  stacked) on it, and to mark the mobs that attack on sight with no way round them (a run
+  stored yet) to put every NPC's and object's spawn on its own floor (the lowest the graph
+  walks to and from: in a cave, the cave's floor, not the hill over it), the zeppelins' and
+  airships' boarding floors, NPC teleports' spots and the spawns in `data/forever/floors.ron`
+  (on the floor seen in game, where it isn't the lowest) on it, and to mark the mobs that attack on sight with no way round them (a run
   past one fights it), then `terrain attach --dataset out/dataset.ron --navigation
   out/kalimdor.nav` for each. `terrain way --navigation <graph> --from x,y --to x,y` shows one
   route (`--key 5396` with the Key to Searing Gorge, `--standing 576=Unfriendly` through
@@ -194,7 +196,8 @@ cache/questie-download`, then unzip into a new `cache/questie/` (in place of the
   in `out/grid-cache` once built and read back until the grid code, rules or client change
   (`--no-grid-cache` to leave it). To try a fix in one place, rebuild just that area into the
   continent's graph: `terrain graph --client ... --tiles X0_Y0 X1_Y1 --into out/kalimdor.nav
-  --out out/kalimdor-try.nav` (half a minute for 3 × 3 tiles; docks there anchored again),
+  --dataset out/dataset.ron --out out/kalimdor-try.nav` (half a minute for 3 × 3 tiles;
+  spawns, docks and teleports' spots there anchored again),
   then `terrain diff --navigation out/kalimdor.nav --against out/kalimdor-try.nav` lists what
   changed, and attach it for the reach test; build whole once the fix is right. `terrain survey
   --client .. --tiles X0_Y0 X1_Y1 [--builder]` maps how open the ground is.
@@ -266,6 +269,15 @@ cache/questie-download`, then unzip into a new `cache/questie/` (in place of the
   `cargo run --release -p cli -- plan --dataset out/dataset.ron --plan
   plans/long/nightelf-hunter-1-60.ron --quiet --compare
   data/reference/classic-era-ssf-nightelf-hunter.ron` (1-60 in 10-level segments; about 3 minutes).
+- **Time RestedXP's guides** (local only: the guides are RestedXP's and never committed):
+  `cargo run --release -p cli -- rxp --dataset out/dataset.ron --plan
+  plans/long/orc-rogue-1-60.ron --guides "D:\Games\World of
+  Warcraft\_forever_\Interface\AddOns\RXPGuides\Guides\forever" --guides <RestedXP's Forever
+  guides, .lua> --route out/route.ron --log out/rxp.log` follows the guides the addon shows
+  the plan's character, step by step, with the simulator (a second or two), and prints when
+  each level comes, where the XP came from, the slowest quests and what was skipped;
+  `--route` (a route from `wgm plan --out` for the same plan) sets ours beside it. See
+  docs/planner.md#restedxps-guides-timed.
 - **Plan a route:** `cargo run --release -p cli -- plan --dataset out/dataset.ron --plan
   plans/human-warrior-1-10.ron --out out/route.ron --guide out/guide.md --restedxp
   out/WoWGuideMaker_Guide`. A split group's plan (`plans/tauren-druid-orc-rogue-1-12.ron`,

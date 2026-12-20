@@ -84,6 +84,17 @@ whose QuestieDB matches the installed one file for file). An installed addon fol
   target with an event and no item (Piznik, Gol'dir) stays someone to talk to, and several of
   something (free 6 scouts) stays a use or a kill. Guides give each spot a step with its own
   arrow, nearest first (`sim::visit_order`), and a `.use` button for the item.
+- **Neutral beasts.** QuestieDB has everyone not hostile friendly to both factions (`AH`):
+  townsfolk, but also neutral beasts, which don't attack first and are fought all the same
+  (the Mottled Boar, the Young Nightsaber, the Barrens' Kodos), and Forever's own NPCs, which
+  have no faction template there (`factionID`, slot 12). An NPC friendly to both that a quest
+  sends players to kill or loot (a kill objective's target, or a dropper of an item the
+  dataset keeps), offering nothing (no NPC flags) and giving or taking no quests, is
+  `Npc::neutral`: grinding may use it, and it isn't fought on the way. Critters are left out
+  by their faction template, as they give no experience: 31 (the Rabbit, the Deer, the
+  Sheep), 188 (the Toad, the Gazelle) and 190 (the Cow, the Ram), `CRITTER_FACTIONS`. 353 in
+  the current build, 10 critters left out. Forever's own mobs come in this way too (the
+  Al'Aketh cultists): with no faction known, whether they attack first isn't known either.
 - **Spell objectives** (slot 6 of the objectives): a spell to cast, by id only. They become
   `Cast`, named by the quest's objective text. Two in the current build: The Goddess Provides
   (Night Elf: Elune's Light and Shadowmeld) and Falling With Style (Skyborne: Walk on Air from
@@ -249,12 +260,18 @@ built on `full_moon`). It never runs code.
 - **Drops without a rate:** Questie lists the NPC as a dropper but has no rate.
   - When other NPCs have known rates for the same item, the item's lowest known rate is used.
     The unlisted droppers are usually the rare ones.
-  - Otherwise, an item that starts a quest and that one named mob alone drops is a sure drop:
-    such a starter (Tideress's Befouled Water Globe, Owatanka's Tailspike, the Ashenvale hunt's
-    paw, head and claw) is made to drop every time. At 25% the planner expected four kills with
-    respawns between and left those quests out. Named means at most four spawn points (the
-    Barrens' hunted beasts roam between four); a dropper with more is a kind of mob (Lost
-    Watchers have 79), and its starter keeps the 25%.
+  - Otherwise, an item a quest starts with or collects that one named mob alone drops is a
+    sure drop: such an item (Tideress's Befouled Water Globe, Owatanka's Tailspike, the
+    Ashenvale hunt's paw, head and claw, Ghostmaw's Fang) is made to drop every time. At 25%
+    the planner expected four kills with respawns between and left those quests out, or sent
+    the player for four Ghostmaws on the way (2026-12-17). Named means at most four spawn
+    points (the Barrens' hunted beasts roam between four), or an item or quest named after it
+    (`model::named_after`: "WANTED: Ghostmaw", "Ghostmaw's Fang", "Heart of Vek'zol", "Lord
+    Sarthiss' Head"), however many places QuestieDB has it at (Ghostmaw 169, along the
+    Riverglades' river). A dropper with more and no such name is a kind of mob (Lost Watchers
+    have 79), and its item keeps the 25%; so does an item named for a kind ("Arbor Tarantula
+    Specimen"). On QuestieDB 1.1.15 the names make 34 mobs with more than four spawn points
+    named.
   - Otherwise 25% is used.
   - All of these are `Source::Heuristic`.
 - **Unknown droppers:** drops naming NPCs or objects QuestieDB doesn't have are skipped.
@@ -314,7 +331,18 @@ and one per dungeon the group finder lists that it lacks:
   Caverns' cave mouth on the mound).
 - **Levels and raids:** from OpenMap's wings (the group finder's levels; several wings share
   one dungeon's area, like Scarlet Monastery's four).
-- **Quests:** QuestieDB's quests sorted under the dungeon's areas.
+- **Quests:** QuestieDB's quests sorted under the dungeon's areas, and those sorted under an
+  area that only shares the dungeon's name where some of them are done inside it. Since
+  QuestieDB 1.1.15, Ruins of Lordaeron's 13 quests are filed under Tirisfal Glades' Ruins of
+  Lordaeron (area 153), the ruins above Undercity, not under the dungeon (16611), which left it
+  with none (the player: "Why are there no quests for this dungeon anymore?"). The names come
+  from Questie's `Localization/lookups/lookupZones.lua` (`l10n.zoneLookup`, in the same
+  release bundle; `questie::area_names`). Done inside: an end trigger in the dungeon's areas,
+  or a creature, object or item dropper wanted with spawns there. Timbermaw's area, which
+  Forever names Blackmaw Hold (1216), shares that dungeon's name, but its quests (Deadwood of
+  the North, Winterfall Activity) are done outside: left out, as is Zul'Gurub's area in
+  Stranglethorn (19). The import report lists both kinds. Only the quests go with the dungeon:
+  what spawns in such an area stays outside.
 - **Inside:** NPCs and objects with spawns in its areas, and its quests' targets that have no
   spawns anywhere (Lady Anacondra; the import report counts them).
 - **Run:** hand-made in `data/forever/dungeons.ron`: how many mobs a full clear by a group of
@@ -471,9 +499,10 @@ terrain (docs/pathfinding.md, "Timbermaw Hold's tunnels and closed borders").
 ## Floors
 
 `data/forever/floors.ron` (ours, committed) lists NPC spawns that stand over several floors
-(caves stacked, a building's storeys) and which floor they are on, seen in game: QuestieDB's
-spawns have no height, and the navigation graph's spot for a place stands on one floor only
-(the lowest, where they tie). Each entry is the spawn as the dataset has it (within a yard),
+(caves stacked, a building's storeys) and which floor they are on, seen in game, where it
+isn't the lowest. QuestieDB's spawns have no height, and `terrain docks` puts every spawn on
+the lowest floor of its cell that the graph walks to and from (docs/pathfinding.md, "Every
+spawn on its own floor"). Each entry is the spawn as the dataset has it (within a yard),
 the NPC's id (`wgm terrain docks` says when the dataset no longer has that spawn) and the
 floor's height, read off the walk grid (`wgm terrain cells --at x,y` lists a cell's floors).
 `terrain docks` anchors the place on the floor nearest that height (docs/pathfinding.md,

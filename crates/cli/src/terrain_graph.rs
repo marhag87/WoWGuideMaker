@@ -1,6 +1,7 @@
 //! `wgm terrain graph`: the navigation graph for a continent, from the walk grid; and
 //! `wgm terrain attach`: putting it into a dataset.
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs::read;
 use std::fs::read_to_string;
@@ -11,10 +12,12 @@ use std::time::Instant;
 
 use clap::Args;
 use model::ClosedBorder;
+use model::Dataset;
 use model::LockedDoor;
 use model::MapId;
 use model::Pass;
 use model::Standing;
+use model::navigation::ANCHOR_YARDS;
 use model::navigation::NavGraph;
 use serde::Deserialize;
 use terrain::borders::Borders;
@@ -22,6 +25,7 @@ use terrain::coords::TileId;
 use terrain::doors::WALL_REACH;
 use terrain::doors::Wall;
 use terrain::grid::Grids;
+use terrain::grid::TileGrid;
 use terrain::grid::WalkRules;
 use terrain::navgraph;
 
@@ -44,9 +48,10 @@ pub struct GraphArgs {
     #[arg(long, num_args = 2, value_names = ["FIRST", "LAST"])]
     tiles: Option<Vec<TileId>>,
     /// Rebuild only `--tiles` (and the clusters bordering them) into this graph of the whole
-    /// map, built before, keeping the rest: a fix tried in one place in a minute. Docks there
-    /// are anchored again. Where nothing changed, the graph comes out as a full build's.
-    #[arg(long, requires = "tiles")]
+    /// map, built before, keeping the rest: a fix tried in one place in a minute. Places,
+    /// docks and teleports' spots there are anchored again, as `terrain docks` does, from
+    /// `--dataset`. Where nothing changed, the graph comes out as a full build's.
+    #[arg(long, requires_all = ["tiles", "dataset"])]
     into: Option<PathBuf>,
     /// Widest opening between clusters one portal stands for, in cells (yards, about);
     /// narrower gives shorter, truer ways and a bigger graph.
@@ -79,7 +84,7 @@ pub struct GraphArgs {
     #[arg(long, default_value = "data/forever/borders.ron")]
     borders: PathBuf,
     /// The dataset (`wgm import`, with `--client`), for its zones' chunks: needed where a
-    /// border on this map is shut.
+    /// border on this map is shut; and with `--into`, for the places to anchor again.
     #[arg(long)]
     dataset: Option<PathBuf>,
     /// Threads working on clusters at once; by default half the logical processors less two,
@@ -325,7 +330,7 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
     let threads = args.threads.unwrap_or_else(gentle_threads);
     eprintln!("building with {threads} threads");
     let started = Instant::now();
-    let (mut graph, anchors) = match &args.into {
+    let (mut graph, rebuilt) = match &args.into {
         Some(whole) => {
             let mut graph = read_graph(whole)?;
             if graph.map != MapId(args.map_id) {
@@ -357,7 +362,7 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
                 rebuilt.nodes_after,
                 rebuilt.nodes_before
             );
-            (graph, rebuilt.anchors)
+            (graph, Some((rebuilt.clusters, rebuilt.anchors)))
         }
         None => {
             let graph = navgraph::build_with(
@@ -379,7 +384,7 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
                 },
             );
             eprintln!();
-            (graph, Vec::new())
+            (graph, None)
         }
     };
     if !args.keep_cut_off {
@@ -389,46 +394,36 @@ pub fn graph(args: GraphArgs) -> Result<(), Box<dyn Error>> {
             pruned.nodes, pruned.edges, pruned.spots
         );
     }
-    // Docks in the rebuilt clusters, on their boarding floors again (as `terrain docks`). An
-    // anchor with no floor to board from was a teleport's spot (`terrain docks` gives a dock
-    // without one none): on its own floor again. A place in the floors file, on its floor.
-    let floors = floors(&args.floors, args.map_id)?;
-    for place in anchors {
-        if let Some(floor) = floors.iter().find(|floor| floor.at(place)) {
-            match navgraph::anchor_floor(&mut grids, &mut graph, &rules, place, floor.height) {
-                Some((x, y, z)) => println!(
-                    "{} at {:.1}, {:.1}: stands at {x:.1}, {y:.1}, {z:.1}",
-                    floor.name, place.0, place.1
-                ),
-                None => println!(
-                    "{} at {:.1}, {:.1}: no floor there joined to the graph",
-                    floor.name, place.0, place.1
-                ),
-            }
-        } else if let Some((x, y, z)) = navgraph::anchor_boarding(
+    // The places, docks and teleports' spots in the rebuilt clusters, on their floors again
+    // (as `terrain docks`).
+    if let Some((clusters, before)) = &rebuilt {
+        let dataset = crate::simulate::load_dataset(
+            args.dataset
+                .as_ref()
+                .ok_or("--into needs --dataset, for the places to anchor again")?,
+        )?;
+        let floors = floors(&args.floors, args.map_id)?;
+        let anchored = anchor_all(
             &mut grids,
             &mut graph,
             &rules,
-            place,
+            &dataset,
+            &floors,
             navgraph::BOARDING_YARDS,
-        ) {
-            println!(
-                "dock at {:.1}, {:.1}: boards at {x:.1}, {y:.1}, {z:.1}",
-                place.0, place.1
-            );
-        } else if let Some((x, y, z)) =
-            navgraph::anchor_standing(&mut grids, &mut graph, &rules, place)
-        {
-            println!(
-                "teleport spot at {:.1}, {:.1}: stands at {x:.1}, {y:.1}, {z:.1}",
-                place.0, place.1
-            );
-        } else {
-            println!(
-                "anchor at {:.1}, {:.1}: no floor to board from or stand on",
-                place.0, place.1
-            );
-        }
+            Some(RebuiltArea { clusters, before }),
+        );
+        println!(
+            "{} of {} spawns there anchored on their own floor; {} of {} floors, {} of {} docks \
+             and {} of {} teleport spots",
+            anchored.places.anchored,
+            anchored.places.checked,
+            anchored.floors.0,
+            anchored.floors.1,
+            anchored.docks.0,
+            anchored.docks.1,
+            anchored.spots.0,
+            anchored.spots.1
+        );
     }
     let bytes = graph.encode();
     write(&args.out, &bytes)?;
@@ -509,22 +504,75 @@ pub struct DocksArgs {
     floors: PathBuf,
 }
 
-/// Every zeppelin's and airship's dock on the graph's map gets the graph's anchor on its
-/// boarding floor (`navgraph::anchor_boarding`); boats are boarded from piers, the lowest
-/// floor there, which a point stands on already. And every NPC teleport's two spots (where
-/// the NPC stands, where the teleport puts you) get one on the floor there
-/// (`navgraph::anchor_standing`), though the rest of the graph may not walk there. The places
-/// in the floors file stand on the floor seen in game there (`navgraph::anchor_floor`).
-pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
-    let rules = WalkRules::default();
-    let mut graph = read_graph(&args.navigation)?;
-    let dataset = crate::simulate::load_dataset(&args.dataset)?;
-    let (storage, wdt) = open(&args.client)?;
-    let mut loader = Loader::new(&storage, &wdt, false, rules).cached(&args.client);
-    let mut grids = Grids::new(|id: TileId| loader.grid(id));
-    // First, so that a dock at the same place keeps its own.
-    let floors = floors(&args.floors, graph.map.0)?;
+/// What [`anchor_all`] did: places on their own floor, and of the floors file's places, the
+/// docks and the teleports' spots, how many were anchored of how many.
+struct Anchored {
+    places: navgraph::PlacesAnchored,
+    floors: (usize, usize),
+    docks: (usize, usize),
+    spots: (usize, usize),
+}
+
+/// Where `terrain graph --into` rebuilt: the clusters searched again, and the places anchored
+/// there before (a dock boarded across a cluster's border).
+struct RebuiltArea<'a> {
+    clusters: &'a BTreeSet<u32>,
+    before: &'a [(f32, f32)],
+}
+
+/// Puts places on their floors. Every NPC's and object's spawn on the graph's map stands on
+/// its own floor where its block's spot is on other ground, in a cave the cave's floor and not
+/// the hill over it (`navgraph::anchor_places`). Then the places in the floors file stand on
+/// the floor seen in game there (`navgraph::anchor_floor`); every zeppelin's and airship's dock
+/// gets an anchor on its boarding floor (`navgraph::anchor_boarding`; boats are boarded from
+/// piers, the lowest floor there, which a point stands on already); and every NPC teleport's
+/// two spots (where the NPC stands, where the teleport puts you) one on the floor there
+/// (`navgraph::anchor_standing`), though the rest of the graph may not walk there. Those come
+/// after the spawns, so they win where a spawn is there too, and the floors file's first, so
+/// that a dock at the same place keeps its own. `only`: the clusters `terrain graph --into`
+/// rebuilt and the places anchored there before (a dock boarded across a cluster's border);
+/// everywhere without.
+fn anchor_all<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    graph: &mut NavGraph,
+    rules: &WalkRules,
+    dataset: &Dataset,
+    floors: &[FloorHint],
+    radius: f32,
+    only: Option<RebuiltArea>,
+) -> Anchored {
+    let map = graph.map;
+    let near = |graph: &NavGraph, place: (f32, f32)| {
+        only.as_ref()
+            .is_none_or(|RebuiltArea { clusters, before }| {
+                graph
+                    .locate(place.0, place.1)
+                    .is_some_and(|(index, _)| clusters.contains(&index))
+                    || before
+                        .iter()
+                        .any(|known| (known.0 - place.0).hypot(known.1 - place.1) <= ANCHOR_YARDS)
+            })
+    };
+    let spawns: Vec<(f32, f32)> = dataset
+        .npcs
+        .values()
+        .flat_map(|npc| &npc.spawns)
+        .chain(dataset.objects.values().flat_map(|object| &object.spawns))
+        .filter(|at| at.map == map)
+        .map(|at| (at.x, at.y))
+        .collect();
+    let places = navgraph::anchor_places(
+        grids,
+        graph,
+        rules,
+        &spawns,
+        only.as_ref().map(|area| area.clusters),
+    );
     let mut floored = 0;
+    let floors: Vec<&FloorHint> = floors
+        .iter()
+        .filter(|floor| near(graph, floor.at))
+        .collect();
     for floor in &floors {
         let spawned = dataset.npc(model::NpcId(floor.npc)).is_some_and(|npc| {
             npc.spawns
@@ -538,7 +586,7 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
                 floor.name, floor.at.0, floor.at.1, floor.npc
             );
         }
-        match navgraph::anchor_floor(&mut grids, &mut graph, &rules, floor.at, floor.height) {
+        match navgraph::anchor_floor(grids, graph, rules, floor.at, floor.height) {
             Some((x, y, z)) => {
                 floored += 1;
                 println!(
@@ -567,7 +615,7 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
                 (transport.route.as_str(), transport.to),
             ]
         })
-        .filter(|(_, at)| at.map == graph.map)
+        .filter(|(_, at)| at.map == map && near(graph, (at.x, at.y)))
         .collect();
     by_place(&mut docks);
     let mut anchored = 0;
@@ -576,7 +624,7 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
         let ground = terrain::grid::cell_at(at.x, at.y)
             .and_then(|(gx, gy)| grids.cell(gx, gy, 0))
             .map(|cell| cell.ground);
-        match navgraph::anchor_boarding(&mut grids, &mut graph, &rules, (at.x, at.y), args.radius) {
+        match navgraph::anchor_boarding(grids, graph, rules, (at.x, at.y), radius) {
             Some((x, y, z)) => {
                 anchored += 1;
                 println!(
@@ -592,7 +640,7 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
             }
             None => println!(
                 "{route} at {:.1}, {:.1}: no raised floor to board from within {:.0} yards; keeps the ground",
-                at.x, at.y, args.radius
+                at.x, at.y, radius
             ),
         }
     }
@@ -606,12 +654,12 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
                 (transport.route.as_str(), transport.to),
             ]
         })
-        .filter(|(_, at)| at.map == graph.map)
+        .filter(|(_, at)| at.map == map && near(graph, (at.x, at.y)))
         .collect();
     by_place(&mut spots);
     let mut standing = 0;
     for (route, at) in &spots {
-        match navgraph::anchor_standing(&mut grids, &mut graph, &rules, (at.x, at.y)) {
+        match navgraph::anchor_standing(grids, graph, rules, (at.x, at.y)) {
             Some((x, y, z)) => {
                 standing += 1;
                 println!(
@@ -625,6 +673,33 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
             ),
         }
     }
+    Anchored {
+        places,
+        floors: (floored, floors.len()),
+        docks: (anchored, docks.len()),
+        spots: (standing, spots.len()),
+    }
+}
+
+/// Puts the graph's places on their floors ([`anchor_all`]), and marks the mobs that attack
+/// on sight with no way round them.
+pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
+    let rules = WalkRules::default();
+    let mut graph = read_graph(&args.navigation)?;
+    let dataset = crate::simulate::load_dataset(&args.dataset)?;
+    let (storage, wdt) = open(&args.client)?;
+    let mut loader = Loader::new(&storage, &wdt, false, rules).cached(&args.client);
+    let mut grids = Grids::new(|id: TileId| loader.grid(id));
+    let floors = floors(&args.floors, graph.map.0)?;
+    let anchored = anchor_all(
+        &mut grids,
+        &mut graph,
+        &rules,
+        &dataset,
+        &floors,
+        args.radius,
+        None,
+    );
     // The mobs that attack on sight with no way round them: a run past one fights it.
     let world = sim::World::new(&dataset);
     let places: Vec<(f32, f32)> = world
@@ -642,12 +717,20 @@ pub fn docks(args: DocksArgs) -> Result<(), Box<dyn Error>> {
         .collect();
     let out = args.out.unwrap_or(args.navigation);
     write(&out, graph.encode())?;
+    let Anchored {
+        places: spawns,
+        floors: (floored, floors),
+        docks: (docked, docks),
+        spots: (standing, spots),
+    } = anchored;
     println!(
-        "{floored} of {} floors, {anchored} of {} docks and {standing} of {} teleport spots \
-         anchored; {} of {} spawns of mobs that attack on sight have no way round; wrote {}",
-        floors.len(),
-        docks.len(),
-        spots.len(),
+        "{} of {} spawns anchored on their own floor ({} with no floor near joined to the \
+         graph); {floored} of {floors} floors, {docked} of {docks} docks and {standing} of \
+         {spots} teleport spots anchored; {} of {} spawns of mobs that attack on sight have \
+         no way round; wrote {}",
+        spawns.anchored,
+        spawns.checked,
+        spawns.no_floor,
         graph.blocking.len(),
         places.len(),
         out.display()

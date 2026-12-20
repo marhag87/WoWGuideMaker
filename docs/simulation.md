@@ -173,7 +173,7 @@ see `routes/`.
 | `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless a plan file sets it, the same for every dungeon), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level. Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. Quests started inside are taken first, by everyone who can, so their work there is done on the same run: by an item dropped inside (The Glowing Shard, from Mutanus), or by an NPC or object found only there (Willix the Importer, whose escort ends at the door). Spots and escorts' ends within their radius of the entrance count as inside (`model::Dungeon::reaches`). A boss summoned with an item (`model::Summon`, Gahz'rilla) comes only when someone has the item: its objectives are left otherwise. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
 | `Fetch(item)` | Gets the item a dungeon's boss is summoned with: kills for what it is made from (the Sacred Mallet, from Qiaga the Keeper), goes where it is made (the Altar of Zul) and makes it (`interact_seconds`). The main keeps it; the whole group takes part. Whoever has what it is made from already (the snapshot's bags) makes it with no kill and keeps it; the report's `from_bags` names it, and the guide says "from your bags". Fails with `Held` when someone has one already, and `SummonsNothing` for an item no boss is summoned with |
 | `Earn(npc, faction)` | Kills the mob at its camps until everyone stands high enough with the faction to go through its walls (Unfriendly with Timbermaw Hold), in rounds worked out from the reputation still to go. Nothing to do when everyone does; `NoReputation` when its kills give the faction none |
-| `Grind(npc, level)` | Kills the mob at its camps until everyone is at the level, as a kill objective does (camp by camp, waiting for respawns, rested XP, XP shared by level, credit for quests in the log), in rounds worked out from the XP still to go. Nothing to do when everyone is there already; `NoXp` when the mob gives someone no XP. `Simulator::grind_candidates` lists the mobs to grind at from here, quickest first: hostile normal mobs from one above gray to one above the lowest character, in camps of 3 or more on this map |
+| `Grind(npc, level)` | Kills the mob at its camps until everyone is at the level, as a kill objective does (camp by camp, waiting for respawns, rested XP, XP shared by level, credit for quests in the log), in rounds worked out from the XP still to go. Nothing to do when everyone is there already; `NoXp` when the mob gives someone no XP. `Simulator::grind_candidates` lists the mobs to grind at from here, quickest first: normal mobs hostile to both factions or neutral beasts (`Npc::attackable`), from one above gray to one above the lowest character, in camps of 3 or more on this map; every one weighed as the crow flies first (`crow_estimate`), the 12 quickest over the travel network |
 
 `Accept` checks, in this order:
 
@@ -255,6 +255,10 @@ objectives are already done.
 - **Choosing a hotspot:** the score is travel time minus a minute per spawn beyond the first
   (counting at most 10, and no more than the kills or uses still needed), so a big camp a little
   further away beats one nearby mob, but a single kill doesn't send you to a far camp.
+- **Some of the objectives:** `Simulator::complete_objectives` does only the objectives named
+  and leaves the rest, as a guide written by hand may split a quest over its steps (RestedXP's,
+  timed by `wgm rxp`: [planner.md](planner.md#restedxps-guides-timed)). It reports a
+  `Step::Complete`; `Simulator::step` with one does every objective.
 - **Shared credit:** every kill or use credits **all** active quests that want that NPC, object
   or its drops. Drops are split across the group. This is how overlapping quests get done
   together.
@@ -268,11 +272,16 @@ objectives are already done.
 - **Named mobs roaming between spots:** the only source of an item a quest wants one of (its
   starter, or one to collect), carrying it at least half the time, with two to four spawn
   points (`model::NAMED_SPAWNS`), is one mob seen at any of them, not one waiting at each
-  (`World::roaming`; the player: "Owatanka can spawn in many places"). About 30 in the
-  current dataset, nearly all named (Owatanka, Washte Pawne, Lakota'mani, Isha Awak, Gobbler,
-  Tethis); a quest's kill of one isn't enough, as its count is often a guess and caught kinds
+  (`World::roaming`; the player: "Owatanka can spawn in many places"). So is one with more
+  spawn points when the item or a quest wanting it is named after it
+  (`model::named_after`: "WANTED: Ghostmaw", "Ghostmaw's Fang"): QuestieDB has Ghostmaw at
+  169 places along the Riverglades' river (the player: "Ghostmaw spawns anywhere along the
+  river"). About 65 in the current dataset (about 30 before the names counted, 2026-12-17),
+  nearly all named (Owatanka, Washte Pawne, Lakota'mani, Isha Awak, Gobbler, Tethis,
+  Bhag'thera); a quest's kill of one isn't enough, as its count is often a guess and caught kinds
   of mob (Venture Co. Lookouts). It is looked
-  for round its spots (those within 30 yards are one), nearest first and then the nearest not
+  for round its spots (those within 80 yards are one: twice the 40 yards looked round each,
+  so the circles meet; Ghostmaw's 169 are 35), nearest first and then the nearest not
   seen yet, found at any as likely: the walk expected is the trip to the first, plus each
   further leg times the chance it wasn't at the spots before. Kills beyond the first wait for
   its respawn. Its spots are the step's waypoints, so guides walk them in a `#loop`, and its
@@ -331,7 +340,9 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
   judge a step without the work it did for other quests. `StepReport::areas` lists where the
   step's own work was done (each camp's center and radius, explore spots), for guide maps.
   `StepReport::members` says, for each character of a group, whether the step was theirs, the
-  XP they gained and their level after it; the report's own level and XP are the main's.
+  XP they gained, their level after it and the objectives of their quests done by its end and
+  not before (`finished`: the step's own, and others its kills and loot counted for too, for
+  the guide to list them where they are done); the report's own level and XP are the main's.
   `trail` is every point the runs turned at (for the map and the guide's walk steps),
   `elevators` the ones ridden, `doors` the locked doors gone through with their key, and
   `straight` the runs drawn in a straight line where a graph is. `travel_seconds` is all the
@@ -357,7 +368,8 @@ mobs, unless they are part of a quest".
 - **Which mobs:** spawns at most `aggro_yards` (15) off a running leg, nearest the leg's
   start first (`World::hostile_near`, a 50-yard grid), of kinds that attack on sight:
   friendly to no faction (QuestieDB marks the yellow beasts, such as Mottled Boars and
-  Plainstriders, friendly to both), with no services, not elite, not a quest giver or
+  Plainstriders, friendly to both: `Npc::neutral`, ground but never fought on the way), with
+  no services, not elite, not a quest giver or
   ender or a mob to talk to or use an item on, not a named mob that roams between a few
   spots, and not inside a dungeon. Not mobs 3 or more levels below the lowest character
   (`FIGHT_LEVELS_BELOW`), nor 5 or more above (`DANGER_LEVELS`, the same as the

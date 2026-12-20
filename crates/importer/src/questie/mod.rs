@@ -1,5 +1,6 @@
 //! QuestieDB (Forever) import. See `docs/data-sources.md`.
 
+pub mod area_names;
 pub mod blacklist;
 pub mod counts;
 pub mod records;

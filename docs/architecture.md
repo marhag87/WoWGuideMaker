@@ -36,7 +36,8 @@ crates/
   exchange/   What passes between the game and the app: guide and character strings, the
               addon's snapshot tables (CBOR values of Lua tables), testers' reports. Pure,
               for the web app.
-  importer/   Data pipeline: QuestieDB (TOC store + support files) and Questie's blacklist,
+  importer/   Data pipeline: QuestieDB (TOC store + support files), Questie's blacklist and
+              area names,
               the in-game dump, OpenMap, the client's terrain areas, the hand-made files in
               data/forever → dataset. See data-sources.md.
   terrain/    Reads the game client's map data (local CASC storage) and builds from it the

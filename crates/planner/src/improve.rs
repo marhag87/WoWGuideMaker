@@ -1040,6 +1040,10 @@ fn finish(
             {
                 return None;
             }
+            // A group quest, never before everyone is at its level.
+            if group::elite_above(simulator, options, &state, *id) {
+                return None;
+            }
         }
         if let Step::Dungeon(id) = step
             && let Some(quests) = bounds.runs.get(id)

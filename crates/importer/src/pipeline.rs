@@ -15,6 +15,7 @@ use crate::openmap;
 use crate::questie::QuestieDb;
 use crate::questie::QuestieError;
 use crate::questie::RawQuestieDb;
+use crate::questie::area_names;
 use crate::questie::blacklist;
 use crate::questie::blacklist::BlacklistError;
 use crate::questie::support;
@@ -37,6 +38,8 @@ pub mod files {
     /// Each game's active content phase, and Forever's quests by phase, for the blacklist.
     pub const QUESTIE_ACTIVE_PHASES: &str = "Database/Corrections/ContentPhases/ContentPhases.lua";
     pub const QUESTIE_FOREVER_PHASES: &str = "Database/Corrections/ContentPhases/Forever.lua";
+    /// Every area's name, for quests filed under an area named like a dungeon.
+    pub const QUESTIE_AREA_NAMES: &str = "Localization/lookups/lookupZones.lua";
 
     /// Relative to the OpenMap addon folder.
     pub const OPENMAP_FLIGHTS: &str = "Data/Forever/FlightData.lua";
@@ -81,6 +84,10 @@ pub struct Sources {
     /// Forever hasn't reached (Molten Core's and on), which the blacklist hides on Forever.
     /// Without them, that part of the list isn't understood and those quests are kept.
     pub quest_phases: Option<QuestPhases>,
+    /// Optional: Questie's area names, for quests QuestieDB files under an area that only
+    /// shares a dungeon's name (Ruins of Lordaeron's, since QuestieDB 1.1.15). Without them,
+    /// such quests aren't the dungeon's.
+    pub area_names: Option<String>,
     /// `WTF/Account/<account>/SavedVariables/WoWGuideMakerDump.lua`.
     pub dump: String,
     /// Hand-made enclosures (mesas and similar), from `data/forever/enclosures.ron`.
@@ -139,6 +146,8 @@ pub enum ImportError {
     OpenMap(LuaError),
     #[error("Questie's quest blacklist: {0}")]
     Blacklist(#[from] BlacklistError),
+    #[error("Questie's area names: {0}")]
+    AreaNames(LuaError),
 }
 
 pub struct Imported {
@@ -333,6 +342,16 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
             group_finder_dungeons(openmap, &zone_names, &mut instance_areas, &mut dungeons)
         })
         .unwrap_or_default();
+    let area_names = sources
+        .area_names
+        .as_deref()
+        .map(area_names::area_names)
+        .transpose()
+        .map_err(ImportError::AreaNames)?;
+    let named_like_dungeons = area_names
+        .as_ref()
+        .map(|names| area_names::named_like_dungeons(names, &dungeons))
+        .unwrap_or_default();
 
     let (dataset, report) = convert::convert(&convert::Inputs {
         openmap: openmap.as_ref(),
@@ -344,6 +363,7 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
         sub_zones: &sub_zones,
         terrain: &sources.terrain,
         dungeons: &dungeons,
+        named_like_dungeons: &named_like_dungeons,
         instance_areas: &instance_areas,
         dungeon_runs: &sources.dungeon_runs,
         dump: &dump,
@@ -367,6 +387,7 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
     report.dungeons_folded = folded.len();
     report.dungeons_added = added;
     report.instances_unmatched = unmatched;
+    report.area_names_read = area_names.is_some();
     if let Some(blacklist) = blacklist {
         report.blacklist_read = true;
         report.blacklist_not_understood = blacklist.not_understood;

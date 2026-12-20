@@ -54,8 +54,9 @@ const DONE_EPSILON: f32 = 1e-3;
 const GRIND_SPACING: f32 = 30.0;
 /// Grinding ([`Step::Grind`]) is done at camps of at least this many spawns,
 const GRIND_CAMP: u16 = 3;
-/// and [`Simulator::grind_candidates`] estimates the mobs with the nearest this many camps.
-const GRIND_NEAREST: usize = 12;
+/// and [`Simulator::grind_candidates`] estimates over the travel network this many mobs, the
+/// quickest as the crow flies.
+const GRIND_SHORTLIST: usize = 12;
 /// A grind's kills come in rounds, each worked out from the XP still to go (it falls as levels
 /// rise); at most this many.
 const GRIND_ROUNDS: usize = 50;
@@ -525,6 +526,13 @@ pub struct MemberReport {
     /// Level and XP after the step.
     pub level: u8,
     pub xp: u32,
+    /// The objectives of the character's quests that were done by the end of the step and
+    /// not before it, in quest and objective order: the step's own quest's, and those of
+    /// others its kills and loot counted for too (Unfriendly Competition's Eastsea pirates,
+    /// all killed while looting Smuggler's Paradise's goods from them). For guides to list
+    /// them where they are done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finished: Vec<(QuestId, usize)>,
 }
 
 /// A round area worked during a step: a camp, or a spot to explore.
@@ -627,6 +635,15 @@ struct Tally {
 }
 
 impl Tally {
+    /// Nothing counted yet, for a group of `members` characters.
+    fn for_group(members: usize) -> Tally {
+        Tally {
+            xp: vec![0; members],
+            en_route_xp: vec![0; members],
+            ..Tally::default()
+        }
+    }
+
     /// A mob hunted for the objective being worked on, or for a quest's starting item
     /// ([`StepReport::hunted`]).
     fn hunt(&mut self, npc: NpcId) {
@@ -828,14 +845,10 @@ impl<'w> Simulator<'w> {
             return self.alone(state, *member, inner);
         }
         let mut next = state.clone();
-        let mut tally = Tally {
-            xp: vec![0; next.members.len()],
-            en_route_xp: vec![0; next.members.len()],
-            ..Tally::default()
-        };
+        let mut tally = Tally::for_group(next.members.len());
         match step {
             Step::Accept(id) => self.accept(&mut next, *id, &mut tally)?,
-            Step::Complete(id) => self.complete(&mut next, *id, &mut tally)?,
+            Step::Complete(id) => self.complete(&mut next, *id, None, &mut tally)?,
             Step::TurnIn(id) => self.turn_in(&mut next, *id, &mut tally)?,
             Step::SetHearth(npc) => self.set_hearth(&mut next, *npc, &mut tally)?,
             Step::Hearth => self.hearth(&mut next, &mut tally)?,
@@ -858,17 +871,54 @@ impl<'w> Simulator<'w> {
                 }
             }
         }
+        self.report(state, next, step, tally)
+    }
+
+    /// Do only some of a quest's objectives (indices into [`model::Quest::objectives`]), those
+    /// still to do, as a guide written by hand may split them over its steps: RestedXP's, timed
+    /// by `wgm rxp`. The quest may stay incomplete. The report's step is the quest's
+    /// [`Step::Complete`]. On error the state is left unchanged.
+    pub fn complete_objectives(
+        &self,
+        state: &mut State,
+        id: QuestId,
+        objectives: &[usize],
+    ) -> Result<StepReport, StepError> {
+        if let Some(away) = state.away {
+            return Err(StepError::Apart(away.member));
+        }
+        let mut next = state.clone();
+        let mut tally = Tally::for_group(next.members.len());
+        self.complete(&mut next, id, Some(objectives), &mut tally)?;
+        self.report(state, next, &Step::Complete(id), tally)
+    }
+
+    /// The report of a step that took `state` to `next`, which becomes the state.
+    fn report(
+        &self,
+        state: &mut State,
+        next: State,
+        step: &Step,
+        tally: Tally,
+    ) -> Result<StepReport, StepError> {
         // A timed quest fails when its clock runs out, so the step is not possible.
         if let Some(expired) = self.expired(&next) {
             return Err(StepError::TimeExpired(expired));
         }
         let seconds = next.time - state.time;
+        let finished: Vec<Vec<(QuestId, usize)>> = state
+            .members
+            .iter()
+            .zip(&next.members)
+            .map(|(before, after)| self.finished_between(before, after))
+            .collect();
         *state = next;
         let members = state
             .members
             .iter()
+            .zip(finished)
             .enumerate()
-            .map(|(index, character)| MemberReport {
+            .map(|(index, (character, finished))| MemberReport {
                 took_part: tally
                     .took_part
                     .as_ref()
@@ -877,6 +927,7 @@ impl<'w> Simulator<'w> {
                 en_route_xp: tally.en_route_xp[index],
                 level: character.level,
                 xp: character.xp,
+                finished,
             })
             .collect();
         Ok(StepReport {
@@ -990,6 +1041,15 @@ impl<'w> Simulator<'w> {
                     en_route_xp: if own { report.en_route_xp } else { 0 },
                     level: character.level,
                     xp: character.xp,
+                    finished: if own {
+                        report
+                            .members
+                            .first()
+                            .map(|alone| alone.finished.clone())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect();
@@ -2162,7 +2222,15 @@ impl<'w> Simulator<'w> {
     }
 
     /// The group works the quest's objectives until everyone who has it is done.
-    fn complete(&self, state: &mut State, id: QuestId, tally: &mut Tally) -> Result<(), StepError> {
+    /// Do a quest's objectives still to do: all of them, or of `only` (indices into its
+    /// objectives), the rest left as they are.
+    fn complete(
+        &self,
+        state: &mut State,
+        id: QuestId,
+        only: Option<&[usize]>,
+        tally: &mut Tally,
+    ) -> Result<(), StepError> {
         let quest = self.quest(id)?;
         if !state.members.iter().any(|character| character.has(id)) {
             return Err(StepError::NotActive(id));
@@ -2194,7 +2262,8 @@ impl<'w> Simulator<'w> {
             .iter()
             .enumerate()
             .filter(|(index, objective)| {
-                self.remaining(state, id, *index, objective) > DONE_EPSILON
+                only.is_none_or(|only| only.contains(index))
+                    && self.remaining(state, id, *index, objective) > DONE_EPSILON
             })
             .map(|(index, _)| index)
             .collect();
@@ -2222,18 +2291,21 @@ impl<'w> Simulator<'w> {
             // complete.
             self.finish_objective(state, id, index, objective);
         }
+        let complete = self.is_complete(state, id);
+        // Done for everyone who has it, or the step fails: one that left it undone would be
+        // taken again and again. Some of the objectives may leave the rest.
+        if !complete && only.is_none() {
+            return Err(StepError::ObjectivesIncomplete(id));
+        }
         // The work used them up (the phial is filled).
-        for character in &mut state.members {
-            if character.has(id) {
-                for item in &quest.needs {
-                    character.held.remove(item);
+        if complete {
+            for character in &mut state.members {
+                if character.has(id) {
+                    for item in &quest.needs {
+                        character.held.remove(item);
+                    }
                 }
             }
-        }
-        // Done for everyone who has it, or the step fails: one that left it undone would be
-        // taken again and again.
-        if !self.is_complete(state, id) {
-            return Err(StepError::ObjectivesIncomplete(id));
         }
         Ok(())
     }
@@ -2587,16 +2659,9 @@ impl<'w> Simulator<'w> {
         needed: f32,
     ) -> Option<(Hotspot, f32)> {
         let network = self.network(state);
-        let useful = (needed.max(1.0).ceil() as u16).saturating_sub(1).min(10);
-        hotspots
-            .iter()
-            .filter_map(|spot| Some((*spot, network.time(&state.position, &spot.at)?)))
-            .min_by(|a, b| {
-                let score = |(spot, seconds): &(Hotspot, f32)| {
-                    seconds - 60.0 * f32::from(spot.count.saturating_sub(1).min(useful))
-                };
-                score(a).total_cmp(&score(b))
-            })
+        best_hotspot_by(&state.position, hotspots, needed, |from, to| {
+            network.time(from, to)
+        })
     }
 
     /// Where to do `amount` kills or uses (or get drops) at these hotspots, starting at the
@@ -2612,62 +2677,116 @@ impl<'w> Simulator<'w> {
         respawn: f32,
         alive: impl Fn(&Hotspot) -> f32,
     ) -> Option<CampPlan> {
-        let (first, to_first) = self.best_hotspot(state, spots, amount)?;
         let network = self.network(state);
-        let size = |spot: &Hotspot| alive(spot).max(f32::EPSILON);
-        let mut plan = CampPlan {
-            visits: Vec::new(),
-            wait: None,
-            travel: to_first,
-        };
-        let mut current = first;
-        let mut biggest = first;
-        let mut remaining = amount;
-        loop {
-            let here = remaining.min(size(&current));
-            plan.visits.push((current, here));
-            remaining -= here;
-            if remaining <= DONE_EPSILON {
+        camp_plan_by(
+            &state.position,
+            spots,
+            amount,
+            respawn,
+            alive,
+            |from, to| network.time(from, to),
+        )
+    }
+
+    /// Seconds from one place to another as the crow flies, at the group's running (or
+    /// riding) speed and the usual winding: a quick stand-in for the travel network where
+    /// many places are weighed against each other. `None` between maps.
+    fn crow_seconds(&self, state: &State, from: &Position, to: &Position) -> Option<f32> {
+        let travel = &self.model.travel;
+        let speed = travel.run_speed
+            * if self.riding(state) {
+                1.0 + travel.mount_bonus
+            } else {
+                1.0
+            };
+        Some(from.distance(to)? * travel.winding / speed)
+    }
+}
+
+/// [`Simulator::best_hotspot`] from `at`, with `time` the seconds between two places.
+fn best_hotspot_by(
+    at: &Position,
+    hotspots: &[Hotspot],
+    needed: f32,
+    time: impl Fn(&Position, &Position) -> Option<f32>,
+) -> Option<(Hotspot, f32)> {
+    let useful = (needed.max(1.0).ceil() as u16).saturating_sub(1).min(10);
+    hotspots
+        .iter()
+        .filter_map(|spot| Some((*spot, time(at, &spot.at)?)))
+        .min_by(|a, b| {
+            let score = |(spot, seconds): &(Hotspot, f32)| {
+                seconds - 60.0 * f32::from(spot.count.saturating_sub(1).min(useful))
+            };
+            score(a).total_cmp(&score(b))
+        })
+}
+
+/// [`Simulator::camp_plan`] from `at`, with `time` the seconds between two places.
+fn camp_plan_by(
+    at: &Position,
+    spots: &[Hotspot],
+    amount: f32,
+    respawn: f32,
+    alive: impl Fn(&Hotspot) -> f32,
+    time: impl Fn(&Position, &Position) -> Option<f32>,
+) -> Option<CampPlan> {
+    let (first, to_first) = best_hotspot_by(at, spots, amount, &time)?;
+    let size = |spot: &Hotspot| alive(spot).max(f32::EPSILON);
+    let mut plan = CampPlan {
+        visits: Vec::new(),
+        wait: None,
+        travel: to_first,
+    };
+    let mut current = first;
+    let mut biggest = first;
+    let mut remaining = amount;
+    loop {
+        let here = remaining.min(size(&current));
+        plan.visits.push((current, here));
+        remaining -= here;
+        if remaining <= DONE_EPSILON {
+            return Some(plan);
+        }
+        if size(&current) > size(&biggest) {
+            biggest = current;
+        }
+        let waiting = respawn / size(&biggest);
+        let next = spots
+            .iter()
+            .filter(|other| {
+                !plan
+                    .visits
+                    .iter()
+                    .any(|(seen, _)| seen.center == other.center)
+            })
+            .filter_map(|other| Some((*other, time(&current.at, &other.at)?)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        match next {
+            Some((next, travel)) if travel / size(&next).min(remaining) < waiting => {
+                plan.travel += travel;
+                current = next;
+            }
+            _ => {
+                // Kills beyond the camps are limited by respawns: wait at the biggest.
+                let back = if biggest.center == current.center {
+                    Some(0.0)
+                } else {
+                    time(&current.at, &biggest.at)
+                };
+                let (spot, back) = match back {
+                    Some(back) => (biggest, back),
+                    None => (current, 0.0),
+                };
+                plan.travel += back;
+                plan.wait = Some((spot, remaining, respawn / size(&spot)));
                 return Some(plan);
-            }
-            if size(&current) > size(&biggest) {
-                biggest = current;
-            }
-            let waiting = respawn / size(&biggest);
-            let next = spots
-                .iter()
-                .filter(|other| {
-                    !plan
-                        .visits
-                        .iter()
-                        .any(|(seen, _)| seen.center == other.center)
-                })
-                .filter_map(|other| Some((*other, network.time(&current.at, &other.at)?)))
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            match next {
-                Some((next, travel)) if travel / size(&next).min(remaining) < waiting => {
-                    plan.travel += travel;
-                    current = next;
-                }
-                _ => {
-                    // Kills beyond the camps are limited by respawns: wait at the biggest.
-                    let back = if biggest.center == current.center {
-                        Some(0.0)
-                    } else {
-                        network.time(&current.at, &biggest.at)
-                    };
-                    let (spot, back) = match back {
-                        Some(back) => (biggest, back),
-                        None => (current, 0.0),
-                    };
-                    plan.travel += back;
-                    plan.wait = Some((spot, remaining, respawn / size(&spot)));
-                    return Some(plan);
-                }
             }
         }
     }
+}
 
+impl<'w> Simulator<'w> {
     /// Expected seconds for a camp plan, with `per_unit` seconds per kill or use at a spot.
     fn plan_seconds(plan: &CampPlan, per_unit: impl Fn(&Hotspot) -> f32) -> f32 {
         let working: f32 = plan
@@ -2716,6 +2835,24 @@ impl<'w> Simulator<'w> {
             ),
             _ => 0,
         }
+    }
+
+    /// [`Simulator::kill_estimate`] at its camps, every trip as the crow flies
+    /// ([`Simulator::crow_seconds`]): cheap enough to weigh every mob of a level against the
+    /// others. Infinite with no camp on this map.
+    fn crow_estimate(&self, state: &State, npc: &Npc, kills: f32) -> f32 {
+        let fight = self.fight_seconds(state, npc);
+        camp_plan_by(
+            &state.position,
+            self.world.npc_hotspots(npc.id),
+            kills,
+            self.respawn(npc.id),
+            |spot| f32::from(self.alive_at(state, npc, spot)),
+            |from, to| self.crow_seconds(state, from, to),
+        )
+        .map_or(f32::INFINITY, |plan| {
+            Self::plan_seconds(&plan, |spot| fight + self.walk(spot))
+        })
     }
 
     /// Expected seconds for `kills` kills of an NPC, travel included; infinite when it can't be
@@ -3156,11 +3293,13 @@ impl<'w> Simulator<'w> {
     }
 
     /// Mobs to grind to `level` from here ([`Step::Grind`]), with the seconds each is expected
-    /// to take, the trip there counted, quickest first (on a tie, the lowest id). Hostile normal
-    /// mobs (friendly to no faction, offering no services) from one level above gray to one
-    /// above the group's lowest character, in camps of at least `GRIND_CAMP` spawns on this
-    /// map; the mobs with the `GRIND_NEAREST` nearest camps are estimated. For a planner with
-    /// no quest left worth doing.
+    /// to take, the trip there counted, quickest first (on a tie, the lowest id). Normal mobs
+    /// players fight (hostile to both factions, or neutral beasts: [`model::Npc::attackable`])
+    /// offering no services, from one level above gray to one above the group's lowest
+    /// character, with a camp of at least `GRIND_CAMP` spawns on this map. Every such mob is
+    /// weighed as the crow flies ([`Simulator::crow_estimate`]), and the `GRIND_SHORTLIST`
+    /// quickest are estimated over the travel network: the nearest camps alone missed better
+    /// ones a little further off. For a planner with no quest left worth doing.
     pub fn grind_candidates(&self, state: &State, level: u8) -> Vec<(NpcId, f32)> {
         let lowest = state
             .members
@@ -3178,36 +3317,32 @@ impl<'w> Simulator<'w> {
         let gray = xp::gray_level(highest);
         let top = lowest.saturating_add(1);
         let here = state.position;
-        let mut near: Vec<(f32, NpcId)> = self
+        let mut shortlist: Vec<(f32, NpcId, f32)> = self
             .world
             .data
             .npcs
             .values()
             .filter(|npc| {
                 npc.rank == model::Rank::Normal
-                    && npc.friendly_to.is_empty()
+                    && npc.attackable()
                     && npc.services.is_empty()
                     && npc.level.min > gray
                     && npc.level.max <= top
+                    && self.world.npc_hotspots(npc.id).iter().any(|spot| {
+                        spot.count >= GRIND_CAMP && spot.center.distance(&here).is_some()
+                    })
             })
             .filter_map(|npc| {
-                let distance = self
-                    .world
-                    .npc_hotspots(npc.id)
-                    .iter()
-                    .filter(|spot| spot.count >= GRIND_CAMP)
-                    .filter_map(|spot| spot.center.distance(&here))
-                    .min_by(f32::total_cmp)?;
-                Some((distance, npc.id))
+                let kills = self.grind_kills(state, npc, level)?;
+                let seconds = self.crow_estimate(state, npc, kills);
+                seconds.is_finite().then_some((seconds, npc.id, kills))
             })
             .collect();
-        near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        near.truncate(GRIND_NEAREST);
-        let mut rated: Vec<(NpcId, f32)> = near
+        shortlist.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        shortlist.truncate(GRIND_SHORTLIST);
+        let mut rated: Vec<(NpcId, f32)> = shortlist
             .into_iter()
-            .filter_map(|(_, npc)| {
-                let data = self.world.data.npc(npc)?;
-                let kills = self.grind_kills(state, data, level)?;
+            .filter_map(|(_, npc, kills)| {
                 let seconds = self.kill_estimate(state, npc, kills);
                 seconds.is_finite().then_some((npc, seconds))
             })
@@ -3447,6 +3582,32 @@ impl<'w> Simulator<'w> {
             radius: spot.radius,
         });
         Ok(())
+    }
+
+    /// The objectives of a character's quests done in `after` and not in `before`, in quest
+    /// and objective order ([`MemberReport::finished`]).
+    fn finished_between(&self, before: &MemberState, after: &MemberState) -> Vec<(QuestId, usize)> {
+        let mut finished = Vec::new();
+        for active in &after.log {
+            let Some(quest) = self.world.data.quest(active.id) else {
+                continue;
+            };
+            let earlier = before.active(active.id);
+            for (index, (objective, progress)) in
+                quest.objectives.iter().zip(&active.progress).enumerate()
+            {
+                let done = f32::from(objective.count()) - DONE_EPSILON;
+                let was = earlier
+                    .and_then(|earlier| earlier.progress.get(index))
+                    .copied()
+                    .unwrap_or(0.0);
+                if *progress >= done && was < done {
+                    finished.push((active.id, index));
+                }
+            }
+        }
+        finished.sort_unstable();
+        finished
     }
 
     /// A kill (or `weight` of an expected one) counts for every active quest that wants the

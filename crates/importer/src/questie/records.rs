@@ -183,8 +183,12 @@ pub struct QuestieNpc {
     pub zone_id: u16,
     pub quest_starts: Vec<u32>,
     pub quest_ends: Vec<u32>,
-    /// `"A"`, `"H"`, `"AH"`, or `None` (hostile to both).
+    /// `"A"`, `"H"`, `"AH"`, or `None` (hostile to both). `"AH"` is "not hostile": neutral
+    /// beasts (the Mottled Boar) have it as well as townsfolk, and Forever's own NPCs, which
+    /// have no [`QuestieNpc::faction`], all have it.
     pub friendly_to: Option<String>,
+    /// The client's FactionTemplate id (`factionID`): `None` where QuestieDB has none.
+    pub faction: Option<u16>,
     pub sub_name: Option<String>,
     pub npc_flags: u32,
 }
@@ -454,6 +458,7 @@ fn npc(row: &RawRow) -> QuestieNpc {
         quest_starts: ids(row, 10),
         quest_ends: ids(row, 11),
         friendly_to: text(row, 13),
+        faction: optional_id(row, 12).and_then(|id| u16::try_from(id).ok()),
         sub_name: text(row, 14),
         npc_flags: small(row, 15),
     }

@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fs::read_to_string;
+use std::fs::write;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -22,6 +23,10 @@ pub struct SimulateArgs {
     /// Route file (RON), see `routes/`.
     #[arg(long)]
     route: PathBuf,
+    /// Write every step's report here (RON): its time, travel, the way run (`trail`) and
+    /// where it ended, to set beside another run (`wgm rxp --reports`).
+    #[arg(long)]
+    reports: Option<PathBuf>,
 }
 
 pub fn run(args: SimulateArgs) -> Result<(), Box<dyn Error>> {
@@ -33,9 +38,13 @@ pub fn run(args: SimulateArgs) -> Result<(), Box<dyn Error>> {
     println!("{}", route.name);
     print_header();
     let mut state = simulator.start();
+    let mut reports = Vec::new();
     for (index, step) in route.steps.iter().enumerate() {
         match simulator.step(&mut state, step) {
-            Ok(report) => print_report(&dataset, &report),
+            Ok(report) => {
+                print_report(&dataset, &report);
+                reports.push(report);
+            }
             Err(error) => {
                 println!(
                     "step {} ({}) failed: {error}",
@@ -47,6 +56,16 @@ pub fn run(args: SimulateArgs) -> Result<(), Box<dyn Error>> {
         }
     }
     print_summary(state.time, state.main().level, state.main().completed.len());
+    if let Some(path) = &args.reports {
+        write_reports(path, &reports)?;
+    }
+    Ok(())
+}
+
+/// Write step reports to a file (RON), one per line.
+pub fn write_reports(path: &Path, reports: &[StepReport]) -> Result<(), Box<dyn Error>> {
+    let pretty = ron::ser::PrettyConfig::default().depth_limit(1);
+    write(path, ron::ser::to_string_pretty(reports, pretty)?)?;
     Ok(())
 }
 

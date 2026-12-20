@@ -12,6 +12,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::BinaryHeap;
+use std::collections::HashMap;
 use std::hash::DefaultHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -503,9 +504,11 @@ pub struct Rebuilt {
     /// Nodes the graph had there, and has now.
     pub nodes_before: usize,
     pub nodes_after: usize,
-    /// The places of the anchors (zeppelin and airship docks) the rebuilt clusters had: to
-    /// anchor again ([`anchor_boarding`]) once the graph is pruned.
+    /// The places of the anchors (docks, teleports' spots, places on their own floor) the
+    /// rebuilt clusters had: to anchor again once the graph is pruned.
     pub anchors: Vec<(f32, f32)>,
+    /// The clusters searched again: the area's and the ring's.
+    pub clusters: BTreeSet<u32>,
 }
 
 /// Rebuilds the part of a graph over `area` (tiles of its map) from the walk grid as it is
@@ -892,6 +895,7 @@ pub fn rebuild_area<F: FnMut(TileId) -> Option<TileGrid>>(
         nodes_before,
         nodes_after,
         anchors,
+        clusters: rebuilt,
     })
 }
 
@@ -1741,6 +1745,263 @@ pub fn anchor_floor<F: FnMut(TileId) -> Option<TileGrid>>(
     anchor(grids, graph, rules, place, Floor::Near { height })
 }
 
+/// How many yards a place's own floor may be from its block's spot, walked either way within
+/// the cluster, past half again the straight way between them, before the place gets an anchor
+/// of its own ([`anchor_places`]): a spot stands for its block's points as the crow flies.
+pub const SPOT_SLACK: f32 = 15.0;
+
+/// What [`anchor_places`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlacesAnchored {
+    /// Places in clusters with more than open ground, each once.
+    pub checked: usize,
+    /// Given an anchor on their own floor.
+    pub anchored: usize,
+    /// With no floor near that can be stood on and is joined to the graph: they keep their
+    /// block's spot.
+    pub no_floor: usize,
+}
+
+/// Every place with no height (NPCs' and objects' spawns: QuestieDB's have none) on its own
+/// floor: the lowest of its cell's that can be stood on and is joined both ways, through its
+/// cluster's portals, to the continent's network ([`NavGraph::largest_reach`]), else the
+/// lowest of the nearest cell within two that has one (Thazz'ril's Pick lies against the
+/// Burning Blade Coven's wall, and its cell is the rock); where none is, the same joined to an
+/// island's own network ([`NavGraph::network_reach`]: Teldrassil). Never a space only dropped
+/// into, however big: under Stormwind's streets lies one, and the city's people put there were
+/// reached with no way back. A place takes its block's spot, the floor nearest the block's centre, which
+/// stands for the whole block, 33 yards a side: over a cave that can be the hill. Yarrog
+/// Baneshadow stands in the coven and his block's spot was on the hill 60 yards over him, so ways
+/// to him went round the hill and over the top: 1,706 yards from the pick, 62 away in the same
+/// cave. Where the spot is on other ground than the place's floor, or more than [`SPOT_SLACK`]
+/// yards' walk past half again the straight way from it, either way, the place gets an anchor on
+/// its floor, with its costs to and from its cluster's portals as [`anchor_floor`]'s; else any
+/// anchor it had goes. `only`: the clusters to look in (all without).
+pub fn anchor_places<F: FnMut(TileId) -> Option<TileGrid>>(
+    grids: &mut Grids<F>,
+    graph: &mut NavGraph,
+    rules: &WalkRules,
+    places: &[(f32, f32)],
+    only: Option<&BTreeSet<u32>>,
+) -> PlacesAnchored {
+    // The continent's network first, else an island's own (Teldrassil): never a space that is
+    // only dropped into, however big (under Stormwind's streets).
+    let networks = [graph.largest_reach(), graph.network_reach()];
+    let block = (graph.samples_per_side * graph.samples_per_side) as usize;
+    let side = graph.clusters_per_side;
+    let per_tile = CELLS_PER_TILE as u32 / CLUSTER_CELLS;
+    let mut by_cluster: BTreeMap<u32, Vec<(f32, f32)>> = BTreeMap::new();
+    for place in places {
+        let Some((index, _)) = graph.locate(place.0, place.1) else {
+            continue;
+        };
+        if only.is_none_or(|only| only.contains(&index)) {
+            by_cluster.entry(index).or_default().push(*place);
+        }
+    }
+    let mut done = PlacesAnchored::default();
+    for (index, mut list) in by_cluster {
+        list.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        list.dedup();
+        let Some(cluster) = graph.clusters.get(&index) else {
+            continue;
+        };
+        // Open ground has one floor.
+        if cluster.open.is_some() {
+            continue;
+        }
+        let (cx, cy) = (index % side, index / side);
+        let id = TileId {
+            x: (cx / per_tile) as u8,
+            y: (cy / per_tile) as u8,
+        };
+        // The clusters come a row at a time: the rows of tiles above are done with.
+        grids.unload(|tile| tile.y < id.y);
+        let Some(grid) = grids.tile(id) else {
+            continue;
+        };
+        let area = Area {
+            grid,
+            row0: ((cy % per_tile) * CLUSTER_CELLS) as usize,
+            column0: ((cx % per_tile) * CLUSTER_CELLS) as usize,
+            rules: *rules,
+        };
+        let first = (cx * CLUSTER_CELLS, cy * CLUSTER_CELLS);
+        let moves = Moves::new(&area);
+        let components = moves.components();
+        let portal_slots: Vec<Option<usize>> = cluster
+            .portals
+            .iter()
+            .map(|node| portal_slot(&area, &moves, first, graph.nodes[*node as usize]))
+            .collect();
+        // Joined to a network: reached from a portal it reaches, and reaching one that leads
+        // into it.
+        let starts = |main: &[bool]| -> Vec<usize> {
+            cluster
+                .portals
+                .iter()
+                .zip(&portal_slots)
+                .filter(|(node, _)| main[**node as usize])
+                .filter_map(|(_, slot)| *slot)
+                .collect()
+        };
+        let joins: Vec<(Vec<bool>, Vec<bool>)> = networks
+            .iter()
+            .map(|(reached, leaves)| {
+                (
+                    moves.reach(&starts(reached), false),
+                    moves.reach(&starts(leaves), true),
+                )
+            })
+            .collect();
+        let joined_to =
+            |network: usize, slot: usize| joins[network].0[slot] && joins[network].1[slot];
+        let joined = |slot: usize| (0..joins.len()).any(|network| joined_to(network, slot));
+        let rank = |cell: &Cell| {
+            if cell.swims(rules) {
+                2
+            } else if cell.steep {
+                1
+            } else {
+                0
+            }
+        };
+        // The place's floor: its own cell's lowest that can be stood on and is joined, else
+        // the nearest cell's within two; joined to the continent's network where one is.
+        let floor_in_reach = |place: (f32, f32), network: usize| -> Option<Spot> {
+            let (gx, gy) = cell_at(place.0, place.1)?;
+            let mut best: Option<(f32, Spot)> = None;
+            for dy in -2i64..=2 {
+                for dx in -2i64..=2 {
+                    let (Ok(nx), Ok(ny)) = (
+                        u32::try_from(i64::from(gx) + dx),
+                        u32::try_from(i64::from(gy) + dy),
+                    ) else {
+                        continue;
+                    };
+                    let Some((row, column)) = cluster_cell(first, nx, ny) else {
+                        continue;
+                    };
+                    let (x, y) = cell_centre(nx, ny);
+                    let distance = if (dx, dy) == (0, 0) {
+                        0.0
+                    } else {
+                        (x - place.0).hypot(y - place.1)
+                    };
+                    if best.is_some_and(|(known, _)| known <= distance) {
+                        continue;
+                    }
+                    let lowest = (0..area.layers(row, column)).find(|layer| {
+                        area.cell(row, column, *layer)
+                            .is_some_and(|cell| rank(&cell) == 0)
+                            && joined_to(network, moves.of(&area, (row, column, *layer)))
+                    });
+                    if let Some(layer) = lowest {
+                        best = Some((distance, (row, column, layer)));
+                    }
+                }
+            }
+            best.map(|(_, spot)| spot)
+        };
+        let floor_of = |place: (f32, f32)| -> Option<Spot> {
+            (0..joins.len()).find_map(|network| floor_in_reach(place, network))
+        };
+        // The block's spot's surface: on its cell, in its part of the cluster, the lowest of the
+        // best ground there, as the spot was chosen ([`Area::sample_spot`]).
+        let spot_slot = |spot: &NavSample| -> Option<usize> {
+            if !spot.has_ground() || spot.cut_off() {
+                return None;
+            }
+            let (gx, gy) = cell_at(spot.x, spot.y)?;
+            let (row, column) = cluster_cell(first, gx, gy)?;
+            (0..area.layers(row, column))
+                .map(|layer| (layer, moves.of(&area, (row, column, layer))))
+                .filter(|(_, slot)| components[*slot] == spot.component)
+                .min_by_key(|(layer, slot)| {
+                    let ground = area.cell(row, column, *layer).map_or(2, |cell| rank(&cell));
+                    (!joined(*slot), ground, *layer)
+                })
+                .map(|(_, slot)| slot)
+        };
+        let mut found: Vec<((f32, f32), Option<NavSample>)> = Vec::new();
+        for place in &list {
+            done.checked += 1;
+            let Some(floor) = floor_of(*place) else {
+                done.no_floor += 1;
+                found.push((*place, None));
+                continue;
+            };
+            let slot = moves.of(&area, floor);
+            let Some((_, sample)) = graph.locate(place.0, place.1) else {
+                continue;
+            };
+            let Some(spot) = cluster.samples.get(sample) else {
+                continue;
+            };
+            let limit = (spot.x - place.0).hypot(spot.y - place.1) * 1.5 + SPOT_SLACK;
+            let stands_in = spot_slot(spot).is_some_and(|at| {
+                components[at] == components[slot]
+                    && moves.within(slot, at, false, limit)
+                    && moves.within(slot, at, true, limit)
+            });
+            if stands_in {
+                found.push((*place, None));
+                continue;
+            }
+            let (forward, ..) = moves.search(slot, false);
+            let (backward, ..) = moves.search(slot, true);
+            let costs = |costs: &[f32]| -> Vec<Option<f32>> {
+                portal_slots
+                    .iter()
+                    .map(|portal| portal.map(|at| costs[at]).filter(|cost| cost.is_finite()))
+                    .collect()
+            };
+            let (x, y) = cell_centre(first.0 + floor.1 as u32, first.1 + floor.0 as u32);
+            let anchor =
+                NavSample::new(x, y, components[slot], &costs(&forward), &costs(&backward));
+            found.push((*place, Some(anchor)));
+        }
+        let Some(cluster) = graph.clusters.get_mut(&index) else {
+            continue;
+        };
+        for (place, anchor) in found {
+            match anchor {
+                Some(spot) => {
+                    done.anchored += 1;
+                    cluster.set_anchor(place.0, place.1, spot, block);
+                }
+                None => cluster.remove_anchor(place.0, place.1, block),
+            }
+        }
+    }
+    done
+}
+
+/// The cell `(gx, gy)` as a row and column of the cluster whose first cell is `first`, when
+/// it's in that cluster.
+fn cluster_cell(first: (u32, u32), gx: u32, gy: u32) -> Option<(usize, usize)> {
+    let (row, column) = (
+        gy.checked_sub(first.1)? as usize,
+        gx.checked_sub(first.0)? as usize,
+    );
+    (row < CLUSTER_CELLS as usize && column < CLUSTER_CELLS as usize).then_some((row, column))
+}
+
+/// The surface a portal stands on in its cluster (whose first cell is `first`): its cell, on
+/// the layer at its height.
+fn portal_slot(area: &Area, moves: &Moves, first: (u32, u32), at: NavNode) -> Option<usize> {
+    let (gx, gy) = cell_at(at.x, at.y)?;
+    let (row, column) = cluster_cell(first, gx, gy)?;
+    let layer = (0..area.layers(row, column)).min_by(|a, b| {
+        let height = |layer: usize| {
+            area.cell(row, column, layer)
+                .map_or(f32::INFINITY, |cell| (cell.ground - at.z).abs())
+        };
+        height(*a).total_cmp(&height(*b))
+    })?;
+    Some(moves.of(area, (row, column, layer)))
+}
+
 /// Which floor at or near a place gets its anchor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Floor {
@@ -1847,10 +2108,7 @@ fn floor_in<F: FnMut(TileId) -> Option<TileGrid>>(
         rules: *rules,
     };
     let (gx0, gy0) = (cx * CLUSTER_CELLS, cy * CLUSTER_CELLS);
-    let local = |gx: u32, gy: u32| {
-        let (row, column) = (gy.checked_sub(gy0)? as usize, gx.checked_sub(gx0)? as usize);
-        (row < CLUSTER_CELLS as usize && column < CLUSTER_CELLS as usize).then_some((row, column))
-    };
+    let local = |gx: u32, gy: u32| cluster_cell((gx0, gy0), gx, gy);
     // The floors within reach, before any search: most clusters have none raised.
     let (centre_gx, centre_gy) = crate::grid::cell_at(place.0, place.1)?;
     let reach = (radius / CELL_SIZE).ceil() as i64;
@@ -1894,17 +2152,7 @@ fn floor_in<F: FnMut(TileId) -> Option<TileGrid>>(
         .portals
         .iter()
         .map(|node| {
-            let at = graph.nodes[*node as usize];
-            let (gx, gy) = crate::grid::cell_at(at.x, at.y)?;
-            let (row, column) = local(gx, gy)?;
-            let layer = (0..area.layers(row, column)).min_by(|a, b| {
-                let height = |layer: usize| {
-                    area.cell(row, column, layer)
-                        .map_or(f32::INFINITY, |cell| (cell.ground - at.z).abs())
-                };
-                height(*a).total_cmp(&height(*b))
-            })?;
-            let slot = moves.of(&area, (row, column, layer));
+            let slot = portal_slot(&area, &moves, (gx0, gy0), graph.nodes[*node as usize])?;
             // Costs from the portal (forward) and to it (backward), to every surface.
             Some((moves.search(slot, false).0, moves.search(slot, true).0))
         })
@@ -2132,6 +2380,64 @@ impl Moves {
             }
         }
         (cost, length, parent)
+    }
+
+    /// Which surfaces any of `starts` reaches, or which reach one of them when `backward`.
+    fn reach(&self, starts: &[usize], backward: bool) -> Vec<bool> {
+        let (first, list) = if backward {
+            (&self.in_start, &self.into)
+        } else {
+            (&self.out_start, &self.out)
+        };
+        let mut seen = vec![false; self.count];
+        let mut stack = Vec::new();
+        for start in starts {
+            if !seen[*start] {
+                seen[*start] = true;
+                stack.push(*start);
+            }
+        }
+        while let Some(at) = stack.pop() {
+            for &(next, ..) in &list[first[at] as usize..first[at + 1] as usize] {
+                let next = next as usize;
+                if !seen[next] {
+                    seen[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+        seen
+    }
+
+    /// Whether surface `start` reaches `goal` at a cost of at most `limit`, or `goal` reaches
+    /// `start` when `backward`. Searches only as far as the limit.
+    fn within(&self, start: usize, goal: usize, backward: bool, limit: f32) -> bool {
+        let (first, list) = if backward {
+            (&self.in_start, &self.into)
+        } else {
+            (&self.out_start, &self.out)
+        };
+        let mut cost: HashMap<usize, f32> = HashMap::new();
+        let mut open = BinaryHeap::new();
+        cost.insert(start, 0.0);
+        open.push(Reverse((0u32, start)));
+        while let Some(Reverse((bits, at))) = open.pop() {
+            if at == goal {
+                return true;
+            }
+            let here = f32::from_bits(bits);
+            if cost.get(&at).is_some_and(|known| here > *known) {
+                continue;
+            }
+            for &(next, step, _) in &list[first[at] as usize..first[at + 1] as usize] {
+                let (next, new) = (next as usize, here + step);
+                if new <= limit && cost.get(&next).is_none_or(|known| new < *known) {
+                    cost.insert(next, new);
+                    open.push(Reverse((new.to_bits(), next)));
+                }
+            }
+        }
+        false
     }
 
     /// Which part of the cluster each surface is in: surfaces joined by a move either way.
@@ -2870,6 +3176,117 @@ mod tests {
             super::anchor_floor(&mut grids, &mut graph, &rules, cell(110, 92), 41.0)
                 .ok_or("the ground")?;
         assert!(height.abs() < 0.01, "{height}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_place_in_a_cave_stands_on_the_cave_floor() -> TestResult {
+        // In the north-west cluster, a hill (rows and columns 96..160) whose top is 21 yards
+        // up, with a cave in it (rows and columns 100..140) entered from the west (rows
+        // 118..122), and a ramp up to the top from the east (columns 160..220). The rest of
+        // the hill is rock, with no room under the top. Block (4, 4) is rows and columns
+        // 128..160: its centre is in the rock, so its spot is on the top.
+        let hill =
+            |row: usize, column: usize| (96..160).contains(&row) && (96..160).contains(&column);
+        let cave = |row: usize, column: usize| {
+            ((100..140).contains(&row) && (100..140).contains(&column))
+                || ((118..122).contains(&row) && (96..100).contains(&column))
+        };
+        let mut grids = Grids::new(|id| {
+            (id == TILE).then(|| {
+                TileGrid::from_fn(id, |row, column| {
+                    if cave(row, column) {
+                        Cell {
+                            ceiling: 20.0,
+                            ..Cell::ground(0.0)
+                        }
+                    } else if hill(row, column) {
+                        Cell {
+                            ceiling: 20.0,
+                            ..Cell::ground(19.5)
+                        }
+                    } else if (96..160).contains(&row) && (160..220).contains(&column) {
+                        Cell {
+                            ceiling: (220 - column) as f32 / 3.0,
+                            ..Cell::ground(0.0)
+                        }
+                    } else {
+                        Cell::ground(0.0)
+                    }
+                })
+            })
+        });
+        let rules = WalkRules::default();
+        let mut graph = build(
+            &mut grids,
+            model::MapId(1),
+            &[TILE],
+            &rules,
+            super::MAX_OPENING,
+            super::MIN_PART,
+            |_, _| {},
+        );
+        let cell = |row: u32, column: u32| {
+            crate::grid::cell_centre(
+                u32::from(TILE.x) * CELLS_PER_TILE as u32 + column,
+                u32::from(TILE.y) * CELLS_PER_TILE as u32 + row,
+            )
+        };
+        let (in_cave, on_top, outside) = (cell(134, 134), cell(150, 150), cell(30, 30));
+        let (index, sample) = graph.locate(in_cave.0, in_cave.1).ok_or("on the graph")?;
+        assert_eq!(graph.locate(on_top.0, on_top.1), Some((index, sample)));
+        // An anchor on the top from before, which the place on the top no longer needs.
+        super::anchor_floor(&mut grids, &mut graph, &rules, on_top, 21.0).ok_or("the top")?;
+        let places = [in_cave, on_top, outside];
+        let done = super::anchor_places(&mut grids, &mut graph, &rules, &places, None);
+        assert_eq!(
+            done,
+            super::PlacesAnchored {
+                checked: 3,
+                anchored: 1,
+                no_floor: 0
+            }
+        );
+        // The place in the cave stands on the cave's floor, its own spot joined both ways; the
+        // block's spot, on the top, is reached by the ramp.
+        let cluster = &graph.clusters[&index];
+        assert_eq!(cluster.anchors, vec![[in_cave.0, in_cave.1]]);
+        let anchor = &cluster.samples[cluster
+            .anchor_at(in_cave.0, in_cave.1, 64)
+            .ok_or("anchor")?];
+        assert!(
+            (anchor.x - in_cave.0).abs() < 0.01 && (anchor.y - in_cave.1).abs() < 0.01,
+            "{}, {}",
+            anchor.x,
+            anchor.y
+        );
+        let spot = &cluster.samples[sample];
+        let portals = 0..cluster.portals.len();
+        assert!(
+            portals
+                .clone()
+                .all(|portal| anchor.to_portal(portal).is_some())
+        );
+        assert!(
+            portals
+                .clone()
+                .all(|portal| anchor.from_portal(portal).is_some())
+        );
+        assert!(
+            portals.clone().any(|portal| {
+                let (Some(cave), Some(top)) =
+                    (anchor.from_portal(portal), spot.from_portal(portal))
+                else {
+                    return false;
+                };
+                (cave - top).abs() > 20.0
+            }),
+            "the same costs as the top's"
+        );
+        // Looked at again, the same.
+        let again = super::anchor_places(&mut grids, &mut graph, &rules, &places, None);
+        assert_eq!(again, done);
+        assert_eq!(graph.clusters[&index].anchors, vec![[in_cave.0, in_cave.1]]);
         Ok(())
     }
 

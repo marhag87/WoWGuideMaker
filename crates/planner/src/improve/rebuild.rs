@@ -596,6 +596,11 @@ impl Search<'_, '_> {
                 Step::Accept(other) => data.quest(*other).is_none_or(|other| {
                     (0..members).all(|member| level(member) >= other.min_level)
                 }),
+                // A group quest, only with everyone at its level.
+                Step::Complete(other) if group::group_quest(self.simulator, *other) => {
+                    let need = group::elite_level(self.simulator, self.options, *other);
+                    (0..members).all(|member| level(member) >= need)
+                }
                 Step::Complete(other) => self.worked_at.get(other).is_none_or(|&worked| {
                     let need = self
                         .simulator
@@ -709,6 +714,11 @@ impl Search<'_, '_> {
                             && gap <= accept_by
                             && levels_at(gap).into_iter().min().unwrap_or(1) >= quest.min_level
                             && (state_index >= index || room(state_index, index))
+                    }
+                    // A group quest, only with everyone at its level.
+                    Step::Complete(_) if group::group_quest(self.simulator, id) => {
+                        levels_at(gap).into_iter().min().unwrap_or(1)
+                            >= group::elite_level(self.simulator, self.options, id)
                     }
                     Step::Complete(_) => {
                         let level = levels_at(gap).into_iter().max().unwrap_or(1);

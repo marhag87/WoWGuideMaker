@@ -78,7 +78,7 @@ pub struct Transport {
     pub loading_screen: bool,
 }
 
-fn is_false(value: &bool) -> bool {
+pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
 

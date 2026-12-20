@@ -377,6 +377,43 @@ play.
        (`navgraph::anchor_floor`, joined both ways to a main part of the graph); a rebuilt
        area's anchors in the file are put back on theirs. From Muln Earthfury the way to her
        is now 673 yards east along the brood's level, not 860 round to the cave below.
+     - **Every spawn on its own floor** (2026-12-20): a place takes its block's spot, the floor
+       nearest the block's centre, and that one floor stands for the whole block, 33 yards a
+       side. In the Burning Blade Coven (Durotar's Valley of Trials) the centre of Yarrog
+       Baneshadow's block is in the hill's rock, so its spot was on the hill at 121 yards, 60
+       over his floor at 62. Ways to him went round the hill to its north side and over the
+       top: 1,706 yards from Thazz'ril's Pick, 62 yards away in the same cave. RestedXP's
+       guide, timed by `wgm rxp`, took 4:04 for that step. Now `terrain docks` puts every
+       NPC's and object's spawn on its own floor (`navgraph::anchor_places`): the lowest of
+       its cell's that can be stood on and is joined both ways to the continent's network
+       (`NavGraph::largest_reach`), else the lowest of the nearest cell's within two; where
+       none is, the same joined to an island's own network (`NavGraph::network_reach`, each
+       piece's largest part: Teldrassil's). That is the walk grid's rule for a point without a
+       height, with "joined" added. Not to any main part (`main_reach`, every part of 64 nodes
+       or more): under Stormwind's streets is a space of its own, big enough to count, that
+       the city drops into and no way leads out of. The first build put the city's people
+       there, and the reach test found 73 of its quest givers reached with no way back. The pick's own cell is the rock: a steep
+       face, a hollow over the cave's roof that nothing reaches, and the hill. So the pick
+       stands on the cave floor a yard east. The place gets an anchor there when its block's
+       spot is on other ground (another part of the cluster), or a walk either way within the
+       cluster more than 15 yards (`SPOT_SLACK`) past half again the straight way. Yarrog's
+       way from the pick is now 218 yards; the walk grid's is 179. Spawns over Orgrimmar's
+       void stay on the streets: the void is only dropped into, not joined both ways. The
+       floors file still decides where the lowest floor is the wrong one (Valraxx's), and
+       docks' and teleports' anchors win over a spawn's. A partial rebuild (`terrain graph
+       --into`) anchors the spawns in its clusters again, so it now needs `--dataset`. In the
+       coven's 20 clusters 70 of 945 spawns got an anchor. On the continents: Kalimdor 3,702
+       of 40,434 spawns (1,890 with no floor near joined to the graph keep their block's
+       spot), the Eastern Kingdoms 4,618 of 44,003 (2,030), Zephras Isle 206 of 4,430 (185);
+       each graph about 1% bigger (Kalimdor 40.3 to 40.6 MB), `terrain docks` 12 and 10
+       minutes with the walk grids built anew (10 and 9 read back from the cache). The graph format is unchanged: they are anchors
+       like the docks'.
+       - Orc Rogue 1-12, planned over the graphs: level 6 at 49:29 (1:04:05 before), the
+         medallion and the pick now fetched in one visit; level 12 at 3:44:40 (3:45:38).
+         Tauren Hunter 1-12: 3:36:29 (3:49:47). RestedXP's Orc guide in `wgm rxp`: the
+         medallion's step 2:49 (5:47), but the way out to Razor Hill is now the cave's,
+         1,448 yards with 12 fights where the passage leaves no way round the Burning Blade
+         (600 over the hill before), so its level 6 comes at 58:04 (56:20).
    - **In the dataset:** `Dataset::navigation`, one graph per map behind an `Rc` (the
      networks share it and its cache), serialized as one binary block (base64 in RON).
      `wgm terrain attach --dataset ... --navigation out/kalimdor.nav` adds it.

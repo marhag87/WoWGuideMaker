@@ -188,11 +188,38 @@ It runs the same rounds, with five changes:
   finishing a zone and choosing the next one don't hold it to the threshold. Only its own work
   is judged (`sweep_takes`): its XP per second from taking it to handing it in, the trip to
   the giver left out, has to be at least `sweep.least` (a quarter) of grinding's.
+  A quest short of that alone is judged with the follow-ups it opens (`sweep_trial`,
+  `chain`): from the state its hand-in leaves, each follow-up offered there (`offers`, up to
+  `sweep.above` above the window) is simulated whole, then what it opens in turn
+  (`opened`), lowest quest first and `CHAIN_QUESTS` (10) at most; a branch is kept when it
+  gives `sweep.least` of grinding for its time, the trips between counted, and the quest is
+  taken when it and its branches do. A trip for a quest in the log under the threshold counts
+  the follow-ups its hand-in opens the same way (`with_chain`), so the route goes back for a
+  chain's delivery. Aid from Moonglade (620 XP), a flight from Mount Hyjal to Moonglade,
+  opens the summit's quests (over 40,000 XP; RestedXP's guide does them): the sweep took none
+  before 2026-12-20. A follow-up already on offer where the route stands (its prerequisites
+  any of several, one done) isn't the quest's to count. What the follow-ups give is kept for
+  the planning run by quest, window and the group's level (`follow_ups_after`): they begin
+  where the quest ends, wherever the route stands; worked out after every step, the six
+  1-60s planned a third slower. Over the six (2026-12-20): 616 h 13 min to 605 h 39 min
+  (-1.7%), five quicker, the Orc Rogue 10 minutes slower; the Night Elf Hunter -4.2%. One
+  zone choice it changes for the worse: a Tauren Hunter at 11 goes to Zephras Isle, where a
+  220 XP talk quest (Unnerving Silence) opens the island's hub, and reaches 20 half an hour
+  later than through the Barrens (its whole route is still an hour and a half quicker).
 - **One zone at a time.** The rounds keep to the working zone (`keeps_to_zone`): work nearby,
   hand-ins nearby and pickups a short walk away count only when they end in it. Quests right
   here (`here_seconds`) are taken wherever the route stands. Work or a hand-in over the border
   waits for a stay there. Before leaving, the zone is finished as with `finish_zone`, every
-  quest up to `sweep.above` (2) levels above the window.
+  quest up to `sweep.above` (2) levels above the window. A [dungeon block](#the-dungeon-block)
+  isn't held to the zone: it takes its nearest step wherever it is. Held to it, the hand-ins
+  after Ruins of Lordaeron, whose door is on Undercity's map, went down into Undercity first,
+  back up to The Wrath of Rath'mael's ender at the door (in Tirisfal Glades) and down again
+  for the bat to the Sepulcher (2026-12-20). Over eight Dungeons guides (one dungeon each,
+  from the race's start, all flight points known): Ruins of Lordaeron 3:52 quicker with the
+  kept-route fix below, Wailing Caverns 2:14, Blackfathom Deeps 3 s, three the same;
+  Shadowfang Keep 2:57 longer for Arugal Must Die (3,300 XP), which the guide had left out,
+  and Scarlet Monastery's four wings 58 s longer, with Test of Lore's last hand-ins after the
+  runs.
 - **The next zone** (`next_zone`, `choose_zone`): every quest on offer up to the same level
   and every trip for a quest in the log, by the zone each begins in. The zone with the most XP
   per second over all of it wins, one trip in counted, from the nearest. A zone the route has
@@ -212,7 +239,9 @@ It runs the same rounds, with five changes:
   is cut, unless its follow-ups on the route bring its chain above it. The bars are tried in
   turn (`sweep.cut_bars`: 0.5, 0.75), each cutting from the route kept; a round is kept
   when it reaches the target sooner (`sooner`), each return to a zone (a stay past the zone's
-  first) counted `sweep.polish_seconds` more. Quests in the log at the start, class quests and
+  first) counted `sweep.polish_seconds` more. For the Dungeons goal, which has no target
+  level, the dungeons done is the target: till 2026-12-20 neither route reached level 60, so
+  the polished one was never kept, however much quicker. Quests in the log at the start, class quests and
   dungeon quests (and with dungeons planned, their chains) are never cut. A third bar, 0.9,
   was dropped on 2026-12-16: on the six 1-60s no round of it was kept, and it took about a
   fifth of the planning time.
@@ -331,7 +360,15 @@ Hunter 105:18 and the Human Warrior 119:04), so the six are judged together.
   never.
 - Group quests (elite ones) are planned for groups of 2 or more; `group_quests` turns them
   on alone too (`Some(true)`) or off for a group (`Some(false)`). The web page's "Group
-  quests" box follows the group's size until it's clicked.
+  quests" box follows the group's size until it's clicked. A group quest is only for a group
+  whose lowest character is at its level (`group::elite_above`: its difficulty, less
+  `max_levels_above`): never through the window's stretch or finishing a zone, and one in the
+  log, from an older guide, waits there until then (`Planner::workable`), as moves and
+  rebuilt visits do too. A dungeon's elite quests, for a ticked dungeon, aren't held. The model
+  can't see danger: a tester's pair at 43 were sent to Gorlash, a level 47 elite giant, for The
+  Captain's Chest, taken at 43 through the stretched window (2026-12-20). Re-planned from their
+  snapshots to 50, the guide works five group quests 1 to 4 levels above without the rule, none
+  with it, and the model has it 25 minutes quicker (18:59:06 against 19:23:45).
 - `skip` lists quests never to plan, for re-planning adjustments.
 
 ### Travel costs
@@ -651,6 +688,16 @@ move" operator from the design below):
   Druid 1-6 no longer takes Attack on Camp Narache (46:11, not 46:48), and the Druid/Rogue
   6-12, starting from that 1-6 without it in the log, plans another way from its first
   steps: 4:24:24, not 5:05:27, with 148 mobs fought on the way instead of 263.
+- **Work done by an earlier step comes right after it**, last of all (`move_done_work`): a
+  quest's work step with nothing left to do (no time, camp or kills on the way: earlier
+  steps' kills and loot did it all, `MemberReport::finished`) moves to right after the step
+  that finished the last of its objectives. Costing nothing anywhere, the improvement pass
+  can leave it anywhere before its hand-in. Kept when the route replays, ends no later and
+  reaches no lower a level. The player, of Unfriendly Competition's Eastsea pirates, all
+  killed while looting Smuggler's Paradise's goods from them, its step after the hand-ins:
+  "it's super strange to do one quest in a camp, go hand something in, then go back to the
+  same camp even though you had the other quest in the log already". The RestedXP guide
+  lists such objectives in the step that finishes them (see [Output](#output)).
 
 It fixes things like walking to the next village and back for turn-ins that could have been
 done before leaving. It saves about 8 to 14 minutes on the 1–10 routes (the baseline's
@@ -913,6 +960,79 @@ On 2026-12-11, with QuestieDB 1.1.12 and the mobs fought on the way counted
 speedrun (125:45 the same day without the fights): 1.5 to 1.7 times through the 10s and 20s,
 1.45 at 40, 1.34 at 50. Level 4 comes at 21 minutes. It plans in under 4 minutes, with 2,166
 steps and 782 quests.
+
+### RestedXP's guides timed
+
+`wgm rxp` (`crates/cli/src/rxp.rs` reads the guides, `rxp_run.rs` follows them) plays
+RestedXP's own Forever guides through the simulator for a plan file's character, and prints
+how long they take by our model: when each level comes, where the XP came from, the slowest
+quests, and what it couldn't follow. `--route` replays our route for the same plan beside it.
+`--reports` writes every step's report (time, travel, where it ended, the way run), as `wgm
+simulate --reports` does for our route, to set the two side by side step by step or draw them
+on a map. Local only: the guides are RestedXP's (the RXPGuides addon's `Guides/forever` for 1-22,
+RestedXP's Forever guides for 22-60), read where they are and never committed.
+
+It follows them as the addon does for a fresh character playing alone on Forever:
+
+- **Which guides:** the one the addon picks for the character (`#defaultfor`), then `#next`,
+  the first choice that's for the character. `#include` follows the guide, or the part between
+  two labels, it names (the Hyjal guide, Riverglades).
+- **Which steps:** those whose gates hold (`<< Orc Rogue`), whose tags fit Forever (`#phase`
+  up to 5, `#season 0`; not `#som` or `#hardcore`; XP rate 1), and whose conditions hold right
+  then (`.xp <N` and `>N`, `.maxlevel`, `.isOnQuest`, `.isQuestTurnedIn`, `.isQuestComplete`,
+  `.itemcount`, counting what a quest in the log has collected). `.group` and dungeon steps are
+  left out, as the addon leaves them out unless asked.
+- **What a step does:** `.accept`, `.turnin`, `.complete` and `.collect` (only the objectives
+  named: `Simulator::complete_objectives`, as a step may do one objective and a later step the
+  rest), `.home`, `.hs`, `.fp`, `.train`, and `.xp N` (grinding to it). A `#completewith`
+  step's work is done along the way: by the time the step it names comes up, or before
+  grinding.
+- **Where the guide leaves it to the player:** a quest handed in or worked with no accept line
+  (an item started it) is accepted first; a hand-in whose work isn't done by our model gets it
+  done first ("objectives a hand-in still lacked"); a quest above the character's level is
+  ground up to; a timed quest that runs out is dropped, and so is the quest held longest when
+  the log is full (the guides leave a few behind). Grinding is the planner's: a level at a
+  time, the quickest of the simulator's three best camps and the three nearest the guide's
+  waypoint.
+
+Measured 2026-12-20 (QuestieDB 1.1.15) against our six 1-60s, in 1-2 seconds each, with
+neutral beasts ground and every camp weighed (see [grinding](#grinding-as-the-fallback)):
+
+| Character | RestedXP | Ours | | Quests | Grinding |
+|---|---|---|---|---|---|
+| Orc Rogue | 113:46 | 101:16 | +12.3% | 910 / 839 | 4:38 / 0 |
+| Human Warrior | 105:59 | 103:14 | +2.7% | 1006 / 907 | 6:46 / 0 |
+| Dwarf Paladin | 105:54 | 102:52 | +2.9% | 996 / 915 | 6:56 / 0 |
+| Night Elf Hunter | 108:03 | 103:47 | +4.1% | 955 / 968 | 10:47 / 0 |
+| Tauren Hunter | 109:05 | 98:22 | +10.9% | 880 / 817 | 5:26 / 0 |
+| Undead Mage | 107:37 | 96:48 | +11.2% | 904 / 779 | 4:33 / 8:40 |
+| All six | 650:23 | 606:21 | +7.3% | | |
+
+Before that the same day RestedXP's took 654:36 (+8.1%): grinding left neutral beasts out (a
+Night Elf grinding to 3 in Shadowglen went to the Back-alley Muggers in Orgrimmar for 42
+minutes; it now grinds Grell there for 6), and weighed only the 12 nearest camps. Ours didn't
+grind in five of the six and stayed the same; the Undead Mage, at 33, found a quicker camp
+than before further off (Slitherblade Tide Priestesses in Desolace), and the route that
+followed ran dry more often: 96:07 before.
+
+By our model RestedXP's route is 3 to 4% slower for the Alliance and 11 to 12% for the Horde,
+whose gap opens from 30 to 50 (the Orc Rogue reaches 40 at 55:08, ours at 48:50). It turns in
+more quests, but its quests' kills give less XP (1.23 to 1.47 million against our 1.50 to
+1.64), its character falls about two levels behind what the guides' names say from the mid-40s
+on, and it grinds 160,000 to 450,000 XP. Part of that is our model, not the guides:
+
+- **Fights on the way** give little XP in our model: mobs are fought only where there's no way
+  round ([simulation.md](simulation.md#fights-on-the-way)). RestedXP counts on the kills a
+  player makes getting about.
+- **Diluted drop rates.** Wowhead's rate is drops over all kills
+  ([data-sources.md](data-sources.md)), so an item only those on the quest loot looks rare:
+  Aged Gorilla Sinew at 1.6% makes Mok'thardin's Enchantment take 2:57, Jadefire Felbind at
+  0.4 to 5.5% Flute of Xavaric 1:20. Our planner leaves such quests out; RestedXP's guides do
+  them. The summary's slowest quests are the drop rates to check.
+- **Not followed:** trainers other than the class's (`.trainer` at weapon trainers and the
+  like), 22 to 25 quests whose work the data doesn't list (`UnknownWork`), a few not in the
+  dataset or out of reach on our graphs, vendors and items used (`.vendor`, `.use`), and
+  RestedXP's own ways between steps: our travel picks its own.
 
 ### The hearthstone
 
@@ -1217,12 +1337,19 @@ never run dry don't change. Grinding doesn't compete with the new-area move: tha
 one quest with the whole trip charged to it, so the first trip into a new zone would always
 lose to grinding, though it opens a dozen quests nearby.
 
-**Where** (`Simulator::grind_candidates`, then `Planner::grind`). Hostile normal (not elite)
-mobs, friendly to no faction and offering no services, from one level above gray to one above
-the group's lowest character, with a camp of 3 or more spawns on this map. The mobs with the
-12 nearest camps are estimated (`kill_estimate`, the trip there counted); the 3 quickest are
-simulated, and the one with the most XP per second (the travel cost counted, as for quests)
-is chosen. Ties go to the lowest NPC id.
+**Where** (`Simulator::grind_candidates`, then `Planner::grind`). Normal (not elite) mobs
+offering no services, hostile to both factions or neutral beasts quests fight (`Npc::neutral`:
+boars, plainstriders, kodos; see [data-sources.md](data-sources.md)), from one level above
+gray to one above the group's lowest character, with a camp of 3 or more spawns on this map.
+Neutral beasts were left out until 2026-12-20. Every such mob is first weighed as the crow
+flies (`crow_estimate`: the same camps, respawns and fights as `kill_estimate`, every trip a
+straight line), and the 12 quickest are estimated over the travel network (`kill_estimate`,
+the trip there counted); the 3 quickest of those are simulated, and the one with the most XP
+per second (the travel cost counted, as for quests) is chosen. Ties go to the lowest NPC id.
+Until 2026-12-20 the mobs with the 12 nearest camps were estimated, and a better camp a little
+further off was missed: a Human Warrior at 59 by Blackrock Mountain lost Plio, 2,400 yards
+away and about 4 hours to 60, once a neutral beast's camp came nearer, and ground the
+Blackrock Soldiers for 6:15.
 
 **How long.** Until the lowest character reaches the next level, then the planner looks again:
 each level opens quests (min levels, the window).
@@ -1247,10 +1374,11 @@ The improvement pass may move it; grinds that moves leave with nothing to do are
 **Flagged.** `wgm plan` and `replan` warn with the level ("warning: no quests left at 31"):
 it usually means quests are missing from the data.
 
-**Result.** The Orc Rogue 1-60 now reaches 60 in 116:16 (nav dataset, zone cost +2 minutes).
-It grinds once, at 31: Torn Fin Muckdwellers in Hillsbrad Foothills to 32, about 10 minutes.
-That level is the case to look into for missing quests. The other plans don't run dry and
-don't change.
+**Result** (when built, 2026-12-03). The Orc Rogue 1-60 then reached 60 in 116:16 (nav
+dataset, zone cost +2 minutes). It ground once, at 31: Torn Fin Muckdwellers in Hillsbrad
+Foothills to 32, about 10 minutes. That level was the case to look into for missing quests.
+The other plans didn't run dry and didn't change. On 2026-12-20 only the Undead Mage of the
+six 1-60s grinds, 8:40 in all.
 
 ## Timbermaw Hold's standing
 
@@ -1431,6 +1559,22 @@ guide without the game.
   app's list too, a row each), and the simulator times them one after the other, so the
   walking they share counts twice (there, the satchels' 2½ minutes come after the farmhands,
   not while killing them);
+- a step's work that finishes objectives of the character's other quests too lists them
+  (`Guide::finished_too`, from `MemberReport::finished`): their `.complete` lines and the
+  mobs it killed for them, after its own. A later step for such a quest, with every
+  objective listed so and nothing left to do (no camp, spot, ride or kills on the way), is
+  left out (`Guide::done_before`); one with work left stays, and lists them all. Not the
+  objectives kills on the way finished: those have a reminder or a step on the walk, and a
+  later step with nothing left doesn't count as coming back for them (`nothing_left`), so
+  they get the step on the walk and that later step is left out too (Unchecked Expansion's
+  8 Eastsea Raiders and 8 Bombardiers, killed on the way to A Blast Ye Scurvy Dogs!'s
+  powder kegs, had a reminder there and then a step of their own that did nothing). The
+  player, of Smuggler's Paradise's 8 Smuggled Goods and Unfriendly Competition's 10 Eastsea
+  Buccaneers and 10 Musketeers, the goods dropping from the pirates (two characters looting
+  8 each at 25% kill 64), the kills a step of their own five steps on, after the hand-ins:
+  "Why isn't Smuggled Goods and Eastsea kills on the same step? Didn't we already fix
+  this?" (that fix joins only steps that both work, on the same ground). The route keeps
+  both steps, as above;
 - a point is given as RestedXP's own Forever guides give one: the zone's map number and the
   continent, then world coordinates, y before x (`.goto 1439/1,533.43,6399.55` is Laird in
   Auberdine), and `.zone` takes the map number. Not the zone's name: RestedXP looks names up in

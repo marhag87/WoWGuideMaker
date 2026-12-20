@@ -78,12 +78,12 @@ const EXPLORE_RADIUS: f32 = 20.0;
 const ESCORT_WORDS: [&str; 7] = [
     "escort", "protect", "defend", "escape", "safety", "safely", "rescue",
 ];
-/// Drop chance assumed when Questie lists a drop without a rate. Not for an item that starts a
-/// quest and drops from one named mob alone: such a starter (Tideress's Befouled Water Globe,
-/// Owatanka's Tailspike) is made to drop every time, so it is taken as sure. Guessed at 25%,
-/// the planner expected four kills with respawns between, and left such quests out (the
-/// player: "There is a named mob you usually kill while doing that. Why isn't that in the
-/// plan?").
+/// Drop chance assumed when Questie lists a drop without a rate. Not for an item a quest starts
+/// with or collects that drops from one named mob alone: such an item (Tideress's Befouled
+/// Water Globe, Owatanka's Tailspike, Ghostmaw's Fang) is made to drop every time, so it is
+/// taken as sure. Guessed at 25%, the planner expected four kills with respawns between, and
+/// left such quests out (the player: "There is a named mob you usually kill while doing that.
+/// Why isn't that in the plan?"), or sent the player for four Ghostmaws.
 const GUESSED_DROP_CHANCE: f32 = 0.25;
 
 /// The rarest drop that counts as a way to get an item a quest needs first
@@ -96,6 +96,11 @@ const FOREVER_QUEST_IDS: u32 = 90_000;
 const FLIGHT_MASTER_RANGE: f32 = 60.0;
 /// Cell size for zone hints, in yards.
 const ZONE_HINT_CELL: f32 = 50.0;
+/// The client's FactionTemplates of critters, by QuestieDB's `factionID`: 31 the Rabbit's, the
+/// Deer's and the Sheep's, 188 the Toad's and the Gazelle's, 190 the Cow's and the Ram's.
+/// Quests send players to kill a few of them, but a critter gives no experience: never
+/// [`model::Npc::neutral`].
+const CRITTER_FACTIONS: [u16; 3] = [31, 188, 190];
 
 /// Zones with spawns on a continent whose terrain was read that no chunk of it is: under
 /// ground or indoors ([`ZoneHints::indoors`]), sorted.
@@ -144,6 +149,12 @@ pub struct Inputs<'a> {
     /// The client's terrain, by continent; empty unless imported with `--client`.
     pub terrain: &'a [TerrainAreas],
     pub dungeons: &'a BTreeMap<u16, Dungeon>,
+    /// Areas named like a dungeon that aren't its own, each with that dungeon's area
+    /// ([`crate::questie::area_names::named_like_dungeons`]): quests filed under one are the
+    /// dungeon's where some of them are done inside it (Ruins of Lordaeron's, under Tirisfal
+    /// Glades' area 153), not where none are (Timbermaw's, under area 1216, which Forever
+    /// names Blackmaw Hold). Spawns there stay outside.
+    pub named_like_dungeons: &'a BTreeMap<u16, u16>,
     /// Instance map id → AreaTable id (`Zones/instanceIdToAreaId.lua`), to match OpenMap's
     /// entrances to the dungeons.
     pub instance_areas: &'a BTreeMap<u16, u16>,
@@ -223,6 +234,10 @@ pub struct ImportReport {
     pub counts_from_name: usize,
     pub counts_from_single_number: usize,
     pub counts_defaulted: usize,
+    /// NPCs friendly to both factions that quests send players to fight: neutral beasts
+    /// ([`model::Npc::neutral`]), and critters left out of them.
+    pub neutral_mobs: usize,
+    pub neutral_critters: usize,
     pub dangling_references_removed: usize,
     pub spawns_placed: usize,
     /// Spawns listed twice at exactly the same spot, kept once.
@@ -247,6 +262,13 @@ pub struct ImportReport {
     /// instances whose area wasn't found.
     pub dungeons_added: Vec<String>,
     pub instances_unmatched: Vec<String>,
+    /// Questie's area names were read; and the dungeons' quests filed under an area only named
+    /// like the dungeon, by dungeon and area (Ruins of Lordaeron's 13, under area 153).
+    pub area_names_read: bool,
+    pub dungeon_quests_named_like: BTreeMap<String, usize>,
+    /// Areas named like a dungeon whose quests are all done outside it, left out, with how
+    /// many quests are filed there (Blackmaw Hold's area 1216, Timbermaw's).
+    pub named_like_worked_outside: BTreeMap<String, usize>,
     /// Observed objective counts (`data/forever/objective_counts.ron`) applied.
     pub observed_counts_applied: usize,
     /// Observed counts that matched no objective that has a count: stale entries.
@@ -273,8 +295,9 @@ pub struct ImportReport {
     pub guessed_drop_rates_from_other_npcs: usize,
     /// Droppers without a rate for items with no known rates at all.
     pub guessed_drop_rates_default: usize,
-    /// Quest-starting items one named mob alone drops, with no known rate: taken as sure.
-    pub guessed_sure_quest_starters: usize,
+    /// Items a quest starts with or collects that one named mob alone drops, with no known
+    /// rate: taken as sure.
+    pub guessed_sure_named_drops: usize,
     /// Drop sources naming NPCs or objects QuestieDB doesn't have.
     pub unknown_drop_sources_skipped: usize,
     pub vendor_sources: usize,
@@ -435,6 +458,11 @@ impl fmt::Display for ImportReport {
         )?;
         writeln!(
             f,
+            "neutral mobs (friendly to both, fought for quests): {} ({} critters left out)",
+            self.neutral_mobs, self.neutral_critters
+        )?;
+        writeln!(
+            f,
             "spawns: {} placed ({} duplicates dropped), {} placed at dungeon entrances, {} unplaced",
             self.spawns_placed,
             self.spawns_duplicate,
@@ -475,6 +503,32 @@ impl fmt::Display for ImportReport {
                 self.instances_unmatched.join(", ")
             }
         )?;
+        writeln!(
+            f,
+            "dungeon quests filed under another area of the dungeon's name: {}",
+            if !self.area_names_read {
+                "Questie's area names not read".to_owned()
+            } else if self.dungeon_quests_named_like.is_empty() {
+                "none".to_owned()
+            } else {
+                self.dungeon_quests_named_like
+                    .iter()
+                    .map(|(dungeon, quests)| format!("{dungeon} {quests}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        )?;
+        if !self.named_like_worked_outside.is_empty() {
+            writeln!(
+                f,
+                "  left out, their quests all done outside the dungeon: {}",
+                self.named_like_worked_outside
+                    .iter()
+                    .map(|(area, quests)| format!("{area} {quests}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )?;
+        }
         writeln!(
             f,
             "observed objective counts: {} applied, {} unused{}",
@@ -652,12 +706,12 @@ impl fmt::Display for ImportReport {
         writeln!(
             f,
             "item sources: {} vendors; guessed drop rates: {} from the item's other droppers, {} \
-             quest starters one named mob drops taken as sure, {} defaulted to \
+             quest items one named mob drops taken as sure, {} defaulted to \
              {GUESSED_DROP_CHANCE}; {} \
              drops from unknown NPCs or objects skipped",
             self.vendor_sources,
             self.guessed_drop_rates_from_other_npcs,
-            self.guessed_sure_quest_starters,
+            self.guessed_sure_named_drops,
             self.guessed_drop_rates_default,
             self.unknown_drop_sources_skipped
         )?;
@@ -726,13 +780,16 @@ struct Converter<'a> {
     inside_npcs: BTreeMap<u16, BTreeSet<u32>>,
     inside_objects: BTreeMap<u16, BTreeSet<u32>>,
     dungeon_quests: BTreeMap<u16, BTreeSet<u32>>,
+    /// Areas only named like a dungeon whose quests are its ([`Inputs::named_like_dungeons`]).
+    named_like: BTreeMap<u16, &'a Dungeon>,
     /// Each placed spawn with the zone map QuestieDB says it is in, to check `zone_at`.
     zone_samples: Vec<(UiMapId, Position)>,
     /// The quests each breadcrumb leads to, from both sides of QuestieDB's breadcrumb fields:
     /// the breadcrumb's `breadcrumbForQuestId` and the target's `breadcrumbs`.
     breadcrumb_targets: BTreeMap<u32, BTreeSet<u32>>,
-    /// Items that start a quest: by QuestieDB's quests (`startedBy`) or items (`startQuest`).
-    quest_starters: BTreeSet<u32>,
+    /// Items a quest starts with (QuestieDB's quests' `startedBy`, items' `startQuest`) or
+    /// collects, with the names of those quests.
+    quest_items: BTreeMap<u32, BTreeSet<&'a str>>,
     report: ImportReport,
 }
 
@@ -746,15 +803,26 @@ impl<'a> Converter<'a> {
             }
         }
         let mut breadcrumb_targets: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        let mut quest_starters: BTreeSet<u32> = inputs
-            .questie
-            .items
-            .values()
-            .filter(|item| item.start_quest.is_some())
-            .map(|item| item.id)
-            .collect();
+        let mut quest_items: BTreeMap<u32, BTreeSet<&str>> = BTreeMap::new();
+        for item in inputs.questie.items.values() {
+            if let Some(quest) = item
+                .start_quest
+                .and_then(|id| inputs.questie.quests.get(&id))
+            {
+                quest_items
+                    .entry(item.id)
+                    .or_default()
+                    .insert(quest.name.as_str());
+            }
+        }
         for quest in inputs.questie.quests.values() {
-            quest_starters.extend(quest.started_by.items.iter().copied());
+            let wanted = quest.objectives.items.iter().map(|target| target.id);
+            for item in quest.started_by.items.iter().copied().chain(wanted) {
+                quest_items
+                    .entry(item)
+                    .or_default()
+                    .insert(quest.name.as_str());
+            }
             if let Some(target) = quest.breadcrumb_for {
                 breadcrumb_targets
                     .entry(quest.id)
@@ -768,6 +836,31 @@ impl<'a> Converter<'a> {
                     .insert(quest.id);
             }
         }
+        // An area only named like a dungeon is it where quests filed under it are done inside:
+        // Ruins of Lordaeron's (153), not Timbermaw's area that Forever names Blackmaw Hold
+        // (1216), where Deadwood of the North and Winterfall Activity are filed.
+        let mut named_like = BTreeMap::new();
+        let mut named_like_worked_outside = BTreeMap::new();
+        for (&area, dungeon) in inputs.named_like_dungeons {
+            let Some(dungeon) = inputs.dungeons.get(dungeon) else {
+                continue;
+            };
+            let filed: Vec<&QuestieQuest> = inputs
+                .questie
+                .quests
+                .values()
+                .filter(|quest| quest.zone_or_sort == i32::from(area))
+                .collect();
+            if filed
+                .iter()
+                .any(|quest| worked_inside(inputs.questie, quest, dungeon))
+            {
+                named_like.insert(area, dungeon);
+            } else if !filed.is_empty() {
+                named_like_worked_outside
+                    .insert(format!("{} (area {area})", dungeon.name), filed.len());
+            }
+        }
         Self {
             inputs,
             dungeon_areas,
@@ -775,10 +868,14 @@ impl<'a> Converter<'a> {
             inside_npcs: BTreeMap::new(),
             inside_objects: BTreeMap::new(),
             dungeon_quests: BTreeMap::new(),
+            named_like,
             zone_samples: Vec::new(),
             breadcrumb_targets,
-            quest_starters,
-            report: ImportReport::default(),
+            quest_items,
+            report: ImportReport {
+                named_like_worked_outside,
+                ..ImportReport::default()
+            },
         }
     }
 
@@ -918,9 +1015,10 @@ impl<'a> Converter<'a> {
             self.report.needs_without_source += before - quest.needs.len();
             self.report.needs_kept += quest.needs.len();
         }
+        let fought = fought(&dataset);
         for npc in questie.npcs.values() {
             if npc_ids.contains(&npc.id) || is_service_npc(npc) {
-                let converted = self.npc(npc);
+                let converted = self.npc(npc, &fought);
                 dataset.npcs.insert(converted.id, converted);
             }
         }
@@ -1491,10 +1589,23 @@ impl<'a> Converter<'a> {
         if elite {
             tags.push(QuestTag::Elite);
         }
-        if let Some(dungeon) = u16::try_from(quest.zone_or_sort)
-            .ok()
-            .and_then(|area| self.dungeon_areas.get(&area))
-        {
+        // Filed under the dungeon, or under an area only named like it: since QuestieDB 1.1.15,
+        // Ruins of Lordaeron's quests are under Tirisfal Glades' Ruins of Lordaeron (153), the
+        // ruins above Undercity, not under the dungeon (16611). The player: "Why are there no
+        // quests for this dungeon anymore?"
+        let filed_under = u16::try_from(quest.zone_or_sort).ok();
+        let own = filed_under.and_then(|area| self.dungeon_areas.get(&area).copied());
+        let named_like = filed_under
+            .filter(|_| own.is_none())
+            .and_then(|area| Some((area, *self.named_like.get(&area)?)));
+        if let Some((area, dungeon)) = named_like {
+            *self
+                .report
+                .dungeon_quests_named_like
+                .entry(format!("{} (area {area})", dungeon.name))
+                .or_default() += 1;
+        }
+        if let Some(dungeon) = own.or(named_like.map(|(_, dungeon)| dungeon)) {
             tags.push(QuestTag::Dungeon);
             self.dungeon_quests
                 .entry(dungeon.area)
@@ -1955,17 +2066,25 @@ impl<'a> Converter<'a> {
         }
         // Droppers Questie lists without a rate. When other NPCs have known rates for this
         // item, the unlisted ones are usually the rare droppers, so use the lowest known rate.
-        // With none, a quest starter that one named mob alone drops is sure
-        // (`GUESSED_DROP_CHANCE`).
+        // With none, a quest's item that one named mob alone drops is sure
+        // (`GUESSED_DROP_CHANCE`): a mob with few spawn points, or one the item or the quest is
+        // named after ("WANTED: Ghostmaw", "Ghostmaw's Fang"), however many it is seen at.
         let droppers: Vec<&QuestieNpc> = item
             .npc_drops
             .iter()
             .filter_map(|npc| questie.npcs.get(npc))
             .collect();
-        let named =
-            |npc: &QuestieNpc| npc.spawns.values().map(Vec::len).sum::<usize>() <= NAMED_SPAWNS;
+        let quests = self.quest_items.get(&id.0);
+        let named = |npc: &QuestieNpc| {
+            npc.spawns.values().map(Vec::len).sum::<usize>() <= NAMED_SPAWNS
+                || model::named_after(&item.name, &npc.name)
+                || quests
+                    .into_iter()
+                    .flatten()
+                    .any(|quest| model::named_after(quest, &npc.name))
+        };
         let sure = lowest_known.is_none()
-            && self.quest_starters.contains(&id.0)
+            && quests.is_some()
             && matches!(droppers.as_slice(), [only] if named(only));
         for &npc in &item.npc_drops {
             if !questie.npcs.contains_key(&npc) {
@@ -1979,7 +2098,7 @@ impl<'a> Converter<'a> {
                         lowest
                     }
                     None if sure => {
-                        self.report.guessed_sure_quest_starters += 1;
+                        self.report.guessed_sure_named_drops += 1;
                         1.0
                     }
                     None => {
@@ -2019,7 +2138,8 @@ impl<'a> Converter<'a> {
         })
     }
 
-    fn npc(&mut self, npc: &QuestieNpc) -> Npc {
+    /// `fought`: the NPCs quests send players to kill or loot ([`fought`]).
+    fn npc(&mut self, npc: &QuestieNpc, fought: &BTreeSet<u32>) -> Npc {
         let (spawns, inside) = self.place(&npc.spawns);
         for dungeon in inside {
             self.inside_npcs.entry(dungeon).or_default().insert(npc.id);
@@ -2045,6 +2165,22 @@ impl<'a> Converter<'a> {
                 None => self.report.flight_masters_unmatched += 1,
             }
         }
+        // Friendly to both, yet fought: a neutral beast, unless it offers something or gives
+        // quests (a townsman a quest turns on), or is a critter.
+        let mut neutral = npc.friendly_to.as_deref() == Some("AH")
+            && fought.contains(&npc.id)
+            && npc.npc_flags == 0
+            && npc.quest_starts.is_empty()
+            && npc.quest_ends.is_empty();
+        if neutral
+            && npc
+                .faction
+                .is_some_and(|faction| CRITTER_FACTIONS.contains(&faction))
+        {
+            neutral = false;
+            self.report.neutral_critters += 1;
+        }
+        self.report.neutral_mobs += usize::from(neutral);
         let min = npc.min_level.max(1);
         Npc {
             id: NpcId(npc.id),
@@ -2055,6 +2191,7 @@ impl<'a> Converter<'a> {
             respawn: None,
             services,
             friendly_to: friendly_factions(npc.friendly_to.as_deref()),
+            neutral,
             trains_up_to: None,
         }
     }
@@ -2526,6 +2663,31 @@ fn dump_node(id: u16, node: &DumpTaxiNode) -> TaxiNode {
     }
 }
 
+/// The NPCs quests send players to fight: their kill objectives' targets, and those dropping
+/// an item the dataset has (one a quest needs, a door's key, a summoning's part).
+fn fought(dataset: &Dataset) -> BTreeSet<u32> {
+    let mut fought = BTreeSet::new();
+    for quest in dataset.quests.values() {
+        for objective in &quest.objectives {
+            match objective {
+                Objective::Kill { npc, .. } => {
+                    fought.insert(npc.0);
+                }
+                Objective::KillAny { npcs, .. } => fought.extend(npcs.iter().map(|npc| npc.0)),
+                _ => {}
+            }
+        }
+    }
+    for item in dataset.items.values() {
+        for source in &item.sources {
+            if let ItemSource::Drop { npc, .. } = source {
+                fought.insert(npc.0);
+            }
+        }
+    }
+    fought
+}
+
 /// NPC, object and item ids the imported quests need.
 fn referenced(dataset: &Dataset) -> (BTreeSet<u32>, BTreeSet<u32>, BTreeSet<ItemId>) {
     let mut npcs = BTreeSet::new();
@@ -2700,8 +2862,44 @@ fn loading_screen(transport: &OpenMapTransport, sailings: &[OpenMapSailing]) -> 
         .unwrap_or(false)
 }
 
+/// Some of the quest's work is done inside the dungeon: its end trigger is there, or a
+/// creature or object it wants has spawns there, or an item it wants drops from one that has.
+fn worked_inside(questie: &QuestieDb, quest: &QuestieQuest, dungeon: &Dungeon) -> bool {
+    let inside = |spawns: &ZoneSpawns| {
+        spawns
+            .keys()
+            .any(|area| *area == dungeon.area || dungeon.alt_areas.contains(area))
+    };
+    let npc = |id: &u32| questie.npcs.get(id).is_some_and(|npc| inside(&npc.spawns));
+    let object = |id: &u32| {
+        questie
+            .objects
+            .get(id)
+            .is_some_and(|object| inside(&object.spawns))
+    };
+    let objectives = &quest.objectives;
+    quest
+        .trigger_end
+        .as_ref()
+        .is_some_and(|trigger| inside(&trigger.spawns))
+        || objectives.creatures.iter().any(|target| npc(&target.id))
+        || objectives
+            .kill_credit
+            .iter()
+            .flat_map(|credit| &credit.npcs)
+            .any(npc)
+        || objectives.objects.iter().any(|target| object(&target.id))
+        || objectives
+            .items
+            .iter()
+            .filter_map(|target| questie.items.get(&target.id))
+            .any(|item| item.npc_drops.iter().any(npc) || item.object_drops.iter().any(object))
+}
+
 #[cfg(test)]
 mod tests {
+    use testresult::TestResult;
+
     use super::*;
     use crate::dump::MapPlacement;
     use crate::dump::UiMap;
@@ -2759,6 +2957,7 @@ mod tests {
             quest_starts: Vec::new(),
             quest_ends: Vec::new(),
             friendly_to: None,
+            faction: None,
             sub_name: None,
             npc_flags: 0,
         }
@@ -2892,6 +3091,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &dungeons,
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -2945,11 +3145,12 @@ mod tests {
     }
 
     #[test]
-    fn a_quest_starter_one_named_mob_drops_is_sure() -> testresult::TestResult {
+    fn a_quest_item_one_named_mob_drops_is_sure() -> testresult::TestResult {
         let (mut questie, dump) = inputs_fixture();
         // Quest 8 starts from a letter only the Kobold Worker drops, quest 9 from a map both
         // kobolds drop, quest 10 from a tooth only Kobold Diggers drop, all over the place;
-        // Questie gives none a rate.
+        // quest 11, "WANTED: Ghostmaw", collects the fang of Ghostmaw, seen all over the place
+        // too, and quest 12 a claw of any Kobold Digger. Questie gives none a rate.
         let everywhere: Vec<(f32, f32)> = (0..=NAMED_SPAWNS)
             .map(|spawn| (spawn as f32, 30.0))
             .collect();
@@ -2979,6 +3180,36 @@ mod tests {
                 },
             );
         }
+        questie
+            .npcs
+            .insert(9, npc(9, "Ghostmaw", 1, spawns(12, &everywhere)));
+        for (quest, name, item, item_name, dropper) in [
+            (11, "WANTED: Ghostmaw", 903, "Ghostmaw's Fang", 9),
+            (12, "Digger Claws", 904, "Digger Claw", 8),
+        ] {
+            let mut collecting = questie.quests[&7].clone();
+            collecting.id = quest;
+            collecting.name = name.to_owned();
+            collecting.objectives.items = vec![ObjectiveTarget {
+                id: item,
+                text: None,
+                icon: None,
+            }];
+            questie.quests.insert(quest, collecting);
+            questie.items.insert(
+                item,
+                QuestieItem {
+                    id: item,
+                    name: item_name.to_owned(),
+                    npc_drops: vec![dropper],
+                    object_drops: Vec::new(),
+                    item_drops: Vec::new(),
+                    start_quest: None,
+                    quest_rewards: Vec::new(),
+                    vendors: Vec::new(),
+                },
+            );
+        }
         let (dataset, report) = convert(&Inputs {
             questie: &questie,
             questie_version: Some("1.0"),
@@ -2988,6 +3219,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -3013,7 +3245,17 @@ mod tests {
             (chance(902)?.0 - GUESSED_DROP_CHANCE).abs() < 1e-6,
             "a kind of mob"
         );
-        assert_eq!(report.guessed_sure_quest_starters, 1);
+        let (fang, source) = chance(903)?;
+        assert_eq!(source, Source::Heuristic, "still a guess");
+        assert!(
+            (fang - 1.0).abs() < 1e-6,
+            "the mob the quest is named after"
+        );
+        assert!(
+            (chance(904)?.0 - GUESSED_DROP_CHANCE).abs() < 1e-6,
+            "a kind of mob's"
+        );
+        assert_eq!(report.guessed_sure_named_drops, 2);
         Ok(())
     }
 
@@ -3067,6 +3309,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -3111,6 +3354,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -3188,6 +3432,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -3244,6 +3489,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -3291,6 +3537,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -3454,6 +3701,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &dungeons,
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::from([(43, 718)]),
             dungeon_runs: &runs,
             hidden: &BTreeSet::new(),
@@ -3577,6 +3825,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &dungeons,
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::from([(43, 718)]),
             dungeon_runs: &runs,
             hidden: &BTreeSet::new(),
@@ -3619,6 +3868,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &dungeons,
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -3634,6 +3884,97 @@ mod tests {
         assert_eq!(caverns.run, None);
         assert_eq!(dataset.npcs[&NpcId(30)].spawns, vec![entrance]);
         assert_eq!(report.dungeon_portals, 0);
+    }
+
+    /// Since QuestieDB 1.1.15, Ruins of Lordaeron's quests are filed under Tirisfal Glades'
+    /// Ruins of Lordaeron (153), the ruins above Undercity, not under the dungeon (16611).
+    /// Here area 13 of the zone is named like Wailing Caverns, and its quest kills inside.
+    #[test]
+    fn quests_filed_under_an_area_named_like_a_dungeon_are_its() -> TestResult {
+        let (mut questie, dump, dungeons) = dungeon_inputs();
+        questie.quests.get_mut(&8).ok_or("no quest 8")?.zone_or_sort = 13;
+        // Area 14 is named like it too, its one quest done outside: Timbermaw's area, which
+        // Forever names Blackmaw Hold, with Deadwood of the North.
+        let mut outside = questie.quests[&8].clone();
+        outside.id = 9;
+        outside.zone_or_sort = 14;
+        outside.objectives.creatures = vec![ObjectiveTarget {
+            id: 34,
+            text: None,
+            icon: None,
+        }];
+        questie.quests.insert(9, outside);
+        // Standing in that area, and in the zone's own at the same spot.
+        questie
+            .npcs
+            .insert(33, npc(33, "Mouth Guard", 1, spawns(13, &[(30.0, 30.0)])));
+        questie
+            .npcs
+            .insert(34, npc(34, "Gate Guard", 1, spawns(12, &[(30.0, 30.0)])));
+        for id in [33, 34] {
+            if let Some(quest) = questie.quests.get_mut(&7) {
+                quest.objectives.creatures.push(ObjectiveTarget {
+                    id,
+                    text: None,
+                    icon: None,
+                });
+            }
+        }
+        let inputs = |named_like_dungeons: &BTreeMap<u16, u16>| {
+            convert(&Inputs {
+                questie: &questie,
+                questie_version: None,
+                quest_xp: &BTreeMap::new(),
+                drops: &BTreeMap::new(),
+                area_to_ui_map: &BTreeMap::from([(12, 1429), (13, 1429)]),
+                sub_zones: &BTreeMap::new(),
+                terrain: &[],
+                dungeons: &dungeons,
+                named_like_dungeons,
+                instance_areas: &BTreeMap::new(),
+                dungeon_runs: &[],
+                hidden: &BTreeSet::new(),
+                keep_npcs: &BTreeSet::new(),
+                door_keys: &BTreeSet::new(),
+                dump: &dump,
+                openmap: None,
+            })
+        };
+        let (dataset, report) = inputs(&BTreeMap::from([(13, 718), (14, 718)]));
+        let caverns = &dataset.dungeons[&DungeonId(718)];
+        assert_eq!(caverns.quests, vec![QuestId(8)]);
+        assert!(
+            dataset.quests[&QuestId(8)]
+                .tags
+                .contains(&QuestTag::Dungeon)
+        );
+        assert!(
+            !dataset.quests[&QuestId(9)]
+                .tags
+                .contains(&QuestTag::Dungeon)
+        );
+        assert_eq!(
+            report.dungeon_quests_named_like,
+            BTreeMap::from([("Wailing Caverns (area 13)".to_owned(), 1)])
+        );
+        assert_eq!(
+            report.named_like_worked_outside,
+            BTreeMap::from([("Wailing Caverns (area 14)".to_owned(), 1)])
+        );
+        // What stands in the area stays outside, where the zone's own would be.
+        let guard = &dataset.npcs[&NpcId(33)].spawns;
+        assert_eq!(guard, &dataset.npcs[&NpcId(34)].spawns);
+        assert!(!caverns.entrances.contains(&guard[0]));
+        // Not named like it: an ordinary quest.
+        let (dataset, report) = inputs(&BTreeMap::new());
+        assert!(dataset.dungeons[&DungeonId(718)].quests.is_empty());
+        assert!(
+            !dataset.quests[&QuestId(8)]
+                .tags
+                .contains(&QuestTag::Dungeon)
+        );
+        assert!(report.dungeon_quests_named_like.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -3653,6 +3994,7 @@ mod tests {
                 sub_zones: &BTreeMap::new(),
                 terrain: &[],
                 dungeons: &BTreeMap::new(),
+                named_like_dungeons: &BTreeMap::new(),
                 instance_areas: &BTreeMap::new(),
                 dungeon_runs: &[],
                 hidden: &BTreeSet::new(),
@@ -3695,6 +4037,7 @@ mod tests {
                 sub_zones: &BTreeMap::new(),
                 terrain: &[],
                 dungeons: &BTreeMap::new(),
+                named_like_dungeons: &BTreeMap::new(),
                 instance_areas: &BTreeMap::new(),
                 dungeon_runs: &[],
                 hidden: &BTreeSet::new(),
@@ -3777,6 +4120,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -3865,6 +4209,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -3909,6 +4254,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -3957,6 +4303,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -3972,6 +4319,60 @@ mod tests {
         );
         assert_eq!(report.friendly_kills, 1);
         assert_eq!(report.talk_objectives, 0);
+    }
+
+    /// QuestieDB has neutral beasts friendly to both factions, as it has townsfolk: those a
+    /// quest has killed or looted are neutral mobs, unless they offer something, give quests
+    /// or are critters.
+    #[test]
+    fn beasts_friendly_to_both_that_quests_fight_are_neutral() {
+        let (mut questie, dump) = inputs_fixture();
+        let mut both = |id: u32, faction: u16, flags: u32| {
+            let npc = questie.npcs.get_mut(&id).expect("npc");
+            npc.friendly_to = Some("AH".to_owned());
+            npc.faction = Some(faction);
+            npc.npc_flags = flags;
+        };
+        // The vermin to kill, a worker dropping candles who also chats, and the marshal.
+        both(6, 189, 0);
+        both(7, 7, 1);
+        both(197, 35, 0);
+        let mut rabbit = npc(8, "Rabbit", 0, spawns(12, &[(14.0, 24.0)]));
+        rabbit.friendly_to = Some("AH".to_owned());
+        rabbit.faction = Some(31);
+        questie.npcs.insert(8, rabbit);
+        questie
+            .items
+            .get_mut(&772)
+            .expect("candle")
+            .npc_drops
+            .push(8);
+        let (dataset, report) = convert(&Inputs {
+            questie: &questie,
+            questie_version: None,
+            quest_xp: &BTreeMap::new(),
+            drops: &BTreeMap::new(),
+            area_to_ui_map: &BTreeMap::from([(12, 1429)]),
+            sub_zones: &BTreeMap::new(),
+            terrain: &[],
+            dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
+            instance_areas: &BTreeMap::new(),
+            dungeon_runs: &[],
+            hidden: &BTreeSet::new(),
+            keep_npcs: &BTreeSet::new(),
+            door_keys: &BTreeSet::new(),
+            dump: &dump,
+            openmap: None,
+        });
+        let neutral = |id: u32| dataset.npcs[&NpcId(id)].neutral;
+        assert!(neutral(6), "killed for the quest");
+        assert!(dataset.npcs[&NpcId(6)].attackable());
+        assert!(!neutral(7), "it chats");
+        assert!(!neutral(8), "a critter");
+        assert!(!neutral(197), "the quest giver");
+        assert!(!dataset.npcs[&NpcId(197)].attackable());
+        assert_eq!((report.neutral_mobs, report.neutral_critters), (1, 1));
     }
 
     /// Quest 7 with creature targets marked as events: hidden "Credit" markers (hostile),
@@ -4007,6 +4408,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -4092,6 +4494,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -4159,6 +4562,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -4203,6 +4607,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
@@ -4252,6 +4657,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::from([81730]),
@@ -4296,6 +4702,7 @@ mod tests {
             sub_zones: &BTreeMap::new(),
             terrain: &[],
             dungeons: &BTreeMap::new(),
+            named_like_dungeons: &BTreeMap::new(),
             instance_areas: &BTreeMap::new(),
             dungeon_runs: &[],
             hidden: &BTreeSet::new(),
