@@ -47,6 +47,7 @@ use sim::StepReport;
 
 use crate::Choice;
 use crate::HUB_YARDS;
+use crate::MAX_ABOVE;
 use crate::Plan;
 use crate::PlanOptions;
 use crate::Planner;
@@ -102,6 +103,13 @@ pub struct Sweep {
     /// from the route kept. A third bar, 0.9, was dropped on 2026-12-16: on the six 1-60s it
     /// never gave a faster route, and took a fifth of the planning time.
     pub cut_bars: Vec<f32>,
+    /// Hold a finished quest's hand-in while the nearest work left in the zone is nearer than
+    /// its ender and going by the ender first costs more than [`HOLD_DETOUR_SECONDS`]; not when
+    /// the ender is right here (`here_seconds`) or handing it in opens follow-ups
+    /// ([`Planner::hands_in_now`]). RestedXP's guides take what a town has, do the work around
+    /// it, and hand everything in on the way back; a route handing in as soon as the ender is a
+    /// short walk away goes back and forth.
+    pub hold_hand_ins: bool,
 }
 
 impl Default for Sweep {
@@ -113,6 +121,7 @@ impl Default for Sweep {
             third_seconds: 3600.0,
             polish_seconds: 600.0,
             cut_bars: vec![0.5, 0.75],
+            hold_hand_ins: false,
         }
     }
 }
@@ -121,6 +130,10 @@ impl Default for Sweep {
 /// from Aid from Moonglade, ten reach the summit's first quests worth thousands of XP (The
 /// Pact, the third, and Stolen Life, the ninth).
 const CHAIN_QUESTS: usize = 10;
+
+/// A hand-in held ([`Sweep::hold_hand_ins`]) is handed in on the way to the next work when that
+/// takes at most this many seconds longer than going straight there.
+const HOLD_DETOUR_SECONDS: f32 = 20.0;
 
 /// Share of the progress estimate given to the planning rounds before the last.
 const ROUNDS_SHARE: f32 = 0.3;
@@ -493,14 +506,14 @@ impl Planner<'_, '_> {
 
     /// How far above the character the quests of a zone may be when finishing it or choosing
     /// the next: `zone_stretch` above the level window, or in the zone sweep
-    /// [`Sweep::above`].
+    /// [`Sweep::above`]; never past [`MAX_ABOVE`].
     pub(crate) fn zone_above(&self) -> u8 {
         let stretch = if self.sweeping() {
             self.options.sweep.above
         } else {
             self.options.zone_stretch
         };
-        self.levels_above().saturating_add(stretch)
+        self.levels_above().saturating_add(stretch).min(MAX_ABOVE)
     }
 
     /// Count `step`, ending at `position`, in the zones the route has left ([`zones_left`]).
@@ -537,6 +550,60 @@ impl Planner<'_, '_> {
             return true;
         };
         travel_cost::zone(data, end).is_none_or(|zone| zone == here)
+    }
+
+    /// Whether to hand in finished quest `id` now ([`Sweep::hold_hand_ins`]): always, unless
+    /// the zone sweep holds hand-ins; then when its ender is right here, when handing it in
+    /// opens follow-ups, when no work is left in the zone ([`Planner::next_work`]), or when the
+    /// ender is on the way to the nearest of it.
+    pub(crate) fn hands_in_now(&self, id: QuestId) -> bool {
+        if !self.sweeping() || !self.options.sweep.hold_hand_ins || self.dungeons.focus.is_some() {
+            return true;
+        }
+        if !self.simulator.world().follow_ups(id).is_empty() {
+            return true;
+        }
+        let Some(turn_in) = self.trial(&[Step::TurnIn(id)]) else {
+            return true;
+        };
+        if turn_in.travel <= self.options.here_seconds {
+            return true;
+        }
+        let Some(next) = self.next_work() else {
+            return true;
+        };
+        let (Some(straight), Some(by_way_of)) = (
+            self.trial(std::slice::from_ref(&next)),
+            self.trial(&[Step::TurnIn(id), next]),
+        ) else {
+            return true;
+        };
+        // Held only out where the work is: the next work nearer than the ender.
+        straight.approach >= turn_in.travel
+            || by_way_of.travel - straight.travel <= HOLD_DETOUR_SECONDS
+    }
+
+    /// The nearest work left in the zone the route works in, as [`Planner::left_in_zone`] sees
+    /// it: the objectives of a quest in the log, up to [`Planner::zone_above`] levels above.
+    fn next_work(&self) -> Option<Step> {
+        let data = self.simulator.world().data;
+        let here = self
+            .working
+            .or_else(|| travel_cost::zone(data, &self.state.position))?;
+        let level = group::lowest_level(&self.state);
+        let above = self.zone_above();
+        self.workable()
+            .into_iter()
+            .filter(|&id| {
+                !self.found(id)
+                    && self.simulator.world().quest_difficulty(id) <= level.saturating_add(above)
+            })
+            .filter_map(|id| {
+                let trial = self.trial(&[Step::Complete(id)])?;
+                (travel_cost::zone(data, &trial.end) == Some(here)).then_some((trial.approach, id))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(_, id)| Step::Complete(id))
     }
 
     /// The least XP per second of its own work a quest must give for the zone sweep to take it:

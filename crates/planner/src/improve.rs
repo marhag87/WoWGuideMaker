@@ -26,6 +26,7 @@ use sim::State;
 use sim::Step;
 use sim::WorkArea;
 
+use crate::MAX_ABOVE;
 use crate::PlanOptions;
 use crate::group;
 
@@ -1031,12 +1032,15 @@ fn finish(
         }
         // Moving a quest's objectives earlier mustn't take them before the character is
         // levelled enough: above the level window, not at a lower level than the planner
-        // accepted it at. Accepting early is fine: the quest is carried until then.
+        // accepted it at, and never past [`MAX_ABOVE`]. Accepting early is fine: the quest is
+        // carried until then. (An accept moved earlier lowers the level it was accepted at for
+        // the next pass: without the cap, A Donation of Silk, level 60, was worked at 50.)
         if let Step::Complete(id) = step {
             let level = group::quest_level(simulator, &state, *id);
-            if simulator.world().quest_difficulty(*id)
-                > level.saturating_add(options.max_levels_above)
-                && level < bounds.worked_at.get(id).copied().unwrap_or(0)
+            let difficulty = simulator.world().quest_difficulty(*id);
+            if difficulty > level.saturating_add(MAX_ABOVE)
+                || (difficulty > level.saturating_add(options.max_above())
+                    && level < bounds.worked_at.get(id).copied().unwrap_or(0))
             {
                 return None;
             }
@@ -1313,6 +1317,65 @@ mod tests {
             finish_with(&[Step::Accept(captain)], 1, 6).is_some(),
             "accepting early is fine: the quest is only carried"
         );
+    }
+
+    /// The player: "hard cap +2". However the passes before moved its accept, nothing is worked
+    /// more than 2 levels above.
+    #[test]
+    fn never_does_objectives_more_than_two_above() {
+        let mut data = model::fixture::thornvale();
+        // Bandit Captain Vex made level 8: The Bandit Captain is 3 above a level 5 character.
+        let vex = data
+            .npcs
+            .get_mut(&model::NpcId(90125))
+            .expect("Bandit Captain Vex");
+        vex.level.min = 8;
+        vex.level.max = 8;
+        let world = World::new(&data);
+        let simulator = Simulator::new(
+            &world,
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 5,
+                    rested: 0,
+                },
+                Position::new(MapId(0), 400.0, 400.0),
+            ),
+            TimeModel::default(),
+        );
+        let mut start = simulator.start();
+        start.main_mut().completed.insert(QuestId(90017));
+        let captain = QuestId(90018);
+        assert_eq!(world.quest_difficulty(captain), 8);
+        let finish_with = |steps: &[Step], max_levels_above| {
+            // Accepted at 5 by an earlier pass.
+            let worked_at = BTreeMap::from([(captain, 5)]);
+            let bounds = Bounds {
+                best: f32::INFINITY,
+                offset: 0,
+                region_end: usize::MAX,
+                shift: 0,
+                reference: &[],
+                must_reach: false,
+                worked_at: &worked_at,
+                runs: &BTreeMap::new(),
+                rejoin: None,
+                allowance: 0.0,
+            };
+            let options = PlanOptions {
+                target_level: 10,
+                max_levels_above,
+                ..PlanOptions::default()
+            };
+            finish(&simulator, start.clone(), steps, &options, &bounds).map(|done| done.time)
+        };
+        let doing = [Step::Accept(captain), Step::Complete(captain)];
+        assert!(finish_with(&doing, 0).is_none());
+        assert!(finish_with(&doing, 4).is_none(), "4 above asked for: 2");
+        assert!(finish_with(&[Step::Accept(captain)], 0).is_some());
     }
 
     #[test]

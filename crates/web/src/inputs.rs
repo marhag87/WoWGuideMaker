@@ -12,6 +12,7 @@ use model::DungeonId;
 use model::QuestId;
 use model::Race;
 use model::Snapshot;
+use planner::MAX_ABOVE;
 use planner::Progress;
 use planner::Stage;
 use planner::dungeon::DungeonChoices;
@@ -786,7 +787,7 @@ pub fn view_quest_settings(form: &UseStateHandle<Form>) -> Html {
                 <label class="stacked" title="The highest a quest may be above you when you take it">
                     { "Highest quest level" }
                     <select onchange={on_highest}>
-                        { for (0..=4u8).map(|above| html! {
+                        { for (0..=MAX_ABOVE).map(|above| html! {
                             <option value={above.to_string()} selected={above == form.max_above}>
                                 { match above {
                                     0 => "Your level".to_owned(),

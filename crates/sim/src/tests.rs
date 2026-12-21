@@ -618,6 +618,38 @@ fn quest_mobs_on_the_way_are_killed_en_route() -> TestResult {
     Ok(())
 }
 
+/// The player: "hard cap +2". A carried quest's mobs more than 2 levels above aren't fought on
+/// the way: a Dwarf Paladin at 14, carrying Banner of the Fallen, killed Headsplitter (15-17).
+#[test]
+fn quest_mobs_more_than_two_above_are_not_killed_on_the_way() -> TestResult {
+    for (top, killed) in [(3, true), (4, false)] {
+        let mut data = thornvale();
+        let wolf = data.npcs.get_mut(&NpcId(90120)).ok_or("wolves")?;
+        wolf.level.min = top;
+        wolf.level.max = top;
+        let world = World::new(&data);
+        let sim = simulator(&world, settings(ABBEY, 1));
+        let mut state = sim.start();
+        for step in [
+            Step::Accept(q(90001)),
+            Step::TurnIn(q(90001)),
+            Step::Accept(q(90002)),
+        ] {
+            sim.step(&mut state, &step)?;
+        }
+        let through = sim.step(
+            &mut state,
+            &Step::GoTo(Position::new(MapId(0), 250.0, 720.0)),
+        )?;
+        let wolves = through
+            .en_route
+            .iter()
+            .any(|kills| kills.npc == NpcId(90120));
+        assert_eq!(wolves, killed, "level {top} wolves at level 1");
+    }
+    Ok(())
+}
+
 #[test]
 fn no_en_route_kills_off_the_path_or_without_a_quest() -> TestResult {
     let data = thornvale();
@@ -1213,6 +1245,82 @@ fn respawns_are_awaited_at_the_biggest_camp() -> TestResult {
         "waits at the camp of 5: {:?}",
         report.waypoints
     );
+    Ok(())
+}
+
+/// Thornvale with the Young Wolves in one camp of `count`, slow to respawn, and Wolves at the
+/// Fence asking for `kills` of them; the simulator at the fence, the quest taken.
+fn wolf_camp(count: u16, kills: u16) -> Result<Dataset, Box<dyn std::error::Error>> {
+    let mut data = thornvale();
+    let wolves = data.npcs.get_mut(&NpcId(90120)).ok_or("Young Wolf")?;
+    wolves.spawns = (0..count)
+        .map(|i| Position::new(MapId(0), 300.0 + 10.0 * f32::from(i), 600.0))
+        .collect();
+    wolves.respawn = Some(Sourced::new(600.0, Source::Fixture));
+    let fence = data
+        .quests
+        .get_mut(&q(90002))
+        .ok_or("Wolves at the Fence")?;
+    fence.objectives = vec![model::Objective::Kill {
+        npc: NpcId(90120),
+        count: Sourced::new(kills, Source::Fixture),
+    }];
+    Ok(data)
+}
+
+#[test]
+fn a_few_kills_leave_the_rest_of_the_camp_up() -> TestResult {
+    // Three kills at a camp of ten: the next quest there finds seven up, not an empty camp
+    // (four kills for one quest emptied the Bloodscalp camp for Headhunting, three hours of
+    // waiting for respawns).
+    let data = wolf_camp(10, 3)?;
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 1));
+    let mut state = sim.start();
+    for step in [
+        Step::Accept(q(90001)),
+        Step::TurnIn(q(90001)),
+        Step::Accept(q(90002)),
+        Step::Complete(q(90002)),
+    ] {
+        sim.step(&mut state, &step)?;
+    }
+    let dead = state
+        .cleared
+        .iter()
+        .filter(|cleared| cleared.npc == NpcId(90120))
+        .count();
+    assert_eq!(dead, 3);
+    Ok(())
+}
+
+#[test]
+fn a_camp_just_cleared_is_waited_at_by_all_its_spawns() -> TestResult {
+    // Eight kills at a camp of five killed a moment ago: all five come back within a respawn,
+    // so the wait is about 600 s ÷ 5 a kill, not 600 s a kill as if one stood there.
+    let data = wolf_camp(5, 8)?;
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 1));
+    let mut state = sim.start();
+    for step in [
+        Step::Accept(q(90001)),
+        Step::TurnIn(q(90001)),
+        Step::Accept(q(90002)),
+    ] {
+        sim.step(&mut state, &step)?;
+    }
+    let now = state.time;
+    state.cleared = (0..5)
+        .map(|spawn| crate::Cleared {
+            npc: NpcId(90120),
+            spawn,
+            at: now,
+        })
+        .collect();
+    let report = sim.step(&mut state, &Step::Complete(q(90002)))?;
+    assert_eq!(report.kills, 8);
+    assert!(report.seconds < 1500.0, "{}", report.seconds);
+    assert!(report.seconds > 600.0, "{}", report.seconds);
     Ok(())
 }
 

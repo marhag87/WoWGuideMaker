@@ -265,7 +265,11 @@ objectives are already done.
 - **Roaming:** when more kills or uses are needed than a camp has spawns, the simulator either
   walks to the nearest camp not visited yet or waits for respawns, whichever costs less per
   kill. Waiting happens at the **biggest camp visited** (respawn time ÷ its size,
-  `default_respawn` when the data has none), going back there if needed. Objects work the same
+  `default_respawn` when the data has none), going back there if needed. A camp's size there
+  is all its spawns, dead or not: those killed lately are back within a respawn, so a camp
+  just cleared is as good to wait at as one untouched (until 2026-12-21 it counted one spawn
+  for an emptied camp, and RestedXP's Headhunting, right after four kills there for another
+  quest, waited 3 hours). Objects work the same
   way as mobs. Spread-out mobs like Mulgore's swoops are hunted camp by camp. The camps visited
   are reported as waypoints, and guides show them: a `#loop` of `.goto` waypoints in RestedXP,
   "→" in Markdown.
@@ -316,15 +320,19 @@ need, the way players do and RestedXP guides say ("kill Plainstriders en route")
 
 - **Which mobs:** spawns at most `en_route_reach` (40 yd) off the path, nearest the path first,
   as long as killing one still advances an unfinished objective: a kill target, or a drop for a
-  collect objective. Items a vendor sells don't count. Elites are skipped solo.
+  collect objective. Items a vendor sells don't count. Elites are skipped solo, and so are
+  mobs more than `MAX_LEVELS_ABOVE` (2) above the group's lowest character (their top level),
+  the cap the planner keeps for quests too: a Dwarf Paladin at 14, carrying Banner of the
+  Fallen, killed Headsplitter (15 to 17) on the way. The player: "hard cap +2".
 - **Cost:** the fight plus the detour there and back. XP and shared credit work as usual.
 - **Checked cheaply:** the wanted mobs' spawns that could be in reach at all are found once a
   trip (inside the box round its points, widened by the reach), and each leg checks only
   those: a walk over the graph has about 20 legs, and checking every wanted spawn on each was
   half of a plan's time.
 - **Respawns:** a spawn killed on the way, or at a camp, stays dead until its respawn time has
-  passed (`State::cleared`). Camps count only their living spawns. Kills on the way are stamped
-  after the travel time of their leg.
+  passed (`State::cleared`). Camps count only their living spawns, and work at a camp kills
+  only the spawns it needs, those up first: four kills for one quest leave the rest of a camp
+  of twenty up for the next. Kills on the way are stamped after the travel time of their leg.
 - **On the way to a camp:** travel to a camp kills other quests' mobs as usual (quilboars for
   Rite of Strength on the way to Chief Sharptusk), but skips mobs that count for the objective
   being worked there, so those kills aren't counted twice.

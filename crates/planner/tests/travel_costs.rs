@@ -175,6 +175,16 @@ fn variants() -> Vec<Variant> {
             change: |options| options.rebuild_passes = 0,
         },
         Variant {
+            name: "no town rebuild",
+            about: "rebuilding visits to zones only, not visits to a town the route comes back to (`PlanOptions::rebuild_towns`)",
+            change: |options| options.rebuild_towns = false,
+        },
+        Variant {
+            name: "hold hand-ins",
+            about: "the zone sweep holds a hand-in while work is left in the zone, unless on the way to it (`Sweep::hold_hand_ins`)",
+            change: |options| options.sweep.hold_hand_ins = true,
+        },
+        Variant {
             name: "rebuild x2",
             about: "two passes rebuilding visits",
             change: |options| options.rebuild_passes = 2,

@@ -1850,8 +1850,13 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         note.starts_with("A guide each alone, then one for everyone"),
         "{note}"
     );
+    // The guide together is the host's row's first, or last after a guide alone: either may
+    // host the meeting.
     let strings = page.guide_strings()?;
-    let (together_label, together) = strings.last().ok_or("a guide together")?;
+    let (together_label, together) = strings
+        .iter()
+        .find(|(label, _)| label.starts_with("Copy the guide together"))
+        .ok_or("a guide together")?;
     // From the level they meet at: none is gained on the run to the meeting from mobs far
     // above (a level 2 Warrior once won its way through the Barrens and came at level 3).
     let met: String = place
@@ -1872,10 +1877,14 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
     let together = decode(together)?;
     assert!(
         together.contains("<< Horde Hunter/Horde Warrior\n")
-            && together.contains("\n#name Hunter & Warrior 1-3 "),
+            && together.contains(&format!("\n#name Hunter & Warrior {met}-3 ")),
         "{together:.300}"
     );
-    let alone = &strings[..strings.len() - 1];
+    let alone: Vec<&(String, String)> = strings
+        .iter()
+        .filter(|(label, _)| label != together_label)
+        .collect();
+    assert_eq!(alone.len(), strings.len() - 1, "{strings:?}");
     assert!(!alone.is_empty(), "{strings:?}");
     for (label, string) in alone {
         assert!(
@@ -1885,7 +1894,7 @@ fn the_web_app_plans_and_downloads_guides() -> Result<(), Error> {
         );
         let text = decode(string)?;
         assert!(
-            text.contains("\n#next Hunter & Warrior 1-3 "),
+            text.contains(&format!("\n#next Hunter & Warrior {met}-3 ")),
             "{text:.300}"
         );
     }

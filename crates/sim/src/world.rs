@@ -142,7 +142,7 @@ pub struct World<'a> {
     /// What a kill of each mob gives, by faction ([`model::Reputation::killed`]).
     kill_reputation: BTreeMap<NpcId, Vec<(FactionId, f32)>>,
     /// See [`World::hostile_near`]: spawns by `HOSTILE_CELL` cell.
-    hostile: BTreeMap<(MapId, i32, i32), Vec<(NpcId, usize)>>,
+    hostile: HostileCells,
     /// See [`World::no_way_round`].
     no_way_round: BTreeSet<(NpcId, usize)>,
 }
@@ -393,7 +393,7 @@ impl<'a> World<'a> {
             quest_difficulty: data
                 .quests
                 .values()
-                .map(|quest| (quest.id, difficulty(data, quest)))
+                .map(|quest| (quest.id, difficulty(data, &hostile, quest)))
                 .collect(),
             inside_npcs,
             dungeon_starts,
@@ -684,9 +684,14 @@ impl<'a> World<'a> {
             .collect()
     }
 
-    /// The level a quest really asks for: its own level, or the top level of the mobs its
-    /// objectives are done on, if higher. The Zhevra is level 13, but its Zhevra Runners are
-    /// 13 to 14: 14. For items, the easiest mobs with at least half the best drop chance.
+    /// The level a quest really asks for: its own level, or that of the mobs you fight for it,
+    /// if higher (the player: "The level of the quest isn't what is important. It is the mobs
+    /// you will fight in that area"). The top level of the mobs its objectives are done on: The
+    /// Zhevra is level 13, but its Zhevra Runners are 13 to 14: 14. For items, the easiest mobs
+    /// with at least half the best drop chance. Round places it sends you to without a fight
+    /// (objects to loot or use, a spot to explore, someone to talk to), the mobs there
+    /// ([`mobs_around`]). Mobs below the quest's level don't lower it: QuestieDB has many of
+    /// Forever's at level 1 (Sickening Lights' Twilight Ritual Circles, level 40's).
     pub fn quest_difficulty(&self, id: QuestId) -> u8 {
         self.quest_difficulty
             .get(&id)
@@ -944,12 +949,15 @@ impl Grid {
     }
 }
 
+/// Spawns of mobs that attack on sight, by `HOSTILE_CELL` cell ([`hostile_spawns`]).
+type HostileCells = BTreeMap<(MapId, i32, i32), Vec<(NpcId, usize)>>;
+
 /// The spawns [`World::hostile_near`] finds, by cell.
 fn hostile_spawns(
     data: &Dataset,
     inside: &BTreeMap<NpcId, Vec<Position>>,
     roaming: &BTreeMap<NpcId, Vec<Position>>,
-) -> BTreeMap<(MapId, i32, i32), Vec<(NpcId, usize)>> {
+) -> HostileCells {
     // Quest givers and enders, and those a quest sends you to: not fought on the way.
     let mut wanted = BTreeSet::new();
     for quest in data.quests.values() {
@@ -997,12 +1005,16 @@ fn hostile_spawns(
     cells
 }
 
-/// See [`World::quest_difficulty`].
-fn difficulty(data: &Dataset, quest: &model::Quest) -> u8 {
+/// See [`World::quest_difficulty`]. `hostile` is [`hostile_spawns`]'.
+fn difficulty(data: &Dataset, hostile: &HostileCells, quest: &model::Quest) -> u8 {
     let top = |npc: NpcId| {
         data.npc(npc)
             .filter(|npc| !npc.spawns.is_empty())
             .map(|npc| npc.level.max)
+    };
+    let objects = |object: ObjectId| {
+        data.object(object)
+            .map_or(&[][..], |object| object.spawns.as_slice())
     };
     let mobs = quest
         .objectives
@@ -1011,14 +1023,40 @@ fn difficulty(data: &Dataset, quest: &model::Quest) -> u8 {
             Objective::Kill { npc, .. } | Objective::UseOn { npc, .. } => top(*npc),
             // Any of them will do: the easiest.
             Objective::KillAny { npcs, .. } => npcs.iter().filter_map(|npc| top(*npc)).min(),
+            Objective::Interact { object, .. } => mobs_around(data, hostile, objects(*object)),
+            Objective::Explore { position, .. } => {
+                mobs_around(data, hostile, std::slice::from_ref(position))
+            }
+            Objective::Talk { npc } => mobs_around(
+                data,
+                hostile,
+                data.npc(*npc).map_or(&[][..], |npc| npc.spawns.as_slice()),
+            ),
+            Objective::Escort { .. } | Objective::Cast { .. } => None,
             Objective::Collect { item, .. } => {
                 let item = data.item(*item)?;
-                // Bought or gathered: no fighting needed.
-                if item
+                // Bought, or dropped by any mob: no fighting for it.
+                if item.sources.iter().any(|source| {
+                    matches!(
+                        source,
+                        ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. }
+                    )
+                }) {
+                    return None;
+                }
+                // Looted from objects: the mobs round them, or none, when they stand clear.
+                let spots: Vec<Position> = item
                     .sources
                     .iter()
-                    .any(|source| !matches!(source, ItemSource::Drop { .. }))
-                {
+                    .filter_map(|source| match source {
+                        ItemSource::Object { object, .. } => Some(objects(*object)),
+                        _ => None,
+                    })
+                    .flatten()
+                    .copied()
+                    .collect();
+                let gathered = (!spots.is_empty()).then(|| mobs_around(data, hostile, &spots));
+                if gathered == Some(None) {
                     return None;
                 }
                 let droppers: Vec<(f32, u8)> = item
@@ -1037,15 +1075,49 @@ fn difficulty(data: &Dataset, quest: &model::Quest) -> u8 {
                     .iter()
                     .map(|(chance, _)| *chance)
                     .fold(0.0, f32::max);
-                droppers
+                let dropped = droppers
                     .iter()
                     .filter(|(chance, _)| *chance >= best / 2.0)
                     .map(|(_, level)| *level)
-                    .min()
+                    .min();
+                // From mobs or objects, whichever is easier.
+                gathered.flatten().into_iter().chain(dropped).min()
             }
-            _ => None,
         });
     mobs.fold(quest.level, u8::max)
+}
+
+/// Yards round a place a quest sends you to within which the mobs standing are fought: about
+/// how far a mob of your level notices you from.
+pub const AROUND_YARDS: f32 = 20.0;
+
+/// The level of the mobs round places a quest sends you to without a fight of its own: at
+/// each, the top level of those within [`AROUND_YARDS`] that attack on sight ([`hostile_spawns`],
+/// elites not counted: they are gone round), none for a place standing clear; of those, the
+/// middle one, as the player picks where to go. None when most of the places stand clear.
+fn mobs_around(data: &Dataset, hostile: &HostileCells, spots: &[Position]) -> Option<u8> {
+    let cell = |value: f32| (value / HOSTILE_CELL).floor() as i32;
+    let mut levels: Vec<u8> = spots
+        .iter()
+        .map(|spot| {
+            let (y0, y1) = (cell(spot.y - AROUND_YARDS), cell(spot.y + AROUND_YARDS));
+            (cell(spot.x - AROUND_YARDS)..=cell(spot.x + AROUND_YARDS))
+                .flat_map(|x| hostile.range((spot.map, x, y0)..=(spot.map, x, y1)))
+                .flat_map(|(_, spawns)| spawns)
+                .filter_map(|(npc, index)| {
+                    let npc = data.npc(*npc)?;
+                    let distance = npc.spawns.get(*index)?.distance(spot)?;
+                    (distance <= AROUND_YARDS).then_some(npc.level.max)
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    levels.sort_unstable();
+    levels
+        .get(levels.len() / 2)
+        .copied()
+        .filter(|level| *level > 0)
 }
 
 /// A mob carrying a quest's one item at least this often is the one wanted, a named mob.
@@ -1166,6 +1238,7 @@ pub fn sure_drop(item: &model::Item) -> bool {
 #[cfg(test)]
 mod tests {
     use model::MapId;
+    use testresult::TestResult;
 
     use super::*;
 
@@ -1312,6 +1385,75 @@ mod tests {
         };
         assert_eq!(with_boss(0.6, 0.7), 2);
         assert_eq!(with_boss(0.2, 0.7), 7);
+    }
+
+    #[test]
+    fn quests_are_as_hard_as_the_mobs_you_fight_for_them() -> TestResult {
+        let difficulty =
+            |data: &Dataset, quest: u32| World::new(data).quest_difficulty(QuestId(quest));
+        let mut data = model::fixture::thornvale();
+        // Wolves at the Fence made level 4: its Young Wolves are 1 to 2, which don't lower it.
+        data.quests
+            .get_mut(&QuestId(90002))
+            .ok_or("Wolves at the Fence")?
+            .level = 4;
+        assert_eq!(difficulty(&data, 90002), 4);
+
+        // The Old Watchtower (level 4): nothing stands round its spot, so its own level.
+        let watchtower = 90021;
+        assert_eq!(difficulty(&data, watchtower), 4);
+        // Its spot in the Ashgrove Bandits' camp (5 to 6): as hard as the bandits.
+        data.quests
+            .get_mut(&QuestId(watchtower))
+            .ok_or("The Old Watchtower")?
+            .objectives = vec![Objective::Explore {
+            position: at(1200.0, 700.0),
+            radius: 25.0,
+            item: None,
+        }];
+        assert_eq!(difficulty(&data, watchtower), 6);
+
+        // Lost Supplies (level 2): crates to loot, standing clear.
+        let supplies = 90011;
+        assert_eq!(difficulty(&data, supplies), 2);
+        let crates = |data: &mut Dataset, spots: Vec<Position>| -> TestResult {
+            data.objects
+                .get_mut(&ObjectId(90202))
+                .ok_or("Supply Crate")?
+                .spawns = spots;
+            Ok(())
+        };
+        // Three of the four among the bandits: most crates are, so the bandits count.
+        crates(
+            &mut data,
+            vec![
+                at(1185.0, 695.0),
+                at(1205.0, 715.0),
+                at(1215.0, 745.0),
+                at(540.0, 140.0),
+            ],
+        )?;
+        assert_eq!(difficulty(&data, supplies), 6);
+        // One of four: the player loots the others.
+        crates(
+            &mut data,
+            vec![
+                at(1185.0, 695.0),
+                at(560.0, 160.0),
+                at(530.0, 170.0),
+                at(540.0, 140.0),
+            ],
+        )?;
+        assert_eq!(difficulty(&data, supplies), 2);
+
+        // Arcane Study (level 4): its Arcane Focus next to Gruk the Breaker, an elite (7), gone
+        // round and not counted.
+        data.objects
+            .get_mut(&ObjectId(90204))
+            .ok_or("Arcane Focus")?
+            .spawns = vec![at(110.0, 160.0)];
+        assert_eq!(difficulty(&data, 90010), 4);
+        Ok(())
     }
 
     #[test]

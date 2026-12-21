@@ -64,12 +64,14 @@ pub struct PlanOptions {
     pub target_level: u8,
     /// Highest quest level accepted, relative to the character, while there is anything to
     /// do within it (by [`sim::World::quest_difficulty`]: the quest's mobs count too). When
-    /// there isn't, the planner allows one level more at a time, up to
-    /// `MAX_STRETCH` above, before it grinds.
+    /// there isn't, the planner allows one level more at a time before it grinds, never past
+    /// [`MAX_ABOVE`], which caps this too ([`PlanOptions::max_above`]).
     pub max_levels_above: u8,
     /// Quests above the character's level count as worth this much less per level (×0.8 at
     /// +1, ×0.64 at +2), so same-level and lower quests come first and higher ones wait until
-    /// the character has caught up. 1 turns the preference off.
+    /// the character has caught up. Those below count for a little more, half as much per
+    /// level, up to [`PREFERRED_BELOW`] levels (×1.1 at -1, ×1.2 at -2): the player, "We should
+    /// prefer -2, neutral 0, hard cap +2". 1 turns the preference off.
     pub above_level_factor: f32,
     /// Quests with items still to collect (dropped or looted, not bought) count as worth this
     /// much: below 1 prefers kill quests. The simulation already costs collecting for a group
@@ -136,6 +138,10 @@ pub struct PlanOptions {
     /// `improve_passes`. One pass by default: the six 1-60s 1.6% faster (two: 1.8%, but one of
     /// them slower than with none).
     pub rebuild_passes: u8,
+    /// Rebuilding visits takes apart visits to a town the route comes back to as well as
+    /// visits to zones (see `improve/rebuild.rs`): a walk back to town for a hand-in or two,
+    /// whose quests can go into another visit there.
+    pub rebuild_towns: bool,
     /// When the improvement pass judges a route, each return to a camp it worked and left
     /// (work within 150 yards of it, after a step ended more than 300 yards away) counts
     /// this many seconds more: a route coming back fewer times is kept even when it is up
@@ -176,6 +182,13 @@ pub struct PlanOptions {
     pub sweep: Sweep,
 }
 
+impl PlanOptions {
+    /// [`PlanOptions::max_levels_above`], never past [`MAX_ABOVE`].
+    pub fn max_above(&self) -> u8 {
+        self.max_levels_above.min(MAX_ABOVE)
+    }
+}
+
 impl Default for PlanOptions {
     fn default() -> Self {
         Self {
@@ -203,6 +216,7 @@ impl Default for PlanOptions {
             improve_passes: 3,
             improve_window: 12,
             rebuild_passes: 1,
+            rebuild_towns: true,
             revisit_seconds: 120.0,
             segment_levels: 10,
             dungeons: Vec::new(),
@@ -426,6 +440,8 @@ pub fn plan_with_progress(
     let mut steps = plan.steps.clone();
     if drop_unused_binds(&mut steps)
         && let Ok((state, reports)) = simulator.run_from(start.clone(), &steps)
+        && over_the_cap(simulator, &start, &reports)
+            <= over_the_cap(simulator, &start, &plan.reports)
     {
         plan.steps = steps;
         plan.reports = reports;
@@ -433,6 +449,46 @@ pub fn plan_with_progress(
     }
     move_done_work(simulator, &start, &mut plan);
     plan
+}
+
+/// How many of a route's steps work a quest more than [`MAX_ABOVE`] levels above the highest
+/// of those doing it, by the levels of its replay from `start` (`reports`): steps with work
+/// left ([`works`]). The planner never takes such a step, but the passes after it (folding
+/// errands, dropping accepts and binds, moving finished work) change the XP a little, and with
+/// it the level a later step comes at: a Dwarf Paladin's What the Flux? (level 50), planned at
+/// 48, came at 47 once a pass had dropped an accept. Those passes keep no change that adds one.
+fn over_the_cap(simulator: &Simulator<'_>, start: &State, reports: &[StepReport]) -> usize {
+    let world = simulator.world();
+    let mut levels: Vec<u8> = start.members.iter().map(|member| member.level).collect();
+    let mut over = 0;
+    for report in reports {
+        if let Step::Complete(id) = report.step.inner()
+            && works(report)
+        {
+            let doing = report
+                .members
+                .iter()
+                .zip(&levels)
+                .filter(|(member, _)| member.took_part)
+                .map(|(_, level)| *level)
+                .max()
+                .or_else(|| levels.iter().copied().max())
+                .unwrap_or(1);
+            if world.quest_difficulty(*id) > doing.saturating_add(MAX_ABOVE) {
+                over += 1;
+            }
+        }
+        for (level, member) in levels.iter_mut().zip(&report.members) {
+            *level = member.level;
+        }
+    }
+    over
+}
+
+/// Whether a route step did something: time, a camp or kills on the way. A quest's work step
+/// with nothing left (earlier steps' kills and loot did it all) does none.
+fn works(report: &StepReport) -> bool {
+    report.seconds > 0.0 || !report.areas.is_empty() || !report.en_route.is_empty()
 }
 
 /// Move each step of a quest's work that earlier steps' kills and loot did all of (nothing
@@ -452,7 +508,7 @@ fn move_done_work(simulator: &Simulator<'_>, start: &State, plan: &mut Plan) -> 
         let Step::Complete(id) = report.step else {
             continue;
         };
-        if report.seconds > 0.0 || !report.areas.is_empty() || !report.en_route.is_empty() {
+        if works(report) {
             continue;
         }
         let finisher = plan.reports[..index].iter().rposition(|earlier| {
@@ -484,6 +540,7 @@ fn move_done_work(simulator: &Simulator<'_>, start: &State, plan: &mut Plan) -> 
     let end = |reports: &[StepReport]| reports.last().map_or(0.0, |report| report.time);
     if end(&reports) > end(&plan.reports) + 0.5
         || group::lowest_level(&state) < group::lowest_level(&plan.state)
+        || over_the_cap(simulator, start, &reports) > over_the_cap(simulator, start, &plan.reports)
     {
         return false;
     }
@@ -512,11 +569,13 @@ fn drop_unused_accepts(
         return false;
     }
     let reached = group::lowest_level(&plan.state) >= target;
+    let over = over_the_cap(simulator, start, &plan.reports);
     let replayed = |steps: &[Step]| {
         simulator
             .run_from(start.clone(), steps)
             .ok()
             .filter(|(state, _)| !reached || group::lowest_level(state) >= target)
+            .filter(|(_, reports)| over_the_cap(simulator, start, reports) <= over)
     };
     let without = |steps: &[Step], dropped: &BTreeSet<usize>| -> Vec<Step> {
         steps
@@ -627,7 +686,11 @@ fn fold_errands_alone(
         let Ok((state, reports)) = simulator.run_from(start.clone(), &trying) else {
             continue;
         };
-        if state.time > plan.state.time || (reached && group::lowest_level(&state) < target) {
+        if state.time > plan.state.time
+            || (reached && group::lowest_level(&state) < target)
+            || over_the_cap(simulator, start, &reports)
+                > over_the_cap(simulator, start, &plan.reports)
+        {
             continue;
         }
         from = trying.len() - (steps.len() - visit);
@@ -1028,9 +1091,14 @@ impl Dungeons {
     }
 }
 
-/// The highest a quest may be above the character, however little is left to do: red quests
-/// (5 or more above) are too dangerous.
-pub const MAX_STRETCH: u8 = 4;
+/// The highest a quest's mobs may be above the character ([`sim::World::quest_difficulty`]),
+/// however little is left to do, whatever the settings: the player, "+4 is a lot even for
+/// non-elite mobs. We should prefer -2, neutral 0, hard cap +2".
+pub const MAX_ABOVE: u8 = sim::simulator::MAX_LEVELS_ABOVE;
+
+/// Quests up to this many levels below those they are for count for a little more
+/// ([`PlanOptions::above_level_factor`]): -2 is preferred.
+pub const PREFERRED_BELOW: u8 = 2;
 
 /// The level cap.
 const MAX_LEVEL: u8 = 60;
@@ -1184,7 +1252,7 @@ impl<'w> Planner<'_, 'w> {
                     return StopReason::TargetLevel;
                 }
                 // Nothing left within the level window: look one level higher.
-                if self.levels_above() < MAX_STRETCH {
+                if self.levels_above() < MAX_ABOVE {
                     self.stretch = (self.stretch.0 + 1, group::lowest_level(&self.state));
                     continue;
                 }
@@ -2382,12 +2450,12 @@ impl<'w> Planner<'_, 'w> {
         group::xp_weights(self.simulator, &self.state, self.options.target_level)
     }
 
-    /// How far above the character a quest may be right now.
+    /// How far above the character a quest may be right now: never past [`MAX_ABOVE`].
     fn levels_above(&self) -> u8 {
         self.options
             .max_levels_above
             .saturating_add(self.stretch.0)
-            .min(MAX_STRETCH.max(self.options.max_levels_above))
+            .min(MAX_ABOVE)
     }
 
     /// Quests that could be accepted now and fit the options, before judging their value. The
@@ -2576,18 +2644,22 @@ impl<'w> Planner<'_, 'w> {
 
     /// A quest's efficiency for planning: pinned quests always count as worth doing.
     /// A quest's efficiency as the planner weighs it: lowered for quests above the level of
-    /// those it is for ([`group::quest_level`]), and never below the threshold for pinned
-    /// quests.
+    /// those it is for ([`group::quest_level`]), raised a little for those up to
+    /// [`PREFERRED_BELOW`] below, and never below the threshold for pinned quests.
     fn judged(&self, id: QuestId, efficiency: f32) -> f32 {
         if self.in_focus(id) {
             return efficiency.max(self.threshold());
         }
-        let above = self
-            .simulator
-            .world()
-            .quest_difficulty(id)
-            .saturating_sub(group::quest_level(self.simulator, &self.state, id));
-        let mut weighed = efficiency * self.options.above_level_factor.powi(i32::from(above));
+        let difficulty = self.simulator.world().quest_difficulty(id);
+        let level = group::quest_level(self.simulator, &self.state, id);
+        let factor = self.options.above_level_factor;
+        let preference = if difficulty >= level {
+            factor.powi(i32::from(difficulty - level))
+        } else {
+            let below = (level - difficulty).min(PREFERRED_BELOW);
+            1.0 + (1.0 - factor) / 2.0 * f32::from(below)
+        };
+        let mut weighed = efficiency * preference;
         if self.options.collect_factor < 1.0 && self.collects(id) {
             weighed *= self.options.collect_factor;
         }
@@ -2768,8 +2840,15 @@ impl<'w> Planner<'_, 'w> {
     fn turn_in_nearby(&mut self) -> bool {
         let mut turned_in = false;
         while !self.done()
-            && let Some(id) =
-                self.nearest(&self.finished(), Step::TurnIn, self.options.turn_in_seconds)
+            && let Some(id) = self.nearest(
+                &self
+                    .finished()
+                    .into_iter()
+                    .filter(|&id| self.hands_in_now(id))
+                    .collect::<Vec<_>>(),
+                Step::TurnIn,
+                self.options.turn_in_seconds,
+            )
         {
             if !self.apply(Step::TurnIn(id)) {
                 break;
@@ -3146,6 +3225,7 @@ impl<'w> Planner<'_, 'w> {
         for id in self.finished() {
             if !self.found(id)
                 && quest(id).is_some_and(|quest| may_be_here(&quest.ends))
+                && self.hands_in_now(id)
                 && let Some(trial) = in_zone(&Step::TurnIn(id))
             {
                 options.push((trial.approach, Step::TurnIn(id)));
@@ -4787,6 +4867,16 @@ mod tests {
         let data = model::fixture::thornvale();
         let world = World::new(&data);
         let simulator = Simulator::new(&world, at_level(6), TimeModel::default());
+        // At 6, the starting area's quests (levels 1 to 3) done: left, they would come first,
+        // 2 or more below counting for a little more, and the route pass the Hollow Barrow's
+        // givers only at 8.
+        let mut start = simulator.start();
+        start.main_mut().completed.extend(
+            [
+                90001, 90002, 90003, 90004, 90005, 90006, 90011, 90013, 90020,
+            ]
+            .map(QuestId),
+        );
         let barrow = DungeonId(9101);
         let options = PlanOptions {
             target_level: 9,
@@ -4803,7 +4893,7 @@ mod tests {
             strategy: Strategy::Greedy,
             ..PlanOptions::default()
         };
-        let plan = plan(&simulator, simulator.start(), &options);
+        let plan = plan(&simulator, start.clone(), &options);
         let steps = &plan.steps;
         let level_at = |index: usize| plan.reports[index].level;
         let run = index_of(steps, &Step::Dungeon(barrow));
@@ -4832,7 +4922,7 @@ mod tests {
         for after in [90030, 90031, 90032, 90033] {
             assert!(index_of(steps, &Step::TurnIn(QuestId(after))) > run);
         }
-        let (replayed, _) = simulator.run(steps).expect("plan replays");
+        let (replayed, _) = simulator.run_from(start, steps).expect("plan replays");
         assert_eq!(replayed, plan.state);
     }
 
@@ -5820,6 +5910,61 @@ mod tests {
         assert!(!considers_elite(2, Some(false)));
     }
 
+    /// A replayed route's work more than 2 levels above, which the passes after planning keep
+    /// from growing: The Bandit Captain (Vex, the captain, made level 8, then 7) at level 5.
+    #[test]
+    fn work_over_the_cap_is_counted_by_the_replay() -> TestResult {
+        for (vex, over) in [(8, 1), (7, 0)] {
+            let mut data = model::fixture::thornvale();
+            let captain = data
+                .npcs
+                .get_mut(&model::NpcId(90125))
+                .ok_or("Bandit Captain Vex")?;
+            captain.level.min = vex;
+            captain.level.max = vex;
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+            let mut start = simulator.start();
+            start.main_mut().completed.insert(QuestId(90017));
+            let quest = QuestId(90018);
+            let route = [Step::Accept(quest), Step::Complete(quest)];
+            let (_, reports) = simulator
+                .run_from(start.clone(), &route)
+                .map_err(|(index, error)| format!("step {index}: {error}"))?;
+            assert_eq!(
+                over_the_cap(&simulator, &start, &reports),
+                over,
+                "Vex at {vex}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The player: "+4 is a lot even for non-elite mobs. We should prefer -2, neutral 0, hard
+    /// cap +2".
+    #[test]
+    fn lower_quests_count_for_a_little_more_and_none_is_over_two_above() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(5), TimeModel::default());
+        let options = PlanOptions {
+            max_levels_above: 4,
+            ..options()
+        };
+        let mut planner = planner_at(&simulator, &options, simulator.start());
+        // At 5: Wolves at the Fence (its wolves 2), Kobold Camp (its kobolds 4), Shipment to
+        // Highport (5), Bandit Trouble (its bandits 6).
+        for (quest, weight) in [(90002, 1.2), (90005, 1.1), (90014, 1.0), (90017, 0.8)] {
+            let judged = planner.judged(QuestId(quest), 1.0);
+            assert!((judged - weight).abs() < 1e-5, "{quest}: {judged}");
+        }
+        // Asked for 4 above, stretched or not: 2.
+        assert_eq!(options.max_above(), 2);
+        assert_eq!(planner.levels_above(), 2);
+        planner.stretch = (3, 5);
+        assert_eq!(planner.levels_above(), 2);
+    }
+
     /// A group quest waits for everyone to be at its level, whatever the window's stretch: The
     /// Old Mine is level 6, Gruk the Breaker 7. A tester's pair at 43 were sent to Gorlash, a
     /// level 47 elite giant, for The Captain's Chest, taken through the stretched window.
@@ -6243,7 +6388,12 @@ mod tests {
 
     #[test]
     fn timed_quests_go_straight_to_the_turn_in() {
-        let data = model::fixture::thornvale();
+        let mut data = model::fixture::thornvale();
+        // Worth taking whatever grinding pays at level 2: the test is about how a timed quest
+        // is done. (At 300 XP it is left once the grind rate counts camps refilling.)
+        if let Some(bread) = data.quests.get_mut(&QuestId(90023)) {
+            bread.xp = model::Sourced::new(1200, model::Source::Fixture);
+        }
         let world = World::new(&data);
         let simulator = Simulator::new(&world, settings(Class::Warrior), TimeModel::default());
         let timed = plan(&simulator, simulator.start(), &options());

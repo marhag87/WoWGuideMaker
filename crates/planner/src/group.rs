@@ -46,7 +46,7 @@ pub(crate) fn group_quest(simulator: &Simulator<'_>, id: QuestId) -> bool {
 }
 
 /// The lowest level everyone must be at for a group quest ([`group_quest`]): its difficulty
-/// less [`PlanOptions::max_levels_above`], never stretched, nor widened to finish a zone. In
+/// less [`PlanOptions::max_above`], never stretched, nor widened to finish a zone. In
 /// the model a mob above only takes longer; in the game a level 47 elite giant may kill a pair
 /// at 43 (a tester's Gorlash, The Captain's Chest, taken at 43 through the stretched window and
 /// worked first in the next guide: "Why is the guide having me fight a 4 level higher elite?").
@@ -54,7 +54,7 @@ pub(crate) fn elite_level(simulator: &Simulator<'_>, options: &PlanOptions, id: 
     simulator
         .world()
         .quest_difficulty(id)
-        .saturating_sub(options.max_levels_above)
+        .saturating_sub(options.max_above())
 }
 
 /// Whether `id` is a group quest ([`group_quest`]) the group's lowest character isn't at the

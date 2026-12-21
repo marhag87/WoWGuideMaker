@@ -49,7 +49,7 @@ NP-hard, so we use heuristics plus a fast simulator, not an exact solver.
 | Dungeons | The player picks them; each is run once, now or along the way, with its quests ([planner.md](planner.md#dungeons)) |
 | Professions | Not planned: little XP, done on the side. Quests that need one are left out |
 | Target level | When to stop (usually 60) |
-| Risk tolerance | Not built: the highest mob level above the player we plan to fight (matters a lot for hardcore). Today only how far above you a quest may be (`max_levels_above`) |
+| Risk tolerance | Partly: a quest is as hard as its mobs (those round its objects and spots too), never more than 2 above you (`MAX_ABOVE`), less with `max_levels_above`. A setting for hardcore is not built |
 | Exclusions | Not built: no escort quests, avoid contested zones, and similar. Today quests are skipped one by one |
 | Rested XP | The starting rested pool; planning to log out in inns isn't built |
 

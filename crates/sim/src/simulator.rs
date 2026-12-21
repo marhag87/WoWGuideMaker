@@ -72,6 +72,12 @@ pub const REJOIN_YARDS: f32 = 5.0;
 /// Sparkleshell Snappers for Hardened Tortoise Shells that the 30-31 Sparkleshell Tortoises
 /// drop as often: "I'm being told to kill mobs in a camp that has 34-35 when I'm 30".
 pub const FARM_LEVELS_ABOVE: u8 = 2;
+/// The most a mob fought for a quest may be above the group's lowest character (its top
+/// level), whatever the settings: the planner works no quest past it (`planner::MAX_ABOVE`),
+/// and a quest's mobs met on the way ([`Simulator::kill_along`]) aren't fought past it either.
+/// The player: "+4 is a lot even for non-elite mobs. We should prefer -2, neutral 0, hard cap
+/// +2".
+pub const MAX_LEVELS_ABOVE: u8 = 2;
 /// Mobs this many levels or less below the group's lowest character are fought on the way
 /// ([`TimeModel::aggro_yards`]); further below, they are let be (the same as the planner
 /// takes for hostile ground).
@@ -1401,7 +1407,7 @@ impl<'w> Simulator<'w> {
     }
 
     /// The spawns a trip's runs might kill on the way: mobs quests in the log still need (no
-    /// elites alone, none inside a dungeon), on a map the trip runs on, inside the box round
+    /// elites alone, none more than [`MAX_LEVELS_ABOVE`] above, none inside a dungeon), on a map the trip runs on, inside the box round
     /// its points widened by `en_route_reach`. Worked out once a trip for [`Self::kill_along`]
     /// to check each leg against: a walk over the graph has about 20 legs, and going through
     /// every wanted mob's every spawn on each took half of a plan's time (9.8 million legs on a
@@ -1436,11 +1442,22 @@ impl<'w> Simulator<'w> {
             }
         }
         let mut found = Vec::new();
+        let lowest = state
+            .members
+            .iter()
+            .map(|character| character.level)
+            .min()
+            .unwrap_or(1);
         for npc in self.wanted_npcs(state) {
             let Some(npc) = self.world.data.npc(npc) else {
                 continue;
             };
             if npc.rank.is_elite() && self.settings.members.len() < 2 {
+                continue;
+            }
+            // Not one past the cap ([`MAX_LEVELS_ABOVE`]): a Dwarf Paladin at 14, carrying
+            // Banner of the Fallen, killed Headsplitter (15 to 17) on the way.
+            if npc.level.max > lowest.saturating_add(MAX_LEVELS_ABOVE) {
                 continue;
             }
             // A named mob roaming between its spots isn't met on the way: it is looked for
@@ -2668,7 +2685,8 @@ impl<'w> Simulator<'w> {
     /// best one. Clear a camp, then walk to the nearest camp not visited yet when that costs
     /// less per unit than waiting for respawns at the biggest camp visited so far; otherwise
     /// wait there. Spread-out mobs and objects mean roaming, not waiting. `alive` gives what a
-    /// camp holds now: its spawns that are up, or the drops they carry.
+    /// camp holds now: its spawns that are up, or the drops they carry; `full` what it holds
+    /// with every spawn up, the pace its respawns come back at.
     fn camp_plan(
         &self,
         state: &State,
@@ -2676,6 +2694,7 @@ impl<'w> Simulator<'w> {
         amount: f32,
         respawn: f32,
         alive: impl Fn(&Hotspot) -> f32,
+        full: impl Fn(&Hotspot) -> f32,
     ) -> Option<CampPlan> {
         let network = self.network(state);
         camp_plan_by(
@@ -2684,6 +2703,7 @@ impl<'w> Simulator<'w> {
             amount,
             respawn,
             alive,
+            full,
             |from, to| network.time(from, to),
         )
     }
@@ -2729,10 +2749,14 @@ fn camp_plan_by(
     amount: f32,
     respawn: f32,
     alive: impl Fn(&Hotspot) -> f32,
+    full: impl Fn(&Hotspot) -> f32,
     time: impl Fn(&Position, &Position) -> Option<f32>,
 ) -> Option<CampPlan> {
     let (first, to_first) = best_hotspot_by(at, spots, amount, &time)?;
     let size = |spot: &Hotspot| alive(spot).max(f32::EPSILON);
+    // Waiting, a camp's spawns all come back once a respawn: one just cleared is as good to
+    // wait at as one untouched.
+    let capacity = |spot: &Hotspot| full(spot).max(size(spot));
     let mut plan = CampPlan {
         visits: Vec::new(),
         wait: None,
@@ -2748,10 +2772,10 @@ fn camp_plan_by(
         if remaining <= DONE_EPSILON {
             return Some(plan);
         }
-        if size(&current) > size(&biggest) {
+        if capacity(&current) > capacity(&biggest) {
             biggest = current;
         }
-        let waiting = respawn / size(&biggest);
+        let waiting = respawn / capacity(&biggest);
         let next = spots
             .iter()
             .filter(|other| {
@@ -2779,7 +2803,7 @@ fn camp_plan_by(
                     None => (current, 0.0),
                 };
                 plan.travel += back;
-                plan.wait = Some((spot, remaining, respawn / size(&spot)));
+                plan.wait = Some((spot, remaining, respawn / capacity(&spot)));
                 return Some(plan);
             }
         }
@@ -2848,6 +2872,7 @@ impl<'w> Simulator<'w> {
             kills,
             self.respawn(npc.id),
             |spot| f32::from(self.alive_at(state, npc, spot)),
+            |spot| f32::from(spot.count.max(1)),
             |from, to| self.crow_seconds(state, from, to),
         )
         .map_or(f32::INFINITY, |plan| {
@@ -2874,6 +2899,7 @@ impl<'w> Simulator<'w> {
             kills,
             self.respawn(npc),
             |spot| f32::from(self.alive_at(state, data, spot)),
+            |spot| f32::from(spot.count.max(1)),
         )
         .map_or(f32::INFINITY, |plan| {
             Self::plan_seconds(&plan, |spot| fight + self.walk(spot))
@@ -2972,6 +2998,7 @@ impl<'w> Simulator<'w> {
             uses,
             self.object_respawn(object),
             |spot| f32::from(spot.count.max(1)),
+            |spot| f32::from(spot.count.max(1)),
         )
         .map_or(f32::INFINITY, |plan| {
             Self::plan_seconds(&plan, |spot| self.model.interact_seconds + self.walk(spot))
@@ -3029,6 +3056,16 @@ impl<'w> Simulator<'w> {
         up.max(one)
     }
 
+    /// The drops a camp of several kinds holds with every spawn up: each kind's spawns times
+    /// its chance.
+    fn full_drops(camps: &DropCamps, spot: &Hotspot) -> f32 {
+        camps
+            .kinds_at(spot)
+            .iter()
+            .map(|&(_, count, chance)| f32::from(count) * chance)
+            .sum()
+    }
+
     /// Seconds per drop at a camp of several kinds: their kills, fought and walked, in
     /// proportion to their spawns, over the drops those give.
     fn drop_seconds(&self, state: &State, camps: &DropCamps, spot: &Hotspot) -> f32 {
@@ -3071,6 +3108,7 @@ impl<'w> Simulator<'w> {
             amount,
             self.camps_respawn(camps),
             |spot| self.camp_drops(state, camps, spot),
+            |spot| Self::full_drops(camps, spot),
         )
         .map_or(f32::INFINITY, |plan| {
             Self::plan_seconds(&plan, |spot| self.drop_seconds(state, camps, spot))
@@ -3095,6 +3133,7 @@ impl<'w> Simulator<'w> {
                 amount,
                 self.camps_respawn(camps),
                 |spot| self.camp_drops(state, camps, spot),
+                |spot| Self::full_drops(camps, spot),
             )
             .ok_or_else(|| StepError::Unreachable(item.to_owned()))?;
         for (spot, units) in &plan.visits {
@@ -3156,7 +3195,7 @@ impl<'w> Simulator<'w> {
             }
             tally.hunt(data.id);
             seconds += self.fight_many(state, data, share, walk, tally);
-            self.clear_camp(state, data, spot);
+            self.clear_camp(state, data, spot, share);
         }
         seconds
     }
@@ -3374,19 +3413,20 @@ impl<'w> Simulator<'w> {
                 kills,
                 self.respawn(npc),
                 |spot| f32::from(self.alive_at(state, data, spot)),
+                |spot| f32::from(spot.count.max(1)),
             )
             .ok_or_else(|| StepError::Unreachable(data.name.clone()))?;
         tally.hunt(npc);
         for (spot, units) in &plan.visits {
             self.go_unless_here(state, spot.at, tally)?;
             state.time += self.fight_many(state, data, *units, self.walk(spot), tally);
-            self.clear_camp(state, data, spot);
+            self.clear_camp(state, data, spot, *units);
         }
         if let Some((spot, units, wait)) = plan.wait {
             self.go_unless_here(state, spot.at, tally)?;
             let fighting = self.fight_many(state, data, units, self.walk(&spot), tally);
             state.time += fighting.max(units * wait);
-            self.clear_camp(state, data, &spot);
+            self.clear_camp(state, data, &spot, units);
         }
         self.camp_waypoints(&plan, tally);
         Ok(())
@@ -3410,17 +3450,37 @@ impl<'w> Simulator<'w> {
         }
     }
 
-    /// Marks a camp's spawns as killed now, so kills on the way don't count them again until
-    /// they respawn.
-    fn clear_camp(&self, state: &mut State, npc: &Npc, spot: &Hotspot) {
+    /// Marks `kills` of a camp's spawns as killed now, so kills on the way and later work there
+    /// don't count them again until they respawn: those up first, then those killed longest
+    /// ago (kills beyond the camp's spawns were of respawns). A few kills leave the rest of the
+    /// camp up: four kills for one quest don't empty a camp for the next.
+    fn clear_camp(&self, state: &mut State, npc: &Npc, spot: &Hotspot, kills: f32) {
         let now = state.time;
-        for (index, spawn) in npc.spawns.iter().enumerate() {
-            let in_camp = spawn
-                .distance(&spot.center)
-                .is_some_and(|d| d <= CLUSTER_RADIUS);
-            if !in_camp {
-                continue;
-            }
+        let killed = if kills > 0.0 {
+            (kills.round() as usize).max(1)
+        } else {
+            0
+        };
+        let mut in_camp: Vec<(f32, usize)> = npc
+            .spawns
+            .iter()
+            .enumerate()
+            .filter(|(_, spawn)| {
+                spawn
+                    .distance(&spot.center)
+                    .is_some_and(|d| d <= CLUSTER_RADIUS)
+            })
+            .map(|(index, _)| {
+                let last = state
+                    .cleared
+                    .iter()
+                    .find(|cleared| cleared.npc == npc.id && cleared.spawn == index)
+                    .map_or(f32::NEG_INFINITY, |cleared| cleared.at);
+                (last, index)
+            })
+            .collect();
+        in_camp.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, index) in in_camp.into_iter().take(killed) {
             match state
                 .cleared
                 .iter_mut()
@@ -3542,6 +3602,7 @@ impl<'w> Simulator<'w> {
                 self.world.object_hotspots(object),
                 uses,
                 self.object_respawn(object),
+                |spot| f32::from(spot.count.max(1)),
                 |spot| f32::from(spot.count.max(1)),
             )
             .ok_or_else(|| StepError::Unreachable(object.to_string()))?;

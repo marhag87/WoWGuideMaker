@@ -220,6 +220,21 @@ It runs the same rounds, with five changes:
   Shadowfang Keep 2:57 longer for Arugal Must Die (3,300 XP), which the guide had left out,
   and Scarlet Monastery's four wings 58 s longer, with Test of Lore's last hand-ins after the
   runs.
+- **Hand-ins held** (`sweep.hold_hand_ins`, off for now; `hands_in_now`): a quest finished
+  out where the work is stays in the log while the nearest work left in the zone
+  (`next_work`) is nearer than its ender and going by the ender first takes more than
+  `HOLD_DETOUR_SECONDS` (20 s) longer than going straight to it. It is handed in when the
+  route comes by its ender, or when no work is left. Not held: a quest whose hand-in opens
+  follow-ups (the next part may be the next work), one whose ender is right here, or any
+  during a dungeon block. RestedXP's guides batch their hand-ins this way ([RestedXP's guides
+  timed](#restedxps-guides-timed)): in Stranglethorn Vale 74% of its Orc Rogue's hand-ins
+  come in visits handing in three or more, ours 55%. Measured 2026-12-21, with the camp fix
+  and town visits: Orc Rogue 1-60 101:58:43 → 98:50:39 (-3.1%, 66% batched in
+  Stranglethorn), Human Warrior 1-60 103:08:57 → 102:43:14 (-0.4%); before the camp fix,
+  the short plans of `plans/` 0.5% faster in all, the pair 1-12 2.3% slower (where its
+  members meet). With the +2 cap (merged the same day) the gain is gone: Orc Rogue 104:15:45
+  → 104:05:53 (-0.2%), Human Warrior 106:51:41 → 107:03:35 (+0.2%), though Stranglethorn's
+  hand-ins still batch more (Orc 38% → 50%, Warrior 61% → 69%). Off.
 - **The next zone** (`next_zone`, `choose_zone`): every quest on offer up to the same level
   and every trip for a quest in the log, by the zone each begins in. The zone with the most XP
   per second over all of it wins, one trip in counted, from the nearest. A zone the route has
@@ -228,7 +243,7 @@ It runs the same rounds, with five changes:
   zone's hub: the giver with the most others on offer within `HUB_YARDS` (150), then the
   nearest. A zone has to be worth the trip: when even the best one gives less than the
   threshold (`min_efficiency` of grinding), none is chosen, and the window widens a level as
-  when nothing is left in it (up to `MAX_STRETCH`), then `travel_on` and grinding as in the
+  when nothing is left in it (up to `MAX_ABOVE`), then `travel_on` and grinding as in the
   greedy planner.
 - **Cutting** (`cut`). A route with every quest has more XP than it needs, so it is planned
   again without the quests that give the least for their time on it. What a quest costs:
@@ -322,21 +337,55 @@ Hunter 105:18 and the Human Warrior 119:04), so the six are judged together.
 
 ### Filters
 
-- A quest's **difficulty** is its level, or the top level of the mobs its objectives are
-  done on if higher (`World::quest_difficulty`). The Zhevra is level 13, but Zhevra Runners
-  are 13 to 14: 14. For items, the easiest of the mobs with at least half the best drop
-  chance count (Makrura eyes drop from level 7 crabs as well as level 19 ones). Items from
-  vendors or objects need no fighting.
+- A quest's **difficulty** is its level, or that of the mobs fought for it if higher
+  (`World::quest_difficulty`; the player: "The level of the quest isn't what is important.
+  It is the mobs you will fight in that area"). The top level of the mobs its objectives are
+  done on: The Zhevra is level 13, but Zhevra Runners are 13 to 14: 14. For items, the easiest of the
+  mobs with at least half the best drop chance count (Makrura eyes drop from level 7 crabs
+  as well as level 19 ones); items from vendors, or dropped by any mob, need no fighting.
+  For objects to loot or use (`Interact`, items looted from objects), a spot to explore and
+  someone to talk to, the mobs round them (`mobs_around`): at each place the top level of
+  the mobs that attack on sight (`hostile_spawns`, elites not counted, as they are gone
+  round) within `AROUND_YARDS` (20, about how far a mob of your level notices you from),
+  and of the places the middle one, as the player picks where to go: none when most stand
+  clear. An item both dropped and looted takes the easier. The mobs round objects and spots
+  count since 2026-12-21: 105 of the 4,238 quests outside dungeons and raids count higher, 41
+  of them by 2 or more (Boulderslide Ravine, level 18, its crystals among level 28 Gloomrise
+  spiders: 28; How Big a Threat?, 14, its spot in a Blackwood furbolg camp: 18). Mobs below the quest's level don't lower it: tried, 337 quests
+  outside dungeons would have come 2 or more levels earlier, most through QuestieDB's levels
+  for Forever's own NPCs (level 1: Sickening Lights' Twilight Ritual Circles, a level 40
+  quest; Smokey LaRue's Scourge Structures, 58), and the cloth donations (level 60, their
+  wool from level 1 mobs) would have opened at 12.
 - Quests whose difficulty is above `level + max_levels_above` (0: at or below your level)
   are left out while there's anything else to do. When nothing is left, the window widens
-  one level at a time, up to `MAX_STRETCH` (4 above; red quests at 5 never), and narrows
-  again at the next level-up. Starting zones need this: their first quests are level 2 to 4.
-  When nothing is left anywhere, the route grinds to the next level
-  ([grinding as the fallback](#grinding-as-the-fallback)).
+  one level at a time, up to `MAX_ABOVE` (2), and narrows again at the next level-up.
+  Starting zones need this: their first quests are level 2 to 4. When nothing is left
+  anywhere, the route grinds to the next level
+  ([grinding as the fallback](#grinding-as-the-fallback)). Nothing comes from more than
+  `MAX_ABOVE` above: not the window, its stretch, finishing a zone (`zone_above`), nor
+  `max_levels_above` itself (`PlanOptions::max_above`; the web page offers 0 to 2). Only a
+  ticked dungeon's block takes its quests at any level. The player, 2026-12-21: "+4 is a lot
+  even for non-elite mobs. We should prefer -2, neutral 0, hard cap +2" (before, `MAX_STRETCH`
+  allowed 4 above, and finishing a zone 5). The cap holds past the planner too: polishing
+  ([improvement pass](#improvement-pass)), the simulator's kills on the way
+  ([simulation.md](simulation.md#killing-on-the-way)) and the passes after planning
+  (`over_the_cap`). In the six 1-60s, with all of it, the only work steps shown above 2 have
+  nothing left to do: their items dropped on the way from mobs within it (Everything Counts
+  In Large Amounts, 55, at 51, its fragment from a Nethergarde Analyst). Measured with the
+  mobs round objects and the preference below (2026-12-21, `out/dataset.ron`): the six
+  1-60s 4.7% slower (606.3 hours to 634.7; Dwarf Paladin and Undead Mage +2.9%, Orc Rogue
+  and Tauren Hunter +6.4%); before, the Dwarf Paladin worked about 50 quests 3 or more above
+  (A Donation of Silk, 60, at 50; Banner of the Fallen's Headsplitter, 15 to 17, at 14). The baseline's Human Warrior 1-10 is 8 minutes slower (8474 s, 36 quests, not
+  38), the Tauren Druid 1-6 and the Druid/Rogue 6-12 quicker (3108 s and 14569 s, not 3196
+  and 15739), and the Druid/Rogue 1-12 meets at 10, not 6 (29105 s, not 23235): no
+  meeting is safe in either, and the least dangerous ([groups.md](groups.md#starting-apart)) is now the
+  later one.
 - Quests whose difficulty is above the character's level count as less worth doing: their
   efficiency is multiplied by `above_level_factor` (0.8) per level above, when picking them
   up and when doing them. So the planner prefers same-level and lower quests and leaves
-  higher ones until it has caught up.
+  higher ones until it has caught up. Those below count for a little more: half as much a
+  level, up to `PREFERRED_BELOW` (2) levels (×1.1 at one below, ×1.2 at two or more with
+  the default 0.8; nothing either way at 1).
 - **Kill quests or collect quests.** The simulation already costs each for a group: kill
   credit is shared, but everyone needs their own items, so a pair finishes 10 kills in about
   half the time and 10 drops no sooner than alone. `collect_factor` (1 by default) weighs a
@@ -601,9 +650,12 @@ move" operator from the design below):
 - Replay the changed route in the simulator. Keep the move if the route reaches the target
   level at least a second sooner. Routes that fail a step, train before a new rank, put
   anything between a timed quest's accept and turn-in (other than abandoning it), or do a
-  quest's objectives above the level window at a lower level than the planner accepted it at
-  are rejected. Accepting early is allowed: the quest is only carried (the quest log's 40
-  slots on Forever still apply).
+  quest's objectives above the level window at a lower level than the planner accepted it at,
+  or ever more than `MAX_ABOVE` (2) above, are rejected. Accepting early is allowed: the quest
+  is only carried (the quest log's 40 slots on Forever still apply). The cap is needed on its
+  own: an accept moved earlier is the level the next pass counts it accepted at, so pass by
+  pass the work followed it down (in the Dwarf Paladin 1-60, A Donation of Silk, level 60,
+  was worked at 50 and A Revenge So Sweet, 58, at 55).
 - **Returns to a camp** (`improve/revisits.rs`, since 2026-12-11): judging a move or a
   rebuild, each time the route comes back to work at a camp it worked at and left counts
   `revisit_seconds` (120 s) more. The times in the guide don't change. A step's work
@@ -688,6 +740,12 @@ move" operator from the design below):
   Druid 1-6 no longer takes Attack on Camp Narache (46:11, not 46:48), and the Druid/Rogue
   6-12, starting from that 1-6 without it in the log, plans another way from its first
   steps: 4:24:24, not 5:05:27, with 148 mobs fought on the way instead of 263.
+- **Never over the cap after planning:** the planner never works a quest more than
+  `MAX_ABOVE` above, but the three passes above and the one below replay the route, and the
+  XP they change moves the level a later step comes at. Each keeps no change that adds a step
+  working a quest more than 2 above by the replay's levels (`over_the_cap`; steps with nothing
+  left don't count). In a Dwarf Paladin 1-60, What the Flux? (level 50), planned at 48, came
+  at 47 (99%) after one.
 - **Work done by an earlier step comes right after it**, last of all (`move_done_work`): a
   quest's work step with nothing left to do (no time, camp or kills on the way: earlier
   steps' kills and loot did it all, `MemberReport::finished`) moves to right after the step
@@ -723,6 +781,19 @@ the route out (destroy), put it back another way (repair), keep it if the replay
 - **Visits:** runs of consecutive steps that end in one zone, with quest work in them. Every
   such run in a zone the segment works in on two or more of them is rebuilt in turn, earliest
   first; after a kept rebuild the visits are counted again.
+- **Town visits** (`rebuild_towns`, on by default since 2026-12-21): within one zone too, runs
+  of consecutive accepts and hand-ins each ending within 150 yards of where the run's first
+  ends, at a town the route stands at again on another such run, having gone more than 300
+  yards away in between. Rebuilt like a zone's visit, earliest first among them: what the
+  visit takes and hands in comes out with all its steps, and the repair can put it into the
+  other visit. A route that walks back to Razor Hill for one hand-in, or out from it for one
+  quest, makes the trip each time; RestedXP's guides take and hand in what a town has in one
+  visit and come back once the work around it is done (see
+  [RestedXP's guides timed](#restedxps-guides-timed)). Measured with the simulator's camp fix
+  of the same day: the Orc Rogue 1-60 reaches 60 in 101:58:43 against 103:23:29 without town
+  visits (1.4% faster), with 37 visits to Stranglethorn's towns against 39 and 55% of its
+  hand-ins there in visits of three or more against 45%; the short plans of `plans/` were
+  0.9% faster in all before the camp fix. Orc 1-12: 3:44:40 → 3:41:38.
 - **Destroy:** every step of every quest accepted, worked or handed in on the visit comes out,
   wherever in the route it is. Not quests done alone or abandoned, timed quests, quests done in
   a dungeon run, or a quest's steps offered only while another is in the log
@@ -745,7 +816,7 @@ the route out (destroy), put it back another way (repair), keep it if the replay
   to the farm, went in while at the farm, with the walk back to the abbey for it unseen. Steps keep to what the route allows: the accept after the hand-ins
   it needs, at the quest's minimum level, with room in the log for the longer carry; the
   objectives within the level window as moves are (not at a lower level than the planner took
-  them on when above it); the hand-in before any accept that needs it, with room in the log;
+  them on when above it, never more than `MAX_ABOVE` above); the hand-in before any accept that needs it, with room in the log;
   nothing while someone is away alone or a timed quest is running; and where another segment
   follows, nothing past where the route reaches the segment's target (cut there, the next
   segment would have to come back for it). At the end of the route, work past the target isn't
@@ -1332,7 +1403,7 @@ answer. The other routes moved both ways, the two real re-plans got slower and p
 25–50% longer.
 
 **When.** Only where the planner gave up before: nothing in the level window, even widened to
-`MAX_STRETCH`, and nothing anywhere for the new-area move (`Planner::travel_on`). Routes that
+`MAX_ABOVE`, and nothing anywhere for the new-area move (`Planner::travel_on`). Routes that
 never run dry don't change. Grinding doesn't compete with the new-area move: that move judges
 one quest with the whole trip charged to it, so the first trip into a new zone would always
 lose to grinding, though it opens a dozen quests nearby.

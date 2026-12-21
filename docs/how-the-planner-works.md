@@ -88,7 +88,10 @@ It never rolls dice. Everything uncertain is replaced by its average (its **expe
   Each level the mob is above you adds 15%, each level below takes off 8%. Elites take three
   times as long; each spell rank you haven't trained, 5% more. Every class is the same for now,
   gear doesn't count, and two characters together kill about 1.7 times as fast.
-- **Camps:** the walk between mobs, and waits for respawns when a camp runs out.
+- **Camps:** the walk between mobs, and waits for respawns when a camp runs out. A quest
+  that kills four mobs of a camp leaves the rest standing for the next quest there, and a camp
+  emptied a moment ago fills up again within one respawn time (5 minutes when the data has
+  none): waiting there takes that time shared by all its mobs, not by one.
 - **Named mobs:** one of them is alive at a time, seen at any of the places the data has it
   at, so it is looked for round them: the nearest first, then the nearest not seen yet, and
   found at any as likely. The guide walks those places in a loop. Ghostmaw is seen at 169
@@ -222,7 +225,12 @@ Mounted, the same seconds reach farther.
 - **Work nearby** picks the quest whose objectives need the least travel. Only the travel
   counts, so a long kill quest next to camp is done now, not left for a return trip. Camps
   hold quest starters, like a dropped map, hence step 1 again.
-- **Hand in nearby**, then right here again: a hand-in often opens a follow-up.
+- **Hand in nearby**, then right here again: a hand-in often opens a follow-up. With
+  `sweep.hold_hand_ins` on (off for now), a quest finished out where the work is waits in the
+  log while the next work is nearer than its giver, and is handed in when the route comes
+  back by, as RestedXP's guides do; a quest with a follow-up is handed in at once. Before
+  the +2 cap it made the Orc Rogue 1-60 3.1% faster; with the cap, the Orc Rogue and Human
+  Warrior 1-60s are as fast with it as without (0.2% either way).
 - **A short walk away** takes only *one* quest per round, so the next round works it before the
   route walks off for another.
 - **Errands**, only when 1 to 4 did nothing: a flight master you haven't discovered within 60 s
@@ -301,18 +309,30 @@ guide's order can differ.
 
 ### The level window
 
-A quest's **difficulty** is its level, or its mobs' top level if higher: The Zhevra is level
-13, but Zhevra Runners are 13 to 14, so 14.
+A quest's **difficulty** is its own level, or that of the mobs you fight for it if higher (the
+player: "The level of the quest isn't what is important. It is the mobs you will fight in that
+area"):
+
+- The mobs its objectives are done on, by their top level: The Zhevra's Zhevra Runners are 13
+  to 14, so 14. For an item, the easiest mobs that drop it about as often as the best.
+- Objects to loot or use, a spot to explore, someone to talk to: the mobs that attack on sight
+  within 20 yards of each (about how far a mob of your level notices you from). Of all the
+  objects, the middle one counts, as you pick which to go to; when most stand clear, there's
+  no fight. Elites don't count: the route goes round them.
+- Mobs below the quest's level don't make it easier: the data has many of Forever's own
+  mobs at level 1 that aren't (Sickening Lights, level 40, would count as level 1).
 
 - **The window:** by default, quests at or below your level (`max_levels_above`, 0; the web
   page's "Highest quest level"). The planner can't see danger (in its model a higher mob only
   takes longer), so it keeps to your level unless you raise that setting.
 - **Stretching:** when nothing is worth a trip anywhere, the window widens a level at a time, up
-  to 4 above, and narrows again at your next level-up. Starting zones need this: their first
+  to 2 above, and narrows again at your next level-up. Starting zones need this: their first
   quests are level 2 to 4.
-- **Red quests**, 5 or more above, never come from the window or its stretch. But finishing a
-  zone looks one level past the window, so with the window at 4 above, the zone's quests up to
-  5 above can be taken; and a ticked dungeon's block takes its own quests at any level.
+- **Never more than 2 above**, whatever the window, its stretch, finishing a zone, polishing
+  or "Highest quest level" (0 to 2) say: you may carry a quest taken early, but its work waits,
+  and a carried quest's mobs more than 2 above you aren't fought on the way either (the
+  player: "+4 is a lot even for non-elite mobs. We should prefer -2, neutral 0, hard cap
+  +2"). Only a ticked dungeon's block takes its own quests at any level.
 - **Left behind:** quests 10 or more levels below you are out: from zones you have left, at
   half XP.
 - **Group quests** (elite ones) stay at your level: never from the stretch or from finishing a
@@ -340,11 +360,13 @@ A quest's **difficulty** is its level, or its mobs' top level if higher: The Zhe
   character's own, and a ticked dungeon's quests are still taken by whoever hasn't done them:
   the group runs the dungeon either way.
 
-**Above your level counts for less:** ×0.8 per level (`above_level_factor`), ×0.64 at two
-above, so higher quests wait until you have caught up. The web page's "Prefer quests at your
-level": None ×1.0, Mild ×0.8 (default), Strong ×0.6, Very strong ×0.4. With the default
-window it only matters once the window stretches, when finishing a zone, or when you raise
-"Highest quest level".
+**Above your level counts for less, just below for a little more:** ×0.8 per level above
+(`above_level_factor`), ×0.64 at two above, so higher quests wait until you have caught up.
+Below, half as much a level, up to two: ×1.1 one below, ×1.2 two or more below (the player:
+"prefer -2, neutral 0"). The web page's "Prefer quests at your level": None ×1.0 either way,
+Mild ×0.8 (default; ×1.1 and ×1.2 below), Strong ×0.6 (×1.2 and ×1.4), Very strong ×0.4
+(×1.3 and ×1.6). Above, with the default window it only matters once the window stretches,
+when finishing a zone, or when you raise "Highest quest level".
 
 ### Class quests, your plan's quests and found quests
 
@@ -379,7 +401,7 @@ flowchart TD
     pick -- yes --> left{"Target in another zone,<br/>work left in this one?"}
     left -- yes --> finish["Do the nearest piece of work here<br/>(one step, then a new round)"]
     left -- no --> go["Go to the target.<br/>Its zone becomes the working zone"]
-    pick -- no --> widen{"Window less than<br/>4 levels above?"}
+    pick -- no --> widen{"Window less than<br/>2 levels above?"}
     widen -- yes --> wider["Widen it by one level,<br/>new round"]
     widen -- no --> area{"New area:<br/>any quest worth anything?"}
     area -- yes --> goarea["Go to the best one"]
@@ -397,7 +419,7 @@ hours of trips. So before moving on to another zone, the planner finishes the on
 in (`finish_zone`), one step at a time, nearest first:
 
 - hand in the plan's finished quests that end there;
-- do the plan's objectives there, up to one level above the window (`zone_stretch`): what a
+- do the plan's objectives there, up to one level above the window (`zone_stretch`; never past 2 above): what a
   player does before leaving, rather than come back a level later;
 - take the quests there worth doing on their own, up to that level, while the log has room.
 
@@ -618,7 +640,12 @@ sooner** (by at least a second).
   them elsewhere still leaves the trip for the other two, so no single move is faster. So for
   each visit to a zone the route comes back to, all the quests worked on it come out of the
   route at once, and each of their steps goes back where it adds the least walking, usually
-  into another visit to the same zone. The walking is counted to where each step's work
+  into another visit to the same zone. A town the route comes back to counts too
+  (`rebuild_towns`): a walk back to Grom'gol to hand in one quest, or out from it to take one,
+  comes out the same way, and its quests go into another visit there. RestedXP's guides take
+  and hand in what a town has in one visit; ours walked back for each, 48 times to
+  Stranglethorn's towns where RestedXP went 29 times. With town visits rebuilt the Orc Rogue
+  1-60 is 1.4% faster (101:58:43, against 103:23:29). The walking is counted to where each step's work
   begins: an escort that starts at the abbey and ends at the farm is cheap while you're at
   the abbey, not while you're at the farm. It keeps track of levels as it goes: a hand-in put back
   later brings its XP later, so it can't go past an accept that needed that level. Nor can
@@ -806,15 +833,22 @@ in Elwynn (2 h 24 min), but over the graphs it sailed to Teldrassil at 7 (measur
 Elwynn (2 h 28 min to 10, not 2 h 42 min), but made the six 1-60s 1.5% slower without the
 navigation graphs, so it was left out.
 
+Measured again on 2026-12-21, the baseline's route stays in Elwynn Forest too: 2 h 13 min to
+10, and 2 h 21 min (36 quests, not 38) with quests never more than 2 above and those below
+preferred a little.
+
 ## When a route looks wrong
 
 | What you see | Usually why | What to try |
 |---|---|---|
-| A quest you'd do is never taken | From where the route stood it never beat the threshold (most often deliveries and far-off quests), or it is above your level, or 10 or more below | "Highest quest level" for quests above you; a lower `min_efficiency` in a plan file |
+| A quest you'd do is never taken | From where the route stood it never beat the threshold (most often deliveries and far-off quests), or its mobs are above your level (those round its objects or spot too), or it is 10 or more below | "Highest quest level" for quests up to 2 above you; a lower `min_efficiency` in a plan file |
+| A quest at your level waits, or comes later than its level says | Its mobs are higher: those it sends you to kill, or those within 20 yards of most of its objects or of its spot | Nothing: that is meant |
+| Quests a level or two below you come before ones at your level | Up to 2 below counts a little more (×1.1, ×1.2) | "Prefer quests at your level": None |
 | A quest done later than you'd expect | It failed from across the zone and passed once the route came close ([where you stand](#the-yardstick-xp-per-second-against-grinding)) | Nothing: that is meant |
-| No quests above your level | The window is at your level until nothing else is left | "Highest quest level" |
+| No quests above your level | The window is at your level until nothing else is left, and never past 2 above | "Highest quest level" (up to 2) |
 | The guide leaves a camp and comes back for another quest there | Polishing counts each trip back 2 minutes more, so one stays only when the simulator finds a single visit more than that slower, or the second quest can't be taken yet | Report it with the steps |
 | Fewer quests than an older guide to the same level | Mobs you can't go round count for XP: where the ground leaves no room past them, and by the NPC or camp a run goes to; until you ride | Nothing, unless you fight far fewer or far more in game: report that |
+| The guide walks back to a town to hand in one quest, then out again | The hand-in was a short walk away (`turn_in_seconds`), and the town visit couldn't be folded into another | `sweep.hold_hand_ins` in a plan file (off for now); report it with the steps |
 | The route leaves a zone and comes back | Polishing orders steps for time alone and can undo zone finishing; work more than a level above waits; a trip back stays when doing its quests on another visit isn't faster, or would leave a step short of the level it needs | Expected, unless it is a long trip back for little: report that |
 | It crosses to another continent | Moving on looks at your level everywhere before a level up next door ([Teldrassil](#why-the-human-warrior-sails-to-teldrassil)) | Skip the quest that takes it there and plan again; report it |
 | A long trip for one quest | The plan's own quests are seen through; class quests always count | Skip it and plan again |
@@ -850,8 +884,8 @@ on the web page:
 | Option | Default | What it changes | Web page |
 |---|---|---|---|
 | `target_level` | 60 in a plan file | Where the plan stops | "To level": 20, or 10 levels on from your character when higher, at most 60 |
-| `max_levels_above` | 0 | How far above your level quests may be | "Highest quest level", 0-4 |
-| `above_level_factor` | 0.8 | How much less a quest counts per level above | "Prefer quests at your level" |
+| `max_levels_above` | 0 | How far above your level quests may be, at most 2 | "Highest quest level", 0-2 |
+| `above_level_factor` | 0.8 | How much less a quest counts per level above, and more below (half as much a level, up to 2) | "Prefer quests at your level" |
 | `group_quests` | by group size | Elite quests (on for 2 or more), each at your level only | "Group quests (elites)" |
 | `skip` | none | Quests never to plan | Skipped quests |
 | `dungeons` | none | Dungeons, alone (one or several) or along the way | Goal "Dungeons" and its boxes, or the boxes along the way |
@@ -879,11 +913,13 @@ The rest only in plan files:
 | `segment_levels` | 10 | Levels per segment (0: all at once) |
 | `improve_passes`, `improve_window` | 3, 12 | Polishing passes (0: off), how far a short move goes |
 | `rebuild_passes` | 1 | Passes rebuilding visits after polishing (0: off) |
+| `rebuild_towns` | on | Rebuilding visits takes apart walks back to a town too, not only to a zone |
 | `revisit_seconds` | 120 s | What each trip back to a camp the route left counts when polishing (0: off) |
 | `collect_factor` | 1.0 | Below 1, quests with items still to collect count less |
 | `max_steps` | 20,000 | Safety limit on route length |
 | `strategy` | `ZoneSweep` | Builds the route [zone by zone](#zone-by-zone-the-zone-sweep); `Greedy` the way before 2026-12-16 |
 | `sweep.above` | 2 | The zone sweep: levels above the window a zone's quests are done before leaving |
+| `sweep.hold_hand_ins` | off | The zone sweep: a finished quest waits while the next work is nearer than its giver |
 | `sweep.return_seconds`, `sweep.third_seconds` | 600 s, 3,600 s | The zone sweep: what going back to a zone counts for each time you left it, and more for each visit past the second |
 | `sweep.least` | 0.25 | The zone sweep: the least a quest's work may give, as a share of grinding, the walk to its giver left out |
 | `sweep.polish_seconds` | 600 s | The zone sweep: what each return to a zone counts when polishing and when choosing between routes (0: off) |

@@ -26,6 +26,9 @@ use sim::xp::total_to_reach;
 
 use super::Search;
 use super::is_timed;
+use super::revisits::LEAVE_YARDS;
+use crate::HUB_YARDS;
+use crate::MAX_ABOVE;
 use crate::group;
 use crate::travel_cost;
 
@@ -89,7 +92,8 @@ fn total_xp(character: &MemberState) -> u64 {
     total_to_reach(character.level) + u64::from(character.xp)
 }
 
-/// A run of consecutive steps that end in one zone.
+/// A run of consecutive steps that end in one zone, or a visit to a town (see
+/// [`Search::town_visits`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Visit {
     zone: UiMapId,
@@ -139,11 +143,13 @@ impl Search<'_, '_> {
     }
 
     /// The visits worth rebuilding: runs of consecutive steps that end in one zone, with quest
-    /// work, in a zone the route works in on more than one such run. Earliest first.
+    /// work, in a zone the route works in on more than one such run; and visits to a town the
+    /// route comes back to ([`Search::town_visits`]). Earliest first.
     fn visits(&self) -> Vec<Visit> {
         let data = self.simulator.world().data;
+        let reached = self.reached().unwrap_or(self.steps.len());
         let mut visits: Vec<Visit> = Vec::new();
-        for index in 0..self.reached().unwrap_or(self.steps.len()) {
+        for index in 0..reached {
             let Some(after) = self.before.get(index + 1) else {
                 break;
             };
@@ -169,7 +175,70 @@ impl Search<'_, '_> {
             *count.entry(visit.zone).or_default() += 1;
         }
         visits.retain(|visit| count.get(&visit.zone).is_some_and(|&there| there > 1));
+        let towns = if self.options.rebuild_towns {
+            self.town_visits(reached)
+        } else {
+            Vec::new()
+        };
+        for town in towns {
+            if !visits.contains(&town) {
+                visits.push(town);
+            }
+        }
+        visits.sort_by_key(|visit| (visit.start, visit.end));
         visits
+    }
+
+    /// Visits to a town the route comes back to: runs of consecutive accepts and hand-ins, each
+    /// ending within [`HUB_YARDS`] of where the run's first ends, where another such run ends a
+    /// step within `HUB_YARDS` of one of these, with the route gone (a step ended more than
+    /// [`LEAVE_YARDS`] away) in between. Before `reached`. Rebuilding one takes out what it
+    /// hands in and takes, and the repair can put that into the other visit: RestedXP's guides
+    /// take and hand in what there is at a town in one visit, and come back once the work
+    /// around it is done; a route that walks back for one hand-in, or out for one quest, makes
+    /// the trip each time.
+    fn town_visits(&self, reached: usize) -> Vec<Visit> {
+        let data = self.simulator.world().data;
+        let end = |index: usize| self.before[index + 1].position;
+        let near =
+            |a: &Position, b: &Position| a.distance(b).is_some_and(|yards| yards <= HUB_YARDS);
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for index in 0..reached.min(self.before.len().saturating_sub(1)) {
+            if !matches!(self.steps[index], Step::Accept(_) | Step::TurnIn(_)) {
+                continue;
+            }
+            match runs.last_mut() {
+                Some((start, last)) if *last == index && near(&end(*start), &end(index)) => {
+                    *last = index + 1;
+                }
+                _ => runs.push((index, index + 1)),
+            }
+        }
+        // Whether the route stands at `first`'s town again on `second`, a later run, after
+        // leaving it.
+        let back = |first: (usize, usize), second: (usize, usize)| {
+            let anchor = end(first.0);
+            (first.0..first.1).any(|at| (second.0..second.1).any(|then| near(&end(at), &end(then))))
+                && (first.1..second.0).any(|between| {
+                    end(between)
+                        .distance(&anchor)
+                        .is_none_or(|yards| yards > LEAVE_YARDS)
+                })
+        };
+        runs.iter()
+            .enumerate()
+            .filter(|&(number, &run)| {
+                runs[..number].iter().any(|&before| back(before, run))
+                    || runs[number + 1..].iter().any(|&after| back(run, after))
+            })
+            .filter_map(|(_, &(start, last))| {
+                Some(Visit {
+                    zone: travel_cost::zone(data, &end(start))?,
+                    start,
+                    end: last,
+                })
+            })
+            .collect()
     }
 
     /// The state of the current route at which it reaches the target, as an index into its
@@ -601,15 +670,16 @@ impl Search<'_, '_> {
                     let need = group::elite_level(self.simulator, self.options, *other);
                     (0..members).all(|member| level(member) >= need)
                 }
-                Step::Complete(other) => self.worked_at.get(other).is_none_or(|&worked| {
-                    let need = self
-                        .simulator
-                        .world()
-                        .quest_difficulty(*other)
-                        .saturating_sub(self.options.max_levels_above)
-                        .min(worked);
+                Step::Complete(other) => {
+                    let difficulty = self.simulator.world().quest_difficulty(*other);
+                    let need = self.worked_at.get(other).map_or(0, |&worked| {
+                        difficulty
+                            .saturating_sub(self.options.max_above())
+                            .min(worked)
+                    });
+                    let need = need.max(difficulty.saturating_sub(MAX_ABOVE));
                     (0..members).any(|member| level(member) >= need)
-                }),
+                }
                 Step::Train(_) => {
                     let state = &self.before[node.at];
                     (0..members).any(|member| level(member) >= state.members[member].level)
@@ -722,9 +792,10 @@ impl Search<'_, '_> {
                     }
                     Step::Complete(_) => {
                         let level = levels_at(gap).into_iter().max().unwrap_or(1);
-                        self.simulator.world().quest_difficulty(id)
-                            <= level.saturating_add(self.options.max_levels_above)
-                            || level >= self.worked_at.get(&id).copied().unwrap_or(0)
+                        let difficulty = self.simulator.world().quest_difficulty(id);
+                        difficulty <= level.saturating_add(MAX_ABOVE)
+                            && (difficulty <= level.saturating_add(self.options.max_above())
+                                || level >= self.worked_at.get(&id).copied().unwrap_or(0))
                     }
                     Step::TurnIn(_) => {
                         gap <= latest
@@ -959,6 +1030,87 @@ mod tests {
             Some(&Step::TurnIn(bandits)),
             "without it, the route still comes back: {without:?}"
         );
+        Ok(())
+    }
+
+    /// A route that walks back to town to hand in one quest, then out again for the next one
+    /// taken there with it: the hand-in waits for the visit after both quests' work, as
+    /// RestedXP's guides have it. Bandit Trouble's bandits are south of Brookmere, the Murk Fin
+    /// oracles south-east, and Magistrate Corwin gives both. All in one zone: only a visit to
+    /// the town can be rebuilt.
+    #[test]
+    fn a_walk_back_to_town_for_one_hand_in_goes() -> TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let brookmere = Position::new(MapId(0), 1400.0, 300.0);
+        let simulator = Simulator::new(
+            &world,
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 5,
+                    rested: 0,
+                },
+                brookmere,
+            ),
+            TimeModel::default(),
+        );
+        // The oracles are on offer once Brookmere Bounty is handed in.
+        let mut start = simulator.start();
+        start.members[0].completed.insert(QuestId(90008));
+        let bandits = QuestId(90017);
+        let oracles = QuestId(90016);
+        let steps = vec![
+            Step::Accept(bandits),
+            Step::Accept(oracles),
+            Step::Complete(bandits),
+            Step::TurnIn(bandits),
+            Step::Complete(oracles),
+            Step::TurnIn(oracles),
+        ];
+        // No moves: only the rebuild can fix it.
+        let options = PlanOptions {
+            target_level: 10,
+            improve_window: 0,
+            improve_passes: 1,
+            rebuild_passes: 1,
+            ..PlanOptions::default()
+        };
+        let improved = improve(
+            &simulator,
+            &start,
+            steps.clone(),
+            &options,
+            Moves::All,
+            &mut |_, _| {},
+        );
+        let at = |step: Step| improved.iter().position(|other| *other == step);
+        assert!(
+            at(Step::TurnIn(bandits)) > at(Step::Complete(oracles)),
+            "Bandit Trouble handed in with the oracles: {improved:?}"
+        );
+        let time = |steps: &[Step]| {
+            simulator
+                .run_from(start.clone(), steps)
+                .map(|(state, _)| state.time)
+                .map_err(|error| format!("{error:?}"))
+        };
+        assert!(time(&improved)? < time(&steps)?);
+        let off = PlanOptions {
+            rebuild_passes: 0,
+            ..options
+        };
+        let without = improve(
+            &simulator,
+            &start,
+            steps.clone(),
+            &off,
+            Moves::All,
+            &mut |_, _| {},
+        );
+        assert_eq!(without, steps, "without it, the route walks back");
         Ok(())
     }
 
