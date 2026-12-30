@@ -263,6 +263,7 @@ mod tests {
                 .expect("one faction"),
             start: at,
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         };
         let simulator = Simulator::new(&world, settings, TimeModel::default());
         let mut state = simulator.start();

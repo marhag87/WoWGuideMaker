@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -62,6 +63,8 @@ const GRIND_SHORTLIST: usize = 12;
 const GRIND_ROUNDS: usize = 50;
 /// Yards round each spot a roaming named mob is looked for in, for guide maps.
 const ROAM_RADIUS: f32 = 40.0;
+/// How many of an objective's camps [`Simulator::spare_work`] tries to find a way to.
+const SPARE_TRIES: usize = 3;
 /// A character off alone is back with the others ([`State::away`] ends) once a step of its own
 /// ends this close to where they wait.
 pub const REJOIN_YARDS: f32 = 5.0;
@@ -100,6 +103,29 @@ pub struct Settings {
     /// How the group runs dungeons.
     #[serde(default, skip_serializing_if = "DungeonRuns::is_default")]
     pub dungeon_runs: DungeonRuns,
+    /// What the group buys at the Auction House for its quests.
+    #[serde(default, skip_serializing_if = "AuctionHouse::is_default")]
+    pub auction_house: AuctionHouse,
+}
+
+/// What the group buys at the Auction House for its quests ([`Step::Auction`]). Prices and
+/// what is up for sale aren't modelled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuctionHouse {
+    /// Nothing: quests asking for what can only be bought there aren't planned.
+    Never,
+    /// What can't be farmed or bought from a vendor: rare drops (Jade) and what professions
+    /// make (a Frost Oil).
+    #[default]
+    Rare,
+    /// Anything players sell there, when that is quicker than farming it.
+    Quicker,
+}
+
+impl AuctionHouse {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Settings {
@@ -109,6 +135,7 @@ impl Settings {
             members: Members::solo(member),
             start,
             dungeon_runs: DungeonRuns::default(),
+            auction_house: AuctionHouse::default(),
         }
     }
 
@@ -292,6 +319,10 @@ pub enum Step {
     Train(NpcId),
     /// Go to this flight master and get its flight path, so flights can use it from now on.
     FlightPath(NpcId),
+    /// Go to this auctioneer and buy, at the Auction House, what quests in the log still need
+    /// ([`Simulator::to_buy`]): a Jade for Items of Power. Nothing to do when nothing is left
+    /// to buy. The player: "This is a good time to add the AH step".
+    Auction(NpcId),
     /// The character at this index does the step by itself, from wherever it is, while the
     /// others wait; it stays away until everyone hearths, or until a step of its own brings it
     /// back where they wait (a `GoTo` there). A druid's Moonglade errands, by its teleport,
@@ -374,6 +405,8 @@ pub enum StepError {
     TimeExpired(QuestId),
     #[error("{0} is not a flight master this character can use")]
     NotFlightMaster(NpcId),
+    #[error("{0} is not an auctioneer this character can use")]
+    NotAuctioneer(NpcId),
     #[error("{0}'s flight path is already known")]
     FlightPathKnown(NpcId),
     /// Professions aren't planned: they give little XP and are done on the side (the player:
@@ -485,6 +518,11 @@ pub struct StepReport {
     /// covered, for guide maps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub areas: Vec<WorkArea>,
+    /// A quest's work ([`Step::Complete`]), objective by objective: those worked, in the order
+    /// worked, then those with nothing left when the step got to them. For guides to send the
+    /// player to each place there is work, not only where the step ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work: Vec<ObjectiveWork>,
     /// For a hearth: how long getting there without it (running, flying) would take, for
     /// guides to say what to do when it's on cooldown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -508,6 +546,10 @@ pub struct StepReport {
     /// to say to use it rather than get it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub from_bags: Vec<ItemId>,
+    /// Bought at the Auction House during the step, in the order bought: each item, and how
+    /// many for the whole group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bought: Vec<(ItemId, u16)>,
     /// What the step did for each character, in the settings' order. `xp_gained`, `level` and
     /// `xp` above are the main character's.
     #[serde(default)]
@@ -547,6 +589,43 @@ pub struct WorkArea {
     pub center: Position,
     /// Yards.
     pub radius: f32,
+}
+
+impl WorkArea {
+    /// Whether two areas worked are on the same ground: either's middle within the other (a
+    /// camp's radius reaches its farthest spawn). Food for the Taking's Feed Satchels lie
+    /// among A Message in Blood's farmhands, each within 17 yards of one.
+    pub fn shares_ground(&self, other: &WorkArea) -> bool {
+        self.center
+            .distance(&other.center)
+            .is_some_and(|yards| yards <= self.radius.max(other.radius))
+    }
+}
+
+/// Where a step did one objective of its quest, or got what the quest's work needs first, or
+/// where the objective can be finished.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObjectiveWork {
+    /// Its index in the quest's objectives; `None` for the items the work needs first
+    /// ([`model::Quest::needs`]: The Sacred Flame's Etched Phial, from dryads far from the
+    /// moonwell that fills it).
+    pub objective: Option<usize>,
+    /// Where the group stood for it, in the order visited: its camps, or the one spot.
+    pub spots: Vec<Position>,
+    /// The ground those cover.
+    pub areas: Vec<WorkArea>,
+    /// Nothing was left of it when the step got to it: kills on the way, or for the quest's
+    /// other objectives, are expected to have done it all. They may come short, so `spots` is
+    /// where to finish it: the nearest camp to where the step's work ended, or none when its
+    /// mobs or objects are on ground the step worked (`areas` has it). The player, of It Takes
+    /// Guts' 15 Beast Entrails, 5 of them looted on the way: "gets stuck in the mushroom cave
+    /// if you have not gathered 15 entrails on the way. There are only mushrooms in that cave,
+    /// no beasts".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spare: bool,
+    /// For a spare one, the mobs to kill there, the most numerous first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mobs: Vec<NpcId>,
 }
 
 /// A flight, or a boat or zeppelin ride, on the way somewhere.
@@ -633,10 +712,15 @@ struct Tally {
     straight: Vec<(Position, Position)>,
     rides: Vec<Ride>,
     areas: Vec<WorkArea>,
+    /// Where the objective being worked was: spots and ground, taken into `work` once done.
+    spots: Vec<Position>,
+    ground: Vec<WorkArea>,
+    work: Vec<ObjectiveWork>,
     run_instead_seconds: Option<f32>,
     done_inside: Vec<(QuestId, usize)>,
     started: Vec<QuestId>,
     from_bags: Vec<ItemId>,
+    bought: Vec<(ItemId, u16)>,
     hunted: Vec<(NpcId, BTreeSet<(QuestId, usize)>)>,
 }
 
@@ -647,6 +731,41 @@ impl Tally {
             xp: vec![0; members],
             en_route_xp: vec![0; members],
             ..Tally::default()
+        }
+    }
+
+    /// Ground worked: a camp, or a spot to reach.
+    fn cover(&mut self, area: WorkArea) {
+        if !self.areas.contains(&area) {
+            self.areas.push(area);
+        }
+        if !self.ground.contains(&area) {
+            self.ground.push(area);
+        }
+    }
+
+    /// The work on `objective` is done ([`ObjectiveWork::objective`]): what it covered since
+    /// the last one, or just where the group stands, `at`.
+    fn did(&mut self, objective: Option<usize>, at: Position) {
+        let mut spots = std::mem::take(&mut self.spots);
+        if spots.is_empty() {
+            spots.push(at);
+        }
+        self.work.push(ObjectiveWork {
+            objective,
+            spots,
+            areas: std::mem::take(&mut self.ground),
+            spare: false,
+            mobs: Vec::new(),
+        });
+    }
+
+    /// Items bought at the Auction House ([`StepReport::bought`]).
+    fn buy(&mut self, item: ItemId, amount: f32) {
+        let amount = amount.ceil() as u16;
+        match self.bought.iter_mut().find(|(bought, _)| *bought == item) {
+            Some((_, count)) => *count += amount,
+            None => self.bought.push((item, amount)),
         }
     }
 
@@ -861,6 +980,7 @@ impl<'w> Simulator<'w> {
             Step::GoTo(position) => self.go(&mut next, *position, &mut tally)?,
             Step::Train(npc) => self.train(&mut next, *npc, &mut tally)?,
             Step::FlightPath(npc) => self.flight_path(&mut next, *npc, &mut tally)?,
+            Step::Auction(npc) => self.auction(&mut next, *npc, &mut tally)?,
             Step::Dungeon(id) => self.run_dungeon(&mut next, *id, &mut tally)?,
             Step::Fetch(item) => self.fetch(&mut next, *item, &mut tally)?,
             Step::Grind(npc, level) => self.grind(&mut next, *npc, *level, &mut tally)?,
@@ -970,10 +1090,12 @@ impl<'w> Simulator<'w> {
             straight: tally.straight,
             rides: tally.rides,
             areas: tally.areas,
+            work: tally.work,
             run_instead_seconds: tally.run_instead_seconds,
             done_inside: tally.done_inside,
             started: tally.started,
             from_bags: tally.from_bags,
+            bought: tally.bought,
             hunted: tally
                 .hunted
                 .into_iter()
@@ -1083,6 +1205,7 @@ impl<'w> Simulator<'w> {
                     self.world,
                     Settings {
                         dungeon_runs: self.settings.dungeon_runs,
+                        auction_house: self.settings.auction_house,
                         ..Settings::solo(self.settings.members[member].clone(), self.settings.start)
                     },
                     self.model.clone(),
@@ -1754,6 +1877,114 @@ impl<'w> Simulator<'w> {
         Ok(())
     }
 
+    /// Whether the group gets this item at the Auction House, as the settings have it
+    /// ([`AuctionHouse`]).
+    pub fn auctioned(&self, item: &model::Item) -> bool {
+        item.auctioned()
+            && match self.settings.auction_house {
+                AuctionHouse::Never => false,
+                AuctionHouse::Rare => !item.obtainable(),
+                AuctionHouse::Quicker => true,
+            }
+    }
+
+    /// Auctioneers that serve the group's faction.
+    pub fn auctioneers(&self) -> Vec<NpcId> {
+        let faction = self.faction();
+        self.world
+            .auctioneers()
+            .iter()
+            .copied()
+            .filter(|npc| {
+                self.world
+                    .data
+                    .npc(*npc)
+                    .is_some_and(|npc| npc.serves(faction))
+            })
+            .collect()
+    }
+
+    /// Where the group's auctioneers stand.
+    fn auction_houses(&self) -> Vec<Position> {
+        self.auctioneers()
+            .into_iter()
+            .filter_map(|npc| self.world.data.npc(npc))
+            .flat_map(|npc| npc.spawns.iter().copied())
+            .collect()
+    }
+
+    /// What quests in the logs still need from the Auction House: each character's items, by
+    /// quest and objective. Not a quest waiting for its steps, nor one set aside.
+    pub fn to_buy(&self, state: &State) -> Vec<(usize, QuestId, usize, ItemId)> {
+        let mut wanted = Vec::new();
+        for (member, character) in state.members.iter().enumerate() {
+            for active in &character.log {
+                let Some(quest) = self.world.data.quest(active.id) else {
+                    continue;
+                };
+                if state.aside.contains(&active.id)
+                    || self.world.waits(&character.completed, active.id)
+                {
+                    continue;
+                }
+                for (index, objective) in quest.objectives.iter().enumerate() {
+                    if let Objective::Collect { item, .. } = objective
+                        && self.left(character, active.id, index, objective) > DONE_EPSILON
+                        && self
+                            .world
+                            .data
+                            .item(*item)
+                            .is_some_and(|item| self.auctioned(item))
+                    {
+                        wanted.push((member, active.id, index, *item));
+                    }
+                }
+            }
+        }
+        wanted
+    }
+
+    /// Everyone buys what their quests still need at the Auction House ([`Step::Auction`]).
+    fn auction(&self, state: &mut State, npc: NpcId, tally: &mut Tally) -> Result<(), StepError> {
+        let auctioneer = self
+            .world
+            .data
+            .npc(npc)
+            .filter(|npc| npc.services.contains(&Service::Auctioneer) && npc.serves(self.faction()))
+            .ok_or(StepError::NotAuctioneer(npc))?;
+        let wanted = self.to_buy(state);
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let (position, _) = self
+            .nearest(state, &auctioneer.spawns)
+            .ok_or_else(|| StepError::Unreachable(auctioneer.name.clone()))?;
+        self.go(state, position, tally)?;
+        let mut kinds: Vec<BTreeSet<ItemId>> = vec![BTreeSet::new(); state.members.len()];
+        for (member, quest, index, item) in wanted {
+            let Some(objective) = self.quest(quest)?.objectives.get(index) else {
+                continue;
+            };
+            let left = self.left(&state.members[member], quest, index, objective);
+            add_progress(&mut state.members[member], quest, index, left);
+            kinds[member].insert(item);
+            tally.buy(item, left);
+        }
+        state.time += self.one_after_another(
+            kinds
+                .iter()
+                .filter(|kinds| !kinds.is_empty())
+                .map(|kinds| self.auction_visit(kinds.len())),
+        );
+        tally.took_part = Some(kinds.iter().map(|kinds| !kinds.is_empty()).collect());
+        Ok(())
+    }
+
+    /// Seconds one character spends at the Auction House buying this many kinds of item.
+    fn auction_visit(&self, kinds: usize) -> f32 {
+        self.model.auction_seconds + self.model.buy_seconds * kinds as f32
+    }
+
     /// Everyone the trainer trains learns the spells for their level, up to the level it
     /// teaches to: a starting area's trainer teaches a level 16 hunter its spells up to 6.
     fn train(&self, state: &mut State, npc: NpcId, tally: &mut Tally) -> Result<(), StepError> {
@@ -2291,11 +2522,14 @@ impl<'w> Simulator<'w> {
         // drop before you can fill it").
         if !pending.is_empty() {
             self.get_needs(state, id, &quest.needs, tally)?;
+            if !tally.spots.is_empty() {
+                tally.did(None, state.position);
+            }
         }
         let order: Vec<usize> = match visit_order(self.world.data, quest, state.position, &pending)
         {
             Some(visits) => visits.into_iter().map(|(index, _)| index).collect(),
-            None => pending,
+            None => self.auction_first(state, quest, pending),
         };
         for index in order {
             let objective = &quest.objectives[index];
@@ -2307,6 +2541,16 @@ impl<'w> Simulator<'w> {
             // The expected work is done; close any rounding gap so the objective counts as
             // complete.
             self.finish_objective(state, id, index, objective);
+            tally.did(Some(index), state.position);
+        }
+        if only.is_none() {
+            for (index, objective) in quest.objectives.iter().enumerate() {
+                if tally.work.iter().all(|work| work.objective != Some(index))
+                    && let Some(spare) = self.spare_work(state, index, objective, &tally.work)
+                {
+                    tally.work.push(spare);
+                }
+            }
         }
         let complete = self.is_complete(state, id);
         // Done for everyone who has it, or the step fails: one that left it undone would be
@@ -2325,6 +2569,164 @@ impl<'w> Simulator<'w> {
             }
         }
         Ok(())
+    }
+
+    /// Where to finish an objective the step found done ([`ObjectiveWork::spare`]), should the
+    /// kills counted on come short: on ground the step worked (`worked`) where its mobs or
+    /// objects are, else at their camp nearest to where the work ended, bigger ones first as
+    /// for any work ([`best_hotspot_by`]). Weighed as the crow flies, and the first of the
+    /// best [`SPARE_TRIES`] that can be reached. `None` for one that isn't done by kills or
+    /// uses, or only inside a dungeon.
+    fn spare_work(
+        &self,
+        state: &State,
+        index: usize,
+        objective: &Objective,
+        worked: &[ObjectiveWork],
+    ) -> Option<ObjectiveWork> {
+        let mut camps: Vec<(Hotspot, Vec<NpcId>)> = Vec::new();
+        let mut add = |spot: &Hotspot, mobs: Vec<NpcId>| {
+            if camps.iter().all(|(seen, _)| seen.center != spot.center) {
+                camps.push((*spot, mobs));
+            }
+        };
+        let of_npc = |npc: NpcId, add: &mut dyn FnMut(&Hotspot, Vec<NpcId>)| {
+            if !self.world.only_inside(npc) {
+                for spot in self.world.npc_hotspots(npc) {
+                    add(spot, vec![npc]);
+                }
+            }
+        };
+        match objective {
+            Objective::Kill { npc, .. } | Objective::UseOn { npc, .. } => of_npc(*npc, &mut add),
+            Objective::KillAny { npcs, .. } => {
+                for npc in npcs {
+                    of_npc(*npc, &mut add);
+                }
+            }
+            Objective::Interact { object, .. } => {
+                for spot in self.world.object_hotspots(*object) {
+                    add(spot, Vec::new());
+                }
+            }
+            Objective::Collect { item, .. } => {
+                let item = self.world.data.item(*item)?;
+                let limit = self.farm_limit(state, item);
+                let within = |npc: NpcId| {
+                    let data = self.world.data.npc(npc);
+                    data.is_some_and(|data| data.level.max <= limit)
+                };
+                for source in &item.sources {
+                    match source {
+                        ItemSource::Drop { npc, chance }
+                            if within(*npc)
+                                && self.world.fair_drop(
+                                    item.id,
+                                    crate::world::expected_chance(&chance.value),
+                                ) =>
+                        {
+                            match self.world.item_camps(item.id, *npc) {
+                                Some(camps) if !self.world.only_inside(*npc) => {
+                                    let camps = camps.keeping(within);
+                                    for (spot, kinds) in camps.spots.iter().zip(&camps.kinds) {
+                                        let mut kinds = kinds.clone();
+                                        kinds.sort_by_key(|&(npc, count, _)| (Reverse(count), npc));
+                                        add(spot, kinds.iter().map(|(npc, ..)| *npc).collect());
+                                    }
+                                }
+                                _ => of_npc(*npc, &mut add),
+                            }
+                        }
+                        ItemSource::Object { object, .. } => {
+                            for spot in self.world.object_hotspots(*object) {
+                                add(spot, Vec::new());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Objective::Explore { .. }
+            | Objective::Escort { .. }
+            | Objective::Talk { .. }
+            | Objective::Cast { .. } => return None,
+        }
+        let area = |spot: &Hotspot| WorkArea {
+            center: spot.center,
+            radius: spot.radius,
+        };
+        let here = camps.iter().find(|(spot, _)| {
+            worked
+                .iter()
+                .flat_map(|work| &work.areas)
+                .any(|ground| ground.shares_ground(&area(spot)))
+        });
+        if let Some((spot, mobs)) = here {
+            return Some(ObjectiveWork {
+                objective: Some(index),
+                spots: Vec::new(),
+                areas: vec![area(spot)],
+                spare: true,
+                mobs: mobs.clone(),
+            });
+        }
+        let network = self.network(state);
+        let needed = f32::from(objective.count());
+        for _ in 0..SPARE_TRIES {
+            let spots: Vec<Hotspot> = camps.iter().map(|(spot, _)| *spot).collect();
+            let (best, _) = best_hotspot_by(&state.position, &spots, needed, |from, to| {
+                self.crow_seconds(state, from, to)
+            })?;
+            let at = spots.iter().position(|spot| spot.center == best.center)?;
+            let (spot, mobs) = camps.swap_remove(at);
+            if network.time(&state.position, &spot.at).is_some() {
+                return Some(ObjectiveWork {
+                    objective: Some(index),
+                    spots: vec![spot.at],
+                    areas: vec![area(&spot)],
+                    spare: true,
+                    mobs,
+                });
+            }
+        }
+        None
+    }
+
+    /// A quest's objectives left to do, those only the Auction House has either first, on the
+    /// way out, or last, on the way back to hand it in: whichever end is nearer one. The Jade
+    /// for Items of Power isn't bought half way through the work in Arathi.
+    fn auction_first(&self, state: &State, quest: &Quest, pending: Vec<usize>) -> Vec<usize> {
+        if self.settings.auction_house == AuctionHouse::Never {
+            return pending;
+        }
+        let (bought, mut rest): (Vec<usize>, Vec<usize>) = pending.into_iter().partition(|index| {
+            matches!(&quest.objectives[*index], Objective::Collect { item, .. }
+            if self.world.data.item(*item).is_some_and(|item| {
+                self.auctioned(item) && !item.obtainable()
+            }))
+        });
+        if bought.is_empty() || rest.is_empty() {
+            rest.extend(bought);
+            return rest;
+        }
+        let houses = self.auction_houses();
+        let nearest = |from: &Position| {
+            houses
+                .iter()
+                .filter_map(|house| house.distance(from))
+                .fold(f32::INFINITY, f32::min)
+        };
+        let back = self
+            .endpoint_positions(&quest.ends)
+            .iter()
+            .map(nearest)
+            .fold(f32::INFINITY, f32::min);
+        if nearest(&state.position) <= back {
+            bought.into_iter().chain(rest).collect()
+        } else {
+            rest.extend(bought);
+            rest
+        }
     }
 
     /// Get the items a quest's work needs first ([`model::Quest::needs`]): one each for those
@@ -2478,7 +2880,7 @@ impl<'w> Simulator<'w> {
                 if item.is_some() {
                     state.time += self.model.use_on_seconds;
                 }
-                tally.areas.push(WorkArea {
+                tally.cover(WorkArea {
                     center: *position,
                     radius: *radius,
                 });
@@ -2509,7 +2911,7 @@ impl<'w> Simulator<'w> {
                     + self.model.escort_script_seconds;
                 state.position = *to;
                 tally.trail.push((tally.rides.len() as u32, *to));
-                tally.areas.push(WorkArea {
+                tally.cover(WorkArea {
                     center: *to,
                     radius: *radius,
                 });
@@ -2567,8 +2969,8 @@ impl<'w> Simulator<'w> {
 
     /// Get `amount` of an item (expected, for the whole group) from its quickest source: kills
     /// for a drop (with the other kinds dropping it at the same camps), uses for an object, or
-    /// a trip to a vendor, where each of the `buyers` buys their own. Kills and uses credit
-    /// every active quest as usual.
+    /// a trip to a vendor or the Auction House ([`Simulator::auctioned`]), where each of the
+    /// `buyers` buys their own. Kills and uses credit every active quest as usual.
     fn obtain(
         &self,
         state: &mut State,
@@ -2578,6 +2980,12 @@ impl<'w> Simulator<'w> {
         tally: &mut Tally,
     ) -> Result<(), StepError> {
         let buying = self.each(buyers, self.model.buy_seconds);
+        let bidding = self.each(buyers, self.auction_visit(1));
+        let houses = if self.auctioned(item) {
+            self.auction_houses()
+        } else {
+            Vec::new()
+        };
         // Kinds far above the group aren't farmed while one nearer its level drops it too
         // ([`FARM_LEVELS_ABOVE`]); when nothing within that can be reached, any kind is.
         let within = |npc: NpcId, limit: Option<u8>| {
@@ -2628,6 +3036,14 @@ impl<'w> Simulator<'w> {
                         .npc(*npc)
                         .and_then(|npc| self.nearest(state, &npc.spawns))
                         .map_or(f32::INFINITY, |(_, seconds)| seconds + buying),
+                    // There and back: a city isn't where the work goes on, as a camp is.
+                    ItemSource::Auction { .. } => {
+                        self.nearest(state, &houses)
+                            .map_or(f32::INFINITY, |(house, seconds)| {
+                                let back = self.network(state).time(&house, &state.position);
+                                seconds + bidding + back.unwrap_or(seconds)
+                            })
+                    }
                     // Can't be farmed: never a way to get one.
                     ItemSource::WorldDrop { .. } => f32::INFINITY,
                 };
@@ -2660,6 +3076,15 @@ impl<'w> Simulator<'w> {
                     .ok_or_else(|| StepError::Unreachable(npc.to_string()))?;
                 self.go(state, position, tally)?;
                 state.time += buying;
+                Ok(())
+            }
+            ItemSource::Auction { .. } => {
+                let (position, _) = self
+                    .nearest(state, &houses)
+                    .ok_or_else(|| StepError::Unreachable(item.name.clone()))?;
+                self.go(state, position, tally)?;
+                state.time += bidding;
+                tally.buy(item.id, amount.max(buyers as f32));
                 Ok(())
             }
             ItemSource::WorldDrop { .. } => Err(StepError::Unreachable(item.name.clone())),
@@ -2976,14 +3401,12 @@ impl<'w> Simulator<'w> {
             }
         }
         for spot in &search.spots {
-            let area = WorkArea {
+            tally.cover(WorkArea {
                 center: *spot,
                 radius: ROAM_RADIUS,
-            };
-            if !tally.areas.contains(&area) {
-                tally.areas.push(area);
-            }
+            });
         }
+        tally.spots.extend(&search.spots);
         if search.spots.len() > 1 {
             tally.waypoints.extend(&search.spots);
         }
@@ -3505,13 +3928,10 @@ impl<'w> Simulator<'w> {
             .map(|(spot, _)| spot)
             .chain(plan.wait.as_ref().map(|(spot, _, _)| spot))
         {
-            let area = WorkArea {
+            tally.cover(WorkArea {
                 center: spot.center,
                 radius: spot.radius,
-            };
-            if !tally.areas.contains(&area) {
-                tally.areas.push(area);
-            }
+            });
         }
         // Where the walks between them end.
         let mut camps: Vec<Position> = plan.visits.iter().map(|(spot, _)| spot.at).collect();
@@ -3520,6 +3940,7 @@ impl<'w> Simulator<'w> {
         {
             camps.push(spot.at);
         }
+        tally.spots.extend(&camps);
         if camps.len() > 1 {
             tally.waypoints.extend(camps);
         }
@@ -3638,10 +4059,11 @@ impl<'w> Simulator<'w> {
             .ok_or_else(|| StepError::Unreachable(npc.to_string()))?;
         self.go(state, spot.at, tally)?;
         state.time += uses * (self.model.use_on_seconds + self.walk(&spot));
-        tally.areas.push(WorkArea {
+        tally.cover(WorkArea {
             center: spot.center,
             radius: spot.radius,
         });
+        tally.spots.push(spot.at);
         Ok(())
     }
 
@@ -3789,8 +4211,8 @@ impl<'w> Simulator<'w> {
     /// kills give XP as shared by a group of five, at the group's highest level (the others
     /// found for it taken to be that level); the quests started inside (by its drops, or by
     /// NPCs and objects found only there) are taken, by everyone who can; and every objective
-    /// of quests in the log found inside is done (a full run gets them all). The run ends back
-    /// at the entrance.
+    /// of quests in the log found inside is done ([`World::done_inside`]: not an item that
+    /// hardly drops there and is found elsewhere). The run ends back at the entrance.
     fn run_dungeon(
         &self,
         state: &mut State,

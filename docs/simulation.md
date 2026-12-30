@@ -169,8 +169,9 @@ see `routes/`.
 | `Abandon(q)` | Drops the quest from the log; it can be accepted again |
 | `Train(npc)` | Travels to a class trainer for the character's class and faction, trains (`train_seconds`): the spells up to the character's level, or up to the trainer's `trains_up_to` (a starting area's, 6) |
 | `FlightPath(npc)` | Travels to a flight master and learns its flight point (`accept_seconds`) |
+| `Auction(npc)` | Travels to an auctioneer of the character's faction, and everyone buys what the quests in their logs still need from the Auction House ([buying there](#the-auction-house)): `auction_seconds` each, and `buy_seconds` for each kind of item. Nothing to do when nothing is needed. The report's `bought` lists the items |
 | `Alone(character, step)` | That character does the step by itself, the others waiting; it stays away (`State::away`) until a step of its own ends within 5 yards of where they wait (`REJOIN_YARDS`; the report's `rejoined`) or everyone hearths, and nothing else goes on meanwhile |
-| `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless a plan file sets it, the same for every dungeon), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level. Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. Quests started inside are taken first, by everyone who can, so their work there is done on the same run: by an item dropped inside (The Glowing Shard, from Mutanus), or by an NPC or object found only there (Willix the Importer, whose escort ends at the door). Spots and escorts' ends within their radius of the entrance count as inside (`model::Dungeon::reaches`). A boss summoned with an item (`model::Summon`, Gahz'rilla) comes only when someone has the item: its objectives are left otherwise. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
+| `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless a plan file sets it, the same for every dungeon), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level. Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. An item found outside too, for a quest that isn't the dungeon's, counts only when the run's kills and chests are expected to give as many as the quest asks for (`World::done_inside`): two chests and a captain that may carry a Jade don't. Quests started inside are taken first, by everyone who can, so their work there is done on the same run: by an item dropped inside (The Glowing Shard, from Mutanus), or by an NPC or object found only there (Willix the Importer, whose escort ends at the door). Spots and escorts' ends within their radius of the entrance count as inside (`model::Dungeon::reaches`). A boss summoned with an item (`model::Summon`, Gahz'rilla) comes only when someone has the item: its objectives are left otherwise. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
 | `Fetch(item)` | Gets the item a dungeon's boss is summoned with: kills for what it is made from (the Sacred Mallet, from Qiaga the Keeper), goes where it is made (the Altar of Zul) and makes it (`interact_seconds`). The main keeps it; the whole group takes part. Whoever has what it is made from already (the snapshot's bags) makes it with no kill and keeps it; the report's `from_bags` names it, and the guide says "from your bags". Fails with `Held` when someone has one already, and `SummonsNothing` for an item no boss is summoned with |
 | `Earn(npc, faction)` | Kills the mob at its camps until everyone stands high enough with the faction to go through its walls (Unfriendly with Timbermaw Hold), in rounds worked out from the reputation still to go. Nothing to do when everyone does; `NoReputation` when its kills give the faction none |
 | `Grind(npc, level)` | Kills the mob at its camps until everyone is at the level, as a kill objective does (camp by camp, waiting for respawns, rested XP, XP shared by level, credit for quests in the log), in rounds worked out from the XP still to go. Nothing to do when everyone is there already; `NoXp` when the mob gives someone no XP. `Simulator::grind_candidates` lists the mobs to grind at from here, quickest first: normal mobs hostile to both factions or neutral beasts (`Npc::attackable`), from one above gray to one above the lowest character, in camps of 3 or more on this map; every one weighed as the crow flies first (`crow_estimate`), the 12 quickest over the travel network |
@@ -244,7 +245,7 @@ objectives are already done.
 |---|---|
 | `Kill` | Kill at the best hotspot |
 | `KillAny` | The same, at the best hotspot among the NPCs |
-| `Collect` | Each source is costed separately, and the cheapest is used. A drop needs what everyone still needs (summed; the most anyone needs for an item a quest wants one of, which drops for everyone) ÷ chance expected kills; an object needs the same number of uses; a vendor is a trip plus `buy_seconds` |
+| `Collect` | Each source is costed separately, and the cheapest is used. A drop needs what everyone still needs (summed; the most anyone needs for an item a quest wants one of, which drops for everyone) ÷ chance expected kills; an object needs the same number of uses; a vendor is a trip plus `buy_seconds`; the Auction House is a trip there and back, plus `auction_seconds` and `buy_seconds` |
 | `Interact` | Uses at the object's best hotspot |
 | `Explore` | Travel to the point, and use the quest's item there when it has one (`use_on_seconds`: Valuable Vantages' vials on each peak). Several spots (and talks) are visited nearest first, as below |
 | `Escort` | Travel to the quest giver's spot nearest the end (the escorted NPC sets off from there once asked), wait for them (`escort_wait_seconds`, 120 s: on a busy server someone else often has them), walk their way at their pace (`escort_speed`, 2.5 yards a second, over the same way a run takes), and their script (`escort_script_seconds`, 60 s: talk and ambushes, or a defended spot's waves). All verify; the group escorts together |
@@ -273,6 +274,14 @@ objectives are already done.
   way as mobs. Spread-out mobs like Mulgore's swoops are hunted camp by camp. The camps visited
   are reported as waypoints, and guides show them: a `#loop` of `.goto` waypoints in RestedXP,
   "→" in Markdown.
+- **Where each part was done:** a `Complete` step's report has its camps and spots objective by
+  objective (`StepReport::work`), so a guide can send the player to each. For an objective
+  with nothing left when the step got to it, done by kills on the way or for the quest's other
+  objectives, it has where to finish it should those come short: 15 Beast Entrails at 25% are
+  60 kills on average, and half of the time it takes more. That is the camp of its mobs best
+  by the walk from where the step's work ended and by size (as the crow flies, the first of
+  the best three that can be reached), or the step's own ground when they are there. It costs
+  no time in the prediction, which counts the average.
 - **Named mobs roaming between spots:** the only source of an item a quest wants one of (its
   starter, or one to collect), carrying it at least half the time, with two to four spawn
   points (`model::NAMED_SPAWNS`), is one mob seen at any of them, not one waiting at each
@@ -312,6 +321,23 @@ objectives are already done.
   be reached, any kind is.
 - **Expected amounts can be fractional,** e.g. 1.03 kills for a 97% drop. Time, XP and credit
   all use the fraction. Once its expected work is done, the objective counts as complete.
+
+### The Auction House
+
+`Settings::auction_house` says what is bought there:
+
+| Setting | What is bought |
+|---|---|
+| `Never` | Nothing: a quest asking for a rare drop, or for something only a profession makes, can't be done |
+| `Rare` (default) | Only what can't be got otherwise: rare drops from any mob, things made by professions |
+| `Quicker` | Those, and anything else players sell whenever buying is quicker than farming |
+
+- `auction_seconds` (30 s, verify) is a visit: finding the item and fetching it from the
+  mailbox outside. What is bought comes by mail at once.
+- Without an `Auction` step, a quest's `Complete` buys what it needs itself, first or last,
+  whichever end of the work is nearer an auctioneer (`Simulator::auction_first`): never half
+  way through the work out in Arathi.
+- Prices, gold and what is on sale aren't modelled.
 
 ### Killing on the way
 
@@ -510,8 +536,9 @@ cargo run --release -p cli -- simulate --dataset out/dataset.ron --route routes/
   [planner.md](planner.md#class-training)); it costs time, and skipping it slows kills
   (untrained ranks); its gold cost isn't modelled.
 - Dungeon runs are a hand-made kill count each and an hour at each (a plan file can set it;
-  see data-sources.md), not simulated pull by pull, and drop chances inside aren't used: a
-  full run is taken to get every objective.
+  see data-sources.md), not simulated pull by pull, and drop chances inside aren't used for
+  the dungeon's own quests: a full run is taken to get every objective.
+- Auction House prices, and what is on sale.
 - Mounts: there's no gold cost; the character simply rides from `mount_level`.
 - Deaths, and competition from other players.
 - Performance: states clone `Vec`s and `BTreeSet`s, about 1–5% of a step's cost. Travel

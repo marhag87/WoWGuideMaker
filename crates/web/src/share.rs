@@ -405,6 +405,7 @@ mod tag {
     pub const GRIND: u8 = 11;
     pub const FETCH: u8 = 12;
     pub const EARN: u8 = 13;
+    pub const AUCTION: u8 = 14;
 }
 
 /// Steps alone within steps alone, at most: deeper is a damaged code.
@@ -438,6 +439,7 @@ fn put_step(out: &mut Vec<u8>, step: &Step) {
         Step::Abandon(quest) => id(tag::ABANDON, quest.0),
         Step::Train(npc) => id(tag::TRAIN, npc.0),
         Step::FlightPath(npc) => id(tag::FLIGHT_PATH, npc.0),
+        Step::Auction(npc) => id(tag::AUCTION, npc.0),
         Step::Alone(member, step) => {
             id(tag::ALONE, u32::try_from(*member).unwrap_or(u32::MAX));
             put_step(out, step);
@@ -562,6 +564,7 @@ impl Reader<'_> {
                     tag::ABANDON => Step::Abandon(QuestId(id)),
                     tag::TRAIN => Step::Train(NpcId(id)),
                     tag::FLIGHT_PATH => Step::FlightPath(NpcId(id)),
+                    tag::AUCTION => Step::Auction(NpcId(id)),
                     tag::FETCH => Step::Fetch(ItemId(id)),
                     _ => return None,
                 }
@@ -593,6 +596,7 @@ mod tests {
             Step::Abandon(QuestId(1)),
             Step::Train(NpcId(3059)),
             Step::FlightPath(NpcId(2995)),
+            Step::Auction(NpcId(8673)),
             Step::Alone(1, Box::new(Step::TurnIn(QuestId(1061)))),
             Step::Alone(0, Box::new(Step::GoTo(Position::new(MapId(1), 2.5, 3.5)))),
             Step::Dungeon(DungeonId(43)),

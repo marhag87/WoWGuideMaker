@@ -342,7 +342,8 @@ Hunter 105:18 and the Human Warrior 119:04), so the six are judged together.
   It is the mobs you will fight in that area"). The top level of the mobs its objectives are
   done on: The Zhevra is level 13, but Zhevra Runners are 13 to 14: 14. For items, the easiest of the
   mobs with at least half the best drop chance count (Makrura eyes drop from level 7 crabs
-  as well as level 19 ones); items from vendors, or dropped by any mob, need no fighting.
+  as well as level 19 ones); items from vendors or the Auction
+  House, or dropped by any mob, need no fighting.
   For objects to loot or use (`Interact`, items looted from objects), a spot to explore and
   someone to talk to, the mobs round them (`mobs_around`): at each place the top level of
   the mobs that attack on sight (`hostile_spawns`, elites not counted, as they are gone
@@ -606,6 +607,32 @@ The improvement pass keeps the flight paths got before the target, as it keeps t
 
 Trainers are filtered by faction using QuestieDB's `friendlyToFaction`, stored on each NPC as
 `friendly_to`.
+
+### The Auction House
+
+What quests in the log need from the Auction House (`Simulator::to_buy`;
+[what is bought there](simulation.md#the-auction-house)) is an errand (`Step::Auction`), as a
+flight path is:
+
+- **On the way:** an auctioneer at most `on_the_way_yards` off the path about to be run.
+- **Right here:** after every step, an auctioneer within `here_seconds`.
+- **Errand:** once local work is done, one within `auction_detour_seconds` (90 s, about across
+  a city).
+
+Further away there is no trip for it alone: buying is part of the quest's own work, and the
+quest is judged with it. Visits with nothing left to buy, or only for quests the route never
+hands in, are dropped at the end (`drop_unused_purchases`).
+
+Over the six 1-60s (`plans/long`, 2026-12-30, without navigation graphs), against `Never`:
+
+| Setting | Time to 60 | Purchase steps |
+|---|---|---|
+| `Rare` | 0.0% on average (-1.5% to +2.3%, within one plan's luck) | 1 to 3 a route |
+| `Quicker` | -1.4% on average over three (Human Warrior, Night Elf Hunter, Orc Rogue) | 5 to 10 a route |
+
+`Rare` is the default: it opens quests rather than saving time. `Quicker` looks better than it
+is, since some of the quests it buys for have a count of 1 where their text gives no number (the
+cloth donations), and it spends gold the planner doesn't count.
 
 ### Properties
 
@@ -1226,7 +1253,10 @@ over once the level is reached:
    Forgotten Pools, The Stagnant Oasis, Altered Beings, Hamuul Runetotem and Nara Wildmane
    before Leaders of the Fang; Raptor Horns before Smart Drinks; Serpentbloom, Trouble at the
    Docks, Deviate Hides and Deviate Eradication. Objectives done inside aren't worked outside,
-   even those that can be (the Deviate creatures of the outer cave): the run does them. Others
+   even those that can be (the Deviate creatures of the outer cave): the run does them. An item
+   of another quest counts only when the run is expected to drop enough of it
+   (`World::done_inside`): until 2026-12-30 a pair at 43 had to loot a Jade in Razorfen Downs
+   for the mage's Items of Power, since a few mobs and chests there may hold one. Others
    are done when near (Mad Magglish is in the outer cave). A quest whose chain goes through the
    run itself waits for it (In Nightmares).
 2. **A summoning item** (`Step::Fetch`), when a quest in the log has work on a boss called up
@@ -1630,9 +1660,26 @@ guide without the game.
   app's list too, a row each), and the simulator times them one after the other, so the
   walking they share counts twice (there, the satchels' 2½ minutes come after the farmhands,
   not while killing them);
+- a quest whose parts are done at different places is a step for each, with its own arrow and
+  only the `.complete` lines done there (`Guide::stops`, from `StepReport::work`, which says
+  where each objective was worked): Voodoo Dues' two mobs stand 420 yards apart, and the one
+  arrow was where the work ended. Parts on the same ground, or within 100 yards
+  (`APART_YARDS`), stay one step. What the work needs first (The Sacred Flame's phial, from
+  dryads) counts as a part. Before 2026-12-30 about 47 of a 1-60's 165 quests with several
+  parts had one more than 150 yards from every arrow;
+- a part that kills on the way were expected to finish gets a step too, the quest's last, at
+  the nearest camp of its mobs, for when they didn't (`ObjectiveWork::spare`): `>>Kill Shore
+  Crawler or Mature Paletusk for the rest`, with a reminder (`#sticky`, `#completewith
+  wgmNr`) until there. RestedXP skips it when the part is done. The player, of It Takes
+  Guts' 15 Beast Entrails: "gets stuck in the mushroom cave if you have not gathered 15
+  entrails on the way. There are only mushrooms in that cave, no beasts". The simulator picks
+  the camp from where the step's work ends, or says the mobs are on ground the step works,
+  and then they stay with that part. It adds no time to the plan. Parts done before the guide
+  starts (a pasted character's) get none: the game has counted them;
 - a step's work that finishes objectives of the character's other quests too lists them
   (`Guide::finished_too`, from `MemberReport::finished`): their `.complete` lines and the
-  mobs it killed for them, after its own. A later step for such a quest, with every
+  mobs it killed for them, after its own (at the place whose work killed them). Not one
+  finished by a fight on the way there (Zalazane, met on the way to a raptor's eggs). A later step for such a quest, with every
   objective listed so and nothing left to do (no camp, spot, ride or kills on the way), is
   left out (`Guide::done_before`); one with work left stays, and lists them all. Not the
   objectives kills on the way finished: those have a reminder or a step on the walk, and a
@@ -1697,10 +1744,9 @@ guide without the game.
   and buildings aren't told yet: the navigation graph doesn't know what is indoors;
 - kills on the way (`StepReport::en_route`, each kill's spawn and run in `spots`) go one of
   three ways, by the objectives they count for:
-  - the step's own quest's: the step lists them with the rest. A quest's step always lists
-    every objective, those killed on the way too, so it is where they get done if the way
-    didn't (Battle of Hillsbrad's farmhands on the way to its farmers: one step with all
-    four);
+  - the step's own quest's: the quest's steps always list every objective, those killed on
+    the way too, each where it can be done (see above): Battle of Hillsbrad's farmhands on
+    the way to its farmers;
   - those a later step does, its quest's own or more kills on the way: a reminder before it,
     as in RestedXP's own guides: `#sticky`, `#completewith wgmN` (the step's `#label`),
     `>>Kill Plainstrider (x7) en route` and the `.complete` lines they count for;

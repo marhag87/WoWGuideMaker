@@ -6,6 +6,7 @@ use model::FactionId;
 use model::ItemId;
 use model::MapId;
 use model::NpcId;
+use model::Objective;
 use model::Pass;
 use model::Position;
 use model::QuestId;
@@ -272,6 +273,7 @@ fn groups_kill_faster_but_need_more_drops() -> TestResult {
                 members: Members::copies(member(2), group_size),
                 start: ABBEY,
                 dungeon_runs: Default::default(),
+                auction_house: Default::default(),
             },
         );
         let mut state = sim.start();
@@ -428,6 +430,148 @@ fn a_world_drop_is_never_farmed_but_used_from_the_bags() -> TestResult {
     assert_eq!(report.kills, 0);
     assert_eq!(report.from_bags, vec![locket]);
     assert!(!state.main().held.contains(&locket), "used");
+    Ok(())
+}
+
+/// A Human Mage at level 22, at the abbey, with this Auction House setting.
+fn shopper(auction_house: crate::AuctionHouse) -> Settings {
+    let mage = Member {
+        class: Class::Mage,
+        ..member(22)
+    };
+    Settings {
+        auction_house,
+        ..Settings::solo(mage, ABBEY)
+    }
+}
+
+const JADE: ItemId = ItemId(90327);
+const AUCTIONEER: NpcId = NpcId(90137);
+
+#[test]
+fn rare_drops_are_bought_at_the_auction_house() -> TestResult {
+    // Stones of Power asks for a Green Jade, which any mob may drop at a very low chance, and
+    // six Reef Lurkers: the stone is bought, never farmed (the player, of a run through
+    // Razorfen Downs for one: "Jade is not something you can count on to drop").
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, shopper(crate::AuctionHouse::Rare));
+    let mut state = sim.start();
+    assert!(sim.to_buy(&state).is_empty());
+    sim.step(&mut state, &Step::Accept(q(90050)))?;
+    assert_eq!(sim.to_buy(&state), [(0, q(90050), 0, JADE)]);
+    let mut shopped = state.clone();
+    let report = sim.step(&mut shopped, &Step::Auction(AUCTIONEER))?;
+    assert_eq!(report.bought, [(JADE, 1)]);
+    assert_eq!(report.position, Position::new(MapId(0), 6040.0, 2040.0));
+    assert_eq!(report.members[0].finished, [(q(90050), 0)]);
+    let model = TimeModel::default();
+    let there = report.seconds - report.travel_seconds;
+    assert!(
+        (there - model.auction_seconds - model.buy_seconds).abs() < 0.1,
+        "{there}"
+    );
+    // Nothing left to buy: nothing to do, wherever the character is.
+    assert!(sim.to_buy(&shopped).is_empty());
+    let report = sim.step(&mut shopped, &Step::Auction(AUCTIONEER))?;
+    assert_eq!((report.seconds, report.bought.len()), (0.0, 0));
+    // The rest of the work, without a second one.
+    let report = sim.step(&mut shopped, &Step::Complete(q(90050)))?;
+    assert_eq!((report.kills, report.bought.len()), (6, 0));
+    // Without a visit of its own, the work buys it on the way out.
+    let report = sim.step(&mut state, &Step::Complete(q(90050)))?;
+    assert_eq!(
+        (report.kills, report.bought.as_slice()),
+        (6, &[(JADE, 1)][..])
+    );
+    assert!(sim.is_complete(&state, q(90050)));
+    // Not one of the group's: a wolf is no auctioneer.
+    assert_eq!(
+        sim.step(&mut state, &Step::Auction(NpcId(90120))),
+        Err(StepError::NotAuctioneer(NpcId(90120)))
+    );
+    Ok(())
+}
+
+#[test]
+fn the_setting_says_what_is_bought_at_the_auction_house() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let bought = |auction_house| -> TestResult<Vec<ItemId>> {
+        let sim = simulator(&world, shopper(auction_house));
+        let mut state = sim.start();
+        // Wolf Pelts drop from wolves six times in ten, and players sell them too.
+        sim.step(&mut state, &Step::Accept(q(90020)))?;
+        sim.step(&mut state, &Step::Accept(q(90050)))?;
+        Ok(sim.to_buy(&state).iter().map(|(.., item)| *item).collect())
+    };
+    let pelt = ItemId(90305);
+    assert!(bought(crate::AuctionHouse::Never)?.is_empty());
+    assert_eq!(bought(crate::AuctionHouse::Rare)?, [JADE]);
+    assert_eq!(bought(crate::AuctionHouse::Quicker)?, [pelt, JADE]);
+    // Never bought, a rare drop is no way to do a quest.
+    let sim = simulator(&world, shopper(crate::AuctionHouse::Never));
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::Accept(q(90050)))?;
+    assert!(matches!(
+        sim.step(&mut state, &Step::Complete(q(90050))),
+        Err(StepError::Unreachable(_))
+    ));
+    // Bought in Highport when that is quicker, not from the abbey's wolves next door.
+    let sim = simulator(&world, shopper(crate::AuctionHouse::Quicker));
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::Accept(q(90020)))?;
+    let mut there = state.clone();
+    let report = sim.step(&mut state, &Step::Complete(q(90020)))?;
+    assert!(report.kills > 0 && report.bought.is_empty());
+    there.position = Position::new(MapId(0), 6000.0, 2000.0);
+    let report = sim.step(&mut there, &Step::Complete(q(90020)))?;
+    assert_eq!(report.kills, 0);
+    assert_eq!(report.bought.first().map(|(item, _)| *item), Some(pelt));
+    Ok(())
+}
+
+#[test]
+fn a_run_is_not_counted_on_for_what_hardly_drops_there() -> TestResult {
+    // Murk Fin Scales come from the murlocs outside, 35 in 100: a ghoul in the barrow that
+    // carries one once in a thousand kills doesn't make a run the way to get them, as
+    // Blackfathom Deeps was for Seeking the Kor Gem.
+    let mut data = thornvale();
+    let scale = ItemId(90306);
+    let stray = |chance: f32| model::ItemSource::Drop {
+        npc: NpcId(90130),
+        chance: model::Sourced::new(model::DropChance::new(chance, None), model::Source::Fixture),
+    };
+    let collects = |data: &Dataset| -> Option<model::Objective> {
+        data.quests
+            .values()
+            .flat_map(|quest| &quest.objectives)
+            .find(|objective| {
+                matches!(objective, model::Objective::Collect { item, .. } if *item == scale)
+            })
+            .cloned()
+    };
+    let objective = collects(&data).ok_or("a quest for the scales")?;
+    let counted = |data: &Dataset| -> TestResult<bool> {
+        let barrow = data
+            .dungeon(model::DungeonId(9101))
+            .ok_or("the barrow")?
+            .clone();
+        Ok(World::new(data).done_inside(&barrow, &objective))
+    };
+    assert!(!counted(&data)?);
+    data.items
+        .get_mut(&scale)
+        .ok_or("the scale")?
+        .sources
+        .push(stray(0.001));
+    assert!(!counted(&data)?, "one in a thousand");
+    // Most ghouls carrying some, the run's forty kills are enough.
+    data.items.get_mut(&scale).ok_or("the scale")?.sources[1] = stray(0.9);
+    assert!(counted(&data)?);
+    // Found nowhere else, or asked for by the dungeon's own quest: the run gets them all.
+    data.items.get_mut(&scale).ok_or("the scale")?.sources = vec![stray(0.001)];
+    assert!(counted(&data)?);
     Ok(())
 }
 
@@ -1109,6 +1253,83 @@ fn spread_out_mobs_are_hunted_camp_by_camp() -> TestResult {
 }
 
 #[test]
+fn a_quests_step_says_where_each_part_is_worked() -> TestResult {
+    // Wolves at the Fence, wanting 6 sacks of grain too, from the farm 500 yards away.
+    let mut data = thornvale();
+    let quest = data.quests.get_mut(&q(90002)).ok_or("the wolves")?;
+    quest.objectives.push(Objective::Collect {
+        item: model::ItemId(90301),
+        count: model::Sourced::new(6, model::Source::Fixture),
+    });
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(ABBEY, 1));
+    let mut state = sim.start();
+    for step in [
+        Step::Accept(q(90001)),
+        Step::TurnIn(q(90001)),
+        Step::Accept(q(90002)),
+        Step::Accept(q(90020)),
+    ] {
+        sim.step(&mut state, &step)?;
+    }
+    let work = |progress: Vec<f32>| -> Result<Vec<crate::ObjectiveWork>, StepError> {
+        let mut state = state.clone();
+        for active in &mut state.members[0].log {
+            if active.id == q(90002) {
+                active.progress.clone_from(&progress);
+            }
+        }
+        Ok(sim.step(&mut state, &Step::Complete(q(90002)))?.work)
+    };
+    let den = data.npc(NpcId(90120)).ok_or("wolves")?.spawns.clone();
+    let farm = data
+        .objects
+        .get(&model::ObjectId(90201))
+        .ok_or("grain")?
+        .spawns
+        .clone();
+    let both = work(vec![0.0, 0.0])?;
+    let parts: Vec<(Option<usize>, bool)> = both
+        .iter()
+        .map(|work| (work.objective, work.spare))
+        .collect();
+    assert_eq!(parts, vec![(Some(0), false), (Some(1), false)]);
+    assert!(den.contains(&both[0].spots[0]), "{both:?}");
+    assert!(farm.contains(&both[1].spots[0]), "{both:?}");
+    // The wolves killed already: where to finish them should the count come short, after the
+    // grain.
+    let grain = work(vec![8.0, 0.0])?;
+    let parts: Vec<(Option<usize>, bool)> = grain
+        .iter()
+        .map(|work| (work.objective, work.spare))
+        .collect();
+    assert_eq!(parts, vec![(Some(1), false), (Some(0), true)]);
+    assert!(den.contains(&grain[1].spots[0]), "{grain:?}");
+    assert_eq!(grain[1].mobs, vec![NpcId(90120)]);
+    Ok(())
+}
+
+#[test]
+fn a_part_done_by_the_others_kills_is_on_their_ground() -> TestResult {
+    // Brookmere Bounty with its scales first: farming 5 kills the 6 Murk Fins it wants too.
+    let mut data = thornvale();
+    let quest = data.quests.get_mut(&q(90008)).ok_or("the bounty")?;
+    quest.objectives.reverse();
+    let world = World::new(&data);
+    let sim = simulator(&world, settings(BROOKMERE, 5));
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::Accept(q(90008)))?;
+    let report = sim.step(&mut state, &Step::Complete(q(90008)))?;
+    let [scales, kills] = report.work.as_slice() else {
+        return Err(format!("{:?}", report.work).into());
+    };
+    assert!(!scales.spare && kills.spare, "{:?}", report.work);
+    assert!(kills.spots.is_empty(), "{:?}", report.work);
+    assert_eq!(kills.areas, scales.areas);
+    Ok(())
+}
+
+#[test]
 fn a_named_mob_roaming_between_spots_is_looked_for_round_them() -> TestResult {
     // Mysterious Plans' Folded Plans carried by Bandit Captain Vex alone, as Owatanka's
     // Tailspike: one of him, at any of three spots (the player: "Owatanka can spawn in many
@@ -1621,6 +1842,7 @@ fn a_mixed_pair_takes_its_own_class_quests_and_shares_kills_by_level() -> TestRe
             members: Members::new(vec![member(5), mage])?,
             start: ABBEY,
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         },
     );
     let mut state = sim.start();
@@ -1669,6 +1891,7 @@ fn pair(start: Position, level: u8) -> Settings {
         members: Members::copies(member(level), 2),
         start,
         dungeon_runs: Default::default(),
+        auction_house: Default::default(),
     }
 }
 
@@ -1954,6 +2177,7 @@ fn each_character_uses_its_own_quest_object() -> TestResult {
                 members: Members::new(vec![mage.clone(), second])?,
                 start: ABBEY,
                 dungeon_runs: Default::default(),
+                auction_house: Default::default(),
             },
         );
         let mut state = sim.start();
@@ -1989,6 +2213,7 @@ fn each_character_casts_its_own_spells() -> TestResult {
             members: Members::copies(elf, 2),
             start: ABBEY,
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         },
     );
     let rite = QuestId(90026);
@@ -2023,6 +2248,7 @@ fn a_group_restores_from_a_snapshot_each() -> TestResult {
         ])?,
         start: ABBEY,
         dungeon_runs: Default::default(),
+        auction_house: Default::default(),
     };
     let warrior = Snapshot {
         character: "Brannoc".to_owned(),
@@ -2133,6 +2359,7 @@ fn predictions_are_each_characters_own() -> TestResult {
             ])?,
             start: ABBEY,
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         },
     );
     let (_, reports) = sim
@@ -2184,6 +2411,7 @@ fn mages_teleport_and_open_portals_for_the_group() -> TestResult {
                 members: Members::new(members)?,
                 start: BROOKMERE,
                 dungeon_runs: Default::default(),
+                auction_house: Default::default(),
             },
         );
         let mut state = sim.start();
@@ -2239,6 +2467,7 @@ fn one_goes_off_alone_until_everyone_hearths() -> TestResult {
             members: Members::new(vec![warrior, mage.clone()])?,
             start: BROOKMERE,
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         },
     );
     let highport = Position::new(MapId(0), 6000.0, 2000.0);
@@ -2526,6 +2755,7 @@ fn a_run_takes_the_minutes_a_plan_sets() -> TestResult {
     let world = World::new(&data);
     let quick = Settings {
         dungeon_runs: crate::DungeonRuns { minutes: 25.0 },
+        auction_house: Default::default(),
         ..pair(ABBEY, 6)
     };
     let sim = simulator(&world, quick);

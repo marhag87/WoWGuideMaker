@@ -16,6 +16,10 @@ pub struct TimeModel {
     pub turn_in_seconds: f32,
     /// Buying an item from a vendor.
     pub buy_seconds: f32,
+    /// A visit to the Auction House, besides [`TimeModel::buy_seconds`] for each kind of item
+    /// bought: opening it, and fetching what was bought from the mailbox outside.
+    #[serde(default = "default_auction_seconds")]
+    pub auction_seconds: f32,
     /// Casting a spell a quest asks for, global cooldown included **(verify)**.
     pub cast_seconds: f32,
     /// One kill of a same-level, normal mob, solo, fighting only.
@@ -139,6 +143,12 @@ fn default_aggro_yards() -> f32 {
     15.0
 }
 
+/// (verify): what is bought at the Auction House comes by mail, at once; the mailbox stands
+/// near it in every city.
+fn default_auction_seconds() -> f32 {
+    30.0
+}
+
 fn default_first_rank_level() -> u8 {
     4
 }
@@ -185,6 +195,7 @@ impl Default for TimeModel {
             accept_seconds: 4.0,
             turn_in_seconds: 4.0,
             buy_seconds: 8.0,
+            auction_seconds: default_auction_seconds(),
             cast_seconds: 3.0,
             kill_seconds: 14.0,
             harder_per_level: 0.15,

@@ -830,7 +830,8 @@ fn is_errand(step: &Step) -> bool {
 }
 
 /// Drop the steps that moves have left with nothing to do: grinds (`Step::Grind`) once
-/// everyone is at their level, kills for a standing (`Step::Earn`) once everyone has it, and
+/// everyone is at their level, kills for a standing (`Step::Earn`) once everyone has it, visits
+/// to the Auction House (`Step::Auction`) with nothing to buy, and
 /// the way back from an errand alone (`Step::Alone` with a `GoTo` where the group is) once
 /// nobody is away: a hearth moved in before it brought the character back. `before` holds the
 /// states before each step.
@@ -842,6 +843,7 @@ pub(crate) fn drop_idle_steps(simulator: &Simulator<'_>, steps: &mut Vec<Step>, 
             (Step::Earn(_, faction), Some(state)) => {
                 simulator.short_of_gate(state, *faction).is_none()
             }
+            (Step::Auction(_), Some(state)) => simulator.to_buy(state).is_empty(),
             (Step::Alone(_, inner), Some(state)) => match **inner {
                 Step::GoTo(to) => {
                     state.away.is_none()
@@ -1394,6 +1396,7 @@ mod tests {
             members: sim::Members::new(vec![member(Class::Warrior, 6), member(Class::Mage, 5)])?,
             start: abbey,
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         };
         let simulator = Simulator::new(&world, settings, TimeModel::default());
         // The mage's Shipment to Highport, handed in alone by teleport, brings it to 6: the

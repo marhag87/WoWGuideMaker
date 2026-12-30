@@ -353,6 +353,7 @@ fn a_mage_is_not_sent_off_to_hand_in_a_breadcrumb() -> TestResult {
         members: Members::new(vec![member(Class::Paladin), member(Class::Mage)])?,
         start: Position::new(MapId(1), -1185.73, -5084.27),
         dungeon_runs: Default::default(),
+        auction_house: Default::default(),
     };
     let simulator = Simulator::new(&world, settings, TimeModel::default());
     let inn = data

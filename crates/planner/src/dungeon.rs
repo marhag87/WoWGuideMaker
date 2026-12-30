@@ -677,11 +677,13 @@ fn only_inside(world: &World<'_>, dungeon: &model::Dungeon, objective: &Objectiv
         Objective::KillAny { npcs, .. } => !npcs.is_empty() && npcs.iter().all(npc),
         Objective::Interact { object: id, .. } => object(id),
         Objective::Collect { item, .. } => world.data.item(*item).is_some_and(|item| {
-            !item.sources.is_empty()
+            item.obtainable()
                 && item.sources.iter().all(|source| match source {
                     ItemSource::Drop { npc: id, .. } => npc(id),
                     ItemSource::Object { object: id, .. } => object(id),
                     ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => false,
+                    // Someone else's, from a run.
+                    ItemSource::Auction { .. } => true,
                 })
         }),
         Objective::Explore {

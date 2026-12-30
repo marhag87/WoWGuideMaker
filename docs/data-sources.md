@@ -277,6 +277,10 @@ built on `full_moon`). It never runs code.
 - **Unknown droppers:** drops naming NPCs or objects QuestieDB doesn't have are skipped.
 - **Objects:** an object that yields an item counts as a certain drop (`Heuristic`).
 - **Vendors:** Questie's item vendor lists become `ItemSource::Vendor`.
+- **Auctioneers:** NPCs with QuestieDB's auctioneer flag (4096) that serve one faction only
+  become `Service::Auctioneer`: 23 of them, in the capitals. The goblin towns' (Gadgetzan,
+  Everlook, Booty Bay) are a market of their own, and Forever marks two more as serving both
+  factions (Quickcoin, Zelena Favorbreeze): left out until seen in game (verify).
 
 ## WoWGuideMakerDump (in-game)
 
@@ -617,6 +621,27 @@ planned 619 kills and 1 h 25 min for six heads each, and levels 3 to 6 went on i
 the player's word (2026-12-12: "Set 100%", "Only one warlock can loot one head per kill"):
 a head every kill, to one warlock who still needs one, as other quest drops in a group. The
 same five's kill XP in RestedXP's level tracker agrees: about 31 familiars for their 30 heads.
+
+## Rare drops from any mob, and the Auction House
+
+A Jade drops from about 200 kinds of mob, once in a hundred kills or less, and lies in as many
+kinds of chest. A guide sent an Undead Mage through Razorfen Downs for one (Items of Power),
+as some of its mobs carry them (2026-12-30; the player: "Jade is not something you can count
+on to drop").
+
+- **Never farmed:** an item that at least 90 kinds of mob drop (`WORLD_DROP_KINDS`), half of
+  them less than 2% of the time (`WORLD_DROP_CHANCE`), gets one `ItemSource::WorldDrop`
+  (`Heuristic`) in place of its droppers, and of the chests not named after it. On QuestieDB
+  1.1.15 that is 29 quest items: gems (Jade, Moss Agate, Citrine, Star Ruby), leathers, common
+  potions, two herbs (Peacebloom and Earthroot, still picked from their own plants), Pristine
+  Black Diamond and the pages of The Green Hills of Stranglethorn. The import report names
+  them. Cloth stays farmed (as many kinds drop it, half of the time), and so does Tough Wolf
+  Meat (83 kinds, but the wolves often).
+- **Sold at the Auction House** (`ItemSource::Auction`, `Heuristic`, 157 quest items): what
+  players can trade, told by QuestieDB's item class and flags: rare drops, trade goods (cloth,
+  bars, meat), looted reagents, potions, and consumables made by a profession. Not what a
+  vendor sells, quest items, quest starters, or items each player loots for themselves. Whether
+  one is on sale, and its price, isn't known.
 
 ## World drops set by hand
 

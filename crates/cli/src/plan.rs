@@ -116,6 +116,7 @@ pub fn run(args: PlanArgs) -> Result<(), Box<dyn Error>> {
             )?,
             start: request.settings.start,
             dungeon_runs: request.settings.dungeon_runs,
+            auction_house: request.settings.auction_house,
         }
     };
 

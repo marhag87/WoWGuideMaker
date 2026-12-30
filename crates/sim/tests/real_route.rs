@@ -99,6 +99,7 @@ fn shells_are_farmed_from_mobs_near_the_level() -> TestResult {
         members: Members::new(vec![member(Class::Paladin), member(Class::Mage)])?,
         start: giver.spawns[0],
         dungeon_runs: Default::default(),
+        auction_house: Default::default(),
     };
     let world = World::new(&data);
     let simulator = Simulator::new(&world, settings, TimeModel::default());

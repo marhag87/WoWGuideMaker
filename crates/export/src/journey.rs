@@ -602,6 +602,7 @@ mod tests {
                 members: Members::new(vec![member(Class::Warrior), member(second)])?,
                 start: ABBEY,
                 dungeon_runs: Default::default(),
+                auction_house: Default::default(),
             };
             let split = Split {
                 starts: vec![ABBEY, BROOKMERE],

@@ -123,6 +123,10 @@ pub struct PlanOptions {
     /// (besides on the way and right here). Only when the character learns flight points as it
     /// goes (`FlightAccess::Known`).
     pub flight_detour_seconds: f32,
+    /// What quests in the log need from the Auction House ([`sim::Simulator::to_buy`]) is bought
+    /// as an errand when an auctioneer is this close (besides on the way and right here): about
+    /// across a city. Further, it is part of the quest's own work, and judged with it.
+    pub auction_detour_seconds: f32,
     /// Class quests (for one class only, like the druid's bear form chain) are always worth
     /// doing, for the abilities they teach rather than their XP.
     pub class_quests: bool,
@@ -210,6 +214,7 @@ impl Default for PlanOptions {
             train: true,
             train_trip_ranks: 2,
             flight_detour_seconds: 60.0,
+            auction_detour_seconds: 90.0,
             hearth_min_saving_seconds: 180.0,
             bind_hub_quests: 2,
             class_quests: true,
@@ -438,7 +443,9 @@ pub fn plan_with_progress(
     fold_errands_alone(simulator, &start, &mut plan, options.target_level);
     drop_unused_accepts(simulator, &start, &mut plan, options.target_level);
     let mut steps = plan.steps.clone();
-    if drop_unused_binds(&mut steps)
+    let binds = drop_unused_binds(&mut steps);
+    let purchases = drop_unused_purchases(simulator, &start, &mut steps);
+    if (binds || purchases)
         && let Ok((state, reports)) = simulator.run_from(start.clone(), &steps)
         && over_the_cap(simulator, &start, &reports)
             <= over_the_cap(simulator, &start, &plan.reports)
@@ -776,6 +783,37 @@ fn drop_unused_binds(steps: &mut Vec<Step>) -> bool {
     !unused.is_empty()
 }
 
+/// Drop visits to the Auction House with nothing to buy, or only for quests the route never
+/// hands in after. Returns whether any went.
+fn drop_unused_purchases(simulator: &Simulator<'_>, start: &State, steps: &mut Vec<Step>) -> bool {
+    if !steps
+        .iter()
+        .any(|step| matches!(step.inner(), Step::Auction(_)))
+    {
+        return false;
+    }
+    let before = improve::states_before(simulator, start, steps);
+    let unused: Vec<usize> = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| matches!(step.inner(), Step::Auction(_)))
+        .filter(|(index, _)| {
+            before.get(*index).is_some_and(|state| {
+                !simulator.to_buy(state).iter().any(|(_, quest, ..)| {
+                    steps[index + 1..]
+                        .iter()
+                        .any(|later| later.inner() == &Step::TurnIn(*quest))
+                })
+            })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    for index in unused.iter().rev() {
+        steps.remove(*index);
+    }
+    !unused.is_empty()
+}
+
 /// [`plan_with_progress`] before the binds it doesn't use are dropped.
 fn plan_route(
     simulator: &Simulator<'_>,
@@ -878,10 +916,12 @@ fn plan_route(
             });
         },
     );
-    if steps
-        .iter()
-        .any(|step| matches!(step, Step::Grind(..) | Step::Earn(..) | Step::Alone(..)))
-    {
+    if steps.iter().any(|step| {
+        matches!(
+            step,
+            Step::Grind(..) | Step::Earn(..) | Step::Alone(..) | Step::Auction(_)
+        )
+    }) {
         let before = improve::states_before(simulator, &start, &steps);
         improve::drop_idle_steps(simulator, &mut steps, &before);
     }
@@ -1236,7 +1276,9 @@ impl<'w> Planner<'_, 'w> {
             // Errands once local work is done: flight paths to get a short walk away, and a
             // training trip when one is due.
             let learned = !(here || worked || turned_in || picked)
-                && (self.get_flight_paths(self.options.flight_detour_seconds) || self.train_trip());
+                && (self.get_flight_paths(self.options.flight_detour_seconds)
+                    || self.buy_at_auction(self.options.auction_detour_seconds)
+                    || self.train_trip());
             if self.dungeons.focus.is_some() {
                 if !(here || worked || turned_in || picked || learned) && !self.move_on_focus() {
                     // Nothing for the block can be done from here: leave those quests out.
@@ -1549,7 +1591,7 @@ impl<'w> Planner<'_, 'w> {
             Ok(report) => {
                 let training = matches!(
                     step,
-                    Step::Train(_) | Step::FlightPath(_) | Step::SetHearth(_)
+                    Step::Train(_) | Step::FlightPath(_) | Step::SetHearth(_) | Step::Auction(_)
                 );
                 let accepted = match step {
                     Step::Accept(id) => Some(id),
@@ -1567,6 +1609,7 @@ impl<'w> Planner<'_, 'w> {
                 if !training && !self.on_the_way && self.state.away.is_none() {
                     self.train();
                     self.get_flight_paths(self.options.here_seconds);
+                    self.buy_at_auction(self.options.here_seconds);
                     self.bind_here();
                     if !earning {
                         self.earn_standing();
@@ -1925,6 +1968,42 @@ impl<'w> Planner<'_, 'w> {
                 _ => return got,
             }
         }
+    }
+
+    /// Buy what quests in the log need from the Auction House at the nearest auctioneer, when
+    /// one is within `reach_seconds`. Returns whether anything was bought.
+    fn buy_at_auction(&mut self, reach_seconds: f32) -> bool {
+        if self.simulator.timed_active(&self.state) || !self.shopping(&self.state) {
+            return false;
+        }
+        // Only auctioneers a run of the detour could reach are worth a trial.
+        let reach = reach_seconds * self.simulator.model().travel.run_speed * 2.0;
+        let data = self.simulator.world().data;
+        let best = self
+            .simulator
+            .auctioneers()
+            .into_iter()
+            .filter(|npc| {
+                data.npc(*npc).is_some_and(|npc| {
+                    npc.spawns.iter().any(|spawn| {
+                        spawn
+                            .distance(&self.state.position)
+                            .is_some_and(|distance| distance <= reach)
+                    })
+                })
+            })
+            .filter_map(|npc| Some((npc, self.trial(&[Step::Auction(npc)])?.travel)))
+            .filter(|(_, travel)| *travel <= reach_seconds)
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        best.is_some_and(|(npc, _)| self.apply(Step::Auction(npc)))
+    }
+
+    /// Whether quests in the log that the plan may still do need something from the Auction
+    /// House.
+    fn shopping(&self, state: &State) -> bool {
+        self.simulator.to_buy(state).iter().any(|(_, quest, ..)| {
+            !self.options.skip.contains(quest) && !self.unusable.contains(quest)
+        })
     }
 
     /// Train when new ranks are due and a class trainer is right here (`here_seconds`), each
@@ -2311,6 +2390,10 @@ impl<'w> Planner<'_, 'w> {
                     }
                     model::ItemSource::Vendor { npc } => npc_near(*npc),
                     model::ItemSource::Object { object, .. } => object_near(*object),
+                    model::ItemSource::Auction { .. } => {
+                        self.simulator.auctioned(item)
+                            && self.simulator.auctioneers().into_iter().any(npc_near)
+                    }
                     model::ItemSource::WorldDrop { .. } => false,
                 })
             }),
@@ -2319,7 +2402,8 @@ impl<'w> Planner<'_, 'w> {
     }
 
     /// Before a trip: errands whose NPC the run there passes (at most `on_the_way_yards` off
-    /// the path) are done on the way, the first along the path first: class training when new
+    /// the path) are done on the way, the first along the path first: buying what quests in the
+    /// log need from the Auction House, class training when new
     /// ranks are due, and flight paths not yet known.
     fn errands_on_the_way(&mut self, step: &Step) {
         if self.on_the_way || self.done() || self.simulator.timed_active(&self.state) {
@@ -2355,6 +2439,9 @@ impl<'w> Planner<'_, 'w> {
                     .filter(|(npc, _)| *step != Step::FlightPath(*npc))
                     .map(|(npc, _)| Step::FlightPath(npc)),
             );
+            if !matches!(step, Step::Auction(_)) && self.shopping(&self.state) {
+                wanted.extend(self.simulator.auctioneers().into_iter().map(Step::Auction));
+            }
             wanted.extend(
                 self.hub_innkeepers()
                     .into_iter()
@@ -2369,8 +2456,7 @@ impl<'w> Planner<'_, 'w> {
             };
             let mut passed: Vec<(usize, f32, Step)> = Vec::new();
             for errand in wanted {
-                let (Step::Train(npc) | Step::FlightPath(npc) | Step::SetHearth(npc)) = errand
-                else {
+                let Some(npc) = errand_npc(&errand) else {
                     continue;
                 };
                 let Some(npc) = data.npc(npc) else {
@@ -2690,6 +2776,7 @@ impl<'w> Planner<'_, 'w> {
                     item.sources
                         .iter()
                         .any(|source| matches!(source, model::ItemSource::Vendor { .. }))
+                        || !item.obtainable() && self.simulator.auctioned(item)
                 });
                 !bought
                     && self.state.members.iter().any(|character| {
@@ -3505,7 +3592,9 @@ pub(crate) fn offset_along(from: &Position, to: &Position, point: &Position) -> 
 /// The NPC of an errand done on the way, to order errands passed at the same spot.
 fn errand_npc(step: &Step) -> Option<NpcId> {
     match step {
-        Step::Train(npc) | Step::FlightPath(npc) | Step::SetHearth(npc) => Some(*npc),
+        Step::Train(npc) | Step::FlightPath(npc) | Step::SetHearth(npc) | Step::Auction(npc) => {
+            Some(*npc)
+        }
         _ => None,
     }
 }
@@ -3631,6 +3720,7 @@ mod tests {
             .expect("one faction"),
             start: Position::new(MapId(0), 400.0, 400.0),
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         }
     }
 
@@ -5142,6 +5232,79 @@ mod tests {
         }
     }
 
+    /// A rare drop a quest asks for is bought at the Auction House, in a visit on the way
+    /// where the route passes one, and the quest left out where nothing is bought there (the
+    /// player, of Items of Power's Jade: "Jade is not something you can count on to drop").
+    #[test]
+    fn a_rare_drop_is_bought_at_the_auction_house_or_its_quest_left_out() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let stones = QuestId(90050);
+        let settings = |auction_house| Settings {
+            auction_house,
+            ..Settings::solo(
+                Member {
+                    start_level: 22,
+                    ..member(Class::Mage)
+                },
+                Position::new(MapId(0), 400.0, 400.0),
+            )
+        };
+        let options = PlanOptions {
+            target_level: 23,
+            ..PlanOptions::default()
+        };
+        let planned = |auction_house| {
+            let simulator = Simulator::new(&world, settings(auction_house), TimeModel::default());
+            let plan = plan(&simulator, simulator.start(), &options);
+            let bought: u32 = plan
+                .reports
+                .iter()
+                .flat_map(|report| &report.bought)
+                .map(|(_, count)| u32::from(*count))
+                .sum();
+            (plan.steps.contains(&Step::TurnIn(stones)), bought)
+        };
+        assert_eq!(planned(sim::AuctionHouse::Rare), (true, 1));
+        assert_eq!(planned(sim::AuctionHouse::Never), (false, 0));
+
+        // Passing the auctioneer with the quest in the log: bought on the way, once.
+        let simulator = Simulator::new(
+            &world,
+            settings(sim::AuctionHouse::Rare),
+            TimeModel::default(),
+        );
+        let accepted = simulator
+            .run(&[Step::Accept(stones)])
+            .expect("accepted in Highport")
+            .0;
+        let visit = Step::Auction(NpcId(90137));
+        let mut passing = accepted.clone();
+        passing.position = Position::new(MapId(0), 6000.0, 1800.0);
+        let mut planner = planner_at(&simulator, &options, passing);
+        let past = Step::GoTo(Position::new(MapId(0), 6080.0, 2300.0));
+        assert!(planner.apply(past.clone()));
+        assert_eq!(planner.steps, [visit.clone(), past.clone()]);
+        // At the abbey there's no auctioneer to go to for it.
+        let mut away = accepted.clone();
+        away.position = Position::new(MapId(0), 400.0, 400.0);
+        let mut planner = planner_at(&simulator, &options, away);
+        assert!(!planner.buy_at_auction(options.auction_detour_seconds));
+
+        // A visit for a quest never handed in, and one with nothing left to buy, are dropped.
+        let mut steps = vec![past, visit.clone()];
+        assert!(drop_unused_purchases(&simulator, &accepted, &mut steps));
+        assert_eq!(steps.len(), 1);
+        let mut steps = vec![
+            visit.clone(),
+            visit.clone(),
+            Step::Complete(stones),
+            Step::TurnIn(stones),
+        ];
+        assert!(drop_unused_purchases(&simulator, &accepted, &mut steps));
+        assert_eq!(steps, [visit, Step::Complete(stones), Step::TurnIn(stones)]);
+    }
+
     /// A quest started by a world drop (any mob, a very low chance) isn't planned: the drop
     /// can't be farmed (the player, of the Pendant of Myzrael: "It should not be used in any
     /// guide since there it can't be grinded"). With one in the bags it is.
@@ -5876,6 +6039,7 @@ mod tests {
                     ),
                     start: Position::new(MapId(0), 400.0, 400.0),
                     dungeon_runs: Default::default(),
+                    auction_house: Default::default(),
                 },
                 TimeModel::default(),
             );
@@ -5987,6 +6151,7 @@ mod tests {
                     ),
                     start: Position::new(MapId(0), 400.0, 400.0),
                     dungeon_runs: Default::default(),
+                    auction_house: Default::default(),
                 },
                 TimeModel::default(),
             )

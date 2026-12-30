@@ -59,6 +59,7 @@ pub fn settings_from(snapshot: &Snapshot, plan: &Settings) -> Settings {
         members: Members::new(members).unwrap_or_else(|_| Members::solo(main)),
         start: snapshot.position.unwrap_or(plan.start),
         dungeon_runs: plan.dungeon_runs,
+        auction_house: plan.auction_house,
     }
 }
 
@@ -89,6 +90,7 @@ pub fn group_settings_from(
             .and_then(|main| main.position)
             .unwrap_or(plan.start),
         dungeon_runs: plan.dungeon_runs,
+        auction_house: plan.auction_house,
     })
 }
 

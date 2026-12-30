@@ -144,6 +144,9 @@ pub enum Service {
     FlightMaster(TaxiNodeId),
     ClassTrainer(Class),
     Vendor,
+    /// An Auction House's auctioneer: sells what other players put up
+    /// ([`ItemSource::Auction`]).
+    Auctioneer,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -184,6 +187,8 @@ pub struct DropCorrection {
 
 /// An item any mob in a level range may drop, at a very low chance, marked by hand
 /// (`data/forever/world_drops.ron`): it can't be farmed, so no guide counts on getting one.
+/// Those QuestieDB has rates for are found on import (Jade, the Green Hills of Stranglethorn
+/// pages).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldDrop {
     pub item: ItemId,
@@ -207,8 +212,12 @@ pub enum ItemSource {
     /// QuestieDB lists (a [`WorldDrop`]): never farmed, nor counted on from a dungeon run. A
     /// quest it starts is planned only for a character already holding one (the player, of
     /// the Pendant of Myzrael: "It should not be used in any guide since there it can't be
-    /// grinded").
+    /// grinded"; of Jade: "Jade is not something you can count on to drop").
     WorldDrop { source: Source },
+    /// Put up for sale by other players at the Auction House, bought from any
+    /// [`Service::Auctioneer`] of the faction: ordinary items that don't bind (gems, cloth,
+    /// herbs, bars, potions).
+    Auction { source: Source },
 }
 
 impl ItemSource {
@@ -216,8 +225,30 @@ impl ItemSource {
     pub const fn chance(&self) -> Option<&Sourced<DropChance>> {
         match self {
             ItemSource::Drop { chance, .. } | ItemSource::Object { chance, .. } => Some(chance),
-            ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => None,
+            ItemSource::Vendor { .. }
+            | ItemSource::WorldDrop { .. }
+            | ItemSource::Auction { .. } => None,
         }
+    }
+}
+
+impl Item {
+    /// Whether players sell it at the Auction House.
+    pub fn auctioned(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|source| matches!(source, ItemSource::Auction { .. }))
+    }
+
+    /// Whether it can be had without the Auction House: farmed or gathered, or bought from a
+    /// vendor.
+    pub fn obtainable(&self) -> bool {
+        self.sources.iter().any(|source| {
+            matches!(
+                source,
+                ItemSource::Drop { .. } | ItemSource::Object { .. } | ItemSource::Vendor { .. }
+            )
+        })
     }
 }
 

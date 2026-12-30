@@ -62,6 +62,7 @@ use crate::questie::QuestieDb;
 use crate::questie::counts;
 use crate::questie::records::ICON_EVENT;
 use crate::questie::records::ICON_INTERACT;
+use crate::questie::records::QuestieItem;
 use crate::questie::records::QuestieNpc;
 use crate::questie::records::QuestieQuest;
 use crate::questie::records::ZoneSpawns;
@@ -90,6 +91,13 @@ const GUESSED_DROP_CHANCE: f32 = 0.25;
 /// ([`model::Quest::needs`]): below it, Wowhead's rates are stray loot (Tazan's Key, 0.02% from
 /// Gamon), and the item comes from somewhere the data doesn't say.
 const NEED_MIN_DROP: f32 = 0.01;
+/// An item this many kinds of mob drop or more, half of them at less than
+/// `WORLD_DROP_CHANCE`, is a world drop ([`is_world_drop`]). Wowhead lists some 100 to 200 kinds
+/// at most. Of the items quests ask for, the fewest of a world drop is 99 (a Green Hills of
+/// Stranglethorn page), and the most of one that isn't, 83 (Tough Wolf Meat, which wolves drop
+/// 67 times in 100).
+const WORLD_DROP_KINDS: usize = 90;
+const WORLD_DROP_CHANCE: f32 = 0.02;
 /// Quests added by Forever use ids from here up (Classic ids stay below).
 const FOREVER_QUEST_IDS: u32 = 90_000;
 /// How close (yards) a flight master must stand to a flight node to be matched to it.
@@ -301,6 +309,10 @@ pub struct ImportReport {
     /// Drop sources naming NPCs or objects QuestieDB doesn't have.
     pub unknown_drop_sources_skipped: usize,
     pub vendor_sources: usize,
+    /// Items any mob in a level range may drop ([`is_world_drop`]), never farmed.
+    pub world_drops_found: Vec<String>,
+    /// Items players sell at the Auction House ([`is_auctioned`]).
+    pub auctioned_items: usize,
     /// Items quests need first that they don't give ([`model::Quest::needs`]): kept, and left
     /// out for having no source in the data (handed over by someone, or from a container).
     pub needs_kept: usize,
@@ -717,6 +729,12 @@ impl fmt::Display for ImportReport {
         )?;
         writeln!(
             f,
+            "world drops, never farmed: {}; items sold at the Auction House: {}",
+            self.world_drops_found.join(", "),
+            self.auctioned_items
+        )?;
+        writeln!(
+            f,
             "items quests need first: {} kept, {} without a source left out",
             self.needs_kept, self.needs_without_source
         )?;
@@ -1008,7 +1026,7 @@ impl<'a> Converter<'a> {
                     item.sources.iter().any(|source| match source {
                         ItemSource::Drop { chance, .. } => chance.value.chance >= NEED_MIN_DROP,
                         ItemSource::Object { .. } | ItemSource::Vendor { .. } => true,
-                        ItemSource::WorldDrop { .. } => false,
+                        ItemSource::WorldDrop { .. } | ItemSource::Auction { .. } => false,
                     })
                 })
             });
@@ -2131,6 +2149,28 @@ impl<'a> Converter<'a> {
             });
             object_ids.insert(object);
         }
+        if is_world_drop(&sources) {
+            // Its own objects stay (Earthroot, the herb); veins and chests that may hold one
+            // are as rare as the mobs.
+            sources.retain(|source| match source {
+                ItemSource::Drop { .. } => false,
+                ItemSource::Object { object, .. } => questie
+                    .objects
+                    .get(&object.0)
+                    .is_some_and(|object| object.name == item.name),
+                _ => true,
+            });
+            sources.push(ItemSource::WorldDrop {
+                source: Source::Heuristic,
+            });
+            self.report.world_drops_found.push(item.name.clone());
+        }
+        if is_auctioned(item, &sources) {
+            sources.push(ItemSource::Auction {
+                source: Source::Heuristic,
+            });
+            self.report.auctioned_items += 1;
+        }
         Some(Item {
             id,
             name: item.name.clone(),
@@ -2155,6 +2195,9 @@ impl<'a> Converter<'a> {
             && let Some(class) = trainer_class(npc)
         {
             services.push(Service::ClassTrainer(class));
+        }
+        if is_auctioneer(npc) {
+            services.push(Service::Auctioneer);
         }
         if npc.npc_flags & QuestieNpc::FLAG_FLIGHT_MASTER != 0 {
             match self.nearest_taxi_node(&spawns) {
@@ -2552,7 +2595,9 @@ fn objective_targets(
                 match source {
                     ItemSource::Drop { npc: id, .. } => npc(*id),
                     ItemSource::Object { object: id, .. } => object(*id),
-                    ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => {}
+                    ItemSource::Vendor { .. }
+                    | ItemSource::WorldDrop { .. }
+                    | ItemSource::Auction { .. } => {}
                 }
             }
         }
@@ -2756,7 +2801,68 @@ fn is_service_npc(npc: &QuestieNpc) -> bool {
     let flags = QuestieNpc::FLAG_INNKEEPER | QuestieNpc::FLAG_FLIGHT_MASTER;
     !npc.spawns.is_empty()
         && (npc.npc_flags & flags != 0
+            || is_auctioneer(npc)
             || (npc.npc_flags & QuestieNpc::FLAG_TRAINER != 0 && trainer_class(npc).is_some()))
+}
+
+/// An auctioneer of one faction's Auction House, in its cities. The goblins' in Gadgetzan,
+/// Everlook and Booty Bay serve both factions from a house of their own, with little in it.
+fn is_auctioneer(npc: &QuestieNpc) -> bool {
+    npc.npc_flags & QuestieNpc::FLAG_AUCTIONEER != 0
+        && !npc.spawns.is_empty()
+        && matches!(npc.friendly_to.as_deref(), Some("A" | "H"))
+}
+
+/// Whether an item is one any mob in a level range may drop, once in a hundred kills or less
+/// (Jade, the Green Hills of Stranglethorn pages): `WORLD_DROP_KINDS` kinds of mob or more
+/// drop it, half of them at less than `WORLD_DROP_CHANCE`. Cloth has as many droppers, at half
+/// a chance each; wolf meat has 80 that hardly drop it beside the wolves that do.
+fn is_world_drop(sources: &[ItemSource]) -> bool {
+    let mut chances: Vec<f32> = sources
+        .iter()
+        .filter_map(|source| match source {
+            ItemSource::Drop { chance, .. } => Some(chance.value.chance),
+            _ => None,
+        })
+        .collect();
+    if chances.len() < WORLD_DROP_KINDS {
+        return false;
+    }
+    chances.sort_by(f32::total_cmp);
+    chances[chances.len() / 2] < WORLD_DROP_CHANCE
+}
+
+/// Whether players sell an item at the Auction House. QuestieDB doesn't say what binds, so this
+/// goes by the item's class: trade goods, reagents that are looted (not a warlock's Soul
+/// Shard), potions and what professions make, and rare drops of any class but quest items.
+/// Not what starts a quest, nor what a vendor sells: that is there for sure.
+fn is_auctioned(item: &QuestieItem, sources: &[ItemSource]) -> bool {
+    let rare = sources
+        .iter()
+        .any(|source| matches!(source, ItemSource::WorldDrop { .. }));
+    let sold = sources
+        .iter()
+        .any(|source| matches!(source, ItemSource::Vendor { .. }));
+    let looted = sources
+        .iter()
+        .any(|source| matches!(source, ItemSource::Drop { .. } | ItemSource::Object { .. }));
+    if sold
+        || item.start_quest.is_some()
+        || item.class == QuestieItem::CLASS_QUEST
+        || item.flags & QuestieItem::FLAG_MULTI_DROP != 0
+    {
+        return false;
+    }
+    rare || match item.class {
+        QuestieItem::CLASS_TRADE_GOODS => true,
+        QuestieItem::CLASS_REAGENT => looted,
+        QuestieItem::CLASS_CONSUMABLE => {
+            !looted
+                && (item.subclass == QuestieItem::SUBCLASS_POTION
+                    || item.flags & QuestieItem::FLAG_PLAYER_CAST != 0)
+        }
+        _ => false,
+    }
 }
 
 /// Class trainers are named by their subtitle, e.g. "Warrior Trainer".
@@ -3035,6 +3141,9 @@ mod tests {
                 item_drops: Vec::new(),
                 start_quest: None,
                 quest_rewards: Vec::new(),
+                flags: 0,
+                class: QuestieItem::CLASS_QUEST,
+                subclass: 0,
                 vendors: Vec::new(),
             },
         );
@@ -3176,6 +3285,9 @@ mod tests {
                     item_drops: Vec::new(),
                     start_quest: None,
                     quest_rewards: Vec::new(),
+                    flags: 0,
+                    class: QuestieItem::CLASS_QUEST,
+                    subclass: 0,
                     vendors: Vec::new(),
                 },
             );
@@ -3206,6 +3318,9 @@ mod tests {
                     item_drops: Vec::new(),
                     start_quest: None,
                     quest_rewards: Vec::new(),
+                    flags: 0,
+                    class: QuestieItem::CLASS_QUEST,
+                    subclass: 0,
                     vendors: Vec::new(),
                 },
             );
@@ -3260,6 +3375,92 @@ mod tests {
     }
 
     #[test]
+    fn rare_drops_from_any_mob_are_never_farmed_but_sold_at_the_auction_house() {
+        let drops = |kinds: usize, chance: f32| -> Vec<ItemSource> {
+            (0..kinds)
+                .map(|npc| ItemSource::Drop {
+                    npc: NpcId(npc as u32),
+                    chance: Sourced::new(DropChance::new(chance, None), Source::Wowhead),
+                })
+                .collect()
+        };
+        // Jade, 1 in 100 from 200 kinds of mob, one of them at 20 in 100; not cloth, half of
+        // the time from as many; nor wolf meat, stray loot of 80 kinds besides the wolves.
+        let mut jade = drops(199, 0.008);
+        jade.extend(drops(1, 0.2));
+        assert!(is_world_drop(&jade));
+        assert!(!is_world_drop(&drops(200, 0.5)));
+        assert!(!is_world_drop(&drops(80, 0.001)));
+
+        let item = |class: u8, subclass: u8, flags: u32| QuestieItem {
+            id: 1529,
+            name: "Jade".to_owned(),
+            npc_drops: Vec::new(),
+            object_drops: Vec::new(),
+            item_drops: Vec::new(),
+            start_quest: None,
+            quest_rewards: Vec::new(),
+            flags,
+            class,
+            subclass,
+            vendors: Vec::new(),
+        };
+        let world = [ItemSource::WorldDrop {
+            source: Source::Heuristic,
+        }];
+        let sold = [ItemSource::Vendor { npc: NpcId(1) }];
+        let goods = item(QuestieItem::CLASS_TRADE_GOODS, 11, 0);
+        assert!(is_auctioned(&goods, &world));
+        assert!(is_auctioned(&goods, &drops(3, 0.4)), "meat");
+        assert!(!is_auctioned(&goods, &sold), "a vendor has it for sure");
+        // The Green Hills of Stranglethorn pages, but not quest items nor quest starters.
+        let page = item(QuestieItem::CLASS_MISCELLANEOUS, 0, 0);
+        assert!(is_auctioned(&page, &world));
+        assert!(!is_auctioned(&page, &drops(2, 0.4)));
+        assert!(!is_auctioned(&item(QuestieItem::CLASS_QUEST, 0, 0), &world));
+        let starter = QuestieItem {
+            start_quest: Some(635),
+            ..page.clone()
+        };
+        assert!(!is_auctioned(&starter, &world));
+        // Frost Oil and dynamite are made by professions, a Soul Shard binds, the Azure Key
+        // is everyone's own.
+        let made = QuestieItem::FLAG_PLAYER_CAST;
+        assert!(is_auctioned(
+            &item(QuestieItem::CLASS_CONSUMABLE, 0, made),
+            &[]
+        ));
+        assert!(!is_auctioned(
+            &item(QuestieItem::CLASS_CONSUMABLE, 8, 0),
+            &[]
+        ));
+        assert!(!is_auctioned(&item(QuestieItem::CLASS_REAGENT, 0, 0), &[]));
+        let own = QuestieItem::FLAG_MULTI_DROP;
+        assert!(!is_auctioned(
+            &item(QuestieItem::CLASS_MISCELLANEOUS, 0, own),
+            &world
+        ));
+    }
+
+    #[test]
+    fn only_a_factions_own_auctioneers_are_used() {
+        let auctioneer = |friendly: &str| QuestieNpc {
+            friendly_to: Some(friendly.to_owned()),
+            npc_flags: QuestieNpc::FLAG_AUCTIONEER,
+            ..npc(8673, "Auctioneer Thathung", 0, spawns(12, &[(50.0, 50.0)]))
+        };
+        assert!(is_auctioneer(&auctioneer("H")) && is_service_npc(&auctioneer("H")));
+        // The goblins' in Gadgetzan, Everlook and Booty Bay.
+        assert!(!is_auctioneer(&auctioneer("AH")));
+        assert!(!is_auctioneer(&npc(
+            1,
+            "Townsman",
+            0,
+            spawns(12, &[(50.0, 50.0)])
+        )));
+    }
+
+    #[test]
     fn items_a_quest_needs_first_are_kept_where_they_can_be_got() -> testresult::TestResult {
         // As The Sacred Flame needs an Etched Phial the Raynewood dryads carry before the
         // moonwell fills it (the player: "This one requires a drop before you can fill it"):
@@ -3286,6 +3487,9 @@ mod tests {
                     item_drops: Vec::new(),
                     start_quest: None,
                     quest_rewards: Vec::new(),
+                    flags: 0,
+                    class: QuestieItem::CLASS_QUEST,
+                    subclass: 0,
                     vendors: Vec::new(),
                 },
             );
@@ -3398,6 +3602,9 @@ mod tests {
                 item_drops: Vec::new(),
                 start_quest: None,
                 quest_rewards: Vec::new(),
+                flags: 0,
+                class: QuestieItem::CLASS_QUEST,
+                subclass: 0,
                 vendors: Vec::new(),
             },
         );
@@ -3641,6 +3848,9 @@ mod tests {
                     item_drops: Vec::new(),
                     start_quest: None,
                     quest_rewards: Vec::new(),
+                    flags: 0,
+                    class: QuestieItem::CLASS_QUEST,
+                    subclass: 0,
                     vendors: Vec::new(),
                 },
             );
@@ -4024,6 +4234,9 @@ mod tests {
                 item_drops: Vec::new(),
                 start_quest: None,
                 quest_rewards: vec![7],
+                flags: 0,
+                class: QuestieItem::CLASS_QUEST,
+                subclass: 0,
                 vendors: Vec::new(),
             },
         );

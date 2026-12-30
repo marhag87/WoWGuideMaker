@@ -302,6 +302,8 @@ mod tests {
             done_inside: Vec::new(),
             started: Vec::new(),
             from_bags: Vec::new(),
+            bought: Vec::new(),
+            work: Vec::new(),
             hunted: Vec::new(),
             members: Vec::new(),
             rejoined: false,

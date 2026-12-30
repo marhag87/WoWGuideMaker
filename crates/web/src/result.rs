@@ -762,13 +762,16 @@ fn step_row(props: &StepRowProps) -> Html {
                         }
                     }).unwrap_or_default() }
                 </span>
-                if row.travel.is_some() || row.on_the_way.is_some() {
-                    // One cell for both notes, one under the other.
+                if row.travel.is_some() || row.on_the_way.is_some() || row.rest.is_some() {
+                    // One cell for the notes, one under the other.
                     <span class="notes">
                         { row.travel.as_deref().map(|travel| html! {
                             <span class="note travel">{ travel }</span>
                         }).unwrap_or_default() }
                         { row.on_the_way.as_deref().map(|note| html! {
+                            <span class="note">{ rich(note) }</span>
+                        }).unwrap_or_default() }
+                        { row.rest.as_deref().map(|note| html! {
                             <span class="note">{ rich(note) }</span>
                         }).unwrap_or_default() }
                     </span>

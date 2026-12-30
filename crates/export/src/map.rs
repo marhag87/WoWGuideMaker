@@ -175,7 +175,10 @@ impl Guide<'_> {
                     | Step::Earn(..)
                     | Step::Fetch(_) => MarkKind::Complete,
                     Step::TurnIn(_) => MarkKind::TurnIn,
-                    Step::Train(_) | Step::FlightPath(_) | Step::SetHearth(_) => MarkKind::Service,
+                    Step::Train(_)
+                    | Step::FlightPath(_)
+                    | Step::SetHearth(_)
+                    | Step::Auction(_) => MarkKind::Service,
                     // (`inner` has unwrapped steps done alone.)
                     Step::Hearth | Step::GoTo(_) | Step::Abandon(_) | Step::Alone(..) => {
                         MarkKind::Other

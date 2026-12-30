@@ -124,6 +124,8 @@ pub struct World<'a> {
     /// Where each NPC found inside a dungeon has its spawns placed (the dungeon's entrances):
     /// those spawns stand for ones inside, which only a run reaches.
     inside_npcs: BTreeMap<NpcId, Vec<Position>>,
+    /// How many of an item a run of a dungeon can be counted on for ([`dungeon_yields`]).
+    dungeon_yields: BTreeMap<(DungeonId, ItemId), f32>,
     /// Quests started inside each dungeon ([`World::dungeon_starts`]): taken during the run.
     dungeon_starts: BTreeMap<DungeonId, Vec<QuestId>>,
     /// Named mobs roaming between a few spawn points, one alive at a time: where to look for
@@ -135,6 +137,8 @@ pub struct World<'a> {
     follow_ups: BTreeMap<QuestId, Vec<QuestId>>,
     /// See [`World::sure_starters`].
     sure_starters: BTreeMap<NpcId, Vec<ItemId>>,
+    /// See [`World::auctioneers`].
+    auctioneers: Vec<NpcId>,
     /// See [`World::door_keys`].
     door_keys: BTreeSet<ItemId>,
     /// See [`World::door_passes`].
@@ -188,7 +192,7 @@ impl<'a> World<'a> {
                 (spots.len() > 1).then_some((npc, spots))
             })
             .collect();
-        let object_hotspots = data
+        let object_hotspots: BTreeMap<ObjectId, Vec<Hotspot>> = data
             .objects
             .values()
             .map(|object| {
@@ -303,7 +307,9 @@ impl<'a> World<'a> {
                             .or_default()
                             .push((item.id, expected_chance(&chance.value)));
                     }
-                    ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => {}
+                    ItemSource::Vendor { .. }
+                    | ItemSource::WorldDrop { .. }
+                    | ItemSource::Auction { .. } => {}
                 }
             }
         }
@@ -341,16 +347,28 @@ impl<'a> World<'a> {
             })
             .copied()
             .collect();
+        let found_outside = |item: &model::Item| {
+            item.sources.iter().any(|source| match source {
+                ItemSource::Drop { npc, chance } => {
+                    fair(item.id, expected_chance(&chance.value))
+                        && npc_hotspots.get(npc).is_some_and(|camps| !camps.is_empty())
+                }
+                ItemSource::Object { object, .. } => object_hotspots
+                    .get(object)
+                    .is_some_and(|camps| !camps.is_empty()),
+                ItemSource::Vendor { npc } => {
+                    data.npc(*npc).is_some_and(|npc| !npc.spawns.is_empty())
+                }
+                ItemSource::WorldDrop { .. } | ItemSource::Auction { .. } => false,
+            })
+        };
+        let dungeon_yields = dungeon_yields(data, &found_outside);
         let mut dungeon_starts: BTreeMap<DungeonId, Vec<QuestId>> = BTreeMap::new();
         for dungeon in data.dungeons.values() {
             let drops_inside = |item: &ItemId| {
-                data.item(*item).is_some_and(|item| {
-                    item.sources.iter().any(|source| match source {
-                        ItemSource::Drop { npc, .. } => dungeon.npcs.contains(npc),
-                        ItemSource::Object { object, .. } => dungeon.objects.contains(object),
-                        ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => false,
-                    })
-                })
+                dungeon_yields
+                    .get(&(dungeon.id, *item))
+                    .is_some_and(|found| *found >= 1.0)
             };
             // Found here, and every spawn of it stands for one inside.
             let only_here =
@@ -396,6 +414,7 @@ impl<'a> World<'a> {
                 .map(|quest| (quest.id, difficulty(data, &hostile, quest)))
                 .collect(),
             inside_npcs,
+            dungeon_yields,
             dungeon_starts,
             roaming,
             hostile,
@@ -403,6 +422,13 @@ impl<'a> World<'a> {
             children,
             follow_ups,
             sure_starters,
+            auctioneers: data
+                .npcs
+                .values()
+                .filter(|npc| npc.services.contains(&model::Service::Auctioneer))
+                .filter(|npc| !npc.spawns.is_empty())
+                .map(|npc| npc.id)
+                .collect(),
             door_keys: data
                 .navigation
                 .iter()
@@ -584,9 +610,9 @@ impl<'a> World<'a> {
         self.dungeon_starts.get(&dungeon).map_or(&[], Vec::as_slice)
     }
 
-    /// Whether a run of this dungeon does the objective: its kill, drop, object, word or use
-    /// is found inside, or its spot or escort's end is one the run reaches
-    /// ([`model::Dungeon::reaches`]).
+    /// Whether a run of this dungeon does the objective: its kill, object, word or use is found
+    /// inside, its items drop there often enough to count on ([`dungeon_yields`]), or its spot
+    /// or escort's end is one the run reaches ([`model::Dungeon::reaches`]).
     pub fn done_inside(&self, dungeon: &model::Dungeon, objective: &Objective) -> bool {
         let npc = |npc: &NpcId| dungeon.npcs.binary_search(npc).is_ok();
         let object = |object: &ObjectId| dungeon.objects.binary_search(object).is_ok();
@@ -596,13 +622,10 @@ impl<'a> World<'a> {
             | Objective::UseOn { npc: id, .. } => npc(id),
             Objective::KillAny { npcs, .. } => npcs.iter().any(npc),
             Objective::Interact { object: id, .. } => object(id),
-            Objective::Collect { item, .. } => self.data.item(*item).is_some_and(|item| {
-                item.sources.iter().any(|source| match source {
-                    ItemSource::Drop { npc: id, .. } => npc(id),
-                    ItemSource::Object { object: id, .. } => object(id),
-                    ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. } => false,
-                })
-            }),
+            Objective::Collect { item, count } => self
+                .dungeon_yields
+                .get(&(dungeon.id, *item))
+                .is_some_and(|found| *found >= f32::from(count.value)),
             Objective::Explore {
                 position: spot,
                 radius,
@@ -637,7 +660,8 @@ impl<'a> World<'a> {
                         ItemSource::Drop { npc, .. } => on.push(*npc),
                         ItemSource::Object { .. }
                         | ItemSource::Vendor { .. }
-                        | ItemSource::WorldDrop { .. } => return None,
+                        | ItemSource::WorldDrop { .. }
+                        | ItemSource::Auction { .. } => return None,
                     }
                 }
             }
@@ -731,10 +755,83 @@ impl<'a> World<'a> {
         self.item_camps.get(&(item, npc))
     }
 
+    /// Auction Houses' auctioneers, either faction's, in id order.
+    pub fn auctioneers(&self) -> &[NpcId] {
+        &self.auctioneers
+    }
+
     /// Full-value quest XP, and whether it is an estimate (the data had none).
     pub fn quest_xp(&self, quest: QuestId) -> (u32, bool) {
         self.quest_xp.get(&quest).copied().unwrap_or((0, true))
     }
+}
+
+/// How many of each item quests ask for or start from a run of each dungeon can be counted on
+/// for. As many as it takes when the item is found nowhere else, or a quest of the dungeon's
+/// own asks for it: a full run gets them all (the group helps, and the player goes on until it
+/// is done). An item found outside as well (`found_outside`) counts only for what the run's
+/// kills are expected to drop: a mob or two inside that also carry Corrupted Kor Gems, once in
+/// a thousand kills, don't make Blackfathom Deeps the place to get one (the player, of a run
+/// for a Jade: "Jade is not something you can count on to drop").
+fn dungeon_yields(
+    data: &Dataset,
+    found_outside: &dyn Fn(&model::Item) -> bool,
+) -> BTreeMap<(DungeonId, ItemId), f32> {
+    let items = |quest: &model::Quest| -> Vec<ItemId> {
+        let started = quest.starts.iter().filter_map(|start| match start {
+            Endpoint::Item(item) => Some(*item),
+            _ => None,
+        });
+        let collected = quest
+            .objectives
+            .iter()
+            .filter_map(|objective| match objective {
+                Objective::Collect { item, .. } => Some(*item),
+                _ => None,
+            });
+        started.chain(collected).collect()
+    };
+    let wanted: BTreeSet<ItemId> = data.quests.values().flat_map(items).collect();
+    let mut yields = BTreeMap::new();
+    for dungeon in data.dungeons.values() {
+        let own: BTreeSet<ItemId> = dungeon
+            .quests
+            .iter()
+            .filter_map(|id| data.quest(*id))
+            .flat_map(items)
+            .collect();
+        // Every kind inside taken to be as common as the next.
+        let kills = dungeon.run.as_ref().map_or(0.0, |run| {
+            f32::from(run.kills) / dungeon.npcs.len().max(1) as f32
+        });
+        for item in wanted.iter().filter_map(|id| data.item(*id)) {
+            let inside: Vec<f32> = item
+                .sources
+                .iter()
+                .filter_map(|source| match source {
+                    ItemSource::Drop { npc, chance } if dungeon.npcs.binary_search(npc).is_ok() => {
+                        Some(kills * chance.value.chance)
+                    }
+                    ItemSource::Object { object, chance }
+                        if dungeon.objects.binary_search(object).is_ok() =>
+                    {
+                        Some(chance.value.chance)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if inside.is_empty() {
+                continue;
+            }
+            let found = if own.contains(&item.id) || !found_outside(item) {
+                f32::INFINITY
+            } else {
+                inside.iter().sum()
+            };
+            yields.insert((dungeon.id, item.id), found);
+        }
+    }
+    yields
 }
 
 /// Expected drop chance. With a known sample size this is the mean of a Beta posterior under a
@@ -1036,12 +1133,14 @@ fn difficulty(data: &Dataset, hostile: &HostileCells, quest: &model::Quest) -> u
             Objective::Collect { item, .. } => {
                 let item = data.item(*item)?;
                 // Bought, or dropped by any mob: no fighting for it.
-                if item.sources.iter().any(|source| {
-                    matches!(
-                        source,
-                        ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. }
-                    )
-                }) {
+                if !item.obtainable()
+                    || item.sources.iter().any(|source| {
+                        matches!(
+                            source,
+                            ItemSource::Vendor { .. } | ItemSource::WorldDrop { .. }
+                        )
+                    })
+                {
                     return None;
                 }
                 // Looted from objects: the mobs round them, or none, when they stand clear.

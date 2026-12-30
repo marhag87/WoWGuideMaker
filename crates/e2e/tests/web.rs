@@ -1974,6 +1974,55 @@ fn a_failed_load_can_be_retried() -> Result<(), Error> {
     Ok(())
 }
 
+/// Elixir of Agony asks for a Strong Troll's Blood Potion, which only alchemists make: the guide
+/// buys it at the Auction House, in a session of its own, beside the long one.
+#[test]
+#[ignore = "needs the built site (trunk build --release in crates/web); run with --ignored"]
+fn the_guide_says_what_to_buy_at_the_auction_house() -> Result<(), Error> {
+    use ciborium::Value;
+
+    let url = e2e::serve(e2e::dist())?;
+    let page = Page::open(&url)?;
+    page.navigate(&format!("{url}?quick"))?;
+    let key = |name: &str| Value::Bytes(name.as_bytes().to_vec());
+    let log = Value::Array(vec![Value::Map(vec![
+        (key("id"), Value::Integer(515.into())),
+        (key("title"), key("Elixir of Agony")),
+    ])]);
+    // In Thunder Bluff, a few steps from its auctioneers.
+    page.paste(
+        0,
+        &character_string(31, 48000, (-1230.0, 80.0), &[], vec![(key("log"), log)]),
+    )?;
+    page.wait_for("() => document.querySelector('.card.main .name') !== null")?;
+    page.fill("To level", "35")?;
+    let guide = page.plan()?;
+    let bought = guide
+        .steps
+        .iter()
+        .find(|step| step.text.starts_with("Buy at the Auction House"))
+        .ok_or_else(|| format!("nothing bought in {:#?}", guide.steps))?;
+    assert!(
+        bought
+            .text
+            .contains("Strong Troll's Blood Potion (for Elixir of Agony)"),
+        "{bought:?}"
+    );
+    assert!(bought.place.starts_with("Thunder Bluff"), "{bought:?}");
+    // Quests whose mobs are expected on the way say where to finish them.
+    let notes = page.eval(
+        "[...document.querySelectorAll('li.step .notes .note')]
+            .map(note => note.textContent)
+            .filter(text => text.startsWith('If the kills on the way') && text.includes(' — '))
+            .length",
+    )?;
+    assert!(
+        notes.as_u64().is_some_and(|notes| notes > 0),
+        "where to finish: {notes}"
+    );
+    Ok(())
+}
+
 /// A count as the page shows it: "1,226".
 fn grouped(count: usize) -> String {
     let digits = count.to_string();

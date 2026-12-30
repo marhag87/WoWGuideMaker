@@ -915,6 +915,7 @@ mod tests {
             members: Members::new(vec![member(Class::Warrior), member(Class::Mage)])?,
             start: Position::new(MapId(0), 400.0, 400.0),
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         })
     }
 

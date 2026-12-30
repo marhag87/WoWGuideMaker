@@ -143,6 +143,12 @@ pub fn describe(dataset: &Dataset, step: &Step) -> String {
                 .npc(*npc)
                 .map_or(npc.to_string(), |npc| npc.name.clone())
         ),
+        Step::Auction(npc) => format!(
+            "buy at the Auction House from {}",
+            dataset
+                .npc(*npc)
+                .map_or(npc.to_string(), |npc| npc.name.clone())
+        ),
         Step::Train(npc) => format!(
             "train at {}",
             dataset

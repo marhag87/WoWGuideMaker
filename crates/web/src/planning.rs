@@ -356,6 +356,7 @@ mod tests {
             time: String::new(),
             level: 1,
             on_the_way: None,
+            rest: None,
             travel: None,
             quest: quest.map(QuestId),
             doing,
@@ -1157,7 +1158,8 @@ pub fn summon_hint(data: &Dataset, item: ItemId) -> Option<(String, String)> {
                 ItemSource::Drop { npc, .. } => data.npc(*npc),
                 ItemSource::Object { .. }
                 | ItemSource::Vendor { .. }
-                | ItemSource::WorldDrop { .. } => None,
+                | ItemSource::WorldDrop { .. }
+                | ItemSource::Auction { .. } => None,
             })
         })
         .map(|npc| format!(", dropped by {}", npc.name))
@@ -1220,6 +1222,7 @@ fn setup(data: &Dataset, form: &Form, pasted: &[Option<&Snapshot>]) -> (Settings
         members: Members::new(members).unwrap_or_else(|_| Members::solo(main)),
         start: starts::start_of(form.race),
         dungeon_runs: sim::DungeonRuns::default(),
+        auction_house: Default::default(),
     };
     let settings = match pasted {
         [] | [None] => planned,

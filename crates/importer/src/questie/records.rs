@@ -198,6 +198,7 @@ impl QuestieNpc {
     pub const FLAG_FLIGHT_MASTER: u32 = 8;
     pub const FLAG_TRAINER: u32 = 16;
     pub const FLAG_INNKEEPER: u32 = 128;
+    pub const FLAG_AUCTIONEER: u32 = 4096;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -221,7 +222,29 @@ pub struct QuestieItem {
     pub start_quest: Option<u32>,
     /// Quests that give the item when handed in (`questRewards`).
     pub quest_rewards: Vec<u32>,
+    /// The client's item flags: [`QuestieItem::FLAG_PLAYER_CAST`] and the others.
+    pub flags: u32,
+    /// The client's item class and, within it, its subclass: [`QuestieItem::CLASS_QUEST`] and
+    /// the others.
+    pub class: u8,
+    pub subclass: u8,
     pub vendors: Vec<u32>,
+}
+
+impl QuestieItem {
+    /// Potions, food, bombs and other things used up.
+    pub const CLASS_CONSUMABLE: u8 = 0;
+    pub const CLASS_REAGENT: u8 = 5;
+    /// Cloth, leather, herbs, ore, gems, meat.
+    pub const CLASS_TRADE_GOODS: u8 = 7;
+    pub const CLASS_QUEST: u8 = 12;
+    pub const CLASS_MISCELLANEOUS: u8 = 15;
+    /// Potions and elixirs, among the consumables.
+    pub const SUBCLASS_POTION: u8 = 3;
+    /// Made by a player's profession (dynamite, armor kits).
+    pub const FLAG_PLAYER_CAST: u32 = 64;
+    /// Everyone in the group may loot their own: a quest's item (the Azure Key).
+    pub const FLAG_MULTI_DROP: u32 = 2048;
 }
 
 /// All typed QuestieDB records.
@@ -484,6 +507,9 @@ fn item(row: &RawRow) -> QuestieItem {
         item_drops: ids(row, 4),
         start_quest: optional_id(row, 5),
         quest_rewards: ids(row, 6),
+        flags: small(row, 7),
+        class: small(row, 12),
+        subclass: small(row, 13),
         vendors: ids(row, 14),
     }
 }

@@ -58,6 +58,9 @@ pub struct Row {
     pub level: u8,
     /// Mobs killed on the way, when there are any.
     pub on_the_way: Option<String>,
+    /// Where to finish what kills on the way were expected to do, for when they didn't.
+    #[serde(default)]
+    pub rest: Option<String>,
     /// Flights and boats to take on the way, when there are any.
     pub travel: Option<String>,
     /// The quest the step is about, if any (for skipping it).
@@ -954,6 +957,82 @@ impl Guide<'_> {
         }
     }
 
+    /// [`Guide::objective_text`] as a step did it: "Buy Jade at the Auction House" for what
+    /// it bought there.
+    fn work_text(&self, objective: &Objective, report: &StepReport) -> String {
+        match objective {
+            Objective::Collect { item, count }
+                if report.bought.iter().any(|(bought, _)| bought == item) =>
+            {
+                format!(
+                    "Buy {}{} at the Auction House",
+                    self.item_name(*item),
+                    times(count.value.into())
+                )
+            }
+            _ => self.objective_text(objective),
+        }
+    }
+
+    fn item_name(&self, id: ItemId) -> String {
+        self.dataset
+            .item(id)
+            .map_or_else(|| id.to_string(), |item| item.name.clone())
+    }
+
+    /// What a visit to the Auction House ([`Step::Auction`]) buys this guide's character, or,
+    /// when none of it is its own, everyone: the objectives it finishes, in log order.
+    fn purchases(&self, report: &StepReport) -> Vec<(QuestId, usize)> {
+        let mine = report
+            .members
+            .get(self.member)
+            .map(|member| member.finished.as_slice())
+            .filter(|finished| !finished.is_empty());
+        let mut bought: Vec<(QuestId, usize)> = match mine {
+            Some(finished) => finished.to_vec(),
+            None => report
+                .members
+                .iter()
+                .flat_map(|member| member.finished.iter().copied())
+                .collect(),
+        };
+        // Not what kills on the way there finished.
+        bought.retain(|(quest, index)| {
+            self.dataset
+                .quest(*quest)
+                .and_then(|quest| quest.objectives.get(*index))
+                .is_some_and(|objective| {
+                    matches!(objective, Objective::Collect { item, .. }
+                        if report.bought.iter().any(|(bought, _)| bought == item))
+                })
+        });
+        bought.sort_unstable();
+        bought.dedup();
+        bought
+    }
+
+    /// "Buy at the Auction House: **Jade** (for **Items of Power**)" for [`Step::Auction`].
+    fn auction_text(&self, report: &StepReport) -> String {
+        let items: Vec<String> = self
+            .purchases(report)
+            .into_iter()
+            .filter_map(|(quest, index)| {
+                let Objective::Collect { item, count } =
+                    self.dataset.quest(quest)?.objectives.get(index)?
+                else {
+                    return None;
+                };
+                Some(format!(
+                    "**{}**{} (for **{}**)",
+                    self.item_name(*item),
+                    times(count.value.into()),
+                    self.quest_name(quest)
+                ))
+            })
+            .collect();
+        format!("Buy at the Auction House: {}", items.join(", "))
+    }
+
     /// The item that starts a quest no NPC or object gives (a dropped map, a letter).
     fn start_item(&self, id: QuestId) -> Option<&model::Item> {
         let quest = self.dataset.quest(id)?;
@@ -1029,6 +1108,8 @@ impl Guide<'_> {
                 ItemSource::WorldDrop { .. } => {
                     Some((f32::INFINITY, "a rare drop from any mob".to_owned()))
                 }
+                // Nobody's to point at: said where the route buys it ([`Guide::work_text`]).
+                ItemSource::Auction { .. } => None,
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, text)| text)
@@ -1049,11 +1130,7 @@ impl Guide<'_> {
     /// [`Step::Fetch`]: what the item is made from, where that drops (or that it is in the
     /// bags already), and where it is made.
     fn fetch_text(&self, item: ItemId, index: usize) -> String {
-        let name = |id: ItemId| {
-            self.dataset
-                .item(id)
-                .map_or_else(|| id.to_string(), |item| item.name.clone())
-        };
+        let name = |id: ItemId| self.item_name(id);
         let Some((dungeon, summon)) = self.summon_by(item) else {
             return format!("Get **{}**", name(item));
         };
@@ -1148,32 +1225,29 @@ impl Guide<'_> {
                 // What the work needs first (The Sacred Flame's Etched Phial), then every
                 // objective, those killed on the way too: the step is where they are done if
                 // the way didn't.
-                let objectives = self
-                    .dataset
-                    .quest(*id)
-                    .map(|quest| {
-                        let needs = quest
-                            .needs
-                            .iter()
-                            .filter_map(|item| self.dataset.item(*item))
-                            .map(|item| self.need_text(item, index));
-                        needs
-                            .chain(
-                                quest
-                                    .objectives
-                                    .iter()
-                                    .map(|objective| self.objective_text(objective)),
-                            )
-                            .fold(Vec::new(), |mut texts: Vec<String>, text| {
-                                // Spells to cast share the quest's one text: say it once.
-                                if !texts.contains(&text) {
-                                    texts.push(text);
-                                }
-                                texts
-                            })
-                            .join("; ")
-                    })
-                    .unwrap_or_default();
+                let objectives =
+                    self.dataset
+                        .quest(*id)
+                        .map(|quest| {
+                            let needs = quest
+                                .needs
+                                .iter()
+                                .filter_map(|item| self.dataset.item(*item))
+                                .map(|item| self.need_text(item, index));
+                            needs
+                                .chain(quest.objectives.iter().map(|objective| {
+                                    self.work_text(objective, &self.reports[index])
+                                }))
+                                .fold(Vec::new(), |mut texts: Vec<String>, text| {
+                                    // Spells to cast share the quest's one text: say it once.
+                                    if !texts.contains(&text) {
+                                        texts.push(text);
+                                    }
+                                    texts
+                                })
+                                .join("; ")
+                        })
+                        .unwrap_or_default();
                 if objectives.is_empty() {
                     format!("Do **{}**", self.quest_name(*id))
                 } else {
@@ -1210,6 +1284,7 @@ impl Guide<'_> {
                 self.flight_point_name(*npc),
                 self.npc_name(*npc)
             ),
+            Step::Auction(_) => self.auction_text(&self.reports[index]),
             Step::Dungeon(id) => {
                 let report = &self.reports[index];
                 let mut text = self.dungeon_run_text(&format!("**{}**", self.dungeon_name(*id)));
@@ -1413,10 +1488,11 @@ impl Guide<'_> {
                 Row {
                     number: index + 1,
                     text: format!("{who}{}{gate}", self.describe(index)),
-                    place: self.places(report),
+                    place: self.places(index),
                     time: clock(report.time),
                     level: report.level,
                     on_the_way,
+                    rest: self.rest_text(index),
                     travel: (!report.rides.is_empty()).then(|| {
                         let rides: Vec<String> = report
                             .rides
@@ -2154,35 +2230,69 @@ impl Guide<'_> {
             }
             // The work of the steps right after it done on the same ground, in this step too.
             let through = self.worked_with(index, range.end);
-            let _ = writeln!(out, "step");
-            if labelled {
-                let _ = writeln!(out, "    #label {label}");
+            let too = self.finished_too(index, through);
+            // A step for each place it is done at.
+            let mut stops = self.stops(index..=through);
+            let told = !stops.is_empty();
+            if !told {
+                stops.push(Stop::default());
             }
-            if through > index {
-                match self.work_spots(index..=through).as_slice() {
+            let too_at: Vec<usize> = too
+                .iter()
+                .map(|done| self.stop_of(&stops, index..=through, *done))
+                .collect();
+            // What kills on the way left is finished last: a reminder until there.
+            let rest = stops
+                .iter()
+                .position(|stop| stop.spare)
+                .filter(|&rest| rest > 0);
+            let rest_label = format!("{label}r");
+            if let Some(rest) = rest {
+                self.write_rest_reminder(&mut out, &stops[rest..], &rest_label);
+            }
+            for (number, stop) in stops.iter().enumerate() {
+                let _ = writeln!(out, "step");
+                if number == 0 && labelled {
+                    let _ = writeln!(out, "    #label {label}");
+                }
+                if Some(number) == rest {
+                    let _ = writeln!(out, "    #label {rest_label}");
+                }
+                let spots = if told {
+                    spread(&stop.spots)
+                } else {
+                    self.work_spots(index..=through)
+                };
+                match spots.as_slice() {
+                    _ if matches!(report.step.inner(), Step::Hearth | Step::Abandon(_)) => {}
+                    [] => {
+                        let _ = writeln!(out, "    {}", self.goto(&report.position));
+                    }
                     [spot] => {
                         let _ = writeln!(out, "    {}", self.goto(spot));
                     }
+                    // Kills roam between camps.
                     spots => self.write_loop(&mut out, spots),
                 }
-            } else if !report.waypoints.is_empty() {
-                // Kills roam between camps.
-                self.write_loop(&mut out, &report.waypoints);
-            } else if !matches!(report.step.inner(), Step::Hearth | Step::Abandon(_)) {
-                let _ = writeln!(out, "    {}", self.goto(&report.position));
-            }
-            if let Some(needed) = self.level_gate(report) {
-                let _ = writeln!(out, "    .xp {needed} >>Reach level {needed} first");
-            }
-            for step in index..=through {
-                for line in self.rxp_lines(step) {
+                if let Some(needed) = self.level_gate(report).filter(|_| number == 0) {
+                    let _ = writeln!(out, "    .xp {needed} >>Reach level {needed} first");
+                }
+                let lines = if told {
+                    self.stop_lines(stop)
+                } else {
+                    (index..=through)
+                        .flat_map(|step| self.rxp_lines(step))
+                        .collect()
+                };
+                for line in lines {
                     let _ = writeln!(out, "    {line}");
                 }
-            }
-            let too = self.finished_too(index, through);
-            for (quest, objective) in &too {
-                for line in self.finished_lines(*quest, *objective, index..=through) {
-                    let _ = writeln!(out, "    {line}");
+                for ((quest, objective), _) in
+                    too.iter().zip(&too_at).filter(|(_, at)| **at == number)
+                {
+                    for line in self.finished_lines(*quest, *objective, index..=through) {
+                        let _ = writeln!(out, "    {line}");
+                    }
                 }
             }
             shown.extend(too);
@@ -2229,7 +2339,7 @@ impl Guide<'_> {
             let there = next
                 .areas
                 .iter()
-                .any(|area| areas.iter().any(|seen| same_ground(area, seen)));
+                .any(|area| areas.iter().any(|seen| area.shares_ground(seen)));
             if !there
                 || !next.rides.is_empty()
                 || !next.en_route.is_empty()
@@ -2250,7 +2360,9 @@ impl Guide<'_> {
     /// list. The player, of the pirates' kills as a step of their own five steps on, after
     /// the hand-ins: "Why isn't Smuggled Goods and Eastsea kills on the same step?". Not those
     /// kills on the way finished (they have a reminder or a step of their own on the walk),
-    /// nor those of the quests the steps work on, which they list already.
+    /// nor those finished by a fight on the way there (Zalazane, met on the way to a raptor's
+    /// eggs: his head was listed with the eggs), nor those of the quests the steps work on,
+    /// which they list already.
     fn finished_too(&self, index: usize, through: usize) -> Vec<(QuestId, usize)> {
         let steps = &self.reports[index..=through];
         let working = |report: &StepReport| self.is_mine(report) && !report.areas.is_empty();
@@ -2271,12 +2383,43 @@ impl Guide<'_> {
                 continue;
             };
             for done in &member.finished {
-                if !own.contains(&done.0) && !on_the_way.contains(done) && !too.contains(done) {
+                if !own.contains(&done.0)
+                    && !on_the_way.contains(done)
+                    && !too.contains(done)
+                    && self.did_with_its_work(report, *done)
+                {
                     too.push(*done);
                 }
             }
         }
         too
+    }
+
+    /// Whether a step's own work can have finished an objective of another quest: it hunted a
+    /// mob that counts for it, or the objective takes no mob (its objects lie where it worked).
+    fn did_with_its_work(&self, report: &StepReport, (id, index): (QuestId, usize)) -> bool {
+        let Some(wanted) = self
+            .dataset
+            .quest(id)
+            .and_then(|quest| quest.objectives.get(index))
+        else {
+            return false;
+        };
+        let from_mobs = match wanted {
+            Objective::Kill { .. } | Objective::KillAny { .. } => true,
+            Objective::Collect { item, .. } => self.dataset.item(*item).is_some_and(|item| {
+                !item
+                    .sources
+                    .iter()
+                    .any(|source| matches!(source, ItemSource::Object { .. }))
+            }),
+            _ => false,
+        };
+        !from_mobs
+            || report
+                .hunted
+                .iter()
+                .any(|(npc, _)| self.counts_for(*npc, wanted))
     }
 
     /// The lines of objective `objective` of quest `id` that route steps `steps` finished along
@@ -2297,17 +2440,7 @@ impl Guide<'_> {
         };
         let mut found: Vec<NpcId> = Vec::new();
         for (npc, _) in self.reports[steps].iter().flat_map(|report| &report.hunted) {
-            let counts = match wanted {
-                Objective::Kill { npc: target, .. } => target == npc,
-                Objective::KillAny { npcs, .. } => npcs.contains(npc),
-                Objective::Collect { item, .. } => self.dataset.item(*item).is_some_and(|item| {
-                    item.sources.iter().any(|source| {
-                        matches!(source, ItemSource::Drop { npc: from, .. } if from == npc)
-                    })
-                }),
-                _ => false,
-            };
-            if counts && !found.contains(npc) {
+            if self.counts_for(*npc, wanted) && !found.contains(npc) {
                 found.push(*npc);
             }
         }
@@ -2331,27 +2464,22 @@ impl Guide<'_> {
             })
     }
 
-    /// Where steps `steps` worked, for the one step doing them all: each one's camps when its
-    /// kills roamed, else where it ended; but those within `LOOP_YARDS` of one before.
+    /// Where steps `steps` worked, for the one step doing them all when their reports don't
+    /// say which part where ([`Guide::stops`]): each one's camps when its kills roamed, else
+    /// where it ended; but those within `LOOP_YARDS` of one before.
     fn work_spots(&self, steps: std::ops::RangeInclusive<usize>) -> Vec<Position> {
-        let mut spots: Vec<Position> = Vec::new();
-        for report in &self.reports[steps] {
-            let own = if report.waypoints.is_empty() {
-                std::slice::from_ref(&report.position)
-            } else {
-                report.waypoints.as_slice()
-            };
-            for spot in own {
-                let near = spots.iter().any(|kept| {
-                    kept.distance(spot)
-                        .is_some_and(|yards| yards <= f32::from(LOOP_YARDS))
-                });
-                if !near {
-                    spots.push(*spot);
+        let spots: Vec<Position> = self.reports[steps]
+            .iter()
+            .flat_map(|report| {
+                if report.waypoints.is_empty() {
+                    std::slice::from_ref(&report.position)
+                } else {
+                    report.waypoints.as_slice()
                 }
-            }
-        }
-        spots
+            })
+            .copied()
+            .collect();
+        spread(&spots)
     }
 
     /// `text`, with a `REPORT_MARK` line before each route step's from `first` on, with each
@@ -2552,6 +2680,56 @@ impl Guide<'_> {
             clean(&self.mobs_for(report, Some(objectives)))
         );
         self.write_objectives(out, report, objectives);
+    }
+
+    /// The same for what `stops` finish, up to the first of them, labelled `until`: kills on
+    /// the way still count until then. The mobs at the places themselves first, then those the
+    /// route killed for it, the last first: the ones nearest here.
+    fn write_rest_reminder(&self, out: &mut String, stops: &[Stop], until: &str) {
+        let mut mobs: Vec<NpcId> = Vec::new();
+        let mut lines: Vec<String> = Vec::new();
+        for (&(index, objective), near) in stops.iter().flat_map(|stop| &stop.rest) {
+            let Step::Complete(id) = *self.reports[index].step.inner() else {
+                continue;
+            };
+            let Some(wanted) = self
+                .dataset
+                .quest(id)
+                .and_then(|quest| quest.objectives.get(objective))
+            else {
+                continue;
+            };
+            let mut found = near.clone();
+            for npc in self.killed_for(id, objective, index).into_iter().rev() {
+                if !found.contains(&npc) {
+                    found.push(npc);
+                }
+            }
+            if found.is_empty() {
+                continue;
+            }
+            lines.push(self.objective_line(id, objective, wanted));
+            lines.extend(self.mob_lines(wanted, &found));
+            for npc in found {
+                if !mobs.contains(&npc) {
+                    mobs.push(npc);
+                }
+            }
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "step");
+        let _ = writeln!(out, "    #sticky");
+        let _ = writeln!(out, "    #completewith {until}");
+        let _ = writeln!(
+            out,
+            "    >>Kill {} en route",
+            clean(&self.names(&mobs, "and"))
+        );
+        for line in lines {
+            let _ = writeln!(out, "    {line}");
+        }
     }
 
     /// The step of their own for kills on the way that nothing later comes back for.
@@ -2801,23 +2979,81 @@ impl Guide<'_> {
                     None => format!("Take the {kind} ({route})"),
                 }
             }
-            // A portal is opened by the mage, and everyone steps through.
+            // A mage's portal, for the whole group: "Portal to Undercity".
             sim::Ride::Teleport { spell, .. } if spell.starts_with("Portal") => {
-                format!("Take {spell}: the mage opens it, everyone steps through")
+                spell.replacen(':', " to", 1)
             }
             sim::Ride::Teleport { spell, .. } => format!("Cast {spell}"),
         }
     }
 
+    /// "If the kills on the way weren't enough: Collect Beast Entrails (x15) from Mature
+    /// Paletusk — Riverglades 72.1, 30.5": the places to finish parts of step `index`'s quest
+    /// that nothing was expected to be left of.
+    fn rest_text(&self, index: usize) -> Option<String> {
+        let Step::Complete(id) = *self.reports[index].step.inner() else {
+            return None;
+        };
+        let quest = self.dataset.quest(id)?;
+        let parts: Vec<String> = self
+            .stops(index..=index)
+            .iter()
+            .filter(|stop| stop.spare)
+            .map(|stop| {
+                let work: Vec<String> = stop
+                    .rest
+                    .iter()
+                    .filter_map(|((_, objective), mobs)| {
+                        let objective = quest.objectives.get(*objective)?;
+                        let text = self.objective_text(objective);
+                        Some(match objective {
+                            Objective::Collect { .. } if !mobs.is_empty() => {
+                                format!("{text} from {}", self.names(mobs, "or"))
+                            }
+                            _ => text,
+                        })
+                    })
+                    .collect();
+                format!(
+                    "{} — {}",
+                    work.join("; "),
+                    self.places_of(&spread(&stop.spots))
+                )
+            })
+            .collect();
+        (!parts.is_empty()).then(|| {
+            format!(
+                "If the kills on the way weren't enough: {}",
+                parts.join("; ")
+            )
+        })
+    }
+
     /// Where a step happens: its position, or the camps visited in order when kills roamed
     /// ("Mulgore 39.1, 68.7 → 41.0, 70.2").
-    fn places(&self, report: &StepReport) -> String {
+    fn places(&self, index: usize) -> String {
+        let report = &self.reports[index];
+        // Every place a quest's parts are done at, not only the last.
+        let stops = self.stops(index..=index);
+        let worked: Vec<Position> = stops
+            .iter()
+            .filter(|stop| !stop.spare)
+            .flat_map(|stop| spread(&stop.spots))
+            .collect();
+        if !worked.is_empty() {
+            return self.places_of(&worked);
+        }
         if report.waypoints.is_empty() {
             return self.place(&report.position);
         }
+        self.places_of(&report.waypoints)
+    }
+
+    /// These points in order, the zone's name where it changes.
+    fn places_of(&self, points: &[Position]) -> String {
         let mut zone = None;
         let mut parts = Vec::new();
-        for waypoint in &report.waypoints {
+        for waypoint in points {
             match self.dataset.zone_at(waypoint) {
                 Some((found, x, y)) => {
                     if zone != Some(found.id) {
@@ -2846,6 +3082,290 @@ impl Guide<'_> {
                 zone.id.0, position.map.0, position.y, position.x
             ),
             None => "-- (no zone map for this position)".to_owned(),
+        }
+    }
+
+    /// What quest `id`'s work at step `index` needs first (The Sacred Flame's Etched Phial):
+    /// ticked once looted, and kept ticked once the work has used it up (tied to every
+    /// objective, flag 4: done when they are), with the mobs it was hunted from.
+    fn needs_lines(&self, id: QuestId, index: usize) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let Some(quest) = self.dataset.quest(id) else {
+            return lines;
+        };
+        let objectives = ((1_u32 << quest.objectives.len().min(8)) - 1).max(1);
+        for item in quest
+            .needs
+            .iter()
+            .filter_map(|item| self.dataset.item(*item))
+        {
+            lines.push(format!(
+                ".collect {},1,{},{objectives},4 >>{}",
+                item.id.0,
+                id.0,
+                clean(&self.need_text(item, index).replace("**", ""))
+            ));
+            let found: Vec<NpcId> = self.reports[index]
+                .hunted
+                .iter()
+                .map(|(npc, _)| *npc)
+                .filter(|npc| {
+                    item.sources.iter().any(
+                        |source| matches!(source, ItemSource::Drop { npc: from, .. } if from == npc),
+                    )
+                })
+                .collect();
+            let wanted = Objective::Collect {
+                item: item.id,
+                count: model::Sourced::new(1, model::Source::Heuristic),
+            };
+            lines.extend(self.mob_lines(&wanted, &found));
+        }
+        lines
+    }
+
+    /// The lines of `objectives` of quest `id`, worked at step `index`: each one's `.complete`
+    /// with its mobs, then the items to use. At `stop`: those it finishes list the mobs there
+    /// ([`Stop::rest`]), and say to kill them for the rest when that is all it is for.
+    fn quest_lines(
+        &self,
+        id: QuestId,
+        objectives: impl IntoIterator<Item = usize>,
+        index: usize,
+        stop: &Stop,
+    ) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let Some(quest) = self.dataset.quest(id) else {
+            return lines;
+        };
+        let report = &self.reports[index];
+        let objectives: Vec<(usize, &Objective)> = objectives
+            .into_iter()
+            .filter_map(|index| Some((index, quest.objectives.get(index)?)))
+            .collect();
+        for &(objective_index, objective) in &objectives {
+            let text = self.work_text(objective, report);
+            if text != self.objective_text(objective) {
+                lines.push(format!(">>{}", clean(&text)));
+            }
+            let rest = stop.rest.get(&(index, objective_index));
+            if let Some(mobs) = rest
+                && stop.spare
+                && matches!(objective, Objective::Collect { .. })
+                && !mobs.is_empty()
+            {
+                lines.push(format!(
+                    ">>Kill {} for the rest",
+                    clean(&self.names(mobs, "or"))
+                ));
+            }
+            lines.push(self.objective_line(id, objective_index, objective));
+            let found = match rest {
+                Some(mobs) => mobs.clone(),
+                None => self.killed_for(id, objective_index, index),
+            };
+            lines.extend(self.mob_lines(objective, &found));
+        }
+        // Items used on creatures (a Taming Rod): a button for the item, and the creature to
+        // target. Items used at a spot (Valuable Vantages' vials): a button.
+        for (_, objective) in objectives {
+            if let Some(line) = self.use_there(objective) {
+                lines.push(line);
+            }
+            if let Objective::UseOn { npc, item, .. } = objective {
+                lines.push(format!(".target {}", clean(&self.npc_name(*npc))));
+                if let Some(item) = item {
+                    lines.push(format!(
+                        ".use {} >>{}",
+                        item.0,
+                        clean(&self.objective_text(objective))
+                    ));
+                }
+            }
+        }
+        lines
+    }
+
+    /// "Mature Paletusk or Plains Coyote" (`word` "or"): the first few of these mobs' names.
+    fn names(&self, mobs: &[NpcId], word: &str) -> String {
+        let names: Vec<&str> = mobs
+            .iter()
+            .filter_map(|npc| self.dataset.npc(*npc))
+            .filter(|npc| !marker(&npc.name))
+            .take(MOB_LIST)
+            .map(|npc| npc.name.as_str())
+            .collect();
+        listed(&names, word)
+    }
+
+    /// The places route steps `steps` work at, for a guide step each: a quest's parts done far
+    /// apart (Voodoo Dues' two mobs, 420 yards from each other) and the place to finish one
+    /// that kills on the way were expected to do ([`sim::ObjectiveWork::spare`]), last, once
+    /// every chance to do it on the way is past. Parts on the same ground, or within
+    /// [`APART_YARDS`], share a place, whichever of the steps they are of. Empty when the
+    /// steps' reports don't say (not a quest's work).
+    fn stops(&self, steps: std::ops::RangeInclusive<usize>) -> Vec<Stop> {
+        let mut stops: Vec<Stop> = Vec::new();
+        for index in steps.clone() {
+            let report = &self.reports[index];
+            let Step::Complete(id) = *report.step.inner() else {
+                return Vec::new();
+            };
+            for work in &report.work {
+                if work.spare && !self.counted_on(id, work.objective, index) {
+                    continue;
+                }
+                let mut stop = Stop {
+                    work: vec![(index, work.objective)],
+                    spots: work.spots.clone(),
+                    areas: work.areas.clone(),
+                    spare: work.spare,
+                    rest: BTreeMap::new(),
+                };
+                if let Some(objective) = work.objective.filter(|_| work.spare) {
+                    stop.rest.insert((index, objective), work.mobs.clone());
+                }
+                // Into the first place it is at, with the others it is at too.
+                let mut kept: Vec<Stop> = Vec::new();
+                let mut joined: Option<usize> = None;
+                for other in stops {
+                    match joined {
+                        _ if !other.near(&stop) => kept.push(other),
+                        Some(at) => kept[at].join(other),
+                        None => {
+                            joined = Some(kept.len());
+                            kept.push(other);
+                        }
+                    }
+                }
+                match joined {
+                    Some(at) => kept[at].join(stop),
+                    None => kept.push(stop),
+                }
+                stops = kept;
+            }
+        }
+        stops.sort_by_key(|stop| stop.spare);
+        // What no place has (done before the guide starts, or to buy): with the first.
+        let listed: BTreeSet<(usize, Option<usize>)> = stops
+            .iter()
+            .flat_map(|stop| stop.work.iter().copied())
+            .collect();
+        if let Some(first) = stops.first_mut() {
+            for index in steps {
+                let Step::Complete(id) = *self.reports[index].step.inner() else {
+                    continue;
+                };
+                let Some(quest) = self.dataset.quest(id) else {
+                    continue;
+                };
+                first.work.extend(
+                    std::iter::once(None)
+                        .filter(|_| !quest.needs.is_empty())
+                        .chain((0..quest.objectives.len()).map(Some))
+                        .map(|objective| (index, objective))
+                        .filter(|work| !listed.contains(work)),
+                );
+            }
+        }
+        for stop in &mut stops {
+            stop.work.sort_unstable();
+        }
+        stops
+    }
+
+    /// Whether the plan did objective `objective` of quest `id` by step `index`, rather than
+    /// the character having it done when the guide starts: then the plan's kills may come
+    /// short.
+    fn counted_on(&self, id: QuestId, objective: Option<usize>, index: usize) -> bool {
+        objective.is_some_and(|objective| {
+            self.reports[..=index].iter().any(|report| {
+                report
+                    .members
+                    .iter()
+                    .any(|member| member.finished.contains(&(id, objective)))
+            })
+        })
+    }
+
+    /// The lines of what is done at `stop`.
+    fn stop_lines(&self, stop: &Stop) -> Vec<String> {
+        let mut lines = Vec::new();
+        let steps: BTreeSet<usize> = stop.work.iter().map(|(index, _)| *index).collect();
+        for index in steps {
+            let Step::Complete(id) = *self.reports[index].step.inner() else {
+                continue;
+            };
+            let here = || {
+                stop.work
+                    .iter()
+                    .filter(move |(step, _)| *step == index)
+                    .map(|(_, objective)| *objective)
+            };
+            if here().any(|objective| objective.is_none()) {
+                lines.extend(self.needs_lines(id, index));
+            }
+            lines.extend(self.quest_lines(id, here().flatten(), index, stop));
+        }
+        lines
+    }
+
+    /// The place among `stops` where steps `steps` killed for objective `objective` of
+    /// another quest, `quest` ([`Guide::finished_too`]): the last whose work hunted a mob that
+    /// counts for it, else the last one worked.
+    fn stop_of(
+        &self,
+        stops: &[Stop],
+        steps: std::ops::RangeInclusive<usize>,
+        (quest, objective): (QuestId, usize),
+    ) -> usize {
+        let worked = stops
+            .iter()
+            .rposition(|stop| !stop.spare)
+            .unwrap_or_default();
+        let Some(wanted) = self
+            .dataset
+            .quest(quest)
+            .and_then(|quest| quest.objectives.get(objective))
+        else {
+            return worked;
+        };
+        let mut found = None;
+        for index in steps {
+            let report = &self.reports[index];
+            for (_, during) in report
+                .hunted
+                .iter()
+                .filter(|(npc, _)| self.counts_for(*npc, wanted))
+            {
+                let at = stops.iter().rposition(|stop| {
+                    stop.work.iter().any(|&(step, objective)| {
+                        step == index
+                            && objective.is_some_and(|objective| {
+                                during.iter().any(|&(id, worked)| {
+                                    Step::Complete(id) == *report.step.inner()
+                                        && worked == objective
+                                })
+                            })
+                    })
+                });
+                found = found.max(at);
+            }
+        }
+        found.unwrap_or(worked)
+    }
+
+    /// Whether killing `npc` counts for an objective, or may drop its item.
+    fn counts_for(&self, npc: NpcId, wanted: &Objective) -> bool {
+        match wanted {
+            Objective::Kill { npc: target, .. } => *target == npc,
+            Objective::KillAny { npcs, .. } => npcs.contains(&npc),
+            Objective::Collect { item, .. } => self.dataset.item(*item).is_some_and(|item| {
+                item.sources.iter().any(
+                    |source| matches!(source, ItemSource::Drop { npc: from, .. } if *from == npc),
+                )
+            }),
+            _ => false,
         }
     }
 
@@ -2923,64 +3443,15 @@ impl Guide<'_> {
                     None => vec![accept],
                 }
             }
-            Step::Complete(id) => self
-                .dataset
-                .quest(*id)
-                .map(|quest| {
-                    let mut lines: Vec<String> = Vec::new();
-                    // What the work needs first (The Sacred Flame's Etched Phial): ticked once
-                    // looted, and kept ticked once the work has used it up (tied to every
-                    // objective, flag 4: done when they are), with the mobs it was hunted from.
-                    let objectives = ((1_u32 << quest.objectives.len().min(8)) - 1).max(1);
-                    for item in quest.needs.iter().filter_map(|item| self.dataset.item(*item)) {
-                        lines.push(format!(
-                            ".collect {},1,{},{objectives},4 >>{}",
-                            item.id.0,
-                            id.0,
-                            clean(&self.need_text(item, index).replace("**", ""))
-                        ));
-                        let found: Vec<NpcId> = self.reports[index]
-                            .hunted
-                            .iter()
-                            .map(|(npc, _)| *npc)
-                            .filter(|npc| {
-                                item.sources.iter().any(|source| {
-                                    matches!(source, ItemSource::Drop { npc: from, .. } if from == npc)
-                                })
-                            })
-                            .collect();
-                        let wanted = Objective::Collect {
-                            item: item.id,
-                            count: model::Sourced::new(1, model::Source::Heuristic),
-                        };
-                        lines.extend(self.mob_lines(&wanted, &found));
-                    }
-                    for (objective_index, objective) in quest.objectives.iter().enumerate() {
-                        lines.push(self.objective_line(*id, objective_index, objective));
-                        let found = self.killed_for(*id, objective_index, index);
-                        lines.extend(self.mob_lines(objective, &found));
-                    }
-                    // Items used on creatures (a Taming Rod): a button for the item, and the
-                    // creature to target. Items used at a spot (Valuable Vantages' vials): a
-                    // button.
-                    for objective in &quest.objectives {
-                        if let Some(line) = self.use_there(objective) {
-                            lines.push(line);
-                        }
-                        if let Objective::UseOn { npc, item, .. } = objective {
-                            lines.push(format!(".target {}", clean(&self.npc_name(*npc))));
-                            if let Some(item) = item {
-                                lines.push(format!(
-                                    ".use {} >>{}",
-                                    item.0,
-                                    clean(&self.objective_text(objective))
-                                ));
-                            }
-                        }
-                    }
-                    lines
-                })
-                .unwrap_or_default(),
+            Step::Complete(id) => {
+                let objectives = self
+                    .dataset
+                    .quest(*id)
+                    .map_or(0, |quest| quest.objectives.len());
+                let mut lines = self.needs_lines(*id, index);
+                lines.extend(self.quest_lines(*id, 0..objectives, index, &Stop::default()));
+                lines
+            }
             Step::TurnIn(id) => vec![format!(
                 ".turnin {} >>Turn in {}",
                 id.0,
@@ -2998,7 +3469,10 @@ impl Guide<'_> {
             Step::Hearth => vec![format!(".hs >>{}", clean(&self.hearth_text(index)))],
             // Back from an errand alone: the arrow, and who to go back to.
             Step::GoTo(_) if self.reports[index].rejoined => {
-                vec![format!(">>{}", clean(&self.describe(index).replace("**", "")))]
+                vec![format!(
+                    ">>{}",
+                    clean(&self.describe(index).replace("**", ""))
+                )]
             }
             // (`inner` has unwrapped steps done alone.)
             Step::GoTo(_) | Step::Alone(..) => Vec::new(),
@@ -3012,6 +3486,26 @@ impl Guide<'_> {
                     format!(".target {}", clean(&self.npc_name(*npc))),
                     format!(".fp {point} >>Get the {point} flight path"),
                 ]
+            }
+            // Each ticked once it is in the bags: bought, and fetched from the mailbox.
+            Step::Auction(npc) => {
+                let report = &self.reports[index];
+                let mut lines = vec![format!(".target {}", clean(&self.npc_name(*npc)))];
+                for (quest, objective_index) in self.purchases(report) {
+                    if let Some(objective) = self
+                        .dataset
+                        .quest(quest)
+                        .and_then(|quest| quest.objectives.get(objective_index))
+                    {
+                        lines.push(format!(
+                            ">>{} (for {})",
+                            clean(&self.work_text(objective, report)),
+                            clean(&self.quest_name(quest))
+                        ));
+                        lines.push(self.objective_line(quest, objective_index, objective));
+                    }
+                }
+                lines
             }
             Step::Abandon(id) => vec![format!(
                 ".abandon {} >>Abandon {}",
@@ -3296,6 +3790,9 @@ fn write_rows(out: &mut String, rows: Vec<Row>, heading: &str) {
         if let Some(note) = row.on_the_way {
             let _ = writeln!(out, "   - {note}");
         }
+        if let Some(note) = row.rest {
+            let _ = writeln!(out, "   - {note}");
+        }
     }
 }
 
@@ -3333,6 +3830,9 @@ const KILL_SPOT_YARDS: f32 = 30.0;
 /// several (see `Guide::worked_with`) goes round their spots but those this close to one
 /// before.
 const LOOP_YARDS: u16 = 50;
+/// A quest's parts done further apart than this (yards), and not on the same ground, are a
+/// step each in RestedXP, with their own arrow (see `Guide::stops`).
+const APART_YARDS: f32 = 100.0;
 
 /// Quest objectives: quest and objective index.
 type Objectives = BTreeSet<(QuestId, usize)>;
@@ -3346,13 +3846,57 @@ fn nothing_left(report: &StepReport) -> bool {
         && report.rides.is_empty()
 }
 
-/// Whether two areas worked are on the same ground: either's middle within the other (a camp's
-/// radius reaches its farthest spawn). Food for the Taking's Feed Satchels lie among A Message
-/// in Blood's farmhands, each within 17 yards of one.
-fn same_ground(a: &WorkArea, b: &WorkArea) -> bool {
-    a.center
-        .distance(&b.center)
-        .is_some_and(|yards| yards <= a.radius.max(b.radius))
+/// `spots` in order, but those within `LOOP_YARDS` of one before.
+fn spread(spots: &[Position]) -> Vec<Position> {
+    let mut kept: Vec<Position> = Vec::new();
+    for spot in spots {
+        let near = kept.iter().any(|seen| {
+            seen.distance(spot)
+                .is_some_and(|yards| yards <= f32::from(LOOP_YARDS))
+        });
+        if !near {
+            kept.push(*spot);
+        }
+    }
+    kept
+}
+
+/// A place where route steps' work is done, for a guide step of its own ([`Guide::stops`]).
+#[derive(Debug, Clone, Default)]
+struct Stop {
+    /// What is done there: route step, and objective of its quest (`None`: getting what the
+    /// quest's work needs first).
+    work: Vec<(usize, Option<usize>)>,
+    /// Where the group stands, in the order visited.
+    spots: Vec<Position>,
+    areas: Vec<WorkArea>,
+    /// Only to finish what kills on the way were expected to do.
+    spare: bool,
+    /// Those objectives here (route step and objective), with the mobs to kill for each.
+    rest: BTreeMap<(usize, usize), Vec<NpcId>>,
+}
+
+impl Stop {
+    /// Whether two places are one: on the same ground, or within `APART_YARDS`.
+    fn near(&self, other: &Stop) -> bool {
+        self.areas
+            .iter()
+            .any(|area| other.areas.iter().any(|seen| area.shares_ground(seen)))
+            || self.spots.iter().any(|spot| {
+                other.spots.iter().any(|seen| {
+                    seen.distance(spot)
+                        .is_some_and(|yards| yards <= APART_YARDS)
+                })
+            })
+    }
+
+    fn join(&mut self, other: Stop) {
+        self.work.extend(other.work);
+        self.spots.extend(other.spots);
+        self.areas.extend(other.areas);
+        self.rest.extend(other.rest);
+        self.spare &= other.spare;
+    }
 }
 
 /// A step of its own for kills on the way that nothing later comes back for, on run `group`
@@ -3521,6 +4065,44 @@ mod tests {
             lua.contains("step\n    .zone 9002 >>Cast Teleport: Highport\n"),
             "{lua}"
         );
+    }
+
+    #[test]
+    fn a_mages_portal_for_the_group_says_where_to() {
+        let data = model::fixture::thornvale();
+        let (_, mut settings, _) = pair_route();
+        let character = |class: Class| Member {
+            class,
+            flights: FlightAccess::None,
+            start_level: 6,
+            ..settings.main().clone()
+        };
+        settings.members = Members::new(vec![character(Class::Warrior), character(Class::Mage)])
+            .expect("one faction");
+        let world = World::new(&data);
+        let reports = Simulator::new(&world, settings.clone(), TimeModel::default())
+            .run(&[Step::GoTo(Position::new(MapId(0), 6000.0, 2000.0))])
+            .expect("route runs")
+            .1;
+        let guide = Guide {
+            dataset: &data,
+            name: "Group portal test",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        assert!(
+            guide
+                .markdown()
+                .contains("   - Getting there: Portal to Highport\n"),
+            "{}",
+            guide.markdown()
+        );
+        let lua = guide.restedxp_text();
+        assert!(lua.contains(".zone 9002 >>Portal to Highport\n"), "{lua}");
     }
 
     #[test]
@@ -3763,6 +4345,7 @@ mod tests {
                 .expect("one faction"),
             start: Position::new(MapId(0), 400.0, 400.0),
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         };
         let reports = {
             let world = World::new(&data);
@@ -3779,6 +4362,69 @@ mod tests {
                 .1
         };
         (data, settings, reports)
+    }
+
+    /// What the guide says of a rare drop is where to buy it, for the quest that asks for it,
+    /// on a visit of its own and in the quest's work alike.
+    #[test]
+    fn a_guide_says_what_to_buy_at_the_auction_house() -> TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let settings = Settings::solo(
+            Member {
+                race: Race::Human,
+                class: Class::Mage,
+                flights: FlightAccess::All,
+                start_level: 22,
+                rested: 0,
+            },
+            Position::new(MapId(0), 400.0, 400.0),
+        );
+        let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+        let quest = QuestId(90050);
+        let guides = |steps: &[Step]| -> TestResult<(String, String)> {
+            let reports = simulator.run(steps).map_err(|(_, error)| error)?.1;
+            let guide = Guide {
+                dataset: &data,
+                name: "Thornvale mage",
+                settings: &settings,
+                reports: &reports,
+                version: 1,
+                label: None,
+                member: 0,
+                title: None,
+            };
+            Ok((guide.markdown(), guide.restedxp()))
+        };
+        let (markdown, restedxp) = guides(&[
+            Step::Accept(quest),
+            Step::Auction(model::NpcId(90137)),
+            Step::Complete(quest),
+            Step::TurnIn(quest),
+        ])?;
+        assert!(
+            markdown.contains("Buy at the Auction House: **Green Jade** (for **Stones of Power**)"),
+            "{markdown}"
+        );
+        for line in [
+            ".target Auctioneer Tamsin",
+            ">>Buy Green Jade at the Auction House (for Stones of Power)",
+        ] {
+            assert!(restedxp.contains(line), "{line}: {restedxp}");
+        }
+        // Bought on the way to the rest of its work, without a visit of its own.
+        let (markdown, restedxp) = guides(&[
+            Step::Accept(quest),
+            Step::Complete(quest),
+            Step::TurnIn(quest),
+        ])?;
+        for guide in [markdown, restedxp] {
+            assert!(
+                guide.contains("Buy Green Jade at the Auction House"),
+                "{guide}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -3924,6 +4570,7 @@ mod tests {
             members: sim::Members::copies(mage.clone(), 2),
             start: settings.start,
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         };
         let guide = |settings| Guide {
             dataset: &data,
@@ -3955,6 +4602,7 @@ mod tests {
             .expect("one faction"),
             start: settings.start,
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         };
         let parts = guide(&mixed).group_parts().expect("told apart by race");
         assert!(
@@ -3981,6 +4629,7 @@ mod tests {
             members: Members::copies(mage, 3),
             start: Position::new(MapId(0), 400.0, 400.0),
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         };
         let world = World::new(&data);
         let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
@@ -5244,6 +5893,147 @@ step
         Ok(())
     }
 
+    /// Wolves at the Fence, wanting 6 sacks of grain too, from the farm 500 yards from the
+    /// wolves' den, and only `wolves` of its wolves.
+    fn wolves_and_grain(data: &mut Dataset, wolves: u16) -> TestResult {
+        let quest = data.quests.get_mut(&QuestId(90002)).ok_or("the wolves")?;
+        for objective in &mut quest.objectives {
+            if let Objective::Kill { count, .. } = objective {
+                count.value = wolves;
+            }
+        }
+        quest.objectives.push(Objective::Collect {
+            item: ItemId(90301),
+            count: model::Sourced::new(6, model::Source::Fixture),
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn a_quests_parts_done_far_apart_are_a_step_each() -> TestResult {
+        let (mut data, settings, _) = route();
+        wolves_and_grain(&mut data, 8)?;
+        let world = World::new(&data);
+        let reports = Simulator::new(&world, settings.clone(), TimeModel::default())
+            .run(&[
+                Step::Accept(QuestId(90001)),
+                Step::TurnIn(QuestId(90001)),
+                Step::Accept(QuestId(90002)),
+                Step::Complete(QuestId(90002)),
+            ])
+            .map_err(|(_, error)| format!("{error:?}"))?
+            .1;
+        let guide = Guide {
+            dataset: &data,
+            name: "Wolves and grain",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        // Each with its own arrow: the step ends at the farm, and its one arrow was there.
+        let work = &reports[3].work;
+        let lua = guide.restedxp();
+        let expected = format!(
+            "step\n    {}\n    .complete 90002,1 --Kill Young Wolf (x8)\n    .mob +Young \
+             Wolf\nstep\n    {}\n    .complete 90002,2 --Collect Sack of Grain (x6)\n    -- \
+             predicted:",
+            guide.goto(&work[0].spots[0]),
+            guide.goto(&work[1].spots[0]),
+        );
+        assert!(lua.contains(&expected), "{lua}");
+        assert!(!lua.contains("for the rest"), "{lua}");
+        // One row in the Markdown guide and the web app, with both places.
+        let rows = guide.rows();
+        assert_eq!(rows.len(), reports.len());
+        assert_eq!(rows[3].place.matches(" → ").count(), 1, "{}", rows[3].place);
+        assert_eq!(rows[3].rest, None);
+        Ok(())
+    }
+
+    #[test]
+    fn what_kills_on_the_way_left_has_a_step_where_its_mobs_are() -> TestResult {
+        let (mut data, settings, _) = route();
+        wolves_and_grain(&mut data, 1)?;
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+        // Past the wolves' den, killing the one asked for on the way, then to the farm.
+        let reports = simulator
+            .run(&[
+                Step::Accept(QuestId(90001)),
+                Step::TurnIn(QuestId(90001)),
+                Step::Accept(QuestId(90002)),
+                Step::GoTo(Position::new(MapId(0), 250.0, 720.0)),
+                Step::Complete(QuestId(90002)),
+            ])
+            .map_err(|(_, error)| format!("{error:?}"))?
+            .1;
+        assert_eq!(reports[3].members[0].finished, vec![(QuestId(90002), 0)]);
+        let guide = Guide {
+            dataset: &data,
+            name: "Wolves and grain",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        let den = reports[4]
+            .work
+            .iter()
+            .find(|work| work.spare)
+            .ok_or("where to finish the wolves")?;
+        // The farm first, with a reminder of the wolves until the step at their den (the
+        // player, of It Takes Guts' beasts: "gets stuck in the mushroom cave if you have not
+        // gathered 15 entrails on the way").
+        let lua = guide.restedxp();
+        let expected = format!(
+            "step\n    #sticky\n    #completewith wgm5r\n    >>Kill Young Wolf en route\n    \
+             .complete 90002,1 --Kill Young Wolf\n    .unitscan +Young Wolf\nstep\n    {}\n    \
+             .complete 90002,2 --Collect Sack of Grain (x6)\nstep\n    #label wgm5r\n    {}\n    \
+             .complete 90002,1 --Kill Young Wolf\n    .unitscan +Young Wolf\n    -- predicted:",
+            guide.goto(&reports[4].position),
+            guide.goto(&den.spots[0]),
+        );
+        assert!(lua.contains(&expected), "{lua}");
+        let rows = guide.rows();
+        assert_eq!(rows[4].place, guide.place(&reports[4].position));
+        let rest = format!(
+            "If the kills on the way weren't enough: Kill Young Wolf — {}",
+            guide.place(&den.spots[0])
+        );
+        assert_eq!(rows[4].rest.as_ref(), Some(&rest));
+        assert!(guide.markdown().contains(&format!("   - {rest}\n")));
+        // Killed before the guide starts, the game counts them: nothing to finish.
+        let mut state = simulator.start();
+        for step in [
+            Step::Accept(QuestId(90001)),
+            Step::TurnIn(QuestId(90001)),
+            Step::Accept(QuestId(90002)),
+        ] {
+            simulator.step(&mut state, &step)?;
+        }
+        for quest in &mut state.members[0].log {
+            quest.progress = vec![1.0, 0.0];
+        }
+        let reports = simulator
+            .run_from(state, &[Step::Complete(QuestId(90002))])
+            .map_err(|(_, error)| format!("{error:?}"))?
+            .1;
+        let guide = Guide {
+            reports: &reports,
+            ..guide
+        };
+        let lua = guide.restedxp();
+        assert_eq!(lua.matches(".complete 90002,1").count(), 1, "{lua}");
+        assert_eq!(lua.matches("\nstep\n").count(), 1, "{lua}");
+        assert_eq!(guide.rows()[0].rest, None);
+        Ok(())
+    }
+
     #[test]
     fn a_step_doing_the_next_ones_work_takes_its_place_in_the_plan() -> TestResult {
         let (data, settings, _) = pair_route();
@@ -5336,6 +6126,20 @@ step
         let step = step_with(&lua, ".complete 90020,1").ok_or("the pelts' step")?;
         assert!(!step.contains(".complete 90002,1"), "{lua}");
         assert_eq!(lua.matches(".complete 90002,1").count(), 1, "{lua}");
+        assert!(
+            lua.find(".turnin 90020") < lua.find(".complete 90002,1"),
+            "{lua}"
+        );
+        // Finished by a fight on the way there, not by the pelts' own work: the same.
+        let mut fought = reports.clone();
+        fought[4].hunted.clear();
+        let lua = Guide {
+            reports: &fought,
+            ..guide
+        }
+        .restedxp();
+        let step = step_with(&lua, ".complete 90020,1").ok_or("the pelts' step")?;
+        assert!(!step.contains(".complete 90002,1"), "{lua}");
         assert!(
             lua.find(".turnin 90020") < lua.find(".complete 90002,1"),
             "{lua}"

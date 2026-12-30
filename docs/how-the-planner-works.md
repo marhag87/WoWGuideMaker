@@ -237,13 +237,15 @@ Mounted, the same seconds reach farther.
   (`flight_detour_seconds`), or the nearest trainer, however far, once anyone has 2 new spell
   ranks waiting (`train_trip_ranks`). The trainers in the starting areas teach only up to level
   6, so past that it's one in a town or a capital (an Orc Hunter at 16 trains in Razor Hill
-  or Orgrimmar, not back with Jen'shan in the Valley of Trials).
+  or Orgrimmar, not back with Jen'shan in the Valley of Trials). Or an auctioneer within 90 s
+  (`auction_detour_seconds`), when a quest in your log needs something
+  [bought there](#what-you-buy-at-the-auction-house).
 
 **Around every step.** Before each trip, the planner stops at what is within 40 yards of the
 path: a class trainer (when anyone has new ranks waiting), a flight master you haven't
-discovered, an innkeeper at a hub, a quest giver whose quest is worth it
-([on the way](#what-counts-as-worth-doing)). After each step, it trains or learns a flight path
-when that NPC is within 20 s.
+discovered, an innkeeper at a hub, an auctioneer (when a quest needs something bought), a quest
+giver whose quest is worth it ([on the way](#what-counts-as-worth-doing)). After each step, it
+trains, learns a flight path or buys when that NPC is within 20 s.
 
 **Hubs.** A **hub** is an inn where at least 2 unfinished quests in your log end, within 150
 yards (`bind_hub_quests`): a place the route will come back to. It binds there when the
@@ -390,6 +392,19 @@ spent an hour on old quests.
 A **timed quest** is taken only if accepting, doing and handing it in, with nothing between,
 fits its limit. In a **group**, XP is weighed by what each character still needs: a quest only
 one of two characters of the same level takes counts half ([groups.md](groups.md#planner)).
+
+### What you buy at the Auction House
+
+Some quests ask for things you can't count on finding. A mage's Items of Power wants a Jade:
+about 200 kinds of mob drop one, once in a hundred kills or less. The planner never farms
+those, and never sends you into a dungeon for one because a mob in there may carry it. It buys
+them at the Auction House of your faction's cities, and things only a profession makes, like
+Frost Oil. Anything you can farm or buy from a vendor, you still do.
+
+A visit counts 30 seconds, and 8 more for each kind of item. The planner doesn't know prices,
+or whether anyone is selling: if it isn't there or costs too much, skip the quest and plan
+again. In a plan file, `auction_house: Never` under `settings:` leaves such quests out, and
+`Quicker` also buys what you could farm (meat, cloth) whenever that saves time.
 
 ## When nothing is nearby
 
@@ -750,7 +765,9 @@ picked up as the route passes, and at its level (18 for Wailing Caverns on the H
 route does a **block**: the dungeon's quests not yet taken and their work outside, then the
 run, then the hand-ins. Quests given inside, by someone you meet there or an item that drops
 there, are taken on the run and their work inside done on it: Willix the Importer, at the end
-of Razorfen Kraul (the player: "It is from inside the dungeon after the last boss"). In a
+of Razorfen Kraul (the player: "It is from inside the dungeon after the last boss"). A run
+counts for another quest's item only when it can be expected to give enough of them: a Jade
+that a few of Razorfen Downs' mobs may carry isn't a reason to go, or listed on the run. In a
 group, each character gets the quests before them it hasn't
 done: when one of you has done The Stone Circle and the other hasn't, the other is sent to do
 it, and The Sunken Temple before it, before Into the Depths. The planner never asks whether a
@@ -853,6 +870,7 @@ preferred a little.
 | It crosses to another continent | Moving on looks at your level everywhere before a level up next door ([Teldrassil](#why-the-human-warrior-sails-to-teldrassil)) | Skip the quest that takes it there and plan again; report it |
 | A long trip for one quest | The plan's own quests are seen through; class quests always count | Skip it and plan again |
 | The way to someone goes over or under where they stand (the hill over a cave, another floor of a building) | The data has no heights: the route takes the lowest floor there that it can walk to and back from ([where ground lies over ground](#travel-how-a-trip-is-timed)) | Send a report with the place and the floor they're on |
+| A step to "kill X for the rest", or "If the kills on the way weren't enough" | The plan counts on average luck for drops and on killing the mobs a quest wants as you pass them. When that comes short, this is the nearest place to finish | Nothing: in game the step is skipped when you have them all |
 | The hearthstone set somewhere odd | It binds where 2 or more of your unfinished quests end | |
 | A group quest in your log is left out, or comes late | Group quests (elites) wait until the group's lowest character is at their level, and the trip back may not be worth it then | Nothing: that is meant; abandon it or raise "Highest quest level" |
 | A group's guide leaves out a quest one character could take | Someone in the group has handed it in already; class quests and a ticked dungeon's are kept | Nothing: that is meant |
@@ -860,6 +878,7 @@ preferred a little.
 | "The plan stops at level N" | No quest left and no camp to grind at: quests are probably missing from the data | Send a report |
 | A quest that needs reputation you don't have | The data doesn't say it needs it | Skip it and plan again; send a report |
 | Hundreds of kills for a few quest items | The drop chance in the data is too low. Wowhead's counts every kill, also by players not on the quest: the warlocks' Vile Familiar Head was 4.8%, now set to 100% by hand | Send a report with how many kills it took |
+| A step to buy something at the Auction House | A quest needs a rare drop, or something a profession makes ([what you buy](#what-you-buy-at-the-auction-house)) | If nobody sells it, or it costs too much, skip the quest and plan again |
 | A named mob killed several times, or "on the way" | The data has no drop chance for its item and doesn't see it as a named mob: more than four places, and neither the quest nor the item is named after it. Its item is then taken as a 25% drop from any of a kind of mob | Send a report with the mob's name |
 | The Dungeons goal: a quest that isn't the dungeon's | It is on a dungeon quest's chain: Altered Beings, Hamuul Runetotem and Nara Wildmane come before Leaders of the Fang | Nothing: that is meant |
 | The Dungeons goal: a run comes before another dungeon's quests are taken | Those quests start in that run, or their chain goes through it, so they wait for it; the other runs keep their order, lowest first | Nothing: that is meant |
@@ -905,6 +924,7 @@ The rest only in plan files:
 | `class_quests` | on | Class quests always worth doing |
 | `train`, `train_trip_ranks` | on, 2 | Training; new ranks waiting before a trip to a trainer (0: never a trip) |
 | `flight_detour_seconds` | 60 s | An errand to a flight master |
+| `auction_detour_seconds` | 90 s | An errand to an auctioneer, when a quest needs something bought |
 | `hearth_min_saving_seconds` | 180 s | What a hearth must save |
 | `bind_hub_quests` | 2 | Quests ending at an inn before binding there |
 | `travel_cost` | zone change +120 s | Extra weight on travel when judging. Higher stays in zones longer |

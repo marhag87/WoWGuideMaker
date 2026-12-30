@@ -404,6 +404,7 @@ fn alone_settings(settings: &Settings, split: &Split) -> Vec<Settings> {
         .zip(&split.starts)
         .map(|(member, start)| Settings {
             dungeon_runs: settings.dungeon_runs,
+            auction_house: settings.auction_house,
             ..Settings::solo(member.clone(), *start)
         })
         .collect()
@@ -506,6 +507,7 @@ fn together_settings(settings: &Settings, meeting: &Meeting, ends: &[State]) -> 
         members: sim::Members::new(members).unwrap_or_else(|_| settings.members.clone()),
         start: meeting.place,
         dungeon_runs: settings.dungeon_runs,
+        auction_house: settings.auction_house,
     }
 }
 
@@ -646,6 +648,7 @@ mod tests {
                 .expect("one faction"),
             start: ABBEY,
             dungeon_runs: Default::default(),
+            auction_house: Default::default(),
         };
         let split = Split {
             starts: vec![ABBEY, BROOKMERE],

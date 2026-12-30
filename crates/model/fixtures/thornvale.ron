@@ -619,6 +619,22 @@
             objectives: [Kill(npc: 90136, count: (value: 6, source: Fixture))],
             prerequisites: (all_of: [90048]),
         ),
+        (
+            // As Items of Power, which asks a mage for a Jade: a rare drop, bought at the
+            // Auction House in Highport, besides its own work. Level 21 and up, too.
+            id: 90050,
+            name: "Stones of Power",
+            level: 22,
+            min_level: 21,
+            xp: (value: 2600, source: Fixture),
+            starts: [Npc(90110)],
+            ends: [Npc(90110)],
+            objectives: [
+                Collect(item: 90327, count: (value: 1, source: Fixture)),
+                Kill(npc: 90136, count: (value: 6, source: Fixture)),
+            ],
+            requirements: (classes: [Mage]),
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -708,6 +724,14 @@
             level: (min: 40, max: 40),
             spawns: [(map: 0, x: 6020.0, y: 1990.0)],
             services: [Innkeeper],
+        ),
+        (
+            id: 90137,
+            name: "Auctioneer Tamsin",
+            level: (min: 40, max: 40),
+            spawns: [(map: 0, x: 6040.0, y: 2040.0)],
+            services: [Auctioneer],
+            friendly_to: [Alliance],
         ),
         // The lighthouse at the far end of Highport's coast.
         (
@@ -944,7 +968,11 @@
         (
             id: 90305,
             name: "Wolf Pelt",
-            sources: [Drop(npc: 90120, chance: (value: (chance: 0.6, samples: Some(850)), source: Fixture))],
+            // Players sell them too: bought when the settings say to buy what is quicker.
+            sources: [
+                Drop(npc: 90120, chance: (value: (chance: 0.6, samples: Some(850)), source: Fixture)),
+                Auction(source: Fixture),
+            ],
         ),
         (
             id: 90306,
@@ -1046,6 +1074,12 @@
             id: 90326,
             name: "Tarnished Locket",
             sources: [WorldDrop(source: Fixture)],
+        ),
+        // As rare, but players sell it.
+        (
+            id: 90327,
+            name: "Green Jade",
+            sources: [WorldDrop(source: Fixture), Auction(source: Fixture)],
         ),
     ],
     taxi_nodes: [
