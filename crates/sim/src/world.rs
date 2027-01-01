@@ -18,6 +18,7 @@ use model::ObjectId;
 use model::Objective;
 use model::Pass;
 use model::Position;
+use model::Quest;
 use model::QuestId;
 use model::Reputation;
 use model::Source;
@@ -683,6 +684,15 @@ impl<'a> World<'a> {
             .find(|summon| summon.item == item)
     }
 
+    /// The summoning whose item is made from this one: the Sacred Mallet, for Gahz'rilla's.
+    pub fn summon_from(&self, item: ItemId) -> Option<&'a model::Summon> {
+        self.data
+            .dungeons
+            .values()
+            .flat_map(|dungeon| &dungeon.summons)
+            .find(|summon| summon.from == item)
+    }
+
     /// The items a plan counts on having in the bags ([`crate::MemberState::held`]): those
     /// starting a quest, those a quest's work needs first ([`model::Quest::needs`]), those a
     /// boss is summoned with and what they are made from ([`model::Summon`]), and the keys of
@@ -735,6 +745,19 @@ impl<'a> World<'a> {
     /// The items an NPC drops ([`World::fair_drop`]), with the expected chance a kill.
     pub fn npc_drops(&self, npc: NpcId) -> &[(ItemId, f32)] {
         self.npc_drops.get(&npc).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether killing any of `mobs` counts towards an objective of `quest`: one it asks to
+    /// kill, or that drops an item it asks for ([`World::npc_drops`]).
+    pub fn wants_any(&self, quest: &Quest, mobs: &BTreeSet<NpcId>) -> bool {
+        quest.objectives.iter().any(|objective| match objective {
+            Objective::Kill { npc, .. } => mobs.contains(npc),
+            Objective::KillAny { npcs, .. } => npcs.iter().any(|npc| mobs.contains(npc)),
+            Objective::Collect { item, .. } => mobs
+                .iter()
+                .any(|npc| self.npc_drops(*npc).iter().any(|(drop, _)| drop == item)),
+            _ => false,
+        })
     }
 
     /// Items an object gives, with the expected chance per use.

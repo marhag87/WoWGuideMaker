@@ -189,7 +189,7 @@ pub fn print_dungeons(
             level => format!(", run at level {level}"),
         };
         println!("{name}{when} (quest XP at level {}):", choices.xp_level);
-        let times = planner::dungeon::times(reports, &choices);
+        let times = planner::dungeon::times(data, reports, &choices);
         match times.run {
             Some(run) => println!(
                 "  the run: {} XP, {}{}",

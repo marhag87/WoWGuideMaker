@@ -124,9 +124,10 @@ cache/questie-download`, then unzip into a new `cache/questie/` (in place of the
   giving them from `doors.ron`, objective counts (seen in game, or
   Wowhead's) from `objective_counts.ron`, quests kept out by hand from `hidden_quests.ron`,
   XP QuestieDB lacks from `quest_xp.ron`, loot chances set by hand where the imported ones
-  are wrong from `drop_rates.ron`, items any mob may drop that are never farmed (the
+  are wrong from `drop_rates.ron`, how long quest items last that spoil (the Undamaged Venom
+  Sac, 30 minutes) from `item_durations.ron`, items any mob may drop that are never farmed (the
   Pendant of Myzrael; those QuestieDB gives rates for, like Jade, the import finds itself) from
-  `world_drops.ron`, the factions whose standing opens a way (Timbermaw
+  `world_drops.ron`, the factions whose standing opens a way or quests (Timbermaw
   Hold: start and kills) from `reputations.ron`, class trainers that teach only up to a level
   (the starting areas', to 6) from `trainers.ron`; run from the repo root.
   SavedVariables are in `D:\Games\World of Warcraft\_forever_\WTF\Account\<ACCOUNT>\SavedVariables`.

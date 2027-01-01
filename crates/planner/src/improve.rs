@@ -1067,8 +1067,9 @@ fn finish(
         {
             return None;
         }
+        let latest = latest_hand_in(&state, step);
         simulator.step(&mut state, step).ok()?;
-        if state.time >= bounds.best {
+        if state.time >= bounds.best || latest.is_some_and(|latest| state.time > latest) {
             return None;
         }
         let after = bounds.offset + index + 1;
@@ -1204,6 +1205,16 @@ fn rejoined(state: &State, reference: &State, any_order: bool) -> bool {
     const CLOSE: f32 = 1.0;
     let hearth_wait =
         |state: &State, character: &MemberState| (character.hearth_ready_at - state.time).max(0.0);
+    // What spoils has as long left in both.
+    let spoils_alike = |character: &MemberState, other: &MemberState| {
+        character.spoiling.len() == other.spoiling.len()
+            && character.spoiling.iter().all(|(id, spoiling)| {
+                other.spoiling.get(id).is_some_and(|other| {
+                    let left = spoiling.ends() - state.time;
+                    (left - (other.ends() - reference.time)).abs() < CLOSE
+                })
+            })
+    };
     let same = |character: &MemberState, other: &MemberState| {
         let same_log = character.log.len() == other.log.len()
             && in_order(&character.log, any_order)
@@ -1226,6 +1237,7 @@ fn rejoined(state: &State, reference: &State, any_order: bool) -> bool {
             && character.completed == other.completed
             && character.trained_level == other.trained_level
             && character.flights == other.flights
+            && spoils_alike(character, other)
     };
     state.away.map(|away| away.member) == reference.away.map(|away| away.member)
         && state.position.map == reference.position.map
@@ -1237,6 +1249,21 @@ fn rejoined(state: &State, reference: &State, any_order: bool) -> bool {
             .iter()
             .zip(&reference.members)
             .all(|(character, other)| same(character, other))
+}
+
+/// For a hand-in of something that spoils ([`sim::Spoiling`]) after other steps since it was
+/// looted: the latest it may be. None when it goes straight there, which may take all its time.
+fn latest_hand_in(state: &State, step: &Step) -> Option<f32> {
+    let Step::TurnIn(id) = step.inner() else {
+        return None;
+    };
+    state
+        .members
+        .iter()
+        .filter_map(|character| character.spoiling.get(id))
+        .filter(|spoiling| state.time > spoiling.noted)
+        .map(sim::Spoiling::latest)
+        .min_by(f32::total_cmp)
 }
 
 fn is_timed(simulator: &Simulator<'_>, id: model::QuestId) -> bool {
@@ -1261,6 +1288,71 @@ mod tests {
     use travel::FlightAccess;
 
     use super::*;
+
+    /// Fresh from the Reef's gland spoils ten minutes after it is looted: a move that puts
+    /// something before its hand-in may use half of them.
+    #[test]
+    fn nothing_long_moves_between_looting_what_spoils_and_handing_it_in() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(
+            &world,
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Rogue,
+                    flights: FlightAccess::None,
+                    start_level: 22,
+                    rested: 0,
+                },
+                Position::new(MapId(0), 6000.0, 2000.0),
+            ),
+            TimeModel::default(),
+        );
+        let fresh = QuestId(90051);
+        let start = simulator
+            .run(&[Step::Accept(fresh)])
+            .expect("taken where they start")
+            .0;
+        let options = PlanOptions {
+            target_level: 60,
+            ..PlanOptions::default()
+        };
+        let allowed = |steps: &[Step]| {
+            let bounds = Bounds {
+                best: f32::INFINITY,
+                offset: 0,
+                region_end: usize::MAX,
+                shift: 0,
+                reference: &[],
+                must_reach: false,
+                worked_at: &BTreeMap::new(),
+                runs: &BTreeMap::new(),
+                rejoin: None,
+                allowance: 0.0,
+            };
+            finish(&simulator, start.clone(), steps, &options, &bounds).is_some()
+        };
+        let straight = [Step::Complete(fresh), Step::TurnIn(fresh)];
+        assert!(allowed(&straight));
+        // Off along the coast with the gland: back in time, with too little to spare.
+        let between = [
+            Step::Complete(fresh),
+            Step::GoTo(Position::new(MapId(0), 7700.0, 2900.0)),
+            Step::TurnIn(fresh),
+        ];
+        assert!(
+            simulator.run_from(start.clone(), &between).is_ok(),
+            "possible"
+        );
+        assert!(!allowed(&between));
+        let beside = [
+            Step::Complete(fresh),
+            Step::GoTo(Position::new(MapId(0), 6770.0, 2870.0)),
+            Step::TurnIn(fresh),
+        ];
+        assert!(allowed(&beside));
+    }
 
     #[test]
     fn does_objectives_within_the_level_window() {

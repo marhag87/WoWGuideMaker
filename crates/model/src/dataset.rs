@@ -67,8 +67,8 @@ pub struct Dataset {
     /// Instances, with their quests and what is found inside.
     #[serde(default, with = "keyed_seq")]
     pub dungeons: BTreeMap<DungeonId, Dungeon>,
-    /// Factions whose standing opens a way (Timbermaw Hold's tunnels), with where characters
-    /// start and what kills give.
+    /// Factions whose standing opens a way (Timbermaw Hold's tunnels) or quests (Barkskin
+    /// Burrow's), with where characters start and what kills give.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reputations: Vec<Reputation>,
 }

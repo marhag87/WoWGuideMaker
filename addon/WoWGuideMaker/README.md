@@ -78,6 +78,7 @@ It keeps, per character:
   through their tunnels from Unfriendly: a re-plan takes the game's (furbolgs killed beyond the
   quests count too) instead of working it out from the quests (since 2026-12-07). `/wgm
   status` prints it, in the game's points: -3000 is the bottom of Unfriendly, 0 of Neutral.
+  With Barkskin Burrow's too (since 2027-01-01), whose quests in Mount Hyjal ask for Neutral.
 - **What the bank holds**, recorded while it is open (the game shows the bank only then).
   With the **Syndicator** addon installed, its own record of the bank is used until this addon
   has seen the bank itself (the player: "Can we use OpenMap for flight point data and

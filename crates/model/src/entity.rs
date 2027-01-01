@@ -166,6 +166,21 @@ pub struct Item {
     /// Where the item can be looted. Empty for items that are only handed out by quests.
     #[serde(default)]
     pub sources: Vec<ItemSource>,
+    /// Seconds it lasts once looted, in real time: the Undamaged Venom Sac is gone after 30
+    /// minutes, and its quest has to be handed in before then (the player: "Keep in mind that
+    /// the venom sac is timed"). `None` lasts for good.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spoils: Option<Sourced<f32>>,
+}
+
+/// How long a quest item lasts once you have it (`data/forever/item_durations.ron`): one a
+/// quest collects spoils ([`Item::spoils`]), and one a quest only delivers is the quest's time
+/// limit ([`crate::Quest::time_limit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ItemDuration {
+    pub item: ItemId,
+    pub seconds: f32,
+    pub source: Source,
 }
 
 /// An item's loot chance from one NPC, set by hand in place of the imported one

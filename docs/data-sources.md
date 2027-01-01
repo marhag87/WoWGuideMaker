@@ -27,8 +27,8 @@ new and changed zones.
 We read it from Questie's release bundle, the zip a release at
 <https://github.com/Questie/Questie/releases> carries (Questie, QuestieDB and QuestieTrace),
 unpacked in the ignored `cache/questie/` (since 2026-12-16: the player doesn't run Questie,
-only QuestieDB, and the import needs Questie's blacklist; release `bundle/v12.21.0+v1.1.15`,
-whose QuestieDB matches the installed one file for file). An installed addon folder,
+only QuestieDB, and the import needs Questie's blacklist; release `bundle/v12.23.1+v1.1.20`
+since 2027-01-01, 1.1.15 before). An installed addon folder,
 `Interface/AddOns/QuestieDB`, works too (`--questie`). Its data is **baked into the TOC file**
 (`QuestieDB_Forever.toc`, about 19 MB) as `## X-<key>: <value>` metadata lines, read by
 `questie::toc`:
@@ -162,14 +162,16 @@ whose QuestieDB matches the installed one file for file). An installed addon fol
   it. Since the Questie of 2026-12-12, Forever is in phase 2, Forever's first
   content phase (The Barrow Deeps, Hyjal Summit, Onyxia's Lair; phase 1 was launch), and
   phase 3, "Phase unknown", holds Molten Core's quests, then Blackwing Lair's, Zul'Gurub's,
-  Ahn'Qiraj's and Naxxramas's (1 until then, Molten Core's in phase 2). 483 quests of later
-  phases in Questie 12.21.0 (451 in that of 2026-12-12), nearly all at level 60: the leveling ones are Duke Hydraxis's Poisoned Water and
-  Stormers and Rumblers in Azshara (55-57). Then a branch `if (not
+  Ahn'Qiraj's and Naxxramas's (1 until then, Molten Core's in phase 2). 475 quests of later
+  phases in Questie 12.23.1 (483 in 12.21.0, 451 in that of 2026-12-12), nearly all at level
+  60: the leveling ones are Duke Hydraxis's Poisoned Water and Stormers and Rumblers in
+  Azshara (55-57). Then a branch `if (not
   ContentPhases.IsInvasionActiveForCurrentFlavor()) then` hides the Scourge Invasion's
   quests, the two lists it loops over (`QuestieQuestBlacklist.InvasionQuests` and
   `WotlkInvasionQuests`), while the event is off for the client: `IsInvasionActive.Forever`
   in `ContentPhases.lua`, `false` in December 2026. Its 40 quests are left out as event
-  quests anyway. 793 quests in QuestieDB 1.1.15 (761 in 1.1.13), counting repeatable ones.
+  quests anyway. 787 quests in QuestieDB 1.1.20 (793 in 1.1.15, 761 in 1.1.13), counting
+  repeatable ones.
   Without the files the import stops, as above.
   Quests Forever has but that can't be done as QuestieDB describes them are kept out by hand
   the same way, from `data/forever/hidden_quests.ron` (`--hidden-quests`), each with why:
@@ -177,7 +179,9 @@ whose QuestieDB matches the installed one file for file). An installed addon fol
   too), Season of Discovery's, for which books are handed in that QuestieDB doesn't list (the
   player: "Those quests require books to be handed in, so they're not available"); planned,
   they looked like a free accept and turn-in (the level-58 one, with no objectives in
-  QuestieDB, like a free hand-in at Jennea Cannon).
+  QuestieDB, like a free hand-in at Jennea Cannon). And "Praise from the Emerald Circle <NYI>
+  <TXT>" (7741), which Questie shows for Forever since 12.23.1: named as not yet implemented,
+  with no XP or reward known, so a guide loses nothing without it and could be held up by it.
 - **Work QuestieDB doesn't list.** Some of Forever's own quests (ids from 90000) have no
   objectives in QuestieDB, though they ask for work: "Collect 10 Dried Hanging Herbs", "Slay
   10 Lost Ones". Planned, they looked like a free accept and turn-in, and a tester was told
@@ -215,7 +219,8 @@ number followed by "minute(s)", after a word like "in", "within", "before" or "o
 to ash in ten minutes"). These are `Source::Heuristic`, and the import report lists every
 match. The current build finds 6, among them Grace of An'she and Mu'sha (10 min) and Scalding
 Mornbrew Delivery (5 min). Quests whose text doesn't mention the limit are missed. The quest
-log's timer (in game) or Wowhead's "Time limit" could fill those later.
+log's timer (in game) or Wowhead's "Time limit" could fill those later. A delivery whose item
+spoils gets that time as its limit ([below](#items-that-spoil)).
 
 ### Elite quests
 
@@ -336,10 +341,11 @@ and one per dungeon the group finder lists that it lacks:
 - **Levels and raids:** from OpenMap's wings (the group finder's levels; several wings share
   one dungeon's area, like Scarlet Monastery's four).
 - **Quests:** QuestieDB's quests sorted under the dungeon's areas, and those sorted under an
-  area that only shares the dungeon's name where some of them are done inside it. Since
-  QuestieDB 1.1.15, Ruins of Lordaeron's 13 quests are filed under Tirisfal Glades' Ruins of
+  area that only shares the dungeon's name where some of them are done inside it. In
+  QuestieDB 1.1.15, Ruins of Lordaeron's 13 quests were filed under Tirisfal Glades' Ruins of
   Lordaeron (area 153), the ruins above Undercity, not under the dungeon (16611), which left it
-  with none (the player: "Why are there no quests for this dungeon anymore?"). The names come
+  with none (the player: "Why are there no quests for this dungeon anymore?"); 1.1.20 files
+  them under the dungeon again. The names come
   from Questie's `Localization/lookups/lookupZones.lua` (`l10n.zoneLookup`, in the same
   release bundle; `questie::area_names`). Done inside: an end trigger in the dungeon's areas,
   or a creature, object or item dropper wanted with spawns there. Timbermaw's area, which
@@ -470,22 +476,37 @@ its ride is taken only when everyone in the group stands that high with the fact
 
 ## Reputation
 
-`data/forever/reputations.ron` (ours, committed) lists the factions whose standing opens a way
-(`model::Reputation`): where a new character stands (`start`, in the game's points: 0 is the
+`data/forever/reputations.ron` (ours, committed) lists the factions whose standing the plan
+follows, because it opens a way or quests (`model::Reputation`): where a new character stands (`start`, in the game's points: 0 is the
 bottom of Neutral, -3000 of Unfriendly, -6000 of Hostile), what one kill of the NPCs in
 `killed` gives (`kill`), and a note. `wgm import` reads it (`--reputations`) into
 `Dataset::reputations`, and gives each quest QuestieDB's reputation reward with those
 factions (`reputationReward`, into `Rewards::reputation`); other factions aren't kept. The
 import prints how many quests give some.
 
-- **Timbermaw Hold** (576): starts at -3500, Hostile 2500/3000, as Classic's guides give it
-  **(verify in Forever:** the addon reads the standing since 2026-12-07, and `/wgm status` on a
-  character that has never been to Felwood prints it**)**; 5 a kill of Felwood's Deadwood Warriors, Gardeners and Pathfinders
+Any other faction counts as Neutral, which is wrong for one that starts out Hostile. QuestieDB
+has the client's own starting standings since 1.1.20
+(`support/Forever/StartingReputation/startingReputationForever.lua`, from the client's Faction
+table; `questie::starting_standings`), and the import compares them with ours: it names the
+factions followed that start elsewhere (none), and the quests asking for a standing of a faction
+not followed that isn't Neutral at the start, for those that may take them. Add such a faction
+to the file, and to the addon's `FACTIONS`. Left on purpose: Dressing the Part (the Bloodsail
+Buccaneers'), which gives no XP and is never planned.
+
+- **Timbermaw Hold** (576): starts at -3500, Hostile 2500/3000, as the client has it (the same as
+  Classic's); 5 a kill of Felwood's Deadwood Warriors, Gardeners and Pathfinders
   (south) and Den Watchers, Avengers and Shamans (north), the player's number ("5 per kill",
   2026-12-07; Classic's was 20). Forever's own Deadwood (Den Guardian, Fel-Tender, Totemic,
   Warden) are left out: whether they give any isn't known. The quests: Timbermaw Ally 150,
   Speak to Nafien 25, Deadwood of the North 150; with their 36 kills, 505 of the 500 the
-  tunnels need.
+  tunnels need. Since QuestieDB 1.1.20, 19 quests for it, most in Azshara (47 and up: Report to
+  Rageroar, Toil and Trouble, Chieftain Bloodmaw), ask for Neutral, 3500 up; RestedXP's guide
+  for Forever goes on to them at Neutral too.
+- **Barkskin Burrow** (2747), the furbolgs of Mount Hyjal: starts at -3400, Hostile
+  2600/3000. Since QuestieDB 1.1.20 its quests at 57 and up ask for Neutral (Herbs of the
+  Hollow, Wicked Wisdom, Burrow Beetles) or Friendly. The quests that ask for nothing give
+  about 2400 of the 3400; which kills give the rest isn't known **(verify in game)**, so a plan
+  takes those quests only for a character pasted in with the standing.
 
 ## Closed borders
 
@@ -604,6 +625,21 @@ Snakewrithe (Horde) for 660 at 60. Pages ending the same books agree: 38 books. 
 pages, Forever's Crest of Lordaeron (2600). Every quest on those pages that QuestieDB has XP for
 has the same XP there, so the pages and QuestieDB agree where both have it.
 
+## Items that spoil
+
+`data/forever/item_durations.ron` (ours, committed) lists how long quest items last that don't
+last for good, in seconds. QuestieDB doesn't have it. The client's item table does (`ItemSparse`,
+its duration field): every item there with a duration that a quest in the dataset collects or
+only delivers was read from it on 2027-01-01 (`ClientDb`, client 1.60.1.71619), 14 of them. Two
+can be checked elsewhere: Wowhead's tooltip for Forever gives the Undamaged Venom Sac 30
+minutes, and the quest texts name the limits of the Mornbrew and the Incense.
+
+`wgm import` (`--item-durations` for another file) sets an item a quest collects to spoil
+(`Item::spoils`), and gives a quest that only delivers one that time as its limit
+(`Quest::time_limit`), unless its text has one already. The import report lists those
+deliveries, and entries no quest uses. Items a quest gives to work with are left out: the
+work uses them up. The same goes for one that lasts 16 days.
+
 ## Loot chances set by hand
 
 `data/forever/drop_rates.ron` (ours, committed) replaces an item's imported loot chance from
@@ -637,6 +673,18 @@ on to drop").
   Black Diamond and the pages of The Green Hills of Stranglethorn. The import report names
   them. Cloth stays farmed (as many kinds drop it, half of the time), and so does Tough Wolf
   Meat (83 kinds, but the wolves often).
+- **Quest starters that drop all over a zone:** an item that starts a quest, from at least 30
+  kinds of mob outdoors (`ZONE_DROP_KINDS`) and with no known rate from any, gets the same.
+  QuestieDB has no rates for these, so each mob got the guessed 25% (see Drops without a rate
+  above), and a Zul'Farrak run told a pair to use the OOX-17/TN Distress Beacon and take its
+  quest: 22 of its 83 kinds of mob are in there, the other 61 in Tanaris (2027-01-01; the
+  player: "The beacon drops all over the zone, it is not a dungeon thing"). On QuestieDB
+  1.1.20 that is six: the three distress beacons (Tanaris, Feralas, the Hinterlands), A
+  Mangled Journal (Un'Goro), An Old History Book (Duskwood) and the Pendant of Myzrael. The
+  quest is planned only for a character holding the item. The next one down has 17 kinds
+  (Brann Bronzebeard's Lost Letter, from Silithus's hives). Two drop from as many kinds inside
+  a single dungeon, and stay that dungeon's: A Crumpled Up Note (Blackrock Depths) and the
+  Unsullied Owl Statuette (The Barrow Deeps).
 - **Sold at the Auction House** (`ItemSource::Auction`, `Heuristic`, 157 quest items): what
   players can trade, told by QuestieDB's item class and flags: rare drops, trade goods (cloth,
   bars, meat), looted reagents, potions, and consumables made by a profession. Not what a
@@ -657,9 +705,9 @@ The Pendant of Myzrael, which starts Crystal in the Mountains: QuestieDB lists 2
 levels 28 to 43 without a rate, so each got the guessed 25% (see Drops without a rate above),
 and a Scarlet Monastery Graveyard run told the player to use one (2026-12-09). The player:
 "Pendant of Myzrael can drop from any mob in that level range with a very low drop chance. It
-should not be used in any guide since there it can't be grinded". It is the only one listed:
-other quest starters QuestieDB lists on many mobs (the OOX distress beacons, An Old History
-Book) are left as they are until someone knows them to be the same.
+should not be used in any guide since there it can't be grinded". It is the only one listed.
+The import finds it, and quest starters like it, by itself since 2027-01-01 (see above); the
+entry stays for the player's word.
 
 ## Trainers that stop at a level
 

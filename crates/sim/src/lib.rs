@@ -33,6 +33,7 @@ pub use simulator::REJOIN_YARDS;
 pub use simulator::Ride;
 pub use simulator::Settings;
 pub use simulator::Simulator;
+pub use simulator::Spoiling;
 pub use simulator::State;
 pub use simulator::Step;
 pub use simulator::StepError;

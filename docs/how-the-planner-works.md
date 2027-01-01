@@ -219,12 +219,18 @@ flowchart TD
 Yards of path at 7 a second; Camp Narache to Bloodhoof Village is about 2½ minutes' run.
 Mounted, the same seconds reach farther.
 
-- **Right here** takes every quest worth doing, nearest first, until the log holds 20
-  unfinished quests (`max_unfinished`); finished ones don't count, and the log never goes past
+- **Right here** takes every quest worth doing, nearest first, until 35 quests the guide took
+  are unfinished (`max_unfinished`, for the whole group together). Finished ones don't count,
+  nor do the quests you had when you copied your character, and nobody's log goes past
   Forever's 40.
 - **Work nearby** picks the quest whose objectives need the least travel. Only the travel
   counts, so a long kill quest next to camp is done now, not left for a return trip. Camps
   hold quest starters, like a dropped map, hence step 1 again.
+- **Before the killing starts**, here or anywhere else, it first takes the quests that want the
+  same mobs: Pirate Hats Ahoy! before the pirates of Southsea Shakedown, so one visit to their
+  camp does for both. The giver has to be a short walk away, or the way round by them shorter
+  than the fighting it saves. It used to go and kill first, as the giver was 26 s away and
+  "right here" is 20.
 - **Hand in nearby**, then right here again: a hand-in often opens a follow-up. With
   `sweep.hold_hand_ins` on (off for now), a quest finished out where the work is waits in the
   log while the next work is nearer than its giver, and is handed in when the route comes
@@ -348,7 +354,9 @@ area"):
   Fever, with Fin Fizracket's); a quest that needs a reputation you don't have, as the route
   never grinds reputation for a quest (Magram Alliance in Desolace wants Friendly with the
   Magram; the player: "This plan wants me to do Magram Alliance, but it requires rep"). The
-  planner knows your standing with Timbermaw Hold only, and takes every other as Neutral.
+  planner knows your standing with Timbermaw Hold and Barkskin Burrow (Mount Hyjal's furbolgs),
+  who both start out Hostile, and takes every other as Neutral. Their quests that ask for
+  Neutral come into a plan once the character you paste in has it.
   One already in your log from an older guide is abandoned at the start, like a skipped one.
   And a quest started by an item any mob may drop at a very low chance (the Pendant of
   Myzrael's Crystal in the Mountains): it can't be farmed, so it is planned only when you
@@ -390,7 +398,10 @@ threshold; otherwise they wait until the route passes. Before this rule, an Unde
 spent an hour on old quests.
 
 A **timed quest** is taken only if accepting, doing and handing it in, with nothing between,
-fits its limit. In a **group**, XP is weighed by what each character still needs: a quest only
+fits its limit. A delivery that spoils counts as one: the Rendered Spores for Apothecary Zamah
+last 45 minutes. Some things you **loot** spoil too: the Undamaged Venom Sac is gone after 30
+minutes. The guide says so where you loot it, and the plan hands it in before it does anything
+that would leave you less than half that time to spare. In a **group**, XP is weighed by what each character still needs: a quest only
 one of two characters of the same level takes counts half ([groups.md](groups.md#planner)).
 
 ### What you buy at the Auction House
@@ -400,6 +411,11 @@ about 200 kinds of mob drop one, once in a hundred kills or less. The planner ne
 those, and never sends you into a dungeon for one because a mob in there may carry it. It buys
 them at the Auction House of your faction's cities, and things only a profession makes, like
 Frost Oil. Anything you can farm or buy from a vendor, you still do.
+
+Some quests start from an item like that: the OOX distress beacons, which drop all over their
+zones, An Old History Book, the Pendant of Myzrael. No guide counts on finding one, and no
+dungeon run lists it. If one is in your bags when you copy your character, its quest can be in
+the guide.
 
 A visit counts 30 seconds, and 8 more for each kind of item. The planner doesn't know prices,
 or whether anyone is selling: if it isn't there or costs too much, skip the quest and plan
@@ -660,7 +676,9 @@ sooner** (by at least a second).
   comes out the same way, and its quests go into another visit there. RestedXP's guides take
   and hand in what a town has in one visit; ours walked back for each, 48 times to
   Stranglethorn's towns where RestedXP went 29 times. With town visits rebuilt the Orc Rogue
-  1-60 is 1.4% faster (101:58:43, against 103:23:29). The walking is counted to where each step's work
+  1-60 is 1.4% faster (101:58:43, against 103:23:29). So does a camp the route comes back to
+  (`rebuild_camps`): one quest fetched from the pirates' camp and handed in, then back to the
+  same pirates for the next. The walking is counted to where each step's work
   begins: an escort that starts at the abbey and ends at the farm is cheap while you're at
   the abbey, not while you're at the farm. It keeps track of levels as it goes: a hand-in put back
   later brings its XP later, so it can't go past an accept that needed that level. Nor can
@@ -693,6 +711,8 @@ A move is refused when:
 - training comes before a new rank is due;
 - a quest above your level gets worked at a lower level than in the first route;
 - other steps come between a timed quest's accept and hand-in;
+- something you looted that spoils would be handed in with less than half its time left, unless
+  you go straight there;
 - training or flight paths end up past the target (they give no XP, so time alone would push
   them there).
 
@@ -767,7 +787,11 @@ run, then the hand-ins. Quests given inside, by someone you meet there or an ite
 there, are taken on the run and their work inside done on it: Willix the Importer, at the end
 of Razorfen Kraul (the player: "It is from inside the dungeon after the last boss"). A run
 counts for another quest's item only when it can be expected to give enough of them: a Jade
-that a few of Razorfen Downs' mobs may carry isn't a reason to go, or listed on the run. In a
+that a few of Razorfen Downs' mobs may carry isn't a reason to go, or listed on the run. What
+calls up a boss, Gahz'rilla's mallet from the Hinterlands, is got when it is the nearest thing
+left to do for the run, so a trip there for a quest brings it along (the player: "Why didn't we
+do the mallet when we were already in hinterlands?"). It is two steps, one right after the
+other: kill Qiaga the Keeper for the Sacred Mallet, then use that at the Altar of Zul. In a
 group, each character gets the quests before them it hasn't
 done: when one of you has done The Stone Circle and the other hasn't, the other is sent to do
 it, and The Sunken Temple before it, before Into the Depths. The planner never asks whether a
@@ -872,6 +896,7 @@ preferred a little.
 | The way to someone goes over or under where they stand (the hill over a cave, another floor of a building) | The data has no heights: the route takes the lowest floor there that it can walk to and back from ([where ground lies over ground](#travel-how-a-trip-is-timed)) | Send a report with the place and the floor they're on |
 | A step to "kill X for the rest", or "If the kills on the way weren't enough" | The plan counts on average luck for drops and on killing the mobs a quest wants as you pass them. When that comes short, this is the nearest place to finish | Nothing: in game the step is skipped when you have them all |
 | The hearthstone set somewhere odd | It binds where 2 or more of your unfinished quests end | |
+| A quest taken only after killing the mobs it wants | It wasn't on offer yet, its giver is farther off than the fighting it would save, or it isn't worth doing by itself | Report it with the steps |
 | A group quest in your log is left out, or comes late | Group quests (elites) wait until the group's lowest character is at their level, and the trip back may not be worth it then | Nothing: that is meant; abandon it or raise "Highest quest level" |
 | A group's guide leaves out a quest one character could take | Someone in the group has handed it in already; class quests and a ticked dungeon's are kept | Nothing: that is meant |
 | One character goes somewhere alone, then everyone goes there | The errand alone is judged against everyone going there and coming back, and folded into the group's visit only when that visit is the group's next work | Report it with the steps |
@@ -883,6 +908,10 @@ preferred a little.
 | The Dungeons goal: a quest that isn't the dungeon's | It is on a dungeon quest's chain: Altered Beings, Hamuul Runetotem and Nara Wildmane come before Leaders of the Fang | Nothing: that is meant |
 | The Dungeons goal: a run comes before another dungeon's quests are taken | Those quests start in that run, or their chain goes through it, so they wait for it; the other runs keep their order, lowest first | Nothing: that is meant |
 | A quest worked at the end but never handed in | Its kills are what take you to your target level, and its hand-in comes after | Hand it in on your way, or plan to a higher level |
+| A hand-in right after looting something, with other quests close by | What you looted spoils (the Undamaged Venom Sac, 30 minutes): the guide says so where you loot it | Nothing: that is meant |
+| A delivery is never taken, though the route passes its giver | It spoils (the Rendered Spores, 45 minutes), so it has to be taken straight there, and that trip on its own takes too long or isn't worth it | Take it when you are about to go there |
+| A dungeon guide sends you for a boss's item before its quest is in your log | Making it needs no quest, and it was the nearest thing to do | Nothing: that is meant |
+| A quest from an item you looted isn't in the guide (the OOX distress beacons) | The item drops all over a zone, too rarely to count on, so its quest is planned only for a character who has it | Copy your character again with the item in your bags, and plan again |
 | A dungeon guide abandons a quest you skipped | It's one of the ticked dungeons' quests, or on a chain to one; other skipped quests stay in your log | Take it off the skipped list to keep it |
 | A step for a flight path you have | The addon hadn't seen it: a flight master's map shows only its own continent's, and older addons missed one taught without its map opening | Open a flight master's map on that continent, then copy your character again |
 | The zone sweep tours the world near 49 or 59, a stop or two in each zone | Hand-ins and work over a border wait for a stay in that zone, and zones below your level get none; when the next levels' zones aren't open yet, those leftovers are the best work left ([what they are](zone-sweep-report.md#the-tours-at-the-segment-ends)) | Skip the quests you'd carry out of their zone, or hand them in when you pass |
@@ -920,7 +949,7 @@ The rest only in plan files:
 | `work_travel_seconds` | 120 s | Travel allowed for work nearby |
 | `turn_in_seconds` | 150 s | A hand-in nearby |
 | `on_the_way_yards` | 40 yards | How far off the path is on the way |
-| `max_unfinished` | 20 | Unfinished quests before pick-ups stop |
+| `max_unfinished` | 35 | Unfinished quests the guide took before pick-ups stop; the ones you had already don't count |
 | `class_quests` | on | Class quests always worth doing |
 | `train`, `train_trip_ranks` | on, 2 | Training; new ranks waiting before a trip to a trainer (0: never a trip) |
 | `flight_detour_seconds` | 60 s | An errand to a flight master |
@@ -934,6 +963,7 @@ The rest only in plan files:
 | `improve_passes`, `improve_window` | 3, 12 | Polishing passes (0: off), how far a short move goes |
 | `rebuild_passes` | 1 | Passes rebuilding visits after polishing (0: off) |
 | `rebuild_towns` | on | Rebuilding visits takes apart walks back to a town too, not only to a zone |
+| `rebuild_camps` | on | And trips back to a camp |
 | `revisit_seconds` | 120 s | What each trip back to a camp the route left counts when polishing (0: off) |
 | `collect_factor` | 1.0 | Below 1, quests with items still to collect count less |
 | `max_steps` | 20,000 | Safety limit on route length |

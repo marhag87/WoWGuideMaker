@@ -18,6 +18,7 @@ use crate::questie::RawQuestieDb;
 use crate::questie::area_names;
 use crate::questie::blacklist;
 use crate::questie::blacklist::BlacklistError;
+use crate::questie::starting_standings;
 use crate::questie::support;
 
 /// Paths of the QuestieDB files the import reads, relative to the QuestieDB addon folder.
@@ -32,6 +33,9 @@ pub mod files {
     pub const INSTANCE_AREAS: &str = "support/Forever/Zones/instanceIdToAreaId.lua";
     pub const SUB_ZONES: &str = "support/Forever/Zones/subZoneToParentZone.lua";
     pub const ZONE_IDS: &str = "src/corrections/enum/zones.lua";
+    /// Where characters start with each faction (since QuestieDB 1.1.20).
+    pub const STARTING_STANDINGS: &str =
+        "support/Forever/StartingReputation/startingReputationForever.lua";
 
     /// Relative to the Questie addon folder.
     pub const QUESTIE_BLACKLIST: &str = "Database/Corrections/QuestieQuestBlacklist.lua";
@@ -77,6 +81,9 @@ pub struct Sources {
     pub instance_areas: String,
     pub sub_zones: String,
     pub zone_ids: String,
+    /// Optional: where characters start with each faction, from the client's table, to check
+    /// the factions followed against. QuestieDB has it since 1.1.20.
+    pub starting_standings: Option<String>,
     /// Optional: Questie's quest blacklist, for the quests not in Forever that QuestieDB still
     /// has (Season of Discovery's). Without it, every QuestieDB quest may be planned.
     pub quest_blacklist: Option<String>,
@@ -111,14 +118,18 @@ pub struct Sources {
     pub doors: Vec<model::LockedDoor>,
     /// Hand-made dungeon runs (kills, wings), from `data/forever/dungeons.ron`.
     pub dungeon_runs: Vec<model::DungeonCorrection>,
-    /// Factions whose standing opens a way (Timbermaw Hold's tunnels), from
-    /// `data/forever/reputations.ron`: where characters start, and what kills give.
+    /// Factions whose standing opens a way (Timbermaw Hold's tunnels) or quests (Barkskin
+    /// Burrow's), from `data/forever/reputations.ron`: where characters start, and what kills
+    /// give.
     pub reputations: Vec<model::Reputation>,
     /// Quest XP from elsewhere where QuestieDB has none, from `data/forever/quest_xp.ron`.
     pub quest_xp: Vec<model::XpCorrection>,
     /// Loot chances set by hand where the imported ones are wrong, from
     /// `data/forever/drop_rates.ron`.
     pub drop_rates: Vec<model::DropCorrection>,
+    /// How long quest items last that don't last for good, from
+    /// `data/forever/item_durations.ron`.
+    pub item_durations: Vec<model::ItemDuration>,
     /// Items any mob in a level range drops at a very low chance, from
     /// `data/forever/world_drops.ron`: their droppers are replaced by
     /// [`model::ItemSource::WorldDrop`].
@@ -233,7 +244,45 @@ pub fn set_transport_factions(
     unknown
 }
 
-/// What quests give with the factions whose standing opens a way ([`model::Reputation`]),
+/// How long a quest item lasts ([`model::ItemDuration`]): one quests collect spoils
+/// ([`model::Item::spoils`]); for a quest that only delivers it, it is the time limit, unless
+/// its text has one.
+fn apply_duration(
+    dataset: &mut model::Dataset,
+    duration: &model::ItemDuration,
+    report: &mut ImportReport,
+) {
+    let lasts = model::Sourced::new(duration.seconds, duration.source);
+    let mut used = false;
+    for quest in dataset.quests.values_mut() {
+        if quest.objectives.is_empty() && quest.provided_items.contains(&duration.item) {
+            used = true;
+            if quest.time_limit.is_none() {
+                quest.time_limit = Some(lasts);
+                report.delivery_limits.push(format!(
+                    "{}: {:.0} min",
+                    quest.name,
+                    lasts.value / 60.0
+                ));
+            }
+        }
+    }
+    let collected = dataset.quests.values().any(|quest| {
+        quest.objectives.iter().any(
+            |objective| matches!(objective, model::Objective::Collect { item, .. } if *item == duration.item),
+        )
+    });
+    if collected && let Some(item) = dataset.items.get_mut(&duration.item) {
+        item.spoils = Some(lasts);
+        report.item_durations_applied += 1;
+        used = true;
+    }
+    if !used {
+        report.item_durations_unused.push(duration.item.to_string());
+    }
+}
+
+/// What quests give with the factions followed ([`model::Reputation`]),
 /// from QuestieDB's reputation rewards: Timbermaw Ally's 150 with Timbermaw Hold. Returns how
 /// many quests give some.
 pub fn add_reputation(dataset: &mut model::Dataset, questie: &QuestieDb) -> usize {
@@ -402,6 +451,16 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
     dataset.travel_spells.clone_from(&sources.travel_spells);
     dataset.reputations.clone_from(&sources.reputations);
     report.quests_with_reputation = add_reputation(&mut dataset, &questie);
+    report.starting_standings = sources
+        .starting_standings
+        .as_deref()
+        .map(starting_standings::starting_standings)
+        .transpose()
+        .map_err(support_error(files::STARTING_STANDINGS))?
+        .map(|starts| convert::StartingStandingsCheck {
+            followed_elsewhere: starting_standings::followed_elsewhere(&dataset, &starts),
+            judged_wrong: starting_standings::judged_wrong(&dataset, &starts),
+        });
     report.unknown_transport_routes =
         set_transport_factions(&mut dataset, &sources.transport_factions);
     report.unknown_portal_zones = add_portals(&mut dataset, &sources.portals);
@@ -453,11 +512,19 @@ pub fn import(sources: &Sources) -> Result<Imported, ImportError> {
                 .push(format!("{} from {}", correction.item, correction.npc)),
         }
     }
+    for duration in &sources.item_durations {
+        apply_duration(&mut dataset, duration, &mut report);
+    }
     for world in &sources.world_drops {
         match dataset.items.get_mut(&world.item) {
             Some(item) => {
-                item.sources
-                    .retain(|source| !matches!(source, model::ItemSource::Drop { .. }));
+                // One the import found itself, too.
+                item.sources.retain(|source| {
+                    !matches!(
+                        source,
+                        model::ItemSource::Drop { .. } | model::ItemSource::WorldDrop { .. }
+                    )
+                });
                 item.sources.push(model::ItemSource::WorldDrop {
                     source: model::Source::Manual,
                 });
@@ -521,6 +588,51 @@ mod tests {
     use crate::openmap::OpenMapInstance;
     use crate::openmap::OpenMapSpot;
     use crate::openmap::OpenMapWing;
+
+    #[test]
+    fn what_spoils_is_set_on_the_item_or_as_its_deliverys_limit() {
+        let mut data = model::fixture::thornvale();
+        let mut report = ImportReport::default();
+        let source = model::Source::ClientDb;
+        let lasts = |item: u32, seconds: f32| model::ItemDuration {
+            item: model::ItemId(item),
+            seconds,
+            source,
+        };
+        for duration in [
+            // Collected: Ghoul Dust.
+            lasts(90315, 1800.0),
+            // Only delivered: The Abbess' Letter.
+            lasts(90307, 2700.0),
+            // Given to work with (Taming the Wolf's rod), and no quest's at all.
+            lasts(90314, 600.0),
+            lasts(1, 60.0),
+        ] {
+            apply_duration(&mut data, &duration, &mut report);
+        }
+        let quest = |id: u32| &data.quests[&model::QuestId(id)];
+        assert_eq!(
+            data.items[&model::ItemId(90315)].spoils,
+            Some(model::Sourced::new(1800.0, source))
+        );
+        assert_eq!(
+            quest(90007).time_limit,
+            Some(model::Sourced::new(2700.0, source))
+        );
+        assert_eq!(quest(90025).time_limit, None);
+        assert_eq!(report.item_durations_applied, 1);
+        assert_eq!(report.delivery_limits, ["The Abbess' Letter: 45 min"]);
+        assert_eq!(report.item_durations_unused.len(), 2);
+
+        // A limit its text names stays.
+        let mut data = model::fixture::thornvale();
+        let named = model::Sourced::new(600.0, model::Source::Heuristic);
+        if let Some(letter) = data.quests.get_mut(&model::QuestId(90007)) {
+            letter.time_limit = Some(named);
+        }
+        apply_duration(&mut data, &lasts(90307, 2700.0), &mut report);
+        assert_eq!(data.quests[&model::QuestId(90007)].time_limit, Some(named));
+    }
 
     #[test]
     fn a_dungeon_questie_lacks_comes_from_the_group_finder() {

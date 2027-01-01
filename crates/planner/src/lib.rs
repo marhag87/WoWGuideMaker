@@ -50,7 +50,9 @@ use serde::Serialize;
 use sim::Simulator;
 use sim::State;
 use sim::Step;
+use sim::StepError;
 use sim::StepReport;
+use sim::simulator::QUEST_LOG_SIZE;
 pub use sweep::Strategy;
 pub use sweep::Sweep;
 pub use sweep::WorkStay;
@@ -101,7 +103,8 @@ pub struct PlanOptions {
     /// Quest givers at most this many yards off a path about to be run are picked up on the
     /// way, when worth it as a detour.
     pub on_the_way_yards: f32,
-    /// Stop picking up quests when this many active quests are unfinished.
+    /// Stop picking up quests when this many of those the plan took are unfinished. Quests in
+    /// the log when planning began don't count ([`Planner::room`]). Forever's log holds 40.
     pub max_unfinished: usize,
     /// Safety limit on route length.
     pub max_steps: usize,
@@ -146,6 +149,9 @@ pub struct PlanOptions {
     /// visits to zones (see `improve/rebuild.rs`): a walk back to town for a hand-in or two,
     /// whose quests can go into another visit there.
     pub rebuild_towns: bool,
+    /// And visits to a camp the route comes back to work at: one quest done among its mobs, a
+    /// walk to town, and back to the same mobs for another.
+    pub rebuild_camps: bool,
     /// When the improvement pass judges a route, each return to a camp it worked and left
     /// (work within 150 yards of it, after a step ended more than 300 yards away) counts
     /// this many seconds more: a route coming back fewer times is kept even when it is up
@@ -209,7 +215,7 @@ impl Default for PlanOptions {
             work_travel_seconds: 120.0,
             turn_in_seconds: 150.0,
             on_the_way_yards: 40.0,
-            max_unfinished: 20,
+            max_unfinished: 35,
             max_steps: 20_000,
             train: true,
             train_trip_ranks: 2,
@@ -222,6 +228,7 @@ impl Default for PlanOptions {
             improve_window: 12,
             rebuild_passes: 1,
             rebuild_towns: true,
+            rebuild_camps: true,
             revisit_seconds: 120.0,
             segment_levels: 10,
             dungeons: Vec::new(),
@@ -992,6 +999,7 @@ fn plan_segment(
         reports: Vec::new(),
         unusable: BTreeSet::new(),
         on_the_way: false,
+        handing_in: false,
         stretch: (0, 0),
         on_level: Some(&mut on_level),
         dungeons: Dungeons::new(simulator, options, &start),
@@ -1069,6 +1077,8 @@ struct Planner<'a, 'w> {
     unusable: BTreeSet<QuestId>,
     /// Set while picking up quests on the way, so those accepts don't look again.
     on_the_way: bool,
+    /// Set while going straight to hand in what spoils ([`Planner::hand_in_spoiling`]).
+    handing_in: bool,
     /// Extra levels above `max_levels_above` allowed because nothing within it was left,
     /// and the character level that was at: (extra, level). Back to none on a level-up.
     stretch: (u8, u8),
@@ -1576,15 +1586,28 @@ impl<'w> Planner<'_, 'w> {
     }
 
     fn apply_one(&mut self, step: Step) -> bool {
+        // What an item that spoils leaves no time for: passed by on the way, else done after
+        // handing it in.
+        if !self.spoils_during(&step).is_empty() {
+            if self.on_the_way {
+                return false;
+            }
+            self.hand_in_spoiling(&step);
+        }
         // One character's errand some way off, done alone when that is quicker.
-        if let Some(steps) = self.errand_alone(&step) {
+        if !self.handing_in
+            && let Some(steps) = self.errand_alone(&step)
+        {
             return steps.into_iter().all(|step| self.apply_one(step));
         }
-        // Nothing on the way of a step done alone, or while someone is away.
-        let apart = matches!(step, Step::Alone(..)) || self.state.away.is_some();
+        // Nothing on the way of a step done alone, or while someone is away, or of a hand-in
+        // that can't wait.
+        let apart = matches!(step, Step::Alone(..)) || self.state.away.is_some() || self.handing_in;
         if !apart {
             self.errands_on_the_way(&step);
+            self.pick_up_for_the_kills(&step);
             self.pick_up_on_the_way(&step);
+            self.hand_in_spoiling(&step);
         }
         self.wholes.get_mut().clear();
         match self.simulator.step(&mut self.state, &step) {
@@ -1624,6 +1647,74 @@ impl<'w> Planner<'_, 'w> {
                 false
             }
         }
+    }
+
+    /// The quests holding an item that spoils ([`sim::Spoiling`]: the Undamaged Venom Sac, 30
+    /// minutes) that couldn't be handed in by its [`sim::Spoiling::latest`] after `step`. Before
+    /// someone leaves on an errand alone, all of them: nobody hands in until everyone is back.
+    fn spoils_during(&self, step: &Step) -> Vec<QuestId> {
+        if self.handing_in || self.state.away.is_some() {
+            return Vec::new();
+        }
+        let own = quest_of(step.inner());
+        let mut latest: BTreeMap<QuestId, f32> = BTreeMap::new();
+        for character in &self.state.members {
+            for (id, spoiling) in &character.spoiling {
+                if Some(*id) != own {
+                    let at = latest.entry(*id).or_insert(f32::INFINITY);
+                    *at = at.min(spoiling.latest());
+                }
+            }
+        }
+        if latest.is_empty() {
+            return Vec::new();
+        }
+        let mut after = self.state.clone();
+        match self.simulator.step(&mut after, step) {
+            Ok(_) => {}
+            Err(StepError::TimeExpired(_)) => return latest.into_keys().collect(),
+            // It fails on its own account.
+            Err(_) => return Vec::new(),
+        }
+        latest
+            .into_iter()
+            .filter(|(id, latest)| {
+                let mut state = after.clone();
+                let handed_in = self
+                    .hand_in_steps(&state, *id)
+                    .iter()
+                    .all(|step| self.simulator.step(&mut state, step).is_ok());
+                !(handed_in && state.time <= *latest)
+            })
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// Hand in first what would spoil during `step` ([`Planner::spoils_during`]), going
+    /// straight there. Too far to make it: the quest is dropped, so its clock can't block the
+    /// plan, as a timed one's.
+    fn hand_in_spoiling(&mut self, step: &Step) {
+        for id in self.spoils_during(step) {
+            self.handing_in = true;
+            let handed_in = self
+                .hand_in_steps(&self.state, id)
+                .into_iter()
+                .all(|step| self.apply_one(step));
+            if !handed_in {
+                self.apply_one(Step::Abandon(id));
+            }
+            self.handing_in = false;
+        }
+    }
+
+    /// What is left of a quest in the log: its work, unless it is done, and the hand-in.
+    fn hand_in_steps(&self, state: &State, id: QuestId) -> Vec<Step> {
+        let mut steps = Vec::new();
+        if !self.simulator.is_complete(state, id) {
+            steps.push(Step::Complete(id));
+        }
+        steps.push(Step::TurnIn(id));
+        steps
     }
 
     /// Time and XP of some steps from the current state. Kills on the way are left out: they
@@ -1835,7 +1926,7 @@ impl<'w> Planner<'_, 'w> {
         if self.on_the_way
             || self.done()
             || self.simulator.timed_active(&self.state)
-            || self.unfinished().len() >= self.options.max_unfinished
+            || !self.room()
         {
             return;
         }
@@ -1878,7 +1969,7 @@ impl<'w> Planner<'_, 'w> {
         let mut seen = BTreeSet::new();
         self.on_the_way = true;
         for (_, _, id, giver, offset) in near {
-            if !seen.insert(id) || self.unfinished().len() >= self.options.max_unfinished {
+            if !seen.insert(id) || !self.room() {
                 continue;
             }
             let mut there = self.state.clone();
@@ -1898,6 +1989,90 @@ impl<'w> Planner<'_, 'w> {
             }
         }
         self.on_the_way = false;
+    }
+
+    /// Before working a quest: accept the others that want the mobs it kills (those fought on
+    /// the way too), so one visit to the camp does for all of them. Two rules keep this to
+    /// quests worth fetching first:
+    /// - The step and the quest together take less time with the quest taken first.
+    /// - Its giver is a short walk away (`pickup_seconds`), or going by it costs less than the
+    ///   fighting it saves.
+    ///
+    /// Pirate Hats Ahoy!, 26 s off in Steamwheedle Port, was left for after Southsea Shakedown's
+    /// forty pirates, as nearby work comes before givers more than `here_seconds` away.
+    fn pick_up_for_the_kills(&mut self, step: &Step) {
+        let Step::Complete(own) = *step else {
+            return;
+        };
+        if self.on_the_way || self.done() || self.simulator.timed_active(&self.state) {
+            return;
+        }
+        let mut seen = BTreeSet::from([own]);
+        while self.room()
+            && let Some(id) = self.wants_the_kills(step, &seen)
+        {
+            seen.insert(id);
+            if !self.apply(Step::Accept(id)) {
+                break;
+            }
+        }
+    }
+
+    /// The nearest quest to take before `step` for the mobs it kills
+    /// ([`Planner::pick_up_for_the_kills`]), none of `seen`.
+    fn wants_the_kills(&self, step: &Step, seen: &BTreeSet<QuestId>) -> Option<QuestId> {
+        let data = self.simulator.world().data;
+        let run = |steps: &[Step]| {
+            let mut state = self.state.clone();
+            let reports: Option<Vec<StepReport>> = steps
+                .iter()
+                .map(|step| self.simulator.step(&mut state, step).ok())
+                .collect();
+            reports
+        };
+        let alone = run(std::slice::from_ref(step))?;
+        let killed = killed(&alone);
+        if killed.is_empty() {
+            return None;
+        }
+        let seconds = |reports: &[StepReport]| reports.iter().map(|r| r.seconds).sum::<f32>();
+        let travel = |reports: &[StepReport]| reports.iter().map(|r| r.travel_seconds).sum::<f32>();
+        self.available()
+            .into_iter()
+            .filter(|id| !seen.contains(id))
+            .filter(|&id| {
+                data.quest(id).is_some_and(|quest| {
+                    quest.time_limit.is_none() && self.simulator.world().wants_any(quest, &killed)
+                })
+            })
+            .filter_map(|id| {
+                let accept = self.trial(&[Step::Accept(id)])?;
+                if !self.keeps_to_zone(&accept.end) || !self.worth_taking(id) {
+                    return None;
+                }
+                let first = run(&[Step::Accept(id), step.clone(), Step::Complete(id)])?;
+                let after = run(&[step.clone(), Step::Accept(id), Step::Complete(id)])?;
+                let fighting = |reports: &[StepReport]| seconds(reports) - travel(reports);
+                let way_round =
+                    first[0].travel_seconds + first[1].approach_seconds - alone[0].approach_seconds;
+                let close = accept.seconds <= self.options.pickup_seconds;
+                (seconds(&first) < seconds(&after)
+                    && (close || way_round < fighting(&after) - fighting(&first)))
+                .then_some((accept.seconds, id))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(_, id)| id)
+    }
+
+    /// Whether quest `id` is worth doing by itself: to the zone sweep
+    /// ([`Planner::sweep_takes`]) or against grinding; a planned dungeon's always is.
+    fn worth_taking(&self, id: QuestId) -> bool {
+        self.in_focus(id)
+            || self.dungeons.along.contains(&id)
+            || (self.sweeping() && self.sweep_takes(id))
+            || self
+                .whole(id)
+                .is_some_and(|trial| self.judged(id, trial.efficiency()) >= self.threshold())
     }
 
     /// A timed quest goes straight to its objectives and turn-in, with nothing in between.
@@ -2804,6 +2979,23 @@ impl<'w> Planner<'_, 'w> {
             .collect()
     }
 
+    /// Whether the plan may take another quest: fewer than `max_unfinished` of those it took are
+    /// unfinished, and everyone has a slot free in their own log of 40 (with one full, a quest
+    /// would be taken by the others alone). What the log held when planning began
+    /// ([`Planner::found`]) doesn't count towards `max_unfinished`: a pair at 47 had 22 old
+    /// quests between them, over the limit of 20 there was, and their guide took next to nothing
+    /// new until some were done: Pirate Hats Ahoy! only after killing forty of its pirates for
+    /// another quest (the player: "Huge waste of time").
+    fn room(&self) -> bool {
+        let taken = self.unfinished().into_iter().filter(|id| !self.found(*id));
+        taken.count() < self.options.max_unfinished
+            && self
+                .state
+                .members
+                .iter()
+                .all(|character| character.log.len() < QUEST_LOG_SIZE)
+    }
+
     /// [`Planner::unfinished`] to work now: less the elite quests the group isn't levelled for
     /// ([`Planner::elite_held`]), which wait in the log.
     fn workable(&self) -> Vec<QuestId> {
@@ -2848,10 +3040,7 @@ impl<'w> Planner<'_, 'w> {
     fn pick_up(&mut self, reach: f32, limit: usize) -> bool {
         let mut picked = 0;
         let mut declined = BTreeSet::new();
-        while !self.done()
-            && picked < limit
-            && self.unfinished().len() < self.options.max_unfinished
-        {
+        while !self.done() && picked < limit && self.room() {
             let threshold = self.threshold();
             let carry = self.carry();
             // Nearest first; the cheap accept trial comes before judging the quest.
@@ -3326,7 +3515,7 @@ impl<'w> Planner<'_, 'w> {
                 options.push((trial.approach, Step::Complete(id)));
             }
         }
-        if self.unfinished().len() < self.options.max_unfinished {
+        if self.room() {
             for id in self.available_above(above) {
                 if !quest(id).is_some_and(|quest| may_be_here(&quest.starts)) {
                     continue;
@@ -3422,7 +3611,8 @@ impl<'w> Planner<'_, 'w> {
             .into_iter()
             .map(Step::Accept)
             .chain(self.unfinished().into_iter().map(Step::Complete))
-            .chain(self.finished().into_iter().map(Step::TurnIn));
+            .chain(self.finished().into_iter().map(Step::TurnIn))
+            .chain(self.summons_ahead().into_iter().map(Step::Fetch));
         for step in steps {
             if let Some(trial) = self.trial(std::slice::from_ref(&step)) {
                 options.push((trial.approach, step));
@@ -3433,9 +3623,37 @@ impl<'w> Planner<'_, 'w> {
                 .then_with(|| quest_of(&a.1).cmp(&quest_of(&b.1)))
         });
         match nearest {
+            Some((_, Step::Fetch(item))) => self.move_to(Step::Fetch(item)) && self.make(item),
             Some((_, step)) => self.move_to(step),
             None => false,
         }
+    }
+
+    /// With what a summoning item is made from just looted (the Sacred Mallet), make it while
+    /// here, before anything nearby leads the route away. True when there is nothing to make,
+    /// or it can't be.
+    fn make(&mut self, looted: ItemId) -> bool {
+        if let Some(summon) = self.simulator.world().summon_from(looted)
+            && !self.go_do(Step::Fetch(summon.item))
+        {
+            self.dungeons.no_fetch.insert(summon.item);
+        }
+        true
+    }
+
+    /// The summoning items the runs still to come want ([`dungeon::Block::summons_ahead`]), from
+    /// their level on.
+    fn summons_ahead(&self) -> BTreeSet<ItemId> {
+        let level = group::lowest_level(&self.state);
+        self.dungeons
+            .blocks
+            .iter()
+            .filter(|block| self.dungeons.alone || level >= block.level)
+            .flat_map(|block| {
+                let elsewhere = self.carried_elsewhere(block.dungeon);
+                block.summons_ahead(&self.block_view(block, &elsewhere))
+            })
+            .collect()
     }
 
     /// When no quest is left worth doing, even for the new-area move: grind until the lowest
@@ -3469,6 +3687,7 @@ impl<'w> Planner<'_, 'w> {
     /// saves enough, after any errands a character's own teleport reaches first. With such
     /// errands waiting (a druid's Moonglade), hearth even when it costs the step a little.
     fn go_do(&mut self, step: Step) -> bool {
+        self.hand_in_spoiling(&step);
         let detour = if self.hearth_ready() {
             self.pending_detour()
         } else {
@@ -3488,6 +3707,19 @@ impl<'w> Planner<'_, 'w> {
         }
         self.apply(step)
     }
+}
+
+/// The mobs these steps kill: for their own quests, for others on the way, and those that attack.
+fn killed(reports: &[StepReport]) -> BTreeSet<NpcId> {
+    reports
+        .iter()
+        .flat_map(|report| {
+            let hunted = report.hunted.iter().map(|(npc, _)| *npc);
+            let passed = report.en_route.iter().map(|kills| kills.npc);
+            let fought = report.fought.iter().map(|(npc, _)| *npc);
+            hunted.chain(passed).chain(fought)
+        })
+        .collect()
 }
 
 /// A step to move on to ([`Planner::best_zone`]), with what it is worth.
@@ -3750,6 +3982,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -3804,6 +4037,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -3847,6 +4081,7 @@ mod tests {
                 reports: Vec::new(),
                 unusable: BTreeSet::new(),
                 on_the_way: false,
+                handing_in: false,
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
@@ -3885,6 +4120,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -3938,6 +4174,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -3984,6 +4221,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -4398,6 +4636,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -4483,6 +4722,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -4513,6 +4753,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -4632,6 +4873,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -5108,7 +5350,7 @@ mod tests {
         );
 
         // What each chain took in the plan, and the run.
-        let times = dungeon::times(&plan.reports, &choices);
+        let times = dungeon::times(&data, &plan.reports, &choices);
         let run = times.run.expect("a run");
         assert!(run.seconds >= 3600.0, "{run:?}");
         let quests: Vec<u32> = times.quests.iter().map(|(id, _)| id.0).collect();
@@ -5393,26 +5635,29 @@ mod tests {
             choice(barrow).map(|choice| choice.summons),
             Some(Vec::new())
         );
-        // Got once, after the barrow's run and before the crypt's.
+        // Got once, after the barrow's run and before the crypt's, in two steps: the Cracked
+        // Horn from Gruk, and the horn made of it.
+        let cracked = ItemId(90325);
         let plan = plan(&simulator, simulator.start(), &options);
         let steps = &plan.steps;
-        let fetches = steps
-            .iter()
-            .filter(|step| **step == Step::Fetch(horn))
-            .count();
-        assert_eq!(fetches, 1, "{steps:?}");
+        for item in [cracked, horn] {
+            let fetches = steps.iter().filter(|step| **step == Step::Fetch(item));
+            assert_eq!(fetches.count(), 1, "{steps:?}");
+        }
+        let looted = index_of(steps, &Step::Fetch(cracked));
         let fetch = index_of(steps, &Step::Fetch(horn));
-        assert!(index_of(steps, &Step::Dungeon(barrow)) < fetch);
+        assert!(index_of(steps, &Step::Dungeon(barrow)) < looted);
+        assert!(looted < fetch);
         assert!(fetch < index_of(steps, &Step::Dungeon(crypt)));
         assert!(steps.contains(&Step::TurnIn(lords)), "{steps:?}");
-        // Its time is the quest's on the page.
+        // Both steps' time is the quest's on the page.
         let (_, reports) = simulator.run(steps).expect("plan replays");
         let crypt_choices = listed
             .iter()
             .find(|choices| choices.dungeon == crypt)
             .expect("the crypt's quests");
-        let times = dungeon::times(&reports, crypt_choices);
-        let fetched = reports[fetch].seconds;
+        let times = dungeon::times(&data, &reports, crypt_choices);
+        let fetched = reports[looted].seconds + reports[fetch].seconds;
         let spent = times
             .quests
             .iter()
@@ -5426,11 +5671,138 @@ mod tests {
         held.members[0].held.insert(horn);
         let again = super::plan(&simulator, held, &options);
         assert!(
-            !again.steps.contains(&Step::Fetch(horn)),
+            !again
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Fetch(_))),
             "{:?}",
             again.steps
         );
         assert!(again.steps.contains(&Step::TurnIn(lords)));
+        // What it is made from had: only made.
+        let mut part = simulator.start();
+        part.members[0].held.insert(cracked);
+        let made = super::plan(&simulator, part, &options);
+        assert!(!made.steps.contains(&Step::Fetch(cracked)));
+        assert!(made.steps.contains(&Step::Fetch(horn)));
+    }
+
+    /// The player, sent to the Hinterlands for a quest and again for Gahz'rilla's mallet: "Why
+    /// didn't we do the mallet when we were already in hinterlands?"
+    #[test]
+    fn a_summoning_item_is_got_where_it_is_near_before_the_quests_further_off() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let (cracked, horn) = (ItemId(90325), ItemId(90324));
+        // Out past the Old Cairn: the horn is nearer than the abbey, where the run's quests are
+        // still to take.
+        let settings = Settings {
+            start: Position::new(MapId(0), -500.0, -300.0),
+            ..at_level(8)
+        };
+        let simulator = Simulator::new(&world, settings, TimeModel::default());
+        for alone in [true, false] {
+            // Its quest wants a boss of each.
+            let plan_of = |dungeon| DungeonPlan {
+                dungeon: DungeonId(dungeon),
+                level: Some(8),
+                alone,
+            };
+            let options = PlanOptions {
+                target_level: 9,
+                improve_passes: 0,
+                dungeons: vec![plan_of(9102), plan_of(9101)],
+                ..PlanOptions::default()
+            };
+            let plan = plan(&simulator, simulator.start(), &options);
+            let steps = &plan.steps;
+            let fetch = index_of(steps, &Step::Fetch(horn));
+            assert!(
+                fetch < index_of(steps, &Step::Accept(QuestId(90034))),
+                "before its quest: {steps:?}"
+            );
+            assert!(fetch < index_of(steps, &Step::Dungeon(DungeonId(9102))));
+            assert_eq!(index_of(steps, &Step::Fetch(cracked)) + 1, fetch);
+            let fetches = steps.iter().filter(|step| matches!(step, Step::Fetch(_)));
+            assert_eq!(fetches.count(), 2, "{steps:?}");
+        }
+    }
+
+    /// Fresh from the Reef's gland spoils ten minutes after it is looted, as the Undamaged
+    /// Venom Sac in thirty (the player: "Keep in mind that the venom sac is timed").
+    #[test]
+    fn what_spoils_is_handed_in_before_anything_that_takes_long() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let settings = Settings::solo(
+            Member {
+                start_level: 22,
+                ..member(Class::Rogue)
+            },
+            Position::new(MapId(0), 6000.0, 2000.0),
+        );
+        let simulator = Simulator::new(&world, settings, TimeModel::default());
+        let options = PlanOptions {
+            target_level: 23,
+            ..PlanOptions::default()
+        };
+        let fresh = QuestId(90051);
+        let looted = simulator
+            .run(&[Step::Accept(fresh), Step::Complete(fresh)])
+            .expect("the gland is looted")
+            .0;
+        // A few steps away: no hurry.
+        let beside = Step::GoTo(Position::new(MapId(0), 6770.0, 2870.0));
+        let mut planner = planner_at(&simulator, &options, looted.clone());
+        assert!(planner.apply(beside.clone()));
+        assert_eq!(planner.steps, [beside]);
+        // Too far to be back with half its time left: handed in first, straight there.
+        let far = Step::GoTo(Position::new(MapId(0), 8300.0, 2900.0));
+        let mut planner = planner_at(&simulator, &options, looted.clone());
+        assert!(planner.apply(far.clone()));
+        assert_eq!(planner.steps, [Step::TurnIn(fresh), far.clone()]);
+        // Passed by, a detour that long is left for later.
+        let mut planner = planner_at(&simulator, &options, looted.clone());
+        planner.on_the_way = true;
+        assert!(!planner.apply(far.clone()));
+        assert!(planner.steps.is_empty());
+        // With someone off on an errand alone nobody hands in: what spoils was handed in before
+        // they left, and is never given up for it.
+        let mut apart = looted.clone();
+        apart.away = Some(sim::Away {
+            member: 0,
+            position: apart.position,
+        });
+        let planner = planner_at(&simulator, &options, apart);
+        assert!(
+            planner
+                .spoils_during(&Step::Alone(0, Box::new(far.clone())))
+                .is_empty()
+        );
+        // No time left to hand it in: given up, and the plan goes on.
+        let mut late = looted;
+        late.time += 590.0;
+        let mut planner = planner_at(&simulator, &options, late);
+        assert!(planner.apply(far.clone()));
+        assert_eq!(planner.steps, [Step::Abandon(fresh), far]);
+
+        // A whole plan, improved: looted and handed in well within its time.
+        let plan = plan(&simulator, simulator.start(), &options);
+        let steps = &plan.steps;
+        let handed_in = index_of(steps, &Step::TurnIn(fresh));
+        let states = (0..=handed_in)
+            .map(|count| simulator.run(&steps[..count]).expect("plan replays").0)
+            .collect::<Vec<State>>();
+        let spoiling = states[handed_in].main().spoiling[&fresh];
+        let after = simulator
+            .run(&steps[..=handed_in])
+            .expect("plan replays")
+            .0
+            .time;
+        assert!(
+            after <= spoiling.latest() || states[handed_in].time <= spoiling.noted,
+            "{after} for {spoiling:?}: {steps:?}"
+        );
     }
 
     #[test]
@@ -5815,6 +6187,7 @@ mod tests {
                 reports: Vec::new(),
                 unusable: BTreeSet::new(),
                 on_the_way: false,
+                handing_in: false,
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
@@ -5997,6 +6370,7 @@ mod tests {
                 reports: Vec::new(),
                 unusable: BTreeSet::new(),
                 on_the_way: false,
+                handing_in: false,
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
@@ -6055,6 +6429,7 @@ mod tests {
                 reports: Vec::new(),
                 unusable: BTreeSet::new(),
                 on_the_way: false,
+                handing_in: false,
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
@@ -6321,6 +6696,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::new(&simulator, &options, &start),
@@ -6372,6 +6748,7 @@ mod tests {
                 reports: Vec::new(),
                 unusable: BTreeSet::new(),
                 on_the_way: false,
+                handing_in: false,
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
@@ -6444,6 +6821,7 @@ mod tests {
                 reports: Vec::new(),
                 unusable: BTreeSet::new(),
                 on_the_way: false,
+                handing_in: false,
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
@@ -6503,6 +6881,7 @@ mod tests {
                 reports: Vec::new(),
                 unusable: BTreeSet::new(),
                 on_the_way: false,
+                handing_in: false,
                 stretch: (0, 0),
                 on_level: None,
                 dungeons: Dungeons::default(),
@@ -6588,6 +6967,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -6650,6 +7030,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -6666,6 +7047,142 @@ mod tests {
             .efficiency();
         let detour = planner.marginal_efficiency(word).expect("another turn-in");
         assert!(detour > 2.0 * alone, "detour {detour}, alone {alone}");
+    }
+
+    /// The quests in the log when planning began don't use up `max_unfinished`; those the plan
+    /// took do.
+    #[test]
+    fn old_quests_in_the_log_leave_room_for_new_ones() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, at_level(3), TimeModel::default());
+        let options = PlanOptions {
+            max_unfinished: 2,
+            ..options()
+        };
+        let takes_more = |found: bool| {
+            let mut state = simulator.start();
+            for id in [90003, 90011].map(QuestId) {
+                state.main_mut().log.push(sim::ActiveQuest {
+                    id,
+                    progress: vec![0.0],
+                    accepted_at: 0.0,
+                    finished: false,
+                    found,
+                });
+            }
+            let mut planner = Planner {
+                simulator: &simulator,
+                options: &options,
+                state,
+                steps: Vec::new(),
+                reports: Vec::new(),
+                unusable: BTreeSet::new(),
+                on_the_way: false,
+                handing_in: false,
+                stretch: (0, 0),
+                on_level: None,
+                dungeons: Dungeons::default(),
+                working: None,
+                left: BTreeMap::new(),
+                last_zone: None,
+                wholes: RefCell::default(),
+                follow_ups: RefCell::default(),
+            };
+            (planner.room(), planner.pick_up(90.0, 1))
+        };
+        assert_eq!(takes_more(true), (true, true));
+        assert_eq!(takes_more(false), (false, false));
+    }
+
+    /// With one character's log full, the group takes nothing: the other would go on alone.
+    #[test]
+    fn a_full_log_stops_pick_ups_for_the_whole_group() {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let simulator = Simulator::new(&world, pair(3, 3), TimeModel::default());
+        let options = options();
+        let room = |quests: u32| {
+            let mut state = simulator.start();
+            for id in 0..quests {
+                state.members[1].log.push(sim::ActiveQuest {
+                    id: QuestId(id + 1),
+                    progress: Vec::new(),
+                    accepted_at: 0.0,
+                    finished: false,
+                    found: true,
+                });
+            }
+            let planner = Planner {
+                simulator: &simulator,
+                options: &options,
+                state,
+                steps: Vec::new(),
+                reports: Vec::new(),
+                unusable: BTreeSet::new(),
+                on_the_way: false,
+                handing_in: false,
+                stretch: (0, 0),
+                on_level: None,
+                dungeons: Dungeons::default(),
+                working: None,
+                left: BTreeMap::new(),
+                last_zone: None,
+                wholes: RefCell::default(),
+                follow_ups: RefCell::default(),
+            };
+            planner.room()
+        };
+        assert!(room(39));
+        assert!(!room(40));
+    }
+
+    /// Wolf Pelts, from Farmer Edda 220 yards away, is taken before Wolves at the Fence's wolves
+    /// are killed: one visit to them does for both. From a giver too far off for the wolves it
+    /// would save, it isn't.
+    #[test]
+    fn quests_for_the_same_mobs_are_taken_before_the_killing() {
+        let (wolves, pelts) = (QuestId(90002), QuestId(90020));
+        let steps = |edda: Option<Position>| {
+            let mut data = model::fixture::thornvale();
+            if let (Some(at), Some(npc)) = (edda, data.npcs.get_mut(&NpcId(90103))) {
+                npc.spawns = vec![at];
+            }
+            let world = World::new(&data);
+            let simulator = Simulator::new(&world, at_level(2), TimeModel::default());
+            let options = options();
+            let mut state = simulator.start();
+            state.main_mut().completed.insert(QuestId(90001));
+            let mut planner = Planner {
+                simulator: &simulator,
+                options: &options,
+                state,
+                steps: Vec::new(),
+                reports: Vec::new(),
+                unusable: BTreeSet::new(),
+                on_the_way: false,
+                handing_in: false,
+                stretch: (0, 0),
+                on_level: None,
+                dungeons: Dungeons::default(),
+                working: None,
+                left: BTreeMap::new(),
+                last_zone: None,
+                wholes: RefCell::default(),
+                follow_ups: RefCell::default(),
+            };
+            assert!(planner.apply(Step::Accept(wolves)));
+            assert!(planner.apply(Step::Complete(wolves)));
+            planner.steps
+        };
+        let near = steps(None);
+        assert!(near.contains(&Step::Accept(pelts)), "{near:?}");
+        assert!(
+            index_of(&near, &Step::Accept(pelts)) < index_of(&near, &Step::Complete(wolves)),
+            "{near:?}"
+        );
+        let far = steps(Some(Position::new(MapId(0), 6000.0, 2000.0)));
+        assert!(!far.contains(&Step::Accept(pelts)), "{far:?}");
     }
 
     #[test]
@@ -6686,6 +7203,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),
@@ -6724,6 +7242,7 @@ mod tests {
             reports: Vec::new(),
             unusable: BTreeSet::new(),
             on_the_way: false,
+            handing_in: false,
             stretch: (0, 0),
             on_level: None,
             dungeons: Dungeons::default(),

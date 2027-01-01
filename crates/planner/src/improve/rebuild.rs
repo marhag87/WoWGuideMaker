@@ -19,6 +19,7 @@ use model::UiMapId;
 use sim::MemberState;
 use sim::State;
 use sim::Step;
+use sim::WorkArea;
 use sim::simulator::QUEST_LOG_SIZE;
 use sim::simulator::StepError;
 use sim::xp::MAX_LEVEL;
@@ -26,6 +27,7 @@ use sim::xp::total_to_reach;
 
 use super::Search;
 use super::is_timed;
+use super::revisits::CAMP_YARDS;
 use super::revisits::LEAVE_YARDS;
 use crate::HUB_YARDS;
 use crate::MAX_ABOVE;
@@ -92,8 +94,8 @@ fn total_xp(character: &MemberState) -> u64 {
     total_to_reach(character.level) + u64::from(character.xp)
 }
 
-/// A run of consecutive steps that end in one zone, or a visit to a town (see
-/// [`Search::town_visits`]).
+/// A run of consecutive steps that end in one zone, or a visit to a town or a camp (see
+/// [`Search::town_visits`] and [`Search::camp_visits`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Visit {
     zone: UiMapId,
@@ -143,8 +145,9 @@ impl Search<'_, '_> {
     }
 
     /// The visits worth rebuilding: runs of consecutive steps that end in one zone, with quest
-    /// work, in a zone the route works in on more than one such run; and visits to a town the
-    /// route comes back to ([`Search::town_visits`]). Earliest first.
+    /// work, in a zone the route works in on more than one such run; and visits to a town or a
+    /// camp the route comes back to ([`Search::town_visits`], [`Search::camp_visits`]). Earliest
+    /// first.
     fn visits(&self) -> Vec<Visit> {
         let data = self.simulator.world().data;
         let reached = self.reached().unwrap_or(self.steps.len());
@@ -180,9 +183,14 @@ impl Search<'_, '_> {
         } else {
             Vec::new()
         };
-        for town in towns {
-            if !visits.contains(&town) {
-                visits.push(town);
+        let camps = if self.options.rebuild_camps {
+            self.camp_visits(reached)
+        } else {
+            Vec::new()
+        };
+        for visit in towns.into_iter().chain(camps) {
+            if !visits.contains(&visit) {
+                visits.push(visit);
             }
         }
         visits.sort_by_key(|visit| (visit.start, visit.end));
@@ -232,6 +240,70 @@ impl Search<'_, '_> {
                     || runs[number + 1..].iter().any(|&after| back(run, after))
             })
             .filter_map(|(_, &(start, last))| {
+                Some(Visit {
+                    zone: travel_cost::zone(data, &end(start))?,
+                    start,
+                    end: last,
+                })
+            })
+            .collect()
+    }
+
+    /// Visits to a camp the route comes back to: runs of consecutive objectives steps, each
+    /// working within [`CAMP_YARDS`] of a camp the run works, where another such run works
+    /// within `CAMP_YARDS` of one of its camps, with the route gone (a step ended more than
+    /// [`LEAVE_YARDS`] away) in between: the returns [`super::revisits`] counts. Before
+    /// `reached`. Moving a quest's work to the other visit alone leaves its hand-in, and the walk
+    /// for it, behind; a rebuild moves both. Stoley's Shipment lies in the Southsea Pirates'
+    /// camp: it was fetched and handed in first, then the route went back for their hats.
+    fn camp_visits(&self, reached: usize) -> Vec<Visit> {
+        let data = self.simulator.world().data;
+        let end = |index: usize| self.before[index + 1].position;
+        let near = |a: &[WorkArea], b: &[WorkArea]| {
+            a.iter().any(|a| {
+                b.iter().any(|b| {
+                    a.center
+                        .distance(&b.center)
+                        .is_some_and(|yards| yards <= CAMP_YARDS)
+                })
+            })
+        };
+        let mut runs: Vec<(usize, usize, Vec<WorkArea>)> = Vec::new();
+        for index in 0..reached.min(self.before.len().saturating_sub(1)) {
+            let Some(areas) = self.areas.get(index).filter(|areas| !areas.is_empty()) else {
+                continue;
+            };
+            if !matches!(self.steps[index], Step::Complete(_)) {
+                continue;
+            }
+            match runs.last_mut() {
+                Some((_, last, camps)) if *last == index && near(camps, areas) => {
+                    *last = index + 1;
+                    camps.extend_from_slice(areas);
+                }
+                _ => runs.push((index, index + 1, areas.clone())),
+            }
+        }
+        // Whether the route works at one of `first`'s camps again on `second`, a later run,
+        // after leaving it.
+        let back = |first: &(usize, usize, Vec<WorkArea>),
+                    second: &(usize, usize, Vec<WorkArea>)| {
+            first.2.iter().any(|camp| {
+                near(std::slice::from_ref(camp), &second.2)
+                    && (first.1 - 1..second.0).any(|between| {
+                        end(between)
+                            .distance(&camp.center)
+                            .is_none_or(|yards| yards > LEAVE_YARDS)
+                    })
+            })
+        };
+        runs.iter()
+            .enumerate()
+            .filter(|&(number, run)| {
+                runs[..number].iter().any(|before| back(before, run))
+                    || runs[number + 1..].iter().any(|after| back(run, after))
+            })
+            .filter_map(|(_, &(start, last, _))| {
                 Some(Visit {
                     zone: travel_cost::zone(data, &end(start))?,
                     start,
@@ -1111,6 +1183,80 @@ mod tests {
             &mut |_, _| {},
         );
         assert_eq!(without, steps, "without it, the route walks back");
+        Ok(())
+    }
+
+    /// Wolves at the Fence done and handed in, then back to the same wolves for Wolf Pelts: both
+    /// are worked on one visit. Moving the work alone leaves the hand-in where it was.
+    #[test]
+    fn a_trip_back_to_the_same_camp_goes() -> TestResult {
+        let (wolves, pelts) = (QuestId(90002), QuestId(90020));
+        let mut data = model::fixture::thornvale();
+        // Enough to reach the target with the pelts handed in, whatever the wolves give.
+        data.quests.get_mut(&pelts).ok_or("no Wolf Pelts")?.xp =
+            model::Sourced::new(900, model::Source::Fixture);
+        let world = World::new(&data);
+        let abbey = Position::new(MapId(0), 400.0, 400.0);
+        let simulator = Simulator::new(
+            &world,
+            Settings::solo(
+                Member {
+                    race: Race::Human,
+                    class: Class::Warrior,
+                    flights: FlightAccess::None,
+                    start_level: 2,
+                    rested: 0,
+                },
+                abbey,
+            ),
+            TimeModel::default(),
+        );
+        let mut start = simulator.start();
+        start.members[0].completed.insert(QuestId(90001));
+        let steps = vec![
+            Step::Accept(wolves),
+            Step::Complete(wolves),
+            Step::TurnIn(wolves),
+            Step::Accept(pelts),
+            Step::Complete(pelts),
+            Step::TurnIn(pelts),
+        ];
+        // No moves: only the rebuild can fix it.
+        let options = PlanOptions {
+            target_level: 3,
+            improve_window: 0,
+            improve_passes: 1,
+            rebuild_passes: 1,
+            ..PlanOptions::default()
+        };
+        let improved = |options: &PlanOptions| {
+            improve(
+                &simulator,
+                &start,
+                steps.clone(),
+                options,
+                Moves::All,
+                &mut |_, _| {},
+            )
+        };
+        let together = improved(&options);
+        let at = |step: Step| together.iter().position(|other| *other == step);
+        assert!(
+            at(Step::Accept(pelts)) < at(Step::Complete(wolves)),
+            "both taken before the wolves are killed: {together:?}"
+        );
+        let time = |steps: &[Step]| {
+            simulator
+                .run_from(start.clone(), steps)
+                .map(|(state, _)| state.time)
+                .map_err(|error| format!("{error:?}"))
+        };
+        assert!(time(&together)? < time(&steps)?);
+        let off = PlanOptions {
+            rebuild_camps: false,
+            ..options
+        };
+        assert_eq!(improved(&off), steps, "without it, the route goes back");
         Ok(())
     }
 

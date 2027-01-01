@@ -98,6 +98,13 @@ const NEED_MIN_DROP: f32 = 0.01;
 /// 67 times in 100).
 const WORLD_DROP_KINDS: usize = 90;
 const WORLD_DROP_CHANCE: f32 = 0.02;
+/// An item that starts a quest, from this many kinds of mob outdoors or more without a known
+/// rate from any, drops all over its zone, too rarely to count on: OOX-17/TN Distress Beacon,
+/// from 61 kinds in Tanaris, and Zul'Farrak's too (the player: "The beacon drops all over the
+/// zone, it is not a dungeon thing"). Six items are, the fewest with 33 (An Old History Book);
+/// the next has 17 (Brann Bronzebeard's Lost Letter, from Silithus's hives). One from as many
+/// kinds inside a single dungeon is that dungeon's: A Crumpled Up Note, in Blackrock Depths.
+const ZONE_DROP_KINDS: usize = 30;
 /// Quests added by Forever use ids from here up (Classic ids stay below).
 const FOREVER_QUEST_IDS: u32 = 90_000;
 /// How close (yards) a flight master must stand to a flight node to be matched to it.
@@ -191,6 +198,25 @@ enum Role {
     Kill,
     Talk,
     UseOn,
+}
+
+/// How the client's starting standings compare with the factions followed
+/// ([`crate::questie::starting_standings`]).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct StartingStandingsCheck {
+    /// Factions followed that start elsewhere in the client.
+    pub followed_elsewhere: Vec<String>,
+    /// Quests asking for a standing of a faction that isn't followed and doesn't start Neutral.
+    pub judged_wrong: Vec<String>,
+}
+
+/// The names, or "none".
+fn some_or_none(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_owned()
+    } else {
+        names.join(", ")
+    }
 }
 
 /// What the converter skipped or guessed.
@@ -289,6 +315,12 @@ pub struct ImportReport {
     /// no item dropped by that NPC.
     pub drop_corrections_applied: usize,
     pub drop_corrections_unused: Vec<String>,
+    /// Items that spoil (`data/forever/item_durations.ron`) set on those quests collect, the
+    /// quests whose time limit they are (those that only deliver one), and entries neither
+    /// uses.
+    pub item_durations_applied: usize,
+    pub delivery_limits: Vec<String>,
+    pub item_durations_unused: Vec<String>,
     /// World drops marked by hand (`data/forever/world_drops.ron`) applied, and entries
     /// naming no item in the dataset.
     pub world_drops_applied: usize,
@@ -339,8 +371,11 @@ pub struct ImportReport {
     pub unknown_transport_routes: Vec<String>,
     /// Hand-made portals left out: a zone map they name isn't in the dataset.
     pub unknown_portal_zones: Vec<String>,
-    /// Quests giving reputation with a faction whose standing opens a way (Timbermaw Hold).
+    /// Quests giving reputation with a faction followed (Timbermaw Hold, Barkskin Burrow).
     pub quests_with_reputation: usize,
+    /// The client's starting standings, compared with the factions followed
+    /// ([`crate::questie::starting_standings`]): None without them (before QuestieDB 1.1.20).
+    pub starting_standings: Option<StartingStandingsCheck>,
     /// Placed spawns whose QuestieDB zone has a zone map, and how many of them
     /// `Dataset::zone_at` puts back in that zone.
     pub zone_lookup_checked: usize,
@@ -576,6 +611,19 @@ impl fmt::Display for ImportReport {
         )?;
         writeln!(
             f,
+            "items that spoil: {} collected, {} deliveries limited by theirs ({}), {} unused{}",
+            self.item_durations_applied,
+            self.delivery_limits.len(),
+            self.delivery_limits.join(", "),
+            self.item_durations_unused.len(),
+            if self.item_durations_unused.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", self.item_durations_unused.join(", "))
+            }
+        )?;
+        writeln!(
+            f,
             "world drops marked by hand: {} applied, {} unused{}",
             self.world_drops_applied,
             self.world_drops_unused.len(),
@@ -767,9 +815,23 @@ impl fmt::Display for ImportReport {
             }
             writeln!(
                 f,
-                "reputation that opens a way: {} quests give some",
+                "reputation with the factions followed: {} quests give some",
                 self.quests_with_reputation
             )?;
+            match &self.starting_standings {
+                Some(check) => writeln!(
+                    f,
+                    "  starting standings from the client: followed elsewhere: {}; asked of a \
+                     faction not followed that isn't Neutral at the start (add it to \
+                     reputations.ron): {}",
+                    some_or_none(&check.followed_elsewhere),
+                    some_or_none(&check.judged_wrong)
+                )?,
+                None => writeln!(
+                    f,
+                    "  starting standings from the client: not in this QuestieDB"
+                )?,
+            }
             Ok(())
         } else {
             writeln!(
@@ -2149,7 +2211,16 @@ impl<'a> Converter<'a> {
             });
             object_ids.insert(object);
         }
-        if is_world_drop(&sources) {
+        let outdoors = |npc: NpcId| {
+            questie.npcs.get(&npc.0).is_some_and(|npc| {
+                npc.spawns
+                    .keys()
+                    .any(|zone| !self.dungeon_areas.contains_key(zone))
+            })
+        };
+        if is_world_drop(&sources)
+            || (item.start_quest.is_some() && is_zone_drop(&sources, outdoors))
+        {
             // Its own objects stay (Earthroot, the herb); veins and chests that may hold one
             // are as rare as the mobs.
             sources.retain(|source| match source {
@@ -2175,6 +2246,7 @@ impl<'a> Converter<'a> {
             id,
             name: item.name.clone(),
             sources,
+            spoils: None,
         })
     }
 
@@ -2832,6 +2904,22 @@ fn is_world_drop(sources: &[ItemSource]) -> bool {
     chances[chances.len() / 2] < WORLD_DROP_CHANCE
 }
 
+/// Whether an item that starts a quest may come from any mob of a zone, too rarely to count on
+/// ([`ZONE_DROP_KINDS`]): nobody has a rate for it, and that many kinds of mob `outdoors` drop
+/// it.
+fn is_zone_drop(sources: &[ItemSource], outdoors: impl Fn(NpcId) -> bool) -> bool {
+    let mut kinds = 0;
+    for source in sources {
+        if let ItemSource::Drop { npc, chance } = source {
+            if chance.source != Source::Heuristic {
+                return false;
+            }
+            kinds += usize::from(outdoors(*npc));
+        }
+    }
+    kinds >= ZONE_DROP_KINDS
+}
+
 /// Whether players sell an item at the Auction House. QuestieDB doesn't say what binds, so this
 /// goes by the item's class: trade goods, reagents that are looted (not a warlock's Soul
 /// Shard), potions and what professions make, and rare drops of any class but quest items.
@@ -2916,7 +3004,7 @@ const fn class_bit(class: Class) -> u32 {
 }
 
 /// `Some(empty)` for "anyone", `None` when no playable race matches.
-fn races(mask: u64) -> Option<Vec<Race>> {
+pub(crate) fn races(mask: u64) -> Option<Vec<Race>> {
     from_mask(mask, &Race::ALL, race_bit)
 }
 
@@ -3391,6 +3479,24 @@ mod tests {
         assert!(is_world_drop(&jade));
         assert!(!is_world_drop(&drops(200, 0.5)));
         assert!(!is_world_drop(&drops(80, 0.001)));
+        // OOX-17/TN Distress Beacon: 61 kinds of mob in Tanaris and 22 in Zul'Farrak, and no
+        // rate from any. Not a letter from 17 kinds, a dungeon's own, nor one with known rates.
+        let guessed = |kinds: usize| -> Vec<ItemSource> {
+            (0..kinds)
+                .map(|npc| ItemSource::Drop {
+                    npc: NpcId(npc as u32),
+                    chance: Sourced::new(
+                        DropChance::new(GUESSED_DROP_CHANCE, None),
+                        Source::Heuristic,
+                    ),
+                })
+                .collect()
+        };
+        let in_tanaris = |npc: NpcId| npc.0 < 61;
+        assert!(is_zone_drop(&guessed(83), in_tanaris));
+        assert!(!is_zone_drop(&guessed(17), in_tanaris));
+        assert!(!is_zone_drop(&guessed(78), |_| false));
+        assert!(!is_zone_drop(&drops(83, 0.25), in_tanaris));
 
         let item = |class: u8, subclass: u8, flags: u32| QuestieItem {
             id: 1529,

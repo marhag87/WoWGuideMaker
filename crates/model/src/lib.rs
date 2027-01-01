@@ -37,6 +37,7 @@ pub use enclosure::Enclosure;
 pub use entity::DropCorrection;
 pub use entity::GameObject;
 pub use entity::Item;
+pub use entity::ItemDuration;
 pub use entity::ItemSource;
 pub use entity::NAMED_SPAWNS;
 pub use entity::Npc;

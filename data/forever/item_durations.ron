@@ -1,0 +1,33 @@
+// How long quest items last once you have them, in real time, where they don't last for good:
+// the Undamaged Venom Sac is gone 30 minutes after it is looted (the player: "Keep in mind that
+// the venom sac is timed"). Read by `wgm import` (`--item-durations` for another file).
+//
+// An item a quest collects has to be handed in before then (`model::Item::spoils`). One a quest
+// only delivers is the quest's time limit, when its text names none
+// (`model::Quest::time_limit`).
+//
+// `ClientDb`: the client's item table (ItemSparse's duration, Forever 1.60.1.71619, read
+// 2027-01-01), every item there with a duration that a quest in the dataset collects or only
+// delivers. Wowhead's tooltip for Forever says the same for the Undamaged Venom Sac, and the
+// quest texts for the Mornbrew and the Incense. Left out: what a quest gives to work with
+// (Azsharite's Felhound Tracker Kit, 10 min; Spraggle's Canteen, Zorbin's Ultra-Shrinker, the
+// Crate of Exotic Parts), which the work uses up, and Mechanical Romance's Guided Buoyancy
+// Accelerant, which lasts 16 days.
+[
+    // Collected.
+    (item: 7119, seconds: 900, source: ClientDb), // Twitching Antenna (Trial at the Field of Giants)
+    (item: 9189, seconds: 900, source: ClientDb), // Shay's Bell (Wandering Shay)
+    (item: 9322, seconds: 1800, source: ClientDb), // Undamaged Venom Sac
+    (item: 9365, seconds: 7200, source: ClientDb), // High Potency Radioactive Fallout (The Only Cure is More Green Glow)
+    (item: 9438, seconds: 7260, source: ClientDb), // Acceptable Scorpid Sample (Tanaris Field Sampling)
+    (item: 9440, seconds: 7260, source: ClientDb), // Acceptable Basilisk Sample (Tanaris Field Sampling)
+    (item: 9441, seconds: 7260, source: ClientDb), // Acceptable Hyena Sample (Tanaris Field Sampling)
+    // Delivered.
+    (item: 5027, seconds: 2700, source: ClientDb), // Rendered Spores (Apothecary Zamah)
+    (item: 5806, seconds: 7200, source: ClientDb), // Fool's Stout (Zanzil's Mixture and a Fool's Stout, and who gets drunk)
+    (item: 6091, seconds: 3600, source: ClientDb), // Crate of Power Stones (Supplies for Nethergarde)
+    (item: 10439, seconds: 300, source: ClientDb), // Durnan's Scalding Mornbrew (Scalding Mornbrew Delivery)
+    (item: 10642, seconds: 300, source: ClientDb), // Iverron's Antidote
+    (item: 11471, seconds: 3600, source: ClientDb), // Fragile Sprite Darter Egg (The Newest Member of the Family)
+    (item: 277199, seconds: 600, source: ClientDb), // Pouch of Smoldering Incense (Grace of An'she and Mu'sha)
+]

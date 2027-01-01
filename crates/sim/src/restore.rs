@@ -23,6 +23,7 @@ use crate::simulator::ActiveQuest;
 use crate::simulator::MemberState;
 use crate::simulator::Settings;
 use crate::simulator::Simulator;
+use crate::simulator::Spoiling;
 use crate::simulator::State;
 use crate::world::World;
 use crate::xp;
@@ -251,6 +252,22 @@ impl Simulator<'_> {
             .map(|(spawn, _)| spawn)
     }
 
+    /// Seconds what the quest collects lasts ([`model::Item::spoils`]), the first to go, of
+    /// what `progress` says is collected.
+    fn spoils(&self, quest: &Quest, progress: &[f32]) -> Option<f32> {
+        quest
+            .objectives
+            .iter()
+            .zip(progress)
+            .filter_map(|(objective, progress)| match objective {
+                Objective::Collect { item, count } if *progress >= f32::from(count.value) => {
+                    Some(self.world().data.item(*item)?.spoils?.value)
+                }
+                _ => None,
+            })
+            .min_by(f32::total_cmp)
+    }
+
     /// One character's state from its snapshot, on top of its fresh one (`base`), with notes on
     /// what didn't map cleanly.
     fn restore_member(
@@ -271,6 +288,7 @@ impl Simulator<'_> {
             ));
         }
         let mut log = Vec::new();
+        let mut spoiling = BTreeMap::new();
         for quest in &snapshot.log {
             let Some(known) = data.quest(quest.id) else {
                 notes.push(format!(
@@ -283,6 +301,14 @@ impl Simulator<'_> {
             // Time runs from 0 now: a timed quest started `limit − left` seconds ago.
             let accepted_at = match (known.time_limit, quest.time_left) {
                 (Some(limit), Some(left)) => left.min(limit.value) - limit.value,
+                // What it delivers spoiled ([`model::ItemDuration`]): not in the bags any more.
+                (Some(limit), None) if delivery_gone(known, snapshot) => {
+                    notes.push(format!(
+                        "{} can't be handed in: what it delivers is gone from the bags",
+                        quest.title
+                    ));
+                    -limit.value
+                }
                 (Some(_), None) => {
                     notes.push(format!(
                         "{} is timed, but the snapshot has no timer: assuming all its time is left",
@@ -292,6 +318,24 @@ impl Simulator<'_> {
                 }
                 (None, _) => 0.0,
             };
+            if let Some(lasts) = self.spoils(known, &progress) {
+                notes.push(format!(
+                    "{}: what it collects lasts {:.0} min, and the snapshot doesn't say how long \
+                     you have had it: handed in first",
+                    quest.title,
+                    lasts / 60.0
+                ));
+                // Half of it gone: late for anything else first ([`Spoiling::latest`]), and
+                // still time for the trip.
+                spoiling.insert(
+                    quest.id,
+                    Spoiling {
+                        since: -lasts / 2.0,
+                        lasts,
+                        noted: 0.0,
+                    },
+                );
+            }
             log.push(ActiveQuest {
                 id: quest.id,
                 progress,
@@ -335,6 +379,7 @@ impl Simulator<'_> {
         character.bind = bind;
         character.hearth_ready_at = snapshot.hearth_cooldown;
         character.log = log;
+        character.spoiling = spoiling;
         character.completed = snapshot.completed.clone();
         // Class spells: assume trained up to the current level.
         character.trained_level = character.level;
@@ -432,6 +477,18 @@ impl Simulator<'_> {
         }
         carried.copied().chain(banked).collect()
     }
+}
+
+/// A quest that only delivers something, which the bags don't hold any more (spoiled, or thrown
+/// away). Not known from an addon before it listed the bags.
+fn delivery_gone(quest: &Quest, snapshot: &Snapshot) -> bool {
+    !snapshot.bags.is_empty()
+        && quest.objectives.is_empty()
+        && !quest.provided_items.is_empty()
+        && !quest
+            .provided_items
+            .iter()
+            .any(|item| snapshot.has_item(*item))
 }
 
 /// Progress per dataset objective, matched to the game's objectives by the target's name in

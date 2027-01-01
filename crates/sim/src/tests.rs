@@ -942,6 +942,165 @@ fn timed_quests_fail_when_time_runs_out() -> TestResult {
     Ok(())
 }
 
+/// A rogue in Highport, whose Fresh from the Reef wants a gland that spoils in ten minutes, as
+/// the Undamaged Venom Sac does in thirty (the player: "Keep in mind that the venom sac is
+/// timed").
+fn reef_rogue() -> Settings {
+    Settings::solo(
+        Member {
+            class: Class::Rogue,
+            ..member(22)
+        },
+        Position::new(MapId(0), 6000.0, 2000.0),
+    )
+}
+
+#[test]
+fn what_a_quest_collects_spoils_from_when_it_is_looted() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, reef_rogue());
+    let fresh = q(90051);
+    let mut state = sim.start();
+    sim.step(&mut state, &Step::Accept(fresh))?;
+    // No hurry to loot it: the clock starts then.
+    state.time += 3600.0;
+    let before = state.time;
+    let work = sim.step(&mut state, &Step::Complete(fresh))?;
+    let looted = state.main().spoiling[&fresh];
+    // The one it wants is the last of the work, done as the step ends.
+    assert_eq!(looted.since, state.time);
+    assert!(looted.since > before + work.travel_seconds);
+    assert!((looted.ends() - looted.since - 600.0).abs() < 0.1);
+    assert!((looted.latest() - looted.since - 300.0).abs() < 0.1);
+    assert_eq!(looted.noted, state.time);
+
+    let mut handed_in = state.clone();
+    sim.step(&mut handed_in, &Step::TurnIn(fresh))?;
+    assert!(handed_in.main().completed.contains(&fresh));
+    assert!(handed_in.main().spoiling.is_empty());
+
+    // A wait first: gone on the way back. Any other step that would let it go fails, too.
+    let mut late = state.clone();
+    late.time += 500.0;
+    assert_eq!(
+        sim.step(&mut late, &Step::TurnIn(fresh)),
+        Err(StepError::TimeExpired(fresh))
+    );
+    assert_eq!(
+        sim.step(
+            &mut late,
+            &Step::GoTo(Position::new(MapId(0), 6000.0, 2000.0))
+        ),
+        Err(StepError::TimeExpired(fresh))
+    );
+    // Given up, nothing spoils any more.
+    sim.step(&mut late, &Step::Abandon(fresh))?;
+    assert!(late.main().spoiling.is_empty());
+    Ok(())
+}
+
+#[test]
+fn what_is_looted_at_another_quests_work_spoils_from_its_start() -> TestResult {
+    let data = thornvale();
+    let world = World::new(&data);
+    let sim = simulator(&world, reef_rogue());
+    let (fresh, lights_out) = (q(90051), q(90049));
+    let mut state = sim.start();
+    for step in [
+        Step::Accept(q(90048)),
+        Step::TurnIn(q(90048)),
+        Step::Accept(lights_out),
+        Step::Accept(fresh),
+    ] {
+        sim.step(&mut state, &step)?;
+    }
+    let before = state.time;
+    sim.step(&mut state, &Step::Complete(lights_out))?;
+    assert!(sim.is_complete(&state, fresh), "from one of the six");
+    let looted = state.main().spoiling[&fresh];
+    // Which one isn't known, so as early as it may be, but never past half its time: the
+    // hand-in has to come next then, and can.
+    assert_eq!(looted.since, before.max(state.time - 300.0));
+    assert!(looted.latest() >= state.time);
+    assert_eq!(looted.noted, state.time);
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_with_something_that_spoils_hands_it_in_first() {
+    let mut data = thornvale();
+    let (fresh, letter) = (q(90051), q(90007));
+    // The Abbess' Letter as Apothecary Zamah's spores: a delivery that spoils.
+    if let Some(quest) = data.quests.get_mut(&letter) {
+        quest.time_limit = Some(Sourced::new(2700.0, Source::Fixture));
+    }
+    let world = World::new(&data);
+    let sim = simulator(&world, reef_rogue());
+    let logged = |id: QuestId, title: &str, looted: bool| model::SnapshotQuest {
+        id,
+        title: title.to_owned(),
+        complete: looted,
+        objectives: if id == fresh {
+            vec![model::SnapshotObjective {
+                text: format!("Lurker Venom Gland: {}/1", u32::from(looted)),
+                kind: "item".to_owned(),
+                fulfilled: Some(u32::from(looted)),
+                required: Some(1),
+                finished: looted,
+            }]
+        } else {
+            Vec::new()
+        },
+        time_left: None,
+    };
+    let snapshot = |log, bags| Snapshot {
+        character: "Ilsa".to_owned(),
+        level: 22,
+        position: Some(Position::new(MapId(0), 6780.0, 2860.0)),
+        log,
+        bags,
+        ..Snapshot::default()
+    };
+    let title = "Fresh from the Reef";
+    // Looted, when isn't known: half its time is taken as gone.
+    let restored = sim.restore(&snapshot(
+        vec![logged(fresh, title, true)],
+        [(ItemId(90328), 1)].into(),
+    ));
+    let spoiling = restored.state.main().spoiling[&fresh];
+    assert_eq!((spoiling.latest(), spoiling.ends()), (0.0, 300.0));
+    assert!(
+        restored
+            .notes
+            .iter()
+            .any(|note| note.contains("lasts 10 min")),
+        "{:?}",
+        restored.notes
+    );
+    // Not looted yet: nothing spoils.
+    let restored = sim.restore(&snapshot(
+        vec![logged(fresh, title, false)],
+        [(ItemId(2589), 3)].into(),
+    ));
+    assert!(restored.state.main().spoiling.is_empty());
+
+    // The delivery in the bags still: all its time left. Gone from them: out of time.
+    let letter_log = || vec![logged(letter, "The Abbess' Letter", true)];
+    let held = sim.restore(&snapshot(letter_log(), [(ItemId(90307), 1)].into()));
+    assert_eq!(held.state.main().log[0].accepted_at, 0.0);
+    let gone = sim.restore(&snapshot(letter_log(), [(ItemId(2589), 3)].into()));
+    assert_eq!(gone.state.main().log[0].accepted_at, -2700.0);
+    assert!(
+        gone.notes.iter().any(|note| note.contains("is gone")),
+        "{:?}",
+        gone.notes
+    );
+    // An addon that doesn't list the bags can't tell.
+    let unknown = sim.restore(&snapshot(letter_log(), [].into()));
+    assert_eq!(unknown.state.main().log[0].accepted_at, 0.0);
+}
+
 #[test]
 fn other_quests_mobs_are_killed_on_the_way_to_a_camp() -> TestResult {
     let data = thornvale();
@@ -2632,14 +2791,34 @@ fn a_summoned_boss_needs_its_item_which_one_gets_and_keeps() -> TestResult {
             .active(q(90034))
             .is_some_and(|active| active.progress[1] < 1.0)
     }));
-    // Got first: Gruk the Breaker's Cracked Horn, made into it at the Old Cairn. The main
-    // keeps it.
-    let report = sim.step(&mut state, &Step::Fetch(horn))?;
-    assert_eq!(state.position, Position::new(MapId(0), 130.0, 180.0));
+    // A route from before these were two steps: both in one.
+    let mut at_once = state.clone();
+    let report = sim.step(&mut at_once, &Step::Fetch(horn))?;
+    assert!(report.hunted.iter().any(|(npc, _)| *npc == gruk));
+    assert!(at_once.main().held.contains(&horn));
+    // Got first: Gruk the Breaker's Cracked Horn, one for the group, which the main keeps.
+    let cracked = ItemId(90325);
+    let report = sim.step(&mut state, &Step::Fetch(cracked))?;
     assert!(report.hunted.iter().any(|(npc, _)| *npc == gruk));
     assert!(report.members.iter().all(|member| member.took_part));
-    assert!(state.main().held.contains(&horn));
+    assert!(state.main().held.contains(&cracked));
+    assert!(!state.members[1].held.contains(&cracked));
+    assert!(matches!(
+        sim.step(&mut state.clone(), &Step::Fetch(cracked)),
+        Err(StepError::Held(item)) if item == cracked
+    ));
+    // Then the horn, made of it at the Old Cairn with no kill. The main keeps it.
+    let report = sim.step(&mut state, &Step::Fetch(horn))?;
+    assert_eq!(state.position, Position::new(MapId(0), 130.0, 180.0));
+    assert!(report.hunted.is_empty());
+    assert_eq!(report.from_bags, [cracked]);
+    assert!(state.main().held.contains(&horn) && !state.main().held.contains(&cracked));
     assert!(!state.members[1].held.contains(&horn));
+    // With the horn, no other to make it from.
+    assert!(matches!(
+        sim.step(&mut state.clone(), &Step::Fetch(cracked)),
+        Err(StepError::Held(item)) if item == horn
+    ));
     // One is enough: a second is refused, and neither the dungeon nor the run uses it up.
     assert!(matches!(
         sim.step(&mut state.clone(), &Step::Fetch(horn)),
@@ -2649,10 +2828,10 @@ fn a_summoned_boss_needs_its_item_which_one_gets_and_keeps() -> TestResult {
     assert_eq!(report.done_inside, [(q(90034), 1)]);
     assert!(state.main().held.contains(&horn));
     // An item that summons nothing.
-    let cracked = ItemId(90325);
+    let dust = ItemId(90315);
     assert!(matches!(
-        sim.step(&mut state, &Step::Fetch(cracked)),
-        Err(StepError::SummonsNothing(item)) if item == cracked
+        sim.step(&mut state, &Step::Fetch(dust)),
+        Err(StepError::SummonsNothing(item)) if item == dust
     ));
     Ok(())
 }

@@ -180,6 +180,11 @@ fn variants() -> Vec<Variant> {
             change: |options| options.rebuild_towns = false,
         },
         Variant {
+            name: "no camp rebuild",
+            about: "rebuilding visits to zones and towns only, not visits to a camp the route comes back to (`PlanOptions::rebuild_camps`)",
+            change: |options| options.rebuild_camps = false,
+        },
+        Variant {
             name: "hold hand-ins",
             about: "the zone sweep holds a hand-in while work is left in the zone, unless on the way to it (`Sweep::hold_hand_ins`)",
             change: |options| options.sweep.hold_hand_ins = true,

@@ -114,7 +114,19 @@ fn quest_givers_are_reachable_from_a_start() -> TestResult {
             }
         }
     }
+    // Who stands inside a dungeon no plan runs (Hyjal Summit's Jereman) is at its entrance in the
+    // data: listed when it can't be reached, but no guide goes there.
+    let never_run = |giver: &Endpoint| {
+        let inside = |dungeon: &&model::Dungeon| match giver {
+            Endpoint::Npc(id) => dungeon.npcs.contains(id),
+            Endpoint::Object(id) => dungeon.objects.contains(id),
+            Endpoint::Item(_) => false,
+        };
+        let mut dungeons = data.dungeons.values().filter(inside).peekable();
+        dungeons.peek().is_some() && dungeons.all(|dungeon| dungeon.run.is_none())
+    };
     let (mut checked, mut elsewhere) = (0, 0);
+    let mut inside = Vec::new();
     let mut misses: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (giver, quests) in &givers {
         let (name, spawns) = match giver {
@@ -166,11 +178,16 @@ fn quest_givers_are_reachable_from_a_start() -> TestResult {
         } else {
             String::new()
         };
-        misses.entry(zone).or_default().push(format!(
+        let line = format!(
             "{name} at {place} ({} spawns): {why}; {}{more}",
             placed.len(),
             quests[0]
-        ));
+        );
+        if never_run(giver) {
+            inside.push(line);
+        } else {
+            misses.entry(zone).or_default().push(line);
+        }
     }
     let missed: usize = misses.values().map(Vec::len).sum();
     println!(
@@ -181,6 +198,13 @@ fn quest_givers_are_reachable_from_a_start() -> TestResult {
         for line in lines {
             println!("  {line}");
         }
+    }
+    println!(
+        "inside dungeons no plan runs, not counted: {}",
+        inside.len()
+    );
+    for line in &inside {
+        println!("  {line}");
     }
     assert_eq!(
         missed, 0,

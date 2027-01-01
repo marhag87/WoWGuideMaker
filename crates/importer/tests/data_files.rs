@@ -53,6 +53,20 @@ fn hand_made_data_files_read() -> TestResult {
     let pairs: std::collections::BTreeSet<_> =
         drops.iter().map(|drop| (drop.item, drop.npc)).collect();
     assert_eq!(pairs.len(), drops.len(), "an item from an NPC once");
+    let durations: Vec<model::ItemDuration> =
+        ron::from_str(&read_to_string(data("item_durations.ron"))?)?;
+    assert!(
+        durations.contains(&model::ItemDuration {
+            item: model::ItemId(9322),
+            seconds: 1800.0,
+            source: model::Source::ClientDb,
+        }),
+        "the Undamaged Venom Sac, 30 minutes"
+    );
+    assert!(durations.iter().all(|duration| duration.seconds > 0.0));
+    let items: std::collections::BTreeSet<_> =
+        durations.iter().map(|duration| duration.item).collect();
+    assert_eq!(items.len(), durations.len(), "an item once");
     let world: Vec<model::WorldDrop> = ron::from_str(&read_to_string(data("world_drops.ron"))?)?;
     assert!(
         world

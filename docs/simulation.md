@@ -72,7 +72,7 @@ the Horde, Thunder Bluff and Orgrimmar, the player, 2026-12-12), and
 4 s). Networks are built when first needed, one per set of known flight points, usable
 travel spells and door keys held, walking and riding, and kept for the simulator's lifetime.
 
-**Standings:** each character's standing with the factions that open a way
+**Standings:** each character's standing with the factions followed, which open a way or quests
 (`MemberState::reputation`, in the game's points, for the factions in
 `Dataset::reputations`): their start value at first, then each quest handed in adds its
 reward with them (`Rewards::reputation`) and each kill adds what one gives, weighed like the
@@ -172,7 +172,7 @@ see `routes/`.
 | `Auction(npc)` | Travels to an auctioneer of the character's faction, and everyone buys what the quests in their logs still need from the Auction House ([buying there](#the-auction-house)): `auction_seconds` each, and `buy_seconds` for each kind of item. Nothing to do when nothing is needed. The report's `bought` lists the items |
 | `Alone(character, step)` | That character does the step by itself, the others waiting; it stays away (`State::away`) until a step of its own ends within 5 yards of where they wait (`REJOIN_YARDS`; the report's `rejoined`) or everyone hearths, and nothing else goes on meanwhile |
 | `Dungeon(d)` | Travels to the dungeon's entrance, then stays the settings' time there (`Settings::dungeon_runs.minutes`: an hour unless a plan file sets it, the same for every dungeon), getting a group together and running it all the way. Its kills (`run.kills` elites of `run.mob_levels`) give XP as shared by five, at the group's highest level, the others found for it taken to be that level. Every objective of the quests in the log done on what's found inside (kills, drops, objects, words, uses) is done: a full run gets them all. An item found outside too, for a quest that isn't the dungeon's, counts only when the run's kills and chests are expected to give as many as the quest asks for (`World::done_inside`): two chests and a captain that may carry a Jade don't. Quests started inside are taken first, by everyone who can, so their work there is done on the same run: by an item dropped inside (The Glowing Shard, from Mutanus), or by an NPC or object found only there (Willix the Importer, whose escort ends at the door). Spots and escorts' ends within their radius of the entrance count as inside (`model::Dungeon::reaches`). A boss summoned with an item (`model::Summon`, Gahz'rilla) comes only when someone has the item: its objectives are left otherwise. Ends at the entrance. The report lists the objectives it did (`done_inside`) and the quests it started (`started`), for guides |
-| `Fetch(item)` | Gets the item a dungeon's boss is summoned with: kills for what it is made from (the Sacred Mallet, from Qiaga the Keeper), goes where it is made (the Altar of Zul) and makes it (`interact_seconds`). The main keeps it; the whole group takes part. Whoever has what it is made from already (the snapshot's bags) makes it with no kill and keeps it; the report's `from_bags` names it, and the guide says "from your bags". Fails with `Held` when someone has one already, and `SummonsNothing` for an item no boss is summoned with |
+| `Fetch(item)` | Gets the item a dungeon's boss is summoned with, in two steps. First what it is made from: kills for it (the Sacred Mallet, from Qiaga the Keeper), and the main keeps it. Then the item itself: whoever has what it is made from goes where it is made (the Altar of Zul), makes it (`interact_seconds`) and keeps it. The whole group takes part in both. The second's report names what it used in `from_bags`, and the guide says "from your bags" when no step before looted it. With nobody having what it is made from, the second kills for it first. Fails with `Held` when someone has the item already (for the first step, either of the two), and `SummonsNothing` for an item no boss is summoned with |
 | `Earn(npc, faction)` | Kills the mob at its camps until everyone stands high enough with the faction to go through its walls (Unfriendly with Timbermaw Hold), in rounds worked out from the reputation still to go. Nothing to do when everyone does; `NoReputation` when its kills give the faction none |
 | `Grind(npc, level)` | Kills the mob at its camps until everyone is at the level, as a kill objective does (camp by camp, waiting for respawns, rested XP, XP shared by level, credit for quests in the log), in rounds worked out from the XP still to go. Nothing to do when everyone is there already; `NoXp` when the mob gives someone no XP. `Simulator::grind_candidates` lists the mobs to grind at from here, quickest first: normal mobs hostile to both factions or neutral beasts (`Npc::attackable`), from one above gray to one above the lowest character, in camps of 3 or more on this map; every one weighed as the crow flies first (`crow_estimate`), the 12 quickest over the travel network |
 
@@ -218,6 +218,13 @@ went on 2026-11-30.
 
 **Timed quests** (`Quest::time_limit`) must be turned in within the limit after accepting. A
 step that runs the clock out fails with `TimeExpired`, so a route that dawdles is invalid.
+
+**Items that spoil** (`Item::spoils`, the Undamaged Venom Sac's 30 minutes) work the same way
+from when they are looted: each character's state keeps the clock of each of its quests'
+(`MemberState::spoiling`) until the quest is handed in or dropped. When the quest's own work is
+only that item, the clock starts as the first of them drops: the work's end for one, a fifth of
+the way in for five. Looted on the way, in a run or among other work, the moment isn't known:
+it counts from the step's start, but for no more than half the item's time.
 
 An item-started quest first obtains its starting item from the cheapest source (usually
 kills), then is accepted there. A named mob's starter, which every kill gives everyone

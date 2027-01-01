@@ -41,7 +41,7 @@ Dataset
 | `Prerequisites` | `all_of`, `any_of`, `exclusive_with` (not part of the prerequisite graph): QuestieDB's `exclusiveTo` (breadcrumb pairs), and for a breadcrumb the quest it leads to (`breadcrumbForQuestId`, or the target's `breadcrumbs`), since the game stops offering a breadcrumb once you have its quest or have done it (Lost Deathstalkers after Wild Hearts) |
 | `Npc` | `level: LevelRange`, `rank` (elite and so on), `spawns`, optional `respawn`, `services` (innkeeper, flight master, class trainers, vendor, auctioneer), `friendly_to` (factions; empty when unknown), `trains_up_to` (a class trainer that teaches only up to a level: the starting areas', 6, from `trainers.ron`) |
 | `GameObject` | `spawns`, optional `respawn` |
-| `Item` | `sources`: `Drop { npc, chance }`, `Object { object, chance }`, `Vendor { npc }`, `WorldDrop { source }` (any mob in a level range, a very low chance: never farmed, found by `wgm import` or listed in `world_drops.ron`) or `Auction { source }` (players sell it at the Auction House). `obtainable()` is whether it has a source other than the last two. Empty for items only handed out by quests |
+| `Item` | `sources`: `Drop { npc, chance }`, `Object { object, chance }`, `Vendor { npc }`, `WorldDrop { source }` (any mob in a level range, a very low chance: never farmed, found by `wgm import` or listed in `world_drops.ron`) or `Auction { source }` (players sell it at the Auction House). `obtainable()` is whether it has a source other than the last two. Empty for items only handed out by quests. `spoils`: how long it lasts once looted, for the few that don't last for good (the Undamaged Venom Sac, 30 minutes) |
 | `TaxiNode` / `TaxiPath` | Flight network; path `length` in yards, and an optional measured `time` in seconds |
 | `Zone` | A zone map (`UiMapId`, name, map) and its world placement, for zone percentages. `Dataset::zone_at` picks the zone a position is in (see below) |
 | `Enclosure` | An area left and entered only through its `exits`: `zone`, `outline` and exits as zone percentages (no outline: the whole zone), `exit_seconds` (elevators), `source`, `note` |
@@ -53,7 +53,7 @@ Dataset
 | `DungeonCorrection` | An entry of `data/forever/dungeons.ron`: `id`, `name` (checked against QuestieDB's, or the group finder's for a dungeon QuestieDB lacks), `run`, `wing_of` for a wing run on its own (Scarlet Monastery's, Dire Maul's, Blackrock Spire's, Stratholme's), and `summons` |
 | `Summon` | A boss called up with an item, by hand: Zul'Farrak's Gahz'rilla, with the Mallet of Zul'Farrak (the player: "you need it to summon Gahz'rilla"). `npc` (one of the dungeon's), `item`, what it is made `from` and where (`at`, and the `place` for guides: the Sacred Mallet Qiaga the Keeper drops, used at the Altar of Zul), `chance` (`from`'s drop rate by hand, where QuestieDB has none), `source`, `note`. One in the group needs the item, and it is kept after ("Only one person in the party needs to have it. And you keep it after use"); see [planner.md](planner.md#dungeons) |
 | `WingOf` | What makes a wing of a dungeon QuestieDB has as one (Scarlet Monastery's): the `dungeon` and its `name`, and the `npcs` and `objects` found in that wing only. The import makes the wing a dungeon of its own (see [data-sources.md](data-sources.md#dungeons)) |
-| `ObservedCount`, `XpCorrection`, `DropCorrection`, `WorldDrop`, `HiddenQuest`, `TransportFaction` | The other hand-made inputs of `wgm import`, from `data/forever/`: objective counts seen in game or on Wowhead (`objective_counts.ron`), quest XP QuestieDB lacks (`quest_xp.ron`), loot chances where the imported ones are wrong (`drop_rates.ron`), items any mob may drop that are never farmed (`world_drops.ron`), quests kept out (`hidden_quests.ron`), which faction may take a transport route (`transport_factions.ron`) |
+| `ObservedCount`, `XpCorrection`, `DropCorrection`, `ItemDuration`, `WorldDrop`, `HiddenQuest`, `TransportFaction` | The other hand-made inputs of `wgm import`, from `data/forever/`: objective counts seen in game or on Wowhead (`objective_counts.ron`), quest XP QuestieDB lacks (`quest_xp.ron`), loot chances where the imported ones are wrong (`drop_rates.ron`), how long quest items last that spoil (`item_durations.ron`), items any mob may drop that are never farmed (`world_drops.ron`, besides those the import finds), quests kept out (`hidden_quests.ron`), which faction may take a transport route (`transport_factions.ron`) |
 
 Class quests are quests with a non-empty `requirements.classes`. There is no separate flag.
 
@@ -146,7 +146,7 @@ builds on this.
 
 ## Test fixture
 
-`crates/model/fixtures/thornvale.ron` is **Thornvale**, a fictional starting area with 39 quests.
+`crates/model/fixtures/thornvale.ron` is **Thornvale**, a fictional starting area with 51 quests.
 It is hand-made, not game data, so it carries no licensing concerns. It covers:
 
 - every objective type, including `KillAny` with a heuristic count;
@@ -161,6 +161,8 @@ It is hand-made, not game data, so it carries no licensing concerns. It covers:
 - a long-distance turn-in reached by flight, with one measured flight time;
 - a boat between the two towns, one direction Alliance-only;
 - two timed delivery quests, one with enough time and one without;
+- a quest whose item spoils ten minutes after it is looted (Fresh from the Reef), as the
+  Undamaged Venom Sac;
 - a dungeon, the Hollow Barrow: a pre-quest, a kill and a drop inside, a quest started by the
   boss's drop and its follow-up outside, an escort given and done inside (Out of the Barrow,
   as Willix the Importer), and a hand-made run;

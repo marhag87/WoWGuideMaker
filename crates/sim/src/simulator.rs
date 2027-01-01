@@ -257,6 +257,33 @@ pub struct MemberState {
     /// game's points (Hostile 2500/3000 is -3500): from quests handed in and kills, expected
     /// kills counted in part.
     pub reputation: BTreeMap<FactionId, f32>,
+    /// What spoils of the items looted for quests in the log ([`Spoiling`]), by quest.
+    pub spoiling: BTreeMap<QuestId, Spoiling>,
+}
+
+/// A quest's item that spoils ([`model::Item::spoils`]), looted and not handed in yet: the
+/// Undamaged Venom Sac, gone 30 minutes after it is looted. Of several, the first to go.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spoiling {
+    /// When it was looted.
+    pub since: f32,
+    /// Seconds it lasts.
+    pub lasts: f32,
+    /// When the step it was looted in ended: a hand-in that starts then goes straight there.
+    pub noted: f32,
+}
+
+impl Spoiling {
+    /// When it is gone.
+    pub fn ends(&self) -> f32 {
+        self.since + self.lasts
+    }
+
+    /// The latest hand-in with something else done first: half its time, as a fight or a trip
+    /// may take longer than planned. Going straight there may take all of it.
+    pub fn latest(&self) -> f32 {
+        self.since + self.lasts / 2.0
+    }
 }
 
 impl MemberState {
@@ -334,11 +361,13 @@ pub enum Step {
     /// start taken. A boss summoned with an item ([`model::Summon`]) only when someone has it.
     Dungeon(DungeonId),
     /// Get the item one of a dungeon's bosses is summoned with ([`model::Summon`]), before
-    /// the run: kill for what it is made from, and make it where it is made. The Mallet of
-    /// Zul'Farrak for Gahz'rilla, from the Sacred Mallet Qiaga the Keeper drops, used at the
-    /// Altar of Zul. The main character keeps it: one is enough for the group, and the
-    /// summoning doesn't use it up. Whoever has what it is made from already (in the
-    /// snapshot's bags) makes it, with no kill, and keeps it.
+    /// the run, in two steps (the player, of one: "This should be two steps"): what it is made
+    /// from, by killing for it, and then it, made where it is made. The Sacred Mallet, from
+    /// Qiaga the Keeper, and the Mallet of Zul'Farrak for Gahz'rilla, made of it at the Altar
+    /// of Zul. The main character keeps it: one is enough for the group, and the summoning
+    /// doesn't use it up. Whoever has what it is made from already (in the snapshot's bags)
+    /// makes it, with no kill, and keeps it. With nobody having that, making it kills for it
+    /// first.
     Fetch(ItemId),
     /// Kill this mob at its camps until everyone is at this level: where no quest is left
     /// worth doing. Nothing to do when everyone is there already.
@@ -922,6 +951,7 @@ impl<'w> Simulator<'w> {
                     flights: self.starting_flights(member),
                     ran: BTreeSet::new(),
                     held: BTreeSet::new(),
+                    spoiling: BTreeMap::new(),
                     reputation: self
                         .world
                         .data
@@ -1023,14 +1053,10 @@ impl<'w> Simulator<'w> {
     fn report(
         &self,
         state: &mut State,
-        next: State,
+        mut next: State,
         step: &Step,
         tally: Tally,
     ) -> Result<StepReport, StepError> {
-        // A timed quest fails when its clock runs out, so the step is not possible.
-        if let Some(expired) = self.expired(&next) {
-            return Err(StepError::TimeExpired(expired));
-        }
         let seconds = next.time - state.time;
         let finished: Vec<Vec<(QuestId, usize)>> = state
             .members
@@ -1038,6 +1064,13 @@ impl<'w> Simulator<'w> {
             .zip(&next.members)
             .map(|(before, after)| self.finished_between(before, after))
             .collect();
+        let work_began = state.time + tally.approach.unwrap_or(0.0);
+        self.note_spoiling(state.time, work_began, &mut next, step, &finished);
+        // A timed quest fails when its clock runs out, and an item that spoils is gone when its
+        // own does, so the step is not possible.
+        if let Some(expired) = self.expired(&next) {
+            return Err(StepError::TimeExpired(expired));
+        }
         *state = next;
         let members = state
             .members
@@ -1264,7 +1297,7 @@ impl<'w> Simulator<'w> {
         self.one_after_another(std::iter::repeat_n(seconds, count))
     }
 
-    /// A timed quest in someone's log whose time is up.
+    /// A quest in someone's log whose time is up: a timed one, or one whose item spoiled.
     fn expired(&self, state: &State) -> Option<QuestId> {
         state
             .members
@@ -1274,6 +1307,67 @@ impl<'w> Simulator<'w> {
                 let limit = self.world.data.quest(active.id)?.time_limit?.value;
                 (state.time > active.accepted_at + limit).then_some(active.id)
             })
+            .or_else(|| {
+                state
+                    .members
+                    .iter()
+                    .flat_map(|character| &character.spoiling)
+                    .find(|(_, spoiling)| state.time > spoiling.ends())
+                    .map(|(id, _)| *id)
+            })
+    }
+
+    /// Start the clock of what spoils ([`model::Item::spoils`]) among the objectives a step
+    /// `finished` (by character: quest and objective), and stop those of quests out of the log.
+    ///
+    /// The step began at `began` and its own work at `work_began`. The quest's own work, when
+    /// that is all it asks for, ends with the last of them: of five, the first came after a
+    /// fifth of it. Looted on the way, in a run or among other work, at any time in it: counted
+    /// from its start, but for no more than half the item's time, so that the hand-in comes
+    /// next ([`Spoiling::latest`]) and can.
+    fn note_spoiling(
+        &self,
+        began: f32,
+        work_began: f32,
+        next: &mut State,
+        step: &Step,
+        finished: &[Vec<(QuestId, usize)>],
+    ) {
+        let end = next.time;
+        for (character, finished) in next.members.iter_mut().zip(finished) {
+            for &(id, index) in finished {
+                let Some(quest) = self.world.data.quest(id) else {
+                    continue;
+                };
+                let Some(Objective::Collect { item, count }) = quest.objectives.get(index) else {
+                    continue;
+                };
+                let Some(lasts) = self.world.data.item(*item).and_then(|item| item.spoils) else {
+                    continue;
+                };
+                let half_gone = end - lasts.value / 2.0;
+                let since = match step.inner() {
+                    Step::Complete(own) if *own == id && quest.objectives.len() == 1 => {
+                        end - (end - work_began) * (1.0 - 1.0 / f32::from(count.value).max(1.0))
+                    }
+                    Step::Complete(own) if *own == id => work_began.max(half_gone),
+                    _ => began.max(half_gone),
+                };
+                let spoiling = Spoiling {
+                    since,
+                    lasts: lasts.value,
+                    noted: end,
+                };
+                let first = character.spoiling.entry(id).or_insert(spoiling);
+                if spoiling.ends() < first.ends() {
+                    *first = spoiling;
+                }
+            }
+            let log = &character.log;
+            character
+                .spoiling
+                .retain(|id, _| log.iter().any(|active| active.id == *id));
+        }
     }
 
     /// Whether a timed quest is in someone's log.
@@ -2269,6 +2363,10 @@ impl<'w> Simulator<'w> {
                 character.hearth_ready_at -= end.time;
                 for active in &mut character.log {
                     active.accepted_at -= end.time;
+                }
+                for spoiling in character.spoiling.values_mut() {
+                    spoiling.since -= end.time;
+                    spoiling.noted -= end.time;
                 }
                 character
             })
@@ -4323,40 +4421,58 @@ impl<'w> Simulator<'w> {
         Ok(())
     }
 
-    /// Get the item a boss is summoned with ([`Step::Fetch`]).
+    /// Get the item a boss is summoned with, or first what it is made from ([`Step::Fetch`]).
     fn fetch(&self, state: &mut State, id: ItemId, tally: &mut Tally) -> Result<(), StepError> {
+        let held = |state: &State, id: ItemId| {
+            state
+                .members
+                .iter()
+                .position(|character| character.held.contains(&id))
+        };
+        // What it is made from: the Sacred Mallet, which the main loots and keeps until then.
+        if let Some(summon) = self.world.summon_from(id) {
+            if let Some(got) = [summon.item, id]
+                .into_iter()
+                .find(|item| held(state, *item).is_some())
+            {
+                return Err(StepError::Held(got));
+            }
+            self.loot_part(state, id, tally)?;
+            state.main_mut().held.insert(id);
+            return Ok(());
+        }
         let summon = self
             .world
             .summon_by(id)
             .ok_or(StepError::SummonsNothing(id))?;
-        if state
-            .members
-            .iter()
-            .any(|character| character.held.contains(&id))
-        {
+        if held(state, id).is_some() {
             return Err(StepError::Held(id));
         }
-        // Made by whoever has what it's made from already (a Sacred Mallet looted before),
-        // else the main, who gets that first.
-        let maker = state
-            .members
-            .iter()
-            .position(|character| character.held.contains(&summon.from));
+        // Made by whoever has what it's made from (looted in the step before, or in the bags
+        // from the start), else the main, who gets that first: a route from before these were
+        // two steps.
+        let maker = held(state, summon.from);
         if let Some(maker) = maker {
             tally.from_bags.push(summon.from);
             state.members[maker].held.remove(&summon.from);
         } else {
-            let from = self
-                .world
-                .data
-                .item(summon.from)
-                .ok_or_else(|| StepError::Unreachable(summon.from.to_string()))?;
-            self.obtain(state, from, 1.0, 1, tally)?;
+            self.loot_part(state, summon.from, tally)?;
         }
         self.go(state, summon.at, tally)?;
         state.time += self.model.interact_seconds;
         state.members[maker.unwrap_or(0)].held.insert(id);
         Ok(())
+    }
+
+    /// Kill for what a summoning item is made from ([`model::Summon::from`]), one for the
+    /// group.
+    fn loot_part(&self, state: &mut State, id: ItemId, tally: &mut Tally) -> Result<(), StepError> {
+        let item = self
+            .world
+            .data
+            .item(id)
+            .ok_or_else(|| StepError::Unreachable(id.to_string()))?;
+        self.obtain(state, item, 1.0, 1, tally)
     }
 
     /// Everyone who has done the quest hands it in; the others keep it.
@@ -4394,6 +4510,14 @@ impl<'w> Simulator<'w> {
             // The quest leaves the log here, so check its clock before it does.
             if let Some(limit) = quest.time_limit
                 && state.time > character.log[at].accepted_at + limit.value
+            {
+                return Err(StepError::TimeExpired(id));
+            }
+            // Its item spoiled on the way.
+            if character
+                .spoiling
+                .get(&id)
+                .is_some_and(|spoiling| state.time > spoiling.ends())
             {
                 return Err(StepError::TimeExpired(id));
             }

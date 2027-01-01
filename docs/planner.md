@@ -33,7 +33,12 @@ route off before the camp it is in is finished (Bloodhoof's quests before Chief 
 - **Right here and worth carrying:** within `here_seconds`, at least `carry_efficiency` (0.3) ×
   the grinding rate. Such quests are carried until the route passes their objectives or
   turn-in. This catches breadcrumbs like Rites of the Earthmother.
-- **Limit:** pick-up stops at `max_unfinished` (20) unfinished quests in the log.
+- **Limit:** pick-up stops at `max_unfinished` (35) unfinished quests the plan took itself, over
+  everyone in the group, and when anyone's own log of 40 is full (the others would take a quest
+  alone). What the log held when planning began doesn't count (`Planner::room`). Until
+  2027-01-01 it did, and the limit was 20: an Undead Paladin and Mage at 47, with 22 old quests
+  between them, took new ones only as others got done. See
+  [Before the killing](#before-the-killing).
 
 Pick-up for quests right here also runs **after every turn-in** (the follow-up quest from the
 same NPC) and **after finishing objectives** (quest starters found in camps).
@@ -92,6 +97,39 @@ Stonetalon and Ashenvale on the way to 20. The quests found in the log count her
 what they are worth like any other, gray ones as well: quest XP on Forever falls to half,
 never below ("Gray quests can still be worth some exp"). Leaving out those 10 or more levels
 below everyone who has them, as picking up does, made no difference to any plan.
+
+### Before the killing
+
+Before working a quest that kills mobs, the planner takes the quests that want the same mobs
+(`Planner::pick_up_for_the_kills`, since 2027-01-01), nearest first. That counts the mobs the
+step is for, those killed on the way for other quests, and those that attack. A quest is
+fetched first when all of these hold:
+
+- It is worth doing by itself: to the zone sweep, or against grinding.
+- Taking it, doing the step and then its own work takes less time than doing the step first.
+- Its giver is a short walk away (`pickup_seconds`), or the way round by it costs less than the
+  fighting it saves.
+- It keeps to the zone, and there is room in the log (`max_unfinished`).
+
+Work nearby comes before a giver more than `here_seconds` away, so that a walk for a quest
+doesn't pull the route off its camp. For the same mobs that is backwards. The pair at 47 began
+in Steamwheedle Port, 26 s from Haughty Modiste. They killed forty Southsea pirates for
+Southsea Shakedown, took Pirate Hats Ahoy! from Modiste on coming back, and went out to kill
+the same pirates for 20 hats ("Why am I taking the pirate hats quest after killing a ton of
+pirates? Huge waste of time"). Their plan to 52, over the navigation graphs:
+
+| | Time to 52 |
+|---|---|
+| Before | 16:15:50 |
+| Limit 35, old quests not counted, and this rule | 14:31:44 |
+| With [camp visits](#rebuilding-visits) rebuilt too | 14:27:33 |
+
+On new characters it is even: the six 1-60s take 626:57 in all with it, 626:36 without, and
+627:51 before any of this. Single plans move a lot either way, as an early pick-up changes
+everything after it: the Orc Rogue from 106:44 to 102:41, the Night Elf Hunter from 103:59 to
+111:03. Only givers a short walk away (627:44 in all), or farther ones only when they save
+twice the way round (630:22), were no better. The limit alone (20 or 35) gives the same 1-60
+for the Night Elf Hunter to the second.
 
 ### Finishing a zone, then the best zone
 
@@ -498,6 +536,24 @@ Re-planning from a snapshot can start with a timed quest already in the log. The
 deals with it first: it finishes the quest if the time left allows, and abandons it
 otherwise, so a clock that runs out can't block the rest of the plan.
 
+A delivery whose item spoils is a timed quest too, with the item's time as its limit
+([data-sources.md](data-sources.md#items-that-spoil)): Apothecary Zamah's Rendered Spores last
+45 minutes. Until 2027-01-01 nothing said so, and Horde 1-60s carried them from the Barrens for
+14 to 19 hours.
+
+### Items that spoil
+
+What a quest collects may spoil as well: the Undamaged Venom Sac is gone 30 minutes after it is
+looted (the player: "Keep in mind that the venom sac is timed"). Its quest can be accepted and
+left for later like any other; the clock starts when the item is looted
+(`MemberState::spoiling`, [simulation.md](simulation.md)). From then on, before each step that
+isn't about that quest (`Planner::spoils_during`), the planner checks that it could still be
+handed in after the step within **half** the item's time (`Spoiling::latest`): fights and trips
+take longer in game than planned. If not, the hand-in comes first, straight there, with nothing
+picked up on the way; a pickup or an errand passed on the way that would take too long is left.
+A hand-in that goes straight there may take all the item's time. When even that is too late the
+quest is abandoned, so its clock can't block the plan.
+
 ### Steps of a quest
 
 A step of another quest (`Quest::parent`: Witch Doctor Unbagwa's Stranglethorn Fever, whose
@@ -524,8 +580,10 @@ Camping 101 recipes; that went in one change.
 A quest that asks for a standing (`Requirements::min_standing`, `max_standing`, or a
 reputation objective, `reach_standing`) is taken only when the character has it already: the
 planner earns reputation only to open a way (Timbermaw Hold's tunnels, `Step::Earn`), never for
-a quest. The simulator knows the standing with the factions followed (`Dataset::reputations`);
-any other counts as Neutral. So Magram Alliance and Gelkis Alliance in Desolace (Friendly with
+a quest. The simulator knows the standing with the factions followed (`Dataset::reputations`:
+Timbermaw Hold and Barkskin Burrow, both Hostile at the start); any other counts as Neutral, and
+the import names quests that gets wrong
+([data-sources.md](data-sources.md#reputation)). So Magram Alliance and Gelkis Alliance in Desolace (Friendly with
 the Magram or the Gelkis, a grind of centaur kills) and the quests after them are never planned
 (the player, 2026-12-07: "This plan wants me to do Magram Alliance, but it requires rep"), nor
 Timbermaw Hold's Runecloth (Friendly). Before, the reputation objective was lost at import, and
@@ -676,7 +734,8 @@ move" operator from the design below):
   Camp Narache to Bloodhoof, 21 s worse).
 - Replay the changed route in the simulator. Keep the move if the route reaches the target
   level at least a second sooner. Routes that fail a step, train before a new rank, put
-  anything between a timed quest's accept and turn-in (other than abandoning it), or do a
+  anything between a timed quest's accept and turn-in (other than abandoning it), hand in
+  something that spoils past half its time with other steps since it was looted, or do a
   quest's objectives above the level window at a lower level than the planner accepted it at,
   or ever more than `MAX_ABOVE` (2) above, are rejected. Accepting early is allowed: the quest
   is only carried (the quest log's 40 slots on Forever still apply). The cap is needed on its
@@ -821,6 +880,15 @@ the route out (destroy), put it back another way (repair), keep it if the replay
   visits (1.4% faster), with 37 visits to Stranglethorn's towns against 39 and 55% of its
   hand-ins there in visits of three or more against 45%; the short plans of `plans/` were
   0.9% faster in all before the camp fix. Orc 1-12: 3:44:40 → 3:41:38.
+- **Camp visits** (`rebuild_camps`, on by default since 2027-01-01): runs of consecutive
+  objectives steps working within 150 yards of each other, at a camp the route works at again
+  on another such run, having gone more than 300 yards away in between (the returns
+  `revisit_seconds` weighs). One quest's work moved to the other visit alone leaves its
+  hand-in, and the walk for it, where it was, so no move finds it: Stoley's Shipment, in the
+  Southsea pirates' camp, was fetched and handed in first, then the route went back for the
+  pirates' hats. Four minutes of the pair's plan to 52 (see [Before the
+  killing](#before-the-killing)); the six 1-60s are as fast with it as without (626:57 in all
+  against 626:39).
 - **Destroy:** every step of every quest accepted, worked or handed in on the visit comes out,
   wherever in the route it is. Not quests done alone or abandoned, timed quests, quests done in
   a dungeon run, or a quest's steps offered only while another is in the log
@@ -1262,13 +1330,23 @@ over once the level is reached:
 2. **A summoning item** (`Step::Fetch`), when a quest in the log has work on a boss called up
    with an item (`model::Summon`) and nobody has one: Gahz'rilla's Mallet of Zul'Farrak, from
    the Sacred Mallet Qiaga the Keeper drops in Jintha'Alor, used at the Altar of Zul (the
-   player: "you need it to summon Gahz'rilla"). The group goes for it right before the run; the
-   main keeps it, as one is enough and the summoning doesn't use it up ("Only one person in the
-   party needs to have it. And you keep it after use"). Without one, the run doesn't do the
+   player: "you need it to summon Gahz'rilla"). That is two steps, a `Fetch` of each item: the
+   kill, and then the altar, straight after (`Planner::make`), each with its own place and
+   arrow. It was one until 2027-01-01, its arrow at the altar and Qiaga only in its text (the
+   player: "This should be two steps"). While the run's quests are still being
+   gathered, it is one of the places to go next, the nearest first, whether its quest is in the
+   log yet or not (`Block::summons_ahead`): making it needs no quest. If nobody has it once they
+   are all gathered, the group goes for it right before the run. Until 2027-01-01 it always
+   waited for that, and a pair at 46 with a quest in the Hinterlands went back there from
+   Tanaris for the mallet (the player: "Why didn't we do the mallet when we were already in
+   hinterlands?"); their Zul'Farrak guide takes 2:57:51 now, 11 minutes less. Along the way,
+   that is from the dungeon's level on. The main keeps it, as one is enough and the summoning
+   doesn't use it up ("Only one person in the party needs to have it. And you keep it after
+   use"). Without one, the run doesn't do the
    boss's work, and isn't run again for it. On the page, the quest's row says "needs the Mallet
-   of Zul'Farrak", and its time is the quest's. A character that has one already, in the bags or
+   of Zul'Farrak", and both steps' time is the quest's. A character that has one already, in the bags or
    the bank (the snapshot's), isn't sent: the row's hint goes, and no Fetch is planned. One
-   that has the Sacred Mallet makes it with no kill.
+   that has the Sacred Mallet only goes to the altar.
 3. **The run** (`Step::Dungeon`), at the entrance: the plan's minutes at a dungeon
    (`Settings::dungeon_runs`, an hour unless a plan file sets it; the web page doesn't ask:
    "If the exp you get differs from the plan we can just replan. The exp you get for a dungeon

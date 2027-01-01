@@ -635,6 +635,20 @@
             ],
             requirements: (classes: [Mage]),
         ),
+        (
+            // As Undamaged Venom Sac: what it collects spoils ten minutes after it is looted,
+            // over three from the one who wants it. Level 21 and up, too, and a rogue's only,
+            // so no other test's plan takes it.
+            id: 90051,
+            name: "Fresh from the Reef",
+            level: 22,
+            min_level: 21,
+            xp: (value: 1900, source: Fixture),
+            starts: [Npc(90110)],
+            ends: [Npc(90110)],
+            objectives: [Collect(item: 90328, count: (value: 1, source: Fixture))],
+            requirements: (classes: [Rogue]),
+        ),
     ],
     npcs: [
         // Thornvale Abbey
@@ -1080,6 +1094,13 @@
             id: 90327,
             name: "Green Jade",
             sources: [WorldDrop(source: Fixture), Auction(source: Fixture)],
+        ),
+        // Gone ten minutes after it is looted, as the Undamaged Venom Sac after thirty.
+        (
+            id: 90328,
+            name: "Lurker Venom Gland",
+            sources: [Drop(npc: 90136, chance: (value: (chance: 1.0), source: Fixture))],
+            spoils: Some((value: 600.0, source: Fixture)),
         ),
     ],
     taxi_nodes: [

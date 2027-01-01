@@ -17,6 +17,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+model = { workspace = true, features = ["fixture"] }
 ron.workspace = true
 testresult.workspace = true
 

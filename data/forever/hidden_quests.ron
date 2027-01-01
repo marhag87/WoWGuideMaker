@@ -3,6 +3,10 @@
 // that need one of these go too). Each with why, in the player's words where they gave them.
 [
     (
+        quest: 7741,
+        why: "Praise from the Emerald Circle <NYI> <TXT>, after Words of the High Chief at Kelek Skykeeper: shown for Forever since Questie 12.23.1, but named as not yet implemented, with no XP or reward known; a step for it would hold a guide up if he doesn't offer it",
+    ),
+    (
         quest: 78150,
         why: "Friend of the Library: books are handed in for it, which QuestieDB doesn't have (the player: \"Those quests require books to be handed in, so they're not available\")",
     ),

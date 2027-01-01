@@ -1478,7 +1478,7 @@ fn together_output(
         .unwrap_or(1);
     let dungeon_times = choices
         .iter()
-        .map(|choices| planner::dungeon::times(reports, choices))
+        .map(|choices| planner::dungeon::times(data, reports, choices))
         .collect();
     let now: Vec<&model::Dungeon> = if form.dungeons_goal() {
         options

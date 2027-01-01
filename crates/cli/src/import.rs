@@ -86,7 +86,7 @@ pub struct ImportArgs {
     /// Hand-made dungeon runs: what a full clear kills, and the wings run on their own.
     #[arg(long, default_value = "data/forever/dungeons.ron")]
     dungeons: PathBuf,
-    /// Factions whose standing opens a way (Timbermaw Hold's tunnels): where characters
+    /// Factions whose standing opens a way or quests (Timbermaw Hold's tunnels): where characters
     /// start, and what kills give.
     #[arg(long, default_value = "data/forever/reputations.ron")]
     reputations: PathBuf,
@@ -96,6 +96,9 @@ pub struct ImportArgs {
     /// Loot chances set by hand where the imported ones are wrong.
     #[arg(long, default_value = "data/forever/drop_rates.ron")]
     drop_rates: PathBuf,
+    /// How long quest items last that spoil (the Undamaged Venom Sac: 30 minutes).
+    #[arg(long, default_value = "data/forever/item_durations.ron")]
+    item_durations: PathBuf,
     /// Items any mob in a level range drops at a very low chance, never farmed.
     #[arg(long, default_value = "data/forever/world_drops.ron")]
     world_drops: PathBuf,
@@ -187,6 +190,11 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         instance_areas: read(files::INSTANCE_AREAS)?,
         sub_zones: read(files::SUB_ZONES)?,
         zone_ids: read(files::ZONE_IDS)?,
+        starting_standings: if args.questie.join(files::STARTING_STANDINGS).is_file() {
+            Some(read(files::STARTING_STANDINGS)?)
+        } else {
+            None
+        },
         dump: read_file(&args.dump)?,
         enclosures: ron::from_str(&read_file(&args.enclosures)?)?,
         travel_spells: ron::from_str(&read_file(&args.travel_spells)?)?,
@@ -199,6 +207,7 @@ pub fn run(args: ImportArgs) -> Result<(), Box<dyn Error>> {
         reputations: ron::from_str(&read_file(&args.reputations)?)?,
         quest_xp: ron::from_str(&read_file(&args.quest_xp)?)?,
         drop_rates: ron::from_str(&read_file(&args.drop_rates)?)?,
+        item_durations: ron::from_str(&read_file(&args.item_durations)?)?,
         world_drops: ron::from_str(&read_file(&args.world_drops)?)?,
         trainers: ron::from_str(&read_file(&args.trainers)?)?,
         terrain: match &args.client {

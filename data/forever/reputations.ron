@@ -1,8 +1,12 @@
-// Factions whose standing opens a way: Timbermaw Hold's furbolgs attack anyone below Unfriendly
-// in their tunnels between Felwood, Winterspring and Moonglade (the player: "A non-druid should
-// not be told to run into moonglade before getting some Timermaw rep so they are no longer
-// hostile with mobs in the tunnels"). The tunnels' mouths are walled off in `data/forever/
-// doors.ron`, their links taken only by those standing high enough.
+// Factions whose standing the plan follows, because it opens a way or quests. Any other counts
+// as Neutral; the import names the quests that gets wrong, from the client's own starting
+// standings (QuestieDB's support/Forever/StartingReputation).
+//
+// Timbermaw Hold's furbolgs attack anyone below Unfriendly in their tunnels between Felwood,
+// Winterspring and Moonglade (the player: "A non-druid should not be told to run into moonglade
+// before getting some Timermaw rep so they are no longer hostile with mobs in the tunnels").
+// The tunnels' mouths are walled off in `data/forever/doors.ron`, their links taken only by
+// those standing high enough.
 //
 // `start` is where a new character stands, in the game's reputation points (0 is the bottom of
 // Neutral, -3000 of Unfriendly, -6000 of Hostile); `kill` what one kill of any of `killed`
@@ -13,11 +17,21 @@
         faction: 576,
         name: "Timbermaw Hold",
         // Hostile 2500/3000: 500 to Unfriendly.
-        start: (value: -3500, source: Manual),
+        start: (value: -3500, source: ClientDb),
         kill: (value: 5, source: Manual),
         // Felwood's Deadwood furbolgs: Warrior, Gardener, Pathfinder (south, Timbermaw Ally's)
         // and Den Watcher, Avenger, Shaman (north, Deadwood of the North's).
         killed: [7153, 7154, 7155, 7156, 7157, 7158],
-        note: "Start: Hostile 2500/3000, as Classic's guides give it before Cataclysm (warcraft.wiki.gg, Timbermaw Hold (faction)); not seen in Forever (verify). Kills: 5 each, the player's (2026-12-07, \"5 per kill\"), as a WoW Forever guide gives it (conquestcapped.com); Classic's was 20. Forever's own Deadwood (Den Guardian, Fel-Tender, Totemic, Warden) are left out: whether they give any is not known. The quests (QuestieDB): Timbermaw Ally 150, Speak to Nafien 25, Deadwood of the North 150; with their 36 kills, 505.",
+        note: "Start: Hostile 2500/3000, from Forever's client (1.60.1.71309, by QuestieDB 1.1.20), the same as Classic's. Kills: 5 each, the player's (2026-12-07, \"5 per kill\"), as a WoW Forever guide gives it (conquestcapped.com); Classic's was 20. Forever's own Deadwood (Den Guardian, Fel-Tender, Totemic, Warden) are left out: whether they give any is not known. The quests (QuestieDB): Timbermaw Ally 150, Speak to Nafien 25, Deadwood of the North 150; with their 36 kills, 505.",
+    ),
+    (
+        faction: 2747,
+        name: "Barkskin Burrow",
+        // Hostile 2600/3000: 3400 to Neutral.
+        start: (value: -3400, source: ClientDb),
+        // What its kills give isn't known, so the plan never counts on any.
+        kill: (value: 0, source: Manual),
+        killed: [],
+        note: "Mount Hyjal's furbolgs: their quests (57 and up) ask for Neutral or Friendly, by QuestieDB 1.1.20 (Herbs of the Hollow, Wicked Wisdom, Burrow Beetles); Barkskin Beginnings asks to reach Neutral first. Start from Forever's client (1.60.1.71309). Which kills give standing, and how much, isn't known (verify).",
     ),
 ]

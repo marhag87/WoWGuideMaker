@@ -379,6 +379,19 @@ impl View<'_, '_> {
             .iter()
             .any(|character| character.held.contains(&item))
     }
+
+    /// The next step to a boss's summoning item ([`Step::Fetch`]): what it is made from, then
+    /// the item itself. `None` when someone has it, or it can't be got.
+    fn fetch(&self, summon: &model::Summon) -> Option<ItemId> {
+        let failed = |item: ItemId| self.no_fetch.contains(&item);
+        if self.held(summon.item) || failed(summon.item) || failed(summon.from) {
+            None
+        } else if self.held(summon.from) {
+            Some(summon.item)
+        } else {
+            Some(summon.from)
+        }
+    }
 }
 
 impl Block {
@@ -552,14 +565,13 @@ impl Block {
         true
     }
 
-    /// A summoning item to get before the run ([`model::Summon`]): someone has one of its
-    /// quests in the log with work still to do on a boss summoned with it, nobody has the
-    /// item, and it can be got.
+    /// The next step to a summoning item to get before the run ([`View::fetch`]): someone has
+    /// one of its quests in the log with work still to do on a boss summoned with it
+    /// ([`model::Summon`]), nobody has the item, and it can be got.
     fn fetch_due(&self, view: &View<'_, '_>) -> Option<ItemId> {
         let world = view.simulator.world();
         let dungeon = world.data.dungeon(self.dungeon)?;
-        let mut wanted = view
-            .state
+        view.state
             .members
             .iter()
             .flat_map(|character| &character.log)
@@ -571,8 +583,32 @@ impl Block {
             .flatten()
             .filter(|(objective, progress)| **progress + 1e-3 < f32::from(objective.count()))
             .filter_map(|(objective, _)| world.summoned(dungeon, objective))
-            .map(|summon| summon.item);
-        wanted.find(|item| !view.held(*item) && !view.no_fetch.contains(item))
+            .find_map(|summon| view.fetch(summon))
+    }
+
+    /// The next steps to the summoning items the run will want: for its quests in the log with
+    /// that work still to do, and for those still to take.
+    pub(crate) fn summons_ahead(&self, view: &View<'_, '_>) -> BTreeSet<ItemId> {
+        let world = view.simulator.world();
+        let Some(dungeon) = world.data.dungeon(self.dungeon) else {
+            return BTreeSet::new();
+        };
+        if !self.pending(view) {
+            return BTreeSet::new();
+        }
+        let gather = self.gather(view);
+        self.fetch_due(view)
+            .into_iter()
+            .chain(
+                gather
+                    .iter()
+                    .filter(|id| self.quests.contains(id))
+                    .filter_map(|id| world.data.quest(*id))
+                    .flat_map(|quest| &quest.objectives)
+                    .filter_map(|objective| world.summoned(dungeon, objective))
+                    .filter_map(|summon| view.fetch(summon)),
+            )
+            .collect()
     }
 
     /// The run is still to come: a dungeon planned is run, quests for it or not (the player:
@@ -908,13 +944,24 @@ pub struct DungeonTimes {
 
 /// What the route in `reports` spent on each quest of `choices` and on the run: the
 /// expected XP an hour of each chain, and of the dungeon as a whole.
-pub fn times(reports: &[StepReport], choices: &DungeonChoices) -> DungeonTimes {
+pub fn times(
+    data: &model::Dataset,
+    reports: &[StepReport],
+    choices: &DungeonChoices,
+) -> DungeonTimes {
     let quest_of = |step: &Step| match step.inner() {
         Step::Accept(id) | Step::Complete(id) | Step::TurnIn(id) => Some(*id),
         _ => None,
     };
+    // The summoning item a step is for, that it is made from too.
+    let made: BTreeMap<ItemId, ItemId> = data
+        .dungeons
+        .values()
+        .flat_map(|dungeon| &dungeon.summons)
+        .map(|summon| (summon.from, summon.item))
+        .collect();
     let fetched = |step: &Step| match step.inner() {
-        Step::Fetch(item) => Some(*item),
+        Step::Fetch(item) => Some(made.get(item).copied().unwrap_or(*item)),
         _ => None,
     };
     let mut run = None;

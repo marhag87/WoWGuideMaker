@@ -5,9 +5,11 @@
 //! navigation graph, and a link only those standing high enough take goes through each wall
 //! ([`crate::Pass::Standing`]).
 //!
-//! Where characters start and what kills give are hand-made, from
-//! `data/forever/reputations.ron`; what quests give is QuestieDB's
-//! ([`crate::Rewards::reputation`]).
+//! A faction that starts out Hostile and asks for Neutral before its quests is followed too
+//! (Barkskin Burrow in Mount Hyjal): one that isn't counts as Neutral.
+//!
+//! Where characters start and what kills give come from `data/forever/reputations.ron`; what
+//! quests give is QuestieDB's ([`crate::Rewards::reputation`]).
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -16,7 +18,7 @@ use crate::ids::FactionId;
 use crate::ids::NpcId;
 use crate::source::Sourced;
 
-/// A faction whose standing the plan follows, because a way opens with it.
+/// A faction whose standing the plan follows, because a way or quests open with it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reputation {
@@ -26,7 +28,7 @@ pub struct Reputation {
     /// Where a new character starts, in the game's reputation points ([`Standing`]): Hostile
     /// 2500/3000 is -3500.
     pub start: Sourced<i32>,
-    /// What one kill of any of [`Reputation::killed`] gives.
+    /// What one kill of any of [`Reputation::killed`] gives; 0 when it isn't known.
     pub kill: Sourced<i32>,
     /// The mobs whose kills give [`Reputation::kill`]: Felwood's Deadwood furbolgs.
     pub killed: Vec<NpcId>,

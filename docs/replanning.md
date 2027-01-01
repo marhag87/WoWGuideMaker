@@ -41,7 +41,10 @@ is a first-class use, not an afterthought, and it shapes the rest of the design:
   a plural ("Wolves"), then the name as whole words anywhere. Where the game's count differs
   from the dataset's guess, what is left follows the game, and the difference is reported.
   Timed quests keep the time the game says is left (the addon records quest timers); without
-  a timer they get their full limit, with a note. It also notes quests the dataset doesn't
+  a timer they get their full limit, with a note, and a delivery no longer in the bags has
+  spoiled: it is abandoned. Something looted that spoils (the Undamaged Venom Sac) is handed in
+  first, as the snapshot doesn't say when it was looted: half its time is taken as gone. It also
+  notes quests the dataset doesn't
   know, a race token it doesn't know, a hearthstone set before the addon saw it, and an
   XP-per-level mismatch with our table. The log's quests are marked as found
   (`ActiveQuest::found`): the planner goes out of its way for one only when the trip is worth
@@ -131,7 +134,7 @@ The snapshot maps directly onto the simulator's `State`:
 - held items (`MemberState::held`): of the bags, what a plan counts on (`World::bag_items`:
   quest starters, what quests' work needs first, what a boss is summoned with and what that is
   made from); of the bank, only the summoning items, with a note to take them out;
-- standings with the factions that open a way (`MemberState::reputation`): the game's
+- standings with the factions followed, which open a way or quests (`MemberState::reputation`): the game's
   (`Snapshot::reputation`); from an addon before 2026-12-07, worked out from the quests handed
   in and their kills ([simulation.md](simulation.md), "Standings").
 

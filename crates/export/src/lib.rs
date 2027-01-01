@@ -970,8 +970,30 @@ impl Guide<'_> {
                     times(count.value.into())
                 )
             }
-            _ => self.objective_text(objective),
+            _ => format!(
+                "{}{}",
+                self.objective_text(objective),
+                self.spoils_text(objective)
+            ),
         }
+    }
+
+    /// " (gone 30 min after you loot it, so hand it in before then)", for an item that spoils
+    /// ([`model::Item::spoils`]): the Undamaged Venom Sac.
+    fn spoils_text(&self, objective: &Objective) -> String {
+        let Objective::Collect { item, .. } = objective else {
+            return String::new();
+        };
+        self.dataset
+            .item(*item)
+            .and_then(|item| item.spoils)
+            .map(|lasts| {
+                format!(
+                    " (gone {:.0} min after you loot it, so hand it in before then)",
+                    lasts.value / 60.0
+                )
+            })
+            .unwrap_or_default()
     }
 
     fn item_name(&self, id: ItemId) -> String {
@@ -1115,44 +1137,68 @@ impl Guide<'_> {
             .map(|(_, text)| text)
     }
 
-    /// The dungeon a boss is summoned in with this item, and the summoning ([`Step::Fetch`]).
+    /// The dungeon a boss is summoned in with this item, or with what is made from it, and the
+    /// summoning ([`Step::Fetch`]).
     fn summon_by(&self, item: ItemId) -> Option<(&model::Dungeon, &model::Summon)> {
         self.dataset.dungeons.values().find_map(|dungeon| {
             dungeon
                 .summons
                 .iter()
-                .find(|summon| summon.item == item)
+                .find(|summon| summon.item == item || summon.from == item)
                 .map(|summon| (dungeon, summon))
         })
     }
 
-    /// "Get the **Mallet of Zul'Farrak** for **Gahz'rilla** (Zul'Farrak): ..." for
-    /// [`Step::Fetch`]: what the item is made from, where that drops (or that it is in the
-    /// bags already), and where it is made.
+    /// The two steps to a boss's summoning item ([`Step::Fetch`]): "Get the **Sacred Mallet**
+    /// (dropped by Qiaga the Keeper). It makes the **Mallet of Zul'Farrak**, which summons
+    /// **Gahz'rilla** (Zul'Farrak)", and "Use the **Sacred Mallet** at the Altar of Zul to make
+    /// the **Mallet of Zul'Farrak**" (from the bags, when no step of the guide gets it).
     fn fetch_text(&self, item: ItemId, index: usize) -> String {
         let name = |id: ItemId| self.item_name(id);
         let Some((dungeon, summon)) = self.summon_by(item) else {
             return format!("Get **{}**", name(item));
         };
-        // Looted before (the snapshot's bags): used from there.
-        let source = if self.reports[index].from_bags.contains(&summon.from) {
-            " from your bags".to_owned()
-        } else {
-            self.dataset
-                .item(summon.from)
-                .and_then(|from| self.item_source(from, Some(&summon.at)))
-                .map(|source| format!(" ({source})"))
-                .unwrap_or_default()
+        let boss = format!(
+            "**{}** ({})",
+            self.npc_name(summon.npc),
+            self.dungeon_name(dungeon.id)
+        );
+        let source = self
+            .dataset
+            .item(summon.from)
+            .and_then(|from| self.item_source(from, Some(&summon.at)))
+            .map(|source| format!(" ({source})"))
+            .unwrap_or_default();
+        if item == summon.from {
+            return format!(
+                "Get the **{}**{source}. It makes the **{}**, which summons {boss}. One in the \
+                 group needs it",
+                name(item),
+                name(summon.item)
+            );
+        }
+        let looted_here = self.reports[..index]
+            .iter()
+            .any(|report| *report.step.inner() == Step::Fetch(summon.from));
+        let from = match (self.fetched_at_once(summon, index), looted_here) {
+            (true, _) => source,
+            (false, true) => String::new(),
+            (false, false) => " from your bags".to_owned(),
         };
         format!(
-            "Get the **{}** for **{}** ({}): the **{}**{source}, used at {}. One in the group \
-             needs it, and keeps it",
-            name(item),
-            self.npc_name(summon.npc),
-            self.dungeon_name(dungeon.id),
+            "Use the **{}**{from} at {} to make the **{}**, which summons {boss}. One in the \
+             group needs it, and keeps it",
             name(summon.from),
-            summon.place
+            summon.place,
+            name(item)
         )
+    }
+
+    /// Whether a step got both a summoning item and what it is made from: a route from before
+    /// these were two steps.
+    fn fetched_at_once(&self, summon: &model::Summon, index: usize) -> bool {
+        let report = &self.reports[index];
+        *report.step.inner() == Step::Fetch(summon.item) && !report.from_bags.contains(&summon.from)
     }
 
     /// "Get **Etched Phial** (dropped by Laughing Sister) first": an item a quest's work needs
@@ -1297,7 +1343,11 @@ impl Guide<'_> {
                     else {
                         continue;
                     };
-                    let line = self.objective_text(objective);
+                    let line = format!(
+                        "{}{}",
+                        self.objective_text(objective),
+                        self.spoils_text(objective)
+                    );
                     match quests.iter_mut().find(|(id, _)| *id == quest) {
                         Some((_, lines)) if !lines.contains(&line) => lines.push(line),
                         Some(_) => {}
@@ -3532,8 +3582,8 @@ impl Guide<'_> {
                     format!(".mob {}", clean(&self.npc_name(*npc))),
                 ]
             }
-            // Ticked once the summoning item is in the bags; the button for what it's made
-            // from, and the mobs that was looted from.
+            // Ticked once the item is in the bags: what the summoning item is made from, with
+            // the mobs it was looted from, then the summoning item, with a button for that.
             Step::Fetch(item) => {
                 let mut lines = vec![format!(
                     ".collect {},1 >>{}",
@@ -3541,13 +3591,10 @@ impl Guide<'_> {
                     clean(&self.fetch_text(*item, index).replace("**", ""))
                 )];
                 if let Some((_, summon)) = self.summon_by(*item) {
-                    lines.push(format!(
-                        ".use {} >>Use it at {}",
-                        summon.from.0,
-                        clean(&summon.place)
-                    ));
-                    // In the bags already: no mob to find.
-                    if !self.reports[index].from_bags.contains(&summon.from) {
+                    if *item == summon.item {
+                        lines.push(format!(".use {}", summon.from.0));
+                    }
+                    if *item == summon.from || self.fetched_at_once(summon, index) {
                         let wanted = Objective::Collect {
                             item: summon.from,
                             count: model::Sourced::new(1, model::Source::Heuristic),
@@ -4364,6 +4411,54 @@ mod tests {
         (data, settings, reports)
     }
 
+    /// An item that spoils is said to where it is looted, in both formats, so nobody stops for
+    /// something else with the Undamaged Venom Sac in the bags.
+    #[test]
+    fn a_guide_says_how_long_an_item_that_spoils_lasts() -> TestResult {
+        let data = model::fixture::thornvale();
+        let world = World::new(&data);
+        let settings = Settings::solo(
+            Member {
+                race: Race::Human,
+                class: Class::Rogue,
+                flights: FlightAccess::All,
+                start_level: 22,
+                rested: 0,
+            },
+            Position::new(MapId(0), 6000.0, 2000.0),
+        );
+        let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
+        let quest = QuestId(90051);
+        let reports = simulator
+            .run(&[
+                Step::Accept(quest),
+                Step::Complete(quest),
+                Step::TurnIn(quest),
+            ])
+            .map_err(|(_, error)| error)?
+            .1;
+        let guide = Guide {
+            dataset: &data,
+            name: "Highport rogue",
+            settings: &settings,
+            reports: &reports,
+            version: 1,
+            label: None,
+            member: 0,
+            title: None,
+        };
+        for text in [guide.markdown(), guide.restedxp()] {
+            assert!(
+                text.contains(
+                    "Collect Lurker Venom Gland (gone 10 min after you loot it, so hand it in \
+                     before then)"
+                ),
+                "{text}"
+            );
+        }
+        Ok(())
+    }
+
     /// What the guide says of a rare drop is where to buy it, for the quest that asks for it,
     /// on a visit of its own and in the quest's work alike.
     #[test]
@@ -5169,7 +5264,7 @@ step
     }
 
     #[test]
-    fn a_summoning_item_is_got_at_its_own_step() -> TestResult {
+    fn a_summoning_item_is_got_in_two_steps() -> TestResult {
         let (data, settings, _) = route();
         let settings = Settings::solo(
             Member {
@@ -5178,7 +5273,7 @@ step
             },
             settings.start,
         );
-        let horn = model::ItemId(90324);
+        let (cracked, horn) = (model::ItemId(90325), model::ItemId(90324));
         let reports = {
             let world = World::new(&data);
             let simulator = Simulator::new(&world, settings.clone(), TimeModel::default());
@@ -5187,6 +5282,7 @@ step
                     Step::Accept(QuestId(90029)),
                     Step::TurnIn(QuestId(90029)),
                     Step::Accept(QuestId(90034)),
+                    Step::Fetch(cracked),
                     Step::Fetch(horn),
                 ])
                 .map_err(|error| format!("{error:?}"))?
@@ -5203,28 +5299,41 @@ step
             title: None,
         };
         let markdown = guide.markdown();
-        assert!(
-            markdown.contains(
-                "Get the **Barrow Horn** for **Crypt Lord Vexx** (The Barrow Crypt): the \
-                 **Cracked Horn** (dropped by Gruk the Breaker), used at the Old Cairn. One in \
-                 the group needs it, and keeps it"
-            ),
-            "{markdown}"
-        );
-        let text = guide.restedxp_text();
-        let step = text
-            .split("\nstep\n")
-            .find(|step| step.contains(".collect 90324,1"))
-            .ok_or_else(|| text.clone())?;
         for line in [
-            ".goto 9001/0,180.00,130.00",
-            ".collect 90324,1 >>Get the Barrow Horn for Crypt Lord Vexx (The Barrow Crypt): the \
-             Cracked Horn (dropped by Gruk the Breaker), used at the Old Cairn.",
-            ".use 90325 >>Use it at the Old Cairn",
+            "Get the **Cracked Horn** (dropped by Gruk the Breaker). It makes the **Barrow Horn**, \
+             which summons **Crypt Lord Vexx** (The Barrow Crypt). One in the group needs it",
+            "Use the **Cracked Horn** at the Old Cairn to make the **Barrow Horn**, which summons \
+             **Crypt Lord Vexx** (The Barrow Crypt). One in the group needs it, and keeps it",
+        ] {
+            assert!(markdown.contains(line), "{line} missing from {markdown}");
+        }
+        let text = guide.restedxp_text();
+        let step_with = |wanted: &str| {
+            text.split("\nstep\n")
+                .find(|step| step.contains(wanted))
+                .ok_or_else(|| text.clone())
+        };
+        // Where Gruk is, and nothing of the Cairn.
+        let looting = step_with(".collect 90325,1")?;
+        for line in [
+            ".goto 9001/0,150.00,100.00",
+            ".collect 90325,1 >>Get the Cracked Horn (dropped by Gruk the Breaker).",
             "Gruk the Breaker",
         ] {
-            assert!(step.contains(line), "{line} missing from {step}");
+            assert!(looting.contains(line), "{line} missing from {looting}");
         }
+        assert!(!looting.contains(".use"), "{looting}");
+        assert!(!looting.contains("Old Cairn"), "{looting}");
+        // At the Cairn, and nobody to kill.
+        let making = step_with(".collect 90324,1")?;
+        for line in [
+            ".goto 9001/0,180.00,130.00",
+            ".collect 90324,1 >>Use the Cracked Horn at the Old Cairn to make the Barrow Horn",
+            ".use 90325",
+        ] {
+            assert!(making.contains(line), "{line} missing from {making}");
+        }
+        assert!(!making.contains("Gruk the Breaker"), "{making}");
         // A Cracked Horn in the bags already (the snapshot's): used from there, no Gruk.
         let reports = {
             let world = World::new(&data);
@@ -5242,17 +5351,13 @@ step
         };
         assert!(
             guide.markdown().contains(
-                "the **Cracked Horn** from your bags, used at the Old Cairn. One in the group needs \
-                 it, and keeps it"
+                "Use the **Cracked Horn** from your bags at the Old Cairn to make the **Barrow Horn**"
             ),
             "{}",
             guide.markdown()
         );
         let text = guide.restedxp_text();
-        assert!(
-            text.contains(".use 90325 >>Use it at the Old Cairn"),
-            "{text}"
-        );
+        assert!(text.contains(".use 90325"), "{text}");
         assert!(!text.contains("Gruk the Breaker"), "{text}");
         Ok(())
     }
@@ -5411,6 +5516,7 @@ step
                 id: key,
                 name: "Key to Searing Gorge".to_owned(),
                 sources: Vec::new(),
+                spoils: None,
             },
         );
         let mut door = walk(&[(400.0, 300.0), (402.0, 300.0), (600.0, 300.0)], false);

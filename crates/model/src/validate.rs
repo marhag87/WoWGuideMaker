@@ -611,6 +611,7 @@ mod tests {
                 id: ItemId(5),
                 name: "Thing".into(),
                 sources: Vec::new(),
+                spoils: None,
             },
         );
         assert_eq!(
@@ -643,6 +644,7 @@ mod tests {
                     object: ObjectId(3),
                     chance: Sourced::new(DropChance::new(1.5, None), Source::Fixture),
                 }],
+                spoils: None,
             },
         );
         assert_eq!(

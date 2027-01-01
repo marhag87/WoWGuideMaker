@@ -4,7 +4,7 @@
 -- (`wgm replan`), and a small event log for calibrating predictions later:
 --   * a snapshot of the character, refreshed on /reload and logout: level, XP, rested XP,
 --     position, completed quests, the quest log with objective progress, hearthstone,
---     known flight points, what the bags hold, the standing with Timbermaw Hold;
+--     known flight points, what the bags hold, the standing with the factions followed;
 --   * the hearthstone's position, recorded when you set it at an innkeeper;
 --   * known flight points, recorded when you open a flight map;
 --   * what the bank holds, recorded while it is open (or as the Syndicator addon kept it);
@@ -321,9 +321,10 @@ local function openMapFlights()
   return names
 end
 
--- The factions whose standing opens a way (`data/forever/reputations.ron`): Timbermaw Hold,
--- whose furbolgs attack anyone below Unfriendly in their tunnels.
-local FACTIONS = { 576 }
+-- The factions whose standing opens a way or quests (`data/forever/reputations.ron`): Timbermaw
+-- Hold, whose furbolgs attack anyone below Unfriendly in their tunnels, and Barkskin Burrow,
+-- whose quests in Mount Hyjal ask for Neutral.
+local FACTIONS = { 576, 2747 }
 
 -- The character's standing with each, in the game's reputation points (Hostile from -6000,
 -- Unfriendly from -3000, Neutral from 0), as `{ faction, value }` pairs. The client knows every

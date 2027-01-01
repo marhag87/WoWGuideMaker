@@ -4,6 +4,7 @@ pub mod area_names;
 pub mod blacklist;
 pub mod counts;
 pub mod records;
+pub mod starting_standings;
 pub mod store;
 pub mod support;
 pub mod timer;
